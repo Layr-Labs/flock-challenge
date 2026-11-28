@@ -2471,6 +2471,7 @@ pub(crate) mod witgen_simd {
 
     type V4 = uint32x4_t;
 
+    #[derive(Clone, Copy)]
     pub(crate) enum QuadInput<'a> {
         Blocks([&'a Compression; 4]),
         Seeded(&'a CompressionQuadSoa),
@@ -2518,6 +2519,23 @@ pub(crate) mod witgen_simd {
                 in(vreg) y,
                 in(reg) p,
                 options(nostack)
+            );
+        }
+    }
+
+    /// One 16-byte block-local row group, via two 64-bit NT stores.  This
+    /// is for the two unpaired four-word boundaries of the global eager
+    /// writer; unlike [`store_nt_pair`] it cannot touch either neighbour.
+    #[inline(always)]
+    unsafe fn store_nt_four_words(x: V4, p: *mut u32) {
+        unsafe {
+            let hi = vextq_u64::<1>(vreinterpretq_u64_u32(x), vreinterpretq_u64_u32(x));
+            core::arch::asm!(
+                "stnp {lo:d}, {hi:d}, [{p}]",
+                lo = in(vreg) x,
+                hi = in(vreg) hi,
+                p = in(reg) p,
+                options(nostack, preserves_flags),
             );
         }
     }
@@ -3276,6 +3294,52 @@ pub(crate) mod witgen_simd {
         }
     }
 
+    /// As [`store_group_rows`], but for a global A/B destination whose next
+    /// reader is a later proof phase.  Keep this distinct from the cached
+    /// private-scratch writer: this form is only sound when the destination
+    /// is not consumed by the current worker.
+    #[inline(always)]
+    unsafe fn store_group_rows_nt<const WORD: usize>(dst: *mut u32, w0: V4, w1: V4, w2: V4, w3: V4) {
+        unsafe {
+            let t0 = vtrn1q_u32(w0, w1);
+            let t1 = vtrn2q_u32(w0, w1);
+            let t2 = vtrn1q_u32(w2, w3);
+            let t3 = vtrn2q_u32(w2, w3);
+            let start = WORD & !3;
+            let window = (start / 128) * 128;
+            core::arch::asm!(
+                "stnp {x:d}, {y:d}, [{p}, #{off}]",
+                x = in(vreg) t0, y = in(vreg) t2,
+                p = in(reg) dst.add(window),
+                off = const ((WORD & !3) % 128) * 4,
+                options(nostack, preserves_flags),
+            );
+            core::arch::asm!(
+                "stnp {x:d}, {y:d}, [{p}, #{off}]",
+                x = in(vreg) t1, y = in(vreg) t3,
+                p = in(reg) dst.add(U32_PER_BLOCK + window),
+                off = const ((WORD & !3) % 128) * 4,
+                options(nostack, preserves_flags),
+            );
+            // `ext(..., #8)` makes the two high 64-bit halves the low
+            // halves of a register, which is exactly the block-2/3 order.
+            let r2 = vextq_u64::<1>(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2));
+            let r3 = vextq_u64::<1>(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3));
+            core::arch::asm!(
+                "stnp {x:d}, {y:d}, [{p}]",
+                x = in(vreg) r2, y = in(vreg) vextq_u64::<1>(vreinterpretq_u64_u32(t2), vreinterpretq_u64_u32(t2)),
+                p = in(reg) dst.add(2 * U32_PER_BLOCK + start),
+                options(nostack, preserves_flags),
+            );
+            core::arch::asm!(
+                "stnp {x:d}, {y:d}, [{p}]",
+                x = in(vreg) r3, y = in(vreg) vextq_u64::<1>(vreinterpretq_u64_u32(t3), vreinterpretq_u64_u32(t3)),
+                p = in(reg) dst.add(3 * U32_PER_BLOCK + start),
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
     /// Paired a/b bit-stream writer: the [`W32::push`] contract applied to
     /// both streams at once (their field boundaries are identical).
     struct W32Pair {
@@ -3291,6 +3355,9 @@ pub(crate) mod witgen_simd {
         even_b: V4,
         direct: bool,
         primed_boundaries: bool,
+        /// Primed combined global destination: the same live regions as the
+        /// incumbent primed path, but NT stores straight to A/B.
+        global_nt: bool,
         // Primed direct groups as paired rows ([`store_group_rows`]).
         wide: bool,
         da: *mut u32,
@@ -3308,9 +3375,17 @@ pub(crate) mod witgen_simd {
                         self.qa[WORD % 4] = va;
                         if WORD < 472 { self.qb[WORD % 4] = vb; }
                     } else if self.wide {
-                        store_group_rows::<WORD>(self.da, self.qa[0], self.qa[1], self.qa[2], va);
+                        if self.global_nt {
+                            store_group_rows_nt::<WORD>(self.da, self.qa[0], self.qa[1], self.qa[2], va);
+                        } else {
+                            store_group_rows::<WORD>(self.da, self.qa[0], self.qa[1], self.qa[2], va);
+                        }
                         if WORD < 472 {
-                            store_group_rows::<WORD>(self.db, self.qb[0], self.qb[1], self.qb[2], vb);
+                            if self.global_nt {
+                                store_group_rows_nt::<WORD>(self.db, self.qb[0], self.qb[1], self.qb[2], vb);
+                            } else {
+                                store_group_rows::<WORD>(self.db, self.qb[0], self.qb[1], self.qb[2], vb);
+                            }
                         }
                     } else {
                         let aa = uint32x4x4_t(self.qa[0], self.qa[1], self.qa[2], va);
@@ -3332,11 +3407,26 @@ pub(crate) mod witgen_simd {
                         self.even_a = va;
                     } else {
                         debug_assert_eq!(WORD, LAST_WORD);
-                        let aa = uint32x4x2_t(self.even_a, va);
-                        vst2q_lane_u32::<0>(self.da.add(480), aa);
-                        vst2q_lane_u32::<1>(self.da.add(U32_PER_BLOCK + 480), aa);
-                        vst2q_lane_u32::<2>(self.da.add(2 * U32_PER_BLOCK + 480), aa);
-                        vst2q_lane_u32::<3>(self.da.add(3 * U32_PER_BLOCK + 480), aa);
+                        if self.global_nt {
+                            let zero = vdupq_n_u32(0);
+                            let lo = vzip1q_u32(self.even_a, va);
+                            let hi = vzip2q_u32(self.even_a, va);
+                            let z64 = vreinterpretq_u64_u32(zero);
+                            let p0 = vreinterpretq_u32_u64(vzip1q_u64(vreinterpretq_u64_u32(lo), z64));
+                            let p1 = vreinterpretq_u32_u64(vzip2q_u64(vreinterpretq_u64_u32(lo), z64));
+                            let p2 = vreinterpretq_u32_u64(vzip1q_u64(vreinterpretq_u64_u32(hi), z64));
+                            let p3 = vreinterpretq_u32_u64(vzip2q_u64(vreinterpretq_u64_u32(hi), z64));
+                            store_nt_four_words(p0, self.da.add(480));
+                            store_nt_four_words(p1, self.da.add(U32_PER_BLOCK + 480));
+                            store_nt_four_words(p2, self.da.add(2 * U32_PER_BLOCK + 480));
+                            store_nt_four_words(p3, self.da.add(3 * U32_PER_BLOCK + 480));
+                        } else {
+                            let aa = uint32x4x2_t(self.even_a, va);
+                            vst2q_lane_u32::<0>(self.da.add(480), aa);
+                            vst2q_lane_u32::<1>(self.da.add(U32_PER_BLOCK + 480), aa);
+                            vst2q_lane_u32::<2>(self.da.add(2 * U32_PER_BLOCK + 480), aa);
+                            vst2q_lane_u32::<3>(self.da.add(3 * U32_PER_BLOCK + 480), aa);
+                        }
                     }
                 } else if self.direct && WORD >= 40 && WORD < 472 {
                     if WORD % 4 < 3 {
@@ -3660,11 +3750,58 @@ pub(crate) mod witgen_simd {
     ) {
         unsafe {
             if ab_rebuild_enabled() {
-                build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, WZ, true, true, false, false, false>(inputs, z, a, b, sa, sb)
+                build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, WZ, true, true, false, false, false, false>(inputs, z, a, b, sa, sb)
             } else {
-                build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, false, false, false, false, false, false>(inputs, z, a, b, sa, sb)
+                build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, false, false, false, false, false, false, false>(inputs, z, a, b, sa, sb)
             }
         }
+    }
+
+    /// One-pass ranked eager form.  Z retains the established sparse NT
+    /// publisher; only the live A/B rows are written directly to their
+    /// global, token-primed destinations.
+    #[inline(never)]
+    pub(crate) unsafe fn build_quad_z_ab_global_nt_neon(
+        inputs: QuadInput<'_>, z: *mut u32, a: *mut u32, b: *mut u32,
+    ) {
+        unsafe {
+            build_quad_split_neon_impl::<true, true, true, false, true, true, true, true, false, true, true>(
+                inputs, z, a, b, core::ptr::null_mut(), core::ptr::null_mut(),
+            )
+        }
+    }
+
+    /// First-use fail-closed byte oracle for the global direct writer.  It
+    /// retains only `OnceLock` completion state: neither a witness nor an
+    /// input survives the check.  The poison ranges are exactly the bytes
+    /// the global writer, rather than the token, owns.
+    #[inline(never)]
+    pub(crate) fn verify_quad_z_ab_global_nt_once(input: QuadInput<'_>) {
+        static DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        DONE.get_or_init(|| unsafe {
+            const WORDS: usize = 4 * U32_PER_BLOCK;
+            let mut zr = vec![0u32; WORDS];
+            let mut ar = vec![0u32; WORDS];
+            let mut br = vec![0u32; WORDS];
+            build_quad_witness_ab_stream_neon_elide(
+                input, zr.as_mut_ptr(), ar.as_mut_ptr(), br.as_mut_ptr(),
+                false, false, [false; 3], false,
+            );
+            let mut zd = zr.clone();
+            let mut ad = ar.clone();
+            let mut bd = br.clone();
+            for block in 0..4usize {
+                let base = block * U32_PER_BLOCK;
+                // Z's sparse publisher legitimately leaves token-owned
+                // constant subranges; keep its reference seed intact.
+                ad[base..base + 488].fill(0xA5A5_A5A5);
+                bd[base + 32..base + 480].fill(0xA5A5_A5A5);
+            }
+            build_quad_z_ab_global_nt_neon(input, zd.as_mut_ptr(), ad.as_mut_ptr(), bd.as_mut_ptr());
+            assert_eq!(zd, zr, "global eager direct z byte oracle");
+            assert_eq!(ad, ar, "global eager direct a byte oracle");
+            assert_eq!(bd, br, "global eager direct b byte oracle");
+        });
     }
 
     /// Kill switch for the rebuilt a/b stage stores of the split quad
@@ -3711,7 +3848,7 @@ pub(crate) mod witgen_simd {
     ) {
         unsafe {
             if PRIMED && ab_rebuild_enabled() && wide_stores_enabled() {
-                build_quad_split_neon_impl::<false, true, true, true, true, true, true, true, false, true>(
+                build_quad_split_neon_impl::<false, true, true, true, true, true, true, true, false, true, false>(
                     inputs,
                     core::ptr::null_mut(),
                     a,
@@ -3720,7 +3857,7 @@ pub(crate) mod witgen_simd {
                     sb,
                 )
             } else if ab_rebuild_enabled() {
-                build_quad_split_neon_impl::<false, true, PRIMED, true, true, true, true, true, false, false>(
+                build_quad_split_neon_impl::<false, true, PRIMED, true, true, true, true, true, false, false, false>(
                     inputs,
                     core::ptr::null_mut(),
                     a,
@@ -3729,7 +3866,7 @@ pub(crate) mod witgen_simd {
                     sb,
                 )
             } else {
-                build_quad_split_neon_impl::<false, true, PRIMED, true, true, false, false, false, false, false>(
+                build_quad_split_neon_impl::<false, true, PRIMED, true, true, false, false, false, false, false, false>(
                     inputs,
                     core::ptr::null_mut(),
                     a,
@@ -3753,7 +3890,7 @@ pub(crate) mod witgen_simd {
         sb: *mut u32,
     ) {
         unsafe {
-            build_quad_split_neon_impl::<false, true, true, true, true, true, true, true, false, WIDE>(
+            build_quad_split_neon_impl::<false, true, true, true, true, true, true, true, false, WIDE, false>(
                 inputs, core::ptr::null_mut(), a, b, sa, sb,
             )
         }
@@ -3775,7 +3912,7 @@ pub(crate) mod witgen_simd {
         sb: *mut u32,
     ) {
         unsafe {
-            build_quad_split_neon_impl::<false, true, PRIMED, true, true, true, true, false, false, false>(
+            build_quad_split_neon_impl::<false, true, PRIMED, true, true, true, true, false, false, false, false>(
                 inputs, core::ptr::null_mut(), a, b, sa, sb,
             )
         }
@@ -3795,7 +3932,7 @@ pub(crate) mod witgen_simd {
     /// `zs` is valid for `4 * U32_PER_BLOCK` u32 writes.
     pub(crate) unsafe fn build_quad_z_rows_plain(inputs: QuadInput<'_>, zs: *mut u32) {
         unsafe {
-            build_quad_split_neon_impl::<true, false, false, false, true, false, true, false, true, false>(
+            build_quad_split_neon_impl::<true, false, false, false, true, false, true, false, true, false, false>(
                 inputs,
                 zs,
                 core::ptr::null_mut(),
@@ -3839,6 +3976,7 @@ pub(crate) mod witgen_simd {
         const DIRECT_SCRATCH: bool,
         const ZPLAIN: bool,
         const WIDE_STORES: bool,
+        const GLOBAL_NT: bool,
     >(
         inputs: QuadInput<'_>,
         z: *mut u32,
@@ -3851,8 +3989,9 @@ pub(crate) mod witgen_simd {
             assert!(!ZPLAIN || WZ);
             assert!(!WIDE_STORES || (DIRECT_SCRATCH && PRIMED));
             assert!(!MEM || WZ || (SCRATCH && COPY));
-            assert!(!DIRECT_SCRATCH || (!WZ && SCRATCH && COPY));
-            assert!(!(WZ && SCRATCH));
+            assert!(!DIRECT_SCRATCH || (!WZ && SCRATCH && COPY) || (GLOBAL_NT && WZ && SCRATCH && PRIMED && !COPY));
+            assert!(!(WZ && SCRATCH && !GLOBAL_NT));
+            assert!(!GLOBAL_NT || (WZ && SCRATCH && PRIMED && !COPY));
             assert!(SCRATCH || !PRIMED);
             assert!(SCRATCH || !COPY);
             assert!(RANKED_SPARSE_TAIL_CHUNK.is_multiple_of(2));
@@ -3860,6 +3999,8 @@ pub(crate) mod witgen_simd {
             assert!(RANKED_SPARSE_TAIL_CHUNK + 1 == ELIDE_ZERO_CHUNK);
         }
         let full_scratch = SCRATCH && !PRIMED;
+        // This combination is reserved for `build_quad_z_ab_global_nt_neon`.
+        let global_nt = GLOBAL_NT;
         unsafe {
             // Memory form: where the 8 chaining words and the 16 message
             // words can be re-read (word-major, 16 bytes per word).
@@ -4007,13 +4148,12 @@ pub(crate) mod witgen_simd {
             let mut bs = core::mem::MaybeUninit::<[V4; U32_PER_BLOCK]>::uninit();
             let za = za.as_mut_ptr().cast::<V4>();
             let bs = bs.as_mut_ptr().cast::<V4>();
-
             // ---- prefix: cv slot words 0..8 (z = a = cv) ----
             for w in 0..8usize {
                 vst1q_u32(za.add(w) as *mut u32, cv_v[w]);
             }
             // 32..36 are ever read (the drain starts at chunk 4).
-            if !WZ && !(DIRECT_SCRATCH && PRIMED) {
+            if (!WZ || GLOBAL_NT) && !(DIRECT_SCRATCH && (PRIMED || GLOBAL_NT)) {
                 let b0 = if full_scratch {
                     0
                 } else {
@@ -4037,7 +4177,7 @@ pub(crate) mod witgen_simd {
                 vst1q_u32(za.add(16 + k) as *mut u32, w);
             }
 
-            if DIRECT_SCRATCH && PRIMED {
+            if DIRECT_SCRATCH && PRIMED && !global_nt {
                 // Flush initialized input words before G so their original
                 // vectors need not stay live through the stream. Output
                 // words 8..16 are computed and flushed after G.
@@ -4056,16 +4196,17 @@ pub(crate) mod witgen_simd {
             let mut wab = W32Pair {
                 pa: pending_bit,
                 pb: one,
-                sa: za,
+                sa: if global_nt { core::ptr::null_mut() } else { za },
                 sb: bs,
                 paired: PAIR_STAGE_STORES,
                 even_a: zero,
                 even_b: zero,
                 direct: DIRECT_SCRATCH,
                 primed_boundaries: DIRECT_SCRATCH && PRIMED,
+                global_nt,
                 wide: WIDE_STORES,
-                da: sa,
-                db: sb,
+                da: if GLOBAL_NT { a } else { sa },
+                db: if GLOBAL_NT { b } else { sb },
                 qa: [zero; 3],
                 qb: [zero; 3],
                 b_end: if ELIDE_B_STAGE_TAIL && !full_scratch {
@@ -4081,7 +4222,8 @@ pub(crate) mod witgen_simd {
                     let (sum, l, r) = add_parts_v($x, $y);
                     if WZ {
                         pushf!(wz, $pos, 31, vandq_u32(l, r));
-                    } else {
+                    }
+                    if !WZ || GLOBAL_NT {
                         wab.push::<{ ($pos % 32) as i32 }, 31, {
                             let u = ($pos % 32) as i32;
                             if u == 0 { 1 } else { 32 - u }
@@ -4095,7 +4237,8 @@ pub(crate) mod witgen_simd {
                 ($pos:expr, $v:expr) => {{
                     if WZ {
                         pushf!(wz, $pos, 32, $v);
-                    } else {
+                    }
+                    if !WZ || GLOBAL_NT {
                         wab.push::<{ ($pos % 32) as i32 }, 32, {
                             let u = ($pos % 32) as i32;
                             if u == 0 { 1 } else { 32 - u }
@@ -4167,7 +4310,8 @@ pub(crate) mod witgen_simd {
             oh!(7);
             if WZ {
                 wz.finish();
-            } else {
+            }
+            if !WZ || GLOBAL_NT {
                 wab.finish();
             }
 
@@ -4176,7 +4320,11 @@ pub(crate) mod witgen_simd {
                 assert!(U32_PER_BLOCK - ZERO_FILL_WORD == 30);
                 assert!(ZERO_FILL_WORD == RANKED_SPARSE_TAIL_WORD + 2);
             }
-            if full_scratch {
+            if GLOBAL_NT {
+                // Z's sparse publisher reads the two following zero words.
+                vst1q_u32(za.add(ZERO_FILL_WORD) as *mut u32, zero);
+                vst1q_u32(za.add(ZERO_FILL_WORD + 1) as *mut u32, zero);
+            } else if full_scratch {
                 // Complete stages: the scratch receives every chunk.
                 for w in 0..30usize {
                     vst1q_u32(za.add(ZERO_FILL_WORD + w) as *mut u32, zero);
@@ -4201,7 +4349,28 @@ pub(crate) mod witgen_simd {
             }
 
             // ---- drain ----
-            if WZ && ZPLAIN {
+            if WZ && GLOBAL_NT {
+                dump_range_lines_nt(za, z, 0, RANKED_SPARSE_TAIL_CHUNK);
+                dump_ranked_sparse_tail_nt(za, z);
+                // A's old global publisher owns full chunks 0..60.
+                dump_range_lines_nt(za, a, 0, ELIDE_B_PREFIX_CHUNKS);
+                let prefix = vld4q_u32(za.add(32) as *const u32);
+                store_nt_four_words(prefix.0, a.add(32));
+                store_nt_four_words(prefix.1, a.add(U32_PER_BLOCK + 32));
+                store_nt_four_words(prefix.2, a.add(2 * U32_PER_BLOCK + 32));
+                store_nt_four_words(prefix.3, a.add(3 * U32_PER_BLOCK + 32));
+                for block in 0..4usize {
+                    store_nt_four_words(zero, a.add(block * U32_PER_BLOCK + 484));
+                }
+                // Match the incumbent B global footprint exactly:
+                // chunks 4..59, including its fixed boundary pieces.
+                for block in 0..4usize {
+                    let base = b.add(block * U32_PER_BLOCK);
+                    store_nt_four_words(maxv, base.add(32));
+                    store_nt_four_words(maxv, base.add(472));
+                    store_nt_four_words(maxv, base.add(476));
+                }
+            } else if WZ && ZPLAIN {
                 // Scratch rows: words 484..488 are the zeros the sparse tail
                 // publisher supplies (482/483 were zeroed above); chunks
                 // 0..61 then drain with plain stores.
@@ -4383,6 +4552,14 @@ pub(crate) mod witgen_simd {
         // the full 512 MiB ranked buffer. The per-band release fence below is
         // the same visibility boundary used by the cached-store path.
         let z_nt = select_z_nt(nt, defer_ranked_stripe, z_nt_enabled());
+        // Same geometric/runtime gate as the direct writer, deliberately
+        // independent of this proof's token hits: its self-contained oracle
+        // must finish during a cold warmup, not the next timed token hit.
+        let global_nt_eligible = select_ranked_dead_stage(
+            crate::seed_pipe::is_ranked_worker(), n_blocks == n_total,
+            n_blocks_log, stream_params, live_stream, defer_ranked_stripe,
+            z_nt, nt, [true; 3],
+        );
         let ranked_dead_stage = select_ranked_dead_stage(
             crate::seed_pipe::is_ranked_worker(),
             n_blocks == n_total,
@@ -4395,16 +4572,35 @@ pub(crate) mod witgen_simd {
             elide,
         );
 
+        // Ranked eager A/B reuse experiment: materialize complete A/B rows
+        // during the streamed witness pass, then let every later phase read
+        // those rows directly.  This deliberately trades the extra witness
+        // stores for eliminating both the round-one producer replay and the
+        // round-two/opening rebuilds.  Keep it a compile-time policy rather
+        // than an environment toggle: all callers in a process must retain
+        // one coherent backing/provenance contract.
+        const RANKED_EAGER_AB_REUSE: bool = true;
+        let eager_ab_reuse = RANKED_EAGER_AB_REUSE
+            && allow_defer_ab
+            && ranked_dead_stage
+            && n_blocks == n_total;
+
         // Deferred A/B: z only here; a and b are produced by the handle
         // returned below.  Tied to the ranked dead-stage arm, whose gate
         // (all tokens, NT stores, live stream, deferred stripe, complete
         // shape) is exactly what the split kernels assume.
-        let defer_ab = allow_defer_ab && ranked_dead_stage && defer_ab_enabled();
+        let defer_ab = !eager_ab_reuse
+            && allow_defer_ab
+            && ranked_dead_stage
+            && defer_ab_enabled();
         debug_assert!(!defer_ab || (stripe_base.is_none() && n_blocks == n_total));
         // One quad through the selected kernel.
         let emit_quad = |input: QuadInput<'_>, z: *mut u32, a: *mut u32, b: *mut u32| {
             // SAFETY: the caller passes its own quad's block slots.
             unsafe {
+                if global_nt_eligible {
+                    verify_quad_z_ab_global_nt_once(input);
+                }
                 if defer_ab {
                     build_quad_split_neon::<true, false, false, false>(
                         input,
@@ -4414,6 +4610,12 @@ pub(crate) mod witgen_simd {
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
                     );
+                } else if eager_ab_reuse && ranked_dead_stage {
+                    // `ranked_dead_stage` certifies the complete shape,
+                    // acquired constant tokens, NT/stream provenance and
+                    // deferred stripe.  This writer preserves exactly the
+                    // incumbent global A/B owned ranges.
+                    build_quad_z_ab_global_nt_neon(input, z, a, b);
                 } else {
                     build_quad_witness_ab_stream_neon_elide(
                         input,
@@ -4834,7 +5036,14 @@ pub(crate) mod witgen_simd {
         // round two rebuilds, so that walk is the one the calibration prices
         // (round-two A/B rebuild,
         // `flock_core::zerocheck::univariate_skip_optimized::ENV_NO_R2_AB_REBUILD`).
-        let rebuild_only = !defer_ab && allow_defer_ab && n_blocks == n_total && ab_copy_drain_enabled();
+        // The eager-reuse policy is intentionally not rebuild-only: complete
+        // rows were just materialized, so returning a rebuild handle would
+        // reintroduce the work this policy is testing away.
+        let rebuild_only = !eager_ab_reuse
+            && !defer_ab
+            && allow_defer_ab
+            && n_blocks == n_total
+            && ab_copy_drain_enabled();
         let deferred = (defer_ab || rebuild_only).then(|| super::DeferredAb {
             blocks,
             spec_init,
