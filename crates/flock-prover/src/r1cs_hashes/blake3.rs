@@ -4395,11 +4395,27 @@ pub(crate) mod witgen_simd {
             elide,
         );
 
+        // Ranked eager A/B reuse experiment: materialize complete A/B rows
+        // during the streamed witness pass, then let every later phase read
+        // those rows directly.  This deliberately trades the extra witness
+        // stores for eliminating both the round-one producer replay and the
+        // round-two/opening rebuilds.  Keep it a compile-time policy rather
+        // than an environment toggle: all callers in a process must retain
+        // one coherent backing/provenance contract.
+        const RANKED_EAGER_AB_REUSE: bool = true;
+        let eager_ab_reuse = RANKED_EAGER_AB_REUSE
+            && allow_defer_ab
+            && ranked_dead_stage
+            && n_blocks == n_total;
+
         // Deferred A/B: z only here; a and b are produced by the handle
         // returned below.  Tied to the ranked dead-stage arm, whose gate
         // (all tokens, NT stores, live stream, deferred stripe, complete
         // shape) is exactly what the split kernels assume.
-        let defer_ab = allow_defer_ab && ranked_dead_stage && defer_ab_enabled();
+        let defer_ab = !eager_ab_reuse
+            && allow_defer_ab
+            && ranked_dead_stage
+            && defer_ab_enabled();
         debug_assert!(!defer_ab || (stripe_base.is_none() && n_blocks == n_total));
         // One quad through the selected kernel.
         let emit_quad = |input: QuadInput<'_>, z: *mut u32, a: *mut u32, b: *mut u32| {
@@ -4834,7 +4850,14 @@ pub(crate) mod witgen_simd {
         // round two rebuilds, so that walk is the one the calibration prices
         // (round-two A/B rebuild,
         // `flock_core::zerocheck::univariate_skip_optimized::ENV_NO_R2_AB_REBUILD`).
-        let rebuild_only = !defer_ab && allow_defer_ab && n_blocks == n_total && ab_copy_drain_enabled();
+        // The eager-reuse policy is intentionally not rebuild-only: complete
+        // rows were just materialized, so returning a rebuild handle would
+        // reintroduce the work this policy is testing away.
+        let rebuild_only = !eager_ab_reuse
+            && !defer_ab
+            && allow_defer_ab
+            && n_blocks == n_total
+            && ab_copy_drain_enabled();
         let deferred = (defer_ab || rebuild_only).then(|| super::DeferredAb {
             blocks,
             spec_init,
