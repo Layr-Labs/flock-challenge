@@ -183,7 +183,7 @@ kernel void zc_r2_products_horner_cs(
                 }
             }
             zc_r2_cs_horner_shift_u8(h1);
-            U256u pr = zc_r2_cs_clmul128_u16(x, y);
+            U256u pr = zc_r2_cs_clmul128_u16_6(x, y);
             h1.lo ^= pr.lo;
             h1.hi ^= pr.hi;
             U256u th = h1; h1 = hi; hi = wa; wa = wb; wb = th;
@@ -209,7 +209,7 @@ kernel void zc_r2_products_horner_cs(
         uint4 r3 = gf_reduce(zc_r2_cs_u8_to_k(wb));
         #pragma clang loop unroll(disable)
         for (uint k = 0u; k < 4u; k++) {
-            U256k t = zc_r2_cs_simd_parity_xor(zc_r2_cs_u8_to_k(zc_r2_cs_clmul128_u16(k < 2u ? e : lam, r0)), simd_width);
+            U256k t = zc_r2_cs_simd_parity_xor(zc_r2_cs_u8_to_k(zc_r2_cs_clmul128_u16_6(k < 2u ? e : lam, r0)), simd_width);
             uint4 tr = r0; r0 = r1; r1 = r2; r2 = r3; r3 = tr;
             if (simd_lane < 2u) {
                 red[(uint(simd_group) * 4u + k) * 2u + uint(simd_lane)] = ulong4(t.r0, t.r1, t.r2, t.r3);

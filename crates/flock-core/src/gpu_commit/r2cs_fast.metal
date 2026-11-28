@@ -33,6 +33,27 @@ static inline uint zc_r2_cs_leaf3_u16(ushort a0, ushort a1, ushort a2, ushort b0
     return r0 | r1 | r2;
 }
 
+
+// Six-product degree-two Karatsuba on normalized radix-eight bit planes.
+// Each integer convolution digit has at most six summands, so its carry
+// cannot cross the three-bit spacing; masks select exact GF(2) parities.
+static inline uint zc_r2_cs_leaf6_u16(ushort a0, ushort a1, ushort a2, ushort b0, ushort b1, ushort b2) {
+    uint p0 = uint(a0) * uint(b0);
+    uint p1 = uint(a1) * uint(b1);
+    uint p2 = uint(a2) * uint(b2);
+    uint p01 = uint(ushort(a0 ^ a1)) * uint(ushort(b0 ^ b1));
+    uint p02 = uint(ushort(a0 ^ a2)) * uint(ushort(b0 ^ b2));
+    uint p12 = uint(ushort(a1 ^ a2)) * uint(ushort(b1 ^ b2));
+    uint t = p0 ^ p1;
+    uint q1 = p01 ^ t;
+    uint q2 = p02 ^ t ^ p2;
+    uint q3 = p12 ^ p1 ^ p2;
+    const uint mask = 0x49249249u;
+    return ((p0 ^ (q3 << 3)) & mask)
+         | (((q1 ^ (p2 << 3)) & mask) << 1)
+         | ((q2 & mask) << 2);
+}
+
 static inline uint2 zc_r2_cs_clmul32_u16(uint a, uint b) {
     const ushort m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
     ushort al = ushort(a), ah = ushort(a >> 16);
@@ -47,10 +68,30 @@ static inline uint2 zc_r2_cs_clmul32_u16(uint a, uint b) {
     return uint2(lo ^ (mid << 16), hi ^ (mid >> 16));
 }
 
+
+static inline uint2 zc_r2_cs_clmul32_u16_6(uint a, uint b) {
+    const ushort m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
+    ushort al = ushort(a), ah = ushort(a >> 16), bl = ushort(b), bh = ushort(b >> 16);
+    ushort al0 = al & m0, al1 = (al & m1) >> 1, al2 = (al & m2) >> 2;
+    ushort ah0 = ah & m0, ah1 = (ah & m1) >> 1, ah2 = (ah & m2) >> 2;
+    ushort bl0 = bl & m0, bl1 = (bl & m1) >> 1, bl2 = (bl & m2) >> 2;
+    ushort bh0 = bh & m0, bh1 = (bh & m1) >> 1, bh2 = (bh & m2) >> 2;
+    uint lo = zc_r2_cs_leaf6_u16(al0, al1, al2, bl0, bl1, bl2);
+    uint hi = zc_r2_cs_leaf6_u16(ah0, ah1, ah2, bh0, bh1, bh2);
+    uint mid = zc_r2_cs_leaf6_u16(al0 ^ ah0, al1 ^ ah1, al2 ^ ah2, bl0 ^ bh0, bl1 ^ bh1, bl2 ^ bh2) ^ lo ^ hi;
+    return uint2(lo ^ (mid << 16), hi ^ (mid >> 16));
+}
+
 static inline uint4 zc_r2_cs_clmul64_u16(uint2 a, uint2 b) {
     uint2 p0 = zc_r2_cs_clmul32_u16(a.x, b.x);
     uint2 p2 = zc_r2_cs_clmul32_u16(a.y, b.y);
     uint2 pm = zc_r2_cs_clmul32_u16(a.x ^ a.y, b.x ^ b.y) ^ p0 ^ p2;
+    return uint4(p0.x, p0.y ^ pm.x, p2.x ^ pm.y, p2.y);
+}
+
+static inline uint4 zc_r2_cs_clmul64_u16_6(uint2 a, uint2 b) {
+    uint2 p0 = zc_r2_cs_clmul32_u16_6(a.x, b.x), p2 = zc_r2_cs_clmul32_u16_6(a.y, b.y);
+    uint2 pm = zc_r2_cs_clmul32_u16_6(a.x ^ a.y, b.x ^ b.y) ^ p0 ^ p2;
     return uint4(p0.x, p0.y ^ pm.x, p2.x ^ pm.y, p2.y);
 }
 
@@ -62,6 +103,12 @@ static inline U256u zc_r2_cs_clmul128_u16(uint4 a, uint4 b) {
         uint4(p0.x, p0.y, p0.z ^ pm.x, p0.w ^ pm.y),
         uint4(p2.x ^ pm.z, p2.y ^ pm.w, p2.z, p2.w)
     };
+}
+
+static inline U256u zc_r2_cs_clmul128_u16_6(uint4 a, uint4 b) {
+    uint4 p0 = zc_r2_cs_clmul64_u16_6(a.xy, b.xy), p2 = zc_r2_cs_clmul64_u16_6(a.zw, b.zw);
+    uint4 pm = zc_r2_cs_clmul64_u16_6(a.xy ^ a.zw, b.xy ^ b.zw) ^ p0 ^ p2;
+    return { uint4(p0.x, p0.y, p0.z ^ pm.x, p0.w ^ pm.y), uint4(p2.x ^ pm.z, p2.y ^ pm.w, p2.z, p2.w) };
 }
 
 static inline void zc_r2_cs_horner_shift_u8(thread U256u& h) {
