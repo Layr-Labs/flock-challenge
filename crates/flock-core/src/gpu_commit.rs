@@ -1220,6 +1220,27 @@ pub(crate) fn zc_k_v2_enabled() -> bool {
     *ON
 }
 
+/// Kill switch for the K arm's late-GPU steal (`FLOCK_NO_ZC_K_STEAL`, any
+/// value: the record's join, where the CPU queue, having folded the chunks
+/// after the GPU's share, waits for the GPU). With it on (and the
+/// `zc_k_fold_v2` kernel active), every threadgroup of the kernel reads one
+/// boundary word through a volatile system-coherent pointer before its first
+/// barrier and returns when its chunk is at or above it. On a timed launch
+/// the word starts at the share; once the CPU queue drains, if the GPU has
+/// not completed, the CPU folds the GPU's chunks itself from the top of the
+/// share downward, lowering the word to each chunk it claims and polling
+/// completion at every claim. The join reads the GPU's outputs and partials
+/// of the chunks below the final word only. The oracle launch keeps the word
+/// above every chunk (the record's probe). Which side folds a chunk cannot
+/// change a bit (the oracle proved both equal). Read once per process.
+pub const ENV_NO_ZC_K_STEAL: &str = "FLOCK_NO_ZC_K_STEAL";
+
+pub(crate) fn zc_k_steal_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_ZC_K_STEAL).is_none());
+    *ON
+}
+
 /// Whether [`gpu_zc_k_share`] is the faster kernel's default share (no
 /// explicit `FLOCK_ZC_K_GPU_CHUNKS`).
 pub(crate) fn zc_k_share_is_v2_default() -> bool {
@@ -4274,13 +4295,91 @@ pub(crate) fn gpu_commit_enabled() -> bool {
     const GPU_COMMIT_DEFAULT: bool = true;
     GPU_COMMIT_DEFAULT
         && cfg!(all(target_os = "macos", target_arch = "aarch64"))
-        && std::env::var_os(ENV_NO_GPU_COMMIT).is_none()
+        && gpu_commit_env_clear()
 }
 
 /// True after untimed warmup permanently selected the ranked GPU path.
 /// The opt-out only restores speculative CPU buffers; it does not disable GPU.
 pub(crate) fn gpu_commit_latched_on() -> bool {
-    std::env::var_os(ENV_NO_LAZY_GPU_CODEWORD).is_none() && imp::gpu_commit_latched_on()
+    lazy_gpu_codeword_env_clear() && imp::gpu_commit_latched_on()
+}
+
+/// Kill switch for keeping the GPU commit's gate environment reads once per
+/// process (`FLOCK_NO_GPU_ENV_ONCE`, any value: every gate below reads its
+/// variable from the process environment on every call, as before). Read
+/// once per process.
+pub const ENV_NO_GPU_ENV_ONCE: &str = "FLOCK_NO_GPU_ENV_ONCE";
+
+pub(crate) fn gpu_env_once_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_GPU_ENV_ONCE).is_none());
+    *ON
+}
+
+/// `FLOCK_NO_GPU_COMMIT` unset (the environment term of
+/// [`gpu_commit_enabled`]). The process environment does not change while a
+/// worker runs, so the first answer is kept; `FLOCK_NO_GPU_ENV_ONCE`
+/// restores the per-call lookup.
+#[inline]
+fn gpu_commit_env_clear() -> bool {
+    if gpu_env_once_enabled() {
+        static CLEAR: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_GPU_COMMIT).is_none());
+        return *CLEAR;
+    }
+    std::env::var_os(ENV_NO_GPU_COMMIT).is_none()
+}
+
+/// `FLOCK_NO_LAZY_GPU_CODEWORD` unset (the environment term of
+/// [`gpu_commit_latched_on`]), kept the same way.
+#[inline]
+fn lazy_gpu_codeword_env_clear() -> bool {
+    if gpu_env_once_enabled() {
+        static CLEAR: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_LAZY_GPU_CODEWORD).is_none());
+        return *CLEAR;
+    }
+    std::env::var_os(ENV_NO_LAZY_GPU_CODEWORD).is_none()
+}
+
+/// `FLOCK_NO_GPU_TABLE_REUSE` unset (the shared-table term of the final
+/// leaf pass, the g4x2 dead-lane pass and the table share of the three NTT
+/// tile encoders), kept the same way.
+#[inline]
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) fn gpu_table_reuse_env_clear() -> bool {
+    if gpu_env_once_enabled() {
+        static CLEAR: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GPU_TABLE_REUSE").is_none());
+        return *CLEAR;
+    }
+    std::env::var_os("FLOCK_NO_GPU_TABLE_REUSE").is_none()
+}
+
+/// `FLOCK_COMMIT_TIMING` set (the commit's timing trace term), kept the same
+/// way.
+#[inline]
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) fn commit_timing_env_on() -> bool {
+    if gpu_env_once_enabled() {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_COMMIT_TIMING").is_some());
+        return *ON;
+    }
+    std::env::var_os("FLOCK_COMMIT_TIMING").is_some()
+}
+
+/// `FLOCK_GPU_COMMIT_DEBUG` set (the GPU commit's debug trace term), kept
+/// the same way.
+#[inline]
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) fn gpu_commit_debug_env_on() -> bool {
+    if gpu_env_once_enabled() {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_GPU_COMMIT_DEBUG").is_some());
+        return *ON;
+    }
+    std::env::var_os("FLOCK_GPU_COMMIT_DEBUG").is_some()
 }
 
 /// Build the flat breadth-first twiddle table for `log_d` layers: layer `l`
@@ -5920,7 +6019,10 @@ struct ZcKParams {
 // outputs 4..58, then output 60). The b outputs 0..3 and 59 are not stored:
 // each must be one, and any that is not sets `flag`. `consts[0]` = rho2,
 // `consts[1]` = head_b, `consts[2 + t]` = w_t = eq_lo[2t + 1],
-// `consts[eq_hi_off + c]` = eq_hi[c].
+// `consts[eq_hi_off + c]` = eq_hi[c]. `cut[0]` = the late-GPU steal boundary
+// (`ENV_NO_ZC_K_STEAL`): threadgroups of chunks at or above it return at once.
+// The volatile system-coherent qualifier needs the internals pragma.
+#pragma METAL internals : enable
 kernel void zc_k_fold_v2(
     device const uint4* anchors [[buffer(0)]],
     device const uint4* deltas  [[buffer(1)]],
@@ -5931,6 +6033,7 @@ kernel void zc_k_fold_v2(
     device uint4*       tg_part [[buffer(6)]],
     constant ZcKParams& p       [[buffer(7)]],
     device atomic_uint* flag    [[buffer(8)]],
+    volatile coherent(system) device const uint* cut [[buffer(9)]],
     uint tg  [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]],
     ushort sl [[thread_index_in_simdgroup]],
@@ -5939,10 +6042,15 @@ kernel void zc_k_fold_v2(
     threadgroup uint4 nib[256];
     threadgroup uint4 rtab[512];
     threadgroup uint4 sred[8][8];
+    threadgroup uint cut_tg;
+    if (lid == 0u) { cut_tg = cut[0]; }
     nib[lid] = nib_dev[lid];
     rtab[lid] = nib_dev[256u + lid];
     rtab[256u + lid] = nib_dev[512u + lid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Late-GPU steal (`ENV_NO_ZC_K_STEAL`): the CPU folds chunks at or above
+    // the boundary word; the whole threadgroup returns alike.
+    if ((tg / p.sb_per_chunk) >= cut_tg) { return; }
 
     uint i = lid & 63u;
     uint k = lid >> 6u;
@@ -9678,7 +9786,7 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
             && super::pass_tune_enabled()
             && super::gpu_mixed_final_selected(log_d, log_d - 4, 4)
             && super::select_gpu_parent3(n_leaves, super::gpu_parent3_enabled())
-            && std::env::var_os("FLOCK_NO_GPU_TABLE_REUSE").is_none()
+            && super::gpu_table_reuse_env_clear()
     }
 
     pub(crate) unsafe fn encode_ntt_and_merkle(
@@ -13163,7 +13271,7 @@ kernel void blake3_pow_seg_tail(
         let text = *TEXT.get_or_init(|| {
             super::gpu_dead_lane_enabled() && with_g4x2_dead_lanes(g4x2_msl_source()).is_some()
         });
-        text && !gpu.pso_ntt4g4x2.is_null() && std::env::var_os("FLOCK_NO_GPU_TABLE_REUSE").is_none()
+        text && !gpu.pso_ntt4g4x2.is_null() && super::gpu_table_reuse_env_clear()
     }
 
     /// [`super::select_from_z_zero_store_from`] for this process and
@@ -13256,7 +13364,7 @@ kernel void blake3_pow_seg_tail(
         unsafe {
             gpu.set_buffer(enc, data_buf, 0, 0);
             gpu.set_buffer(enc, tw_buf, 0, 1);
-            let share_log = if std::env::var_os("FLOCK_NO_GPU_TABLE_REUSE").is_some() {
+            let share_log = if !super::gpu_table_reuse_env_clear() {
                 0usize
             } else {
                 2usize
@@ -13341,7 +13449,7 @@ kernel void blake3_pow_seg_tail(
         unsafe {
             gpu.set_buffer(enc, data_buf, 0, 0);
             gpu.set_buffer(enc, tw_buf, 0, 1);
-            let share_log = if std::env::var_os("FLOCK_NO_GPU_TABLE_REUSE").is_some() {
+            let share_log = if !super::gpu_table_reuse_env_clear() {
                 0usize
             } else {
                 2usize
@@ -13421,7 +13529,7 @@ kernel void blake3_pow_seg_tail(
         unsafe {
             gpu.set_buffer(enc, data_buf, 0, 0);
             gpu.set_buffer(enc, tw_buf, 0, 1);
-            let share_log = if std::env::var_os("FLOCK_NO_GPU_TABLE_REUSE").is_some() {
+            let share_log = if !super::gpu_table_reuse_env_clear() {
                 0usize
             } else {
                 2usize
@@ -14773,8 +14881,7 @@ kernel void blake3_pow_seg_tail(
     }
 
     fn debug_enabled() -> bool {
-        std::env::var_os("FLOCK_COMMIT_TIMING").is_some()
-            || std::env::var_os("FLOCK_GPU_COMMIT_DEBUG").is_some()
+        super::commit_timing_env_on() || super::gpu_commit_debug_env_on()
     }
 
     /// Observability for poisoned process-global locks. The poisoning panic
@@ -14782,7 +14889,7 @@ kernel void blake3_pow_seg_tail(
     /// `catch_unwind`); the score-relevant symptom — a GPU arm silently
     /// degraded or recovered — must be visible under FLOCK_GPU_COMMIT_DEBUG.
     fn note_poisoned_lock(tag: &str, recovered: bool) {
-        if std::env::var_os("FLOCK_GPU_COMMIT_DEBUG").is_some() {
+        if super::gpu_commit_debug_env_on() {
             eprintln!(
                 "[gpu-commit] {tag}: poisoned lock {}",
                 if recovered {
@@ -15777,7 +15884,7 @@ kernel void blake3_pow_seg_tail(
             ll /= 2;
             lo = wlo;
         }
-        if after_ab && std::env::var_os("FLOCK_PHASE_TIMING").is_some() {
+        if after_ab && crate::phase_timing_env_on() {
             eprintln!(
                 "[late-tail] {} {late_wait_ms:.2} ms after cb3's commit; CPU took {} of {total_units} \
                  suffix units in {tail_ms:.2} ms",
@@ -17193,7 +17300,7 @@ kernel void blake3_pow_seg_tail(
         {
             return;
         }
-        let dbg = debug_enabled() || std::env::var_os("FLOCK_COMMIT_TIMING").is_some();
+        let dbg = debug_enabled() || super::commit_timing_env_on();
         if super::ranked_exact_contention_tune_pending() {
             // The outer warmup join will replay its real A/B branch beside a
             // balanced broad sweep. Avoid double-tuning against a synthetic
@@ -17500,7 +17607,7 @@ kernel void blake3_pow_seg_tail(
             return;
         }
 
-        let dbg = debug_enabled() || std::env::var_os("FLOCK_COMMIT_TIMING").is_some();
+        let dbg = debug_enabled() || super::commit_timing_env_on();
         let latch = latch_lock();
         let LatchState::On(latched) = &*latch else {
             finish_ranked_exact_contention_tune(params, cpu_tree, 0);
@@ -17938,7 +18045,7 @@ kernel void blake3_pow_seg_tail(
                 if verified { chosen } else { 0 },
             );
         }
-        if std::env::var_os("FLOCK_PHASE_TIMING").is_some() {
+        if crate::phase_timing_env_on() {
             let k = if verified { chosen } else { 0 };
             eprintln!(
                 "[phase-timing] hybrid split: cpu {} of 256 (ntt priority helpers {})",
@@ -18862,7 +18969,7 @@ kernel void blake3_pow_seg_tail(
         let tree = unsafe {
             super::GpuMerkleTree::new(gpu.buffer_contents(tree_buf).cast::<Hash>(), total_nodes)
         };
-        if std::env::var_os("FLOCK_COMMIT_TIMING").is_some() || debug_enabled() {
+        if super::commit_timing_env_on() || debug_enabled() {
             eprintln!("[commit-timing] gpu-commit: graph {graph_ms:.2} ms + zero-copy tree");
         }
         // The replicated input codeword was never read by the from-z graph;
@@ -19134,7 +19241,7 @@ kernel void blake3_pow_seg_tail(
                 total_nodes,
             )
         };
-        if std::env::var_os("FLOCK_COMMIT_TIMING").is_some() || debug_enabled() {
+        if super::commit_timing_env_on() || debug_enabled() {
             let wall_ms = stream.started.elapsed().as_secs_f64() * 1e3;
             eprintln!(
                 "[commit-timing] gpu-commit: streamed witness+graph window {wall_ms:.2} ms + zero-copy tree"
@@ -22662,8 +22769,9 @@ kernel void zc_eq_rows(
     /// job in the fold state (guard released) instead of returning it — the
     /// staging thread is a rayon pool worker inside the commit join, not the
     /// thread that runs zerocheck. Returns whether a prefix was parked.
-    pub(crate) fn stage_zerocheck_c_fold_prefix(
+    fn stage_zerocheck_c_fold_prefix_inner(
         z_packed: &[u8],
+        identity: (usize, usize),
         m: usize,
         k_log: usize,
         useful_bits: usize,
@@ -22749,8 +22857,8 @@ kernel void zc_eq_rows(
                     n_claims,
                     submitted,
                     r: r.to_vec(),
-                    z_ptr: z_packed.as_ptr() as usize,
-                    z_len: z_packed.len(),
+                    z_ptr: identity.0,
+                    z_len: identity.1,
                     eq_len,
                     eq_owned,
                     eq_gpu,
@@ -22770,6 +22878,37 @@ kernel void zc_eq_rows(
             }
         }
         // `guard` drops here: the lock is released with the prefix parked.
+    }
+
+    pub(crate) fn stage_zerocheck_c_fold_prefix(
+        z_packed: &[u8], m: usize, k_log: usize, useful_bits: usize, r: &[F128],
+    ) -> bool {
+        stage_zerocheck_c_fold_prefix_inner(
+            z_packed, (z_packed.as_ptr() as usize, z_packed.len()), m, k_log, useful_bits, r)
+    }
+
+    /// Submit only when this initialized prefix covers every stripe the
+    /// current tuned GPU share will read. The backing allocation identity is
+    /// retained for full-stripe adoption, while Metal wraps only `prefix`.
+    pub(crate) fn stage_zerocheck_c_fold_prefix_ready(
+        prefix: &[u8], full_ptr: usize, full_len: usize, m: usize, k_log: usize,
+        useful_bits: usize, r: &[F128],
+    ) -> bool {
+        // The untimed warm-up must use the incumbent full-ready route to
+        // calibrate its split; never let a prefix race choose its startup
+        // heuristic.
+        if FoldArm::Zc.tuned().load(std::sync::atomic::Ordering::Acquire) == usize::MAX {
+            return false;
+        }
+        let k = 1usize << k_log;
+        if prefix.as_ptr() as usize != full_ptr || prefix.len() > full_len || prefix.len() % k != 0 {
+            return false;
+        }
+        let claims = crate::lincheck::oblock_claim_count(m, k_log);
+        let claim_lo = FoldArm::Zc.claims_for(claims);
+        let required = crate::lincheck::oblock_claim_stripe_base(claim_lo);
+        if claim_lo == 0 || required > prefix.len() / k { return false; }
+        stage_zerocheck_c_fold_prefix_inner(prefix, (full_ptr, full_len), m, k_log, useful_bits, r)
     }
 
     /// Commit-tail fill, adoption half: if a parked prefix matches this
@@ -26757,7 +26896,7 @@ kernel void zc_r2_horner_oracle(
             0.0
         };
         unsafe { gpu.release(cb) };
-        if std::env::var_os("FLOCK_PHASE_TIMING").is_some() {
+        if crate::phase_timing_env_on() {
             let fold_gpu = f64::from_bits(ZC_IDLE_FILL_FOLD_GPU_MS.load(Ordering::Relaxed));
             let window = f64::from_bits(ZC_IDLE_FILL_WINDOW_MS.load(Ordering::Relaxed));
             eprintln!(
@@ -28612,6 +28751,9 @@ kernel void zc_ab_finish(
         flag_buf: Id,
         /// Scratch output of the round-two premap touch dispatch.
         touch_buf: Id,
+        /// Late-GPU steal boundary word of `zc_k_fold_v2` (one u32;
+        /// `u32::MAX` = no skips; `super::ENV_NO_ZC_K_STEAL`).
+        cut_buf: Id,
         chunks: usize,
         per_chunk_a: usize,
         per_chunk_b: usize,
@@ -28873,7 +29015,7 @@ kernel void zc_ab_finish(
             if super::gpu_zc_k_debug() {
                 eprintln!("[zc-k-gpu] pipelines: {how} (joined after {wait_ms:.2} ms)");
             }
-            let mut made: Vec<Id> = Vec::with_capacity(8);
+            let mut made: Vec<Id> = Vec::with_capacity(9);
             for len in [
                 (256 + 512) * 16,
                 (2 + n_weights + chunks) * 16,
@@ -28883,6 +29025,7 @@ kernel void zc_ab_finish(
                 chunks * 8 * 16,
                 16,
                 8 * 16,
+                16,
             ] {
                 match gpu.new_buffer(len) {
                     Ok(b) => made.push(b),
@@ -28907,6 +29050,7 @@ kernel void zc_ab_finish(
                 part_buf: made[5],
                 flag_buf: made[6],
                 touch_buf: made[7],
+                cut_buf: made[8],
                 chunks,
                 per_chunk_a,
                 per_chunk_b,
@@ -28918,12 +29062,17 @@ kernel void zc_ab_finish(
 
     /// An in-flight K pass GPU prefix.
     pub(crate) struct ZcKJob {
+        gpu: &'static Gpu,
         cb: Id,
         /// `cb`'s completion signal (`super::ENV_NO_JOIN_SIGNAL`).
         sig: Option<DoneSig>,
         /// Views released at the join (the deltas one may be the round-one
         /// arm's retained view).
         views: [Id; 2],
+        /// Late-GPU steal boundary word (`super::ENV_NO_ZC_K_STEAL`): the
+        /// state's `cut_buf` contents, or null when the embedded kernel runs
+        /// (it has no word).
+        cut: *mut u32,
         chunks: usize,
         per_chunk_a: usize,
         per_chunk_b: usize,
@@ -28932,8 +29081,12 @@ kernel void zc_ab_finish(
     }
 
     // SAFETY: the handles are only waited/released by the launching thread;
-    // Metal objects are themselves thread-safe.
+    // Metal objects are themselves thread-safe. `cut` is written only by
+    // volatile stores under the caller's claim lock, and stays valid until
+    // the join (the state's buffers live for the process; the next launch
+    // follows this job's join).
     unsafe impl Send for ZcKJob {}
+    unsafe impl Sync for ZcKJob {}
 
     impl ZcKJob {
         /// First chunk the CPU queue folds: zero during the oracle probe (the
@@ -28949,6 +29102,32 @@ kernel void zc_ab_finish(
         /// GPU prefix length in chunks.
         pub(crate) fn chunks(&self) -> usize {
             self.chunks
+        }
+
+        /// Whether the late-GPU steal runs for this job: a timed launch of
+        /// `zc_k_fold_v2` (whose word starts at the share), unless
+        /// `super::ENV_NO_ZC_K_STEAL` is set.
+        pub(crate) fn steal_enabled(&self) -> bool {
+            !self.calibration && !self.cut.is_null() && super::zc_k_steal_enabled()
+        }
+
+        /// Non-blocking completion poll (the armed signal, else the buffer
+        /// status; a failed buffer also reads as done and the join reports
+        /// it). Once true, every store of the buffer is visible to the host.
+        pub(crate) fn done(&self) -> bool {
+            let done = unsafe { self.gpu.cb_done(self.cb, self.sig.as_ref()) };
+            if done {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            }
+            done
+        }
+
+        /// Publish the CPU's steal boundary: threadgroups that read it after
+        /// this store skip chunks `>= hi`.
+        pub(crate) fn set_cut(&self, hi: usize) {
+            if !self.cut.is_null() {
+                unsafe { self.cut.write_volatile(hi as u32) };
+            }
         }
     }
 
@@ -29394,6 +29573,17 @@ kernel void zc_ab_finish(
                     }
                 }
             }
+            // Late-GPU steal word (`super::ENV_NO_ZC_K_STEAL`): `zc_k_fold_v2`
+            // reads it in every launch; the oracle keeps it above every chunk,
+            // a timed launch offers chunks `0..chunks` (lowered by the CPU's
+            // claims only when the steal is on).
+            let v2_active = ZC_K_V2_ACTIVE.load(Ordering::Relaxed);
+            let calibration = mode == ZC_K_UNCALIBRATED;
+            // The word is written and bound whatever the kernel (the embedded
+            // one ignores buffer 9), so a v2 pipeline always finds it.
+            let cut_word = gpu.buffer_contents(state.cut_buf).cast::<u32>();
+            cut_word.write_volatile(if calibration { u32::MAX } else { chunks as u32 });
+            let cut_ptr = if v2_active { cut_word } else { std::ptr::null_mut() };
             let consts = gpu.buffer_contents(state.consts_buf).cast::<F128>();
             *consts = rho2;
             *consts.add(1) = head_b;
@@ -29442,6 +29632,7 @@ kernel void zc_ab_finish(
                 gpu.set_buffer(enc, state.tgp_buf, 0, 6);
                 gpu.set_bytes(enc, pb, 7);
                 gpu.set_buffer(enc, state.flag_buf, 0, 8);
+                gpu.set_buffer(enc, state.cut_buf, 0, 9);
                 gpu.dispatch(enc, (chunks * sb_per_chunk) as u64, 256);
                 // Serial dispatches of one encoder: the finish reads the
                 // superblock sums the fold wrote.
@@ -29462,13 +29653,15 @@ kernel void zc_ab_finish(
             gpu.pool_pop(pool);
             match submitted {
                 Ok((cb, sig)) => Some(ZcKJob {
+                    gpu,
                     cb,
                     sig,
                     views: [a_view, d_view],
+                    cut: cut_ptr,
                     chunks,
                     per_chunk_a,
                     per_chunk_b,
-                    calibration: mode == ZC_K_UNCALIBRATED,
+                    calibration,
                     submitted: std::time::Instant::now(),
                 }),
                 Err(e) => {
@@ -29559,6 +29752,86 @@ kernel void zc_ab_finish(
                 b,
                 len_a: job.chunks * job.per_chunk_a,
                 len_b: job.chunks * job.per_chunk_b,
+                b_ones,
+            }
+        }
+    }
+
+    /// Join a K pass GPU prefix after the late-GPU steal
+    /// (`super::ENV_NO_ZC_K_STEAL`). `lo` = the final boundary: the GPU's
+    /// chunks are `0..lo`, the CPU folded `lo..`. `gpu_done` = the steal saw
+    /// the buffer complete (with the boundary at `lo` from then on); if not,
+    /// the CPU took every chunk (`lo == 0`) and the join stops the remaining
+    /// threadgroups and waits for the buffer before releasing its inputs.
+    pub(crate) fn zc_k_wait_stolen(job: ZcKJob, lo: usize, gpu_done: bool, hi_size: usize) -> ZcKResult {
+        use std::sync::atomic::Ordering;
+        let debug = super::gpu_zc_k_debug();
+        let gpu = job.gpu;
+        unsafe {
+            let waited = std::time::Instant::now();
+            let ok = if gpu_done {
+                gpu.done_status(job.cb)
+            } else {
+                job.set_cut(0);
+                gpu.spin_wait_cb(job.cb, 2.0)
+            };
+            if ok.is_ok() {
+                Gpu::recycle_done(job.sig);
+            }
+            let wait_ms = waited.elapsed().as_secs_f64() * 1e3;
+            let gpu_ms = if ok.is_ok() { zc_fold_gpu_wall_ms(gpu, job.cb) } else { 0.0 };
+            gpu.release(job.cb);
+            for v in job.views {
+                gpu.release(v);
+            }
+            if let Err(e) = ok {
+                ZC_K_MODE.store(ZC_K_DISABLED, Ordering::Relaxed);
+                if debug {
+                    eprintln!("[zc-k-gpu] command buffer failed ({e}); arm disabled, CPU folds {lo} chunks");
+                }
+                return ZcKResult::Failed;
+            }
+            let Some(state_mutex) = ZC_K_STATE.get().and_then(|s| s.as_ref()) else {
+                ZC_K_MODE.store(ZC_K_DISABLED, Ordering::Relaxed);
+                return ZcKResult::Failed;
+            };
+            let state = match state_mutex.lock() {
+                Ok(s) => s,
+                Err(_) => {
+                    note_poisoned_lock("zc-k wait_stolen", false);
+                    ZC_K_MODE.store(ZC_K_DISABLED, Ordering::Relaxed);
+                    return ZcKResult::Failed;
+                }
+            };
+            let parts: Vec<[F128; 8]> = if lo > 0 {
+                let ptr = gpu.buffer_contents(state.part_buf).cast::<[F128; 8]>();
+                std::slice::from_raw_parts(ptr, lo).to_vec()
+            } else {
+                Vec::new()
+            };
+            let a = gpu.buffer_contents(state.out_a).cast::<F128>().cast_const();
+            let b = gpu.buffer_contents(state.out_b).cast::<F128>().cast_const();
+            // A threadgroup that read the word before the CPU lowered it may
+            // also have checked a CPU chunk's b ones: the same values the CPU
+            // checks, so a raised flag is a real non-one either way.
+            let b_ones = lo == 0 || *gpu.buffer_contents(state.flag_buf).cast::<u32>() == 0;
+            drop(state);
+            if debug {
+                let fired = ZC_K_FIRED.fetch_add(1, Ordering::Relaxed) + 1;
+                eprintln!(
+                    "[zc-k-gpu] steal fired: GPU {lo}/{hi_size} K chunks (offered {}, stolen {}), gpu={gpu_ms:.2}ms \
+                     submit-to-drain={:.2}ms wait={wait_ms:.3}ms fired_proves={fired}",
+                    job.chunks,
+                    job.chunks.saturating_sub(lo),
+                    job.submitted.elapsed().as_secs_f64() * 1e3,
+                );
+            }
+            ZcKResult::Prefix {
+                parts,
+                a,
+                b,
+                len_a: lo * job.per_chunk_a,
+                len_b: lo * job.per_chunk_b,
                 b_ones,
             }
         }
@@ -31709,7 +31982,7 @@ pub(crate) use imp::zc_fold_prewarm;
 /// `ENV_NO_COMMIT_TAIL_FILL`).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use imp::{adopt_staged_zc_fold, stage_zerocheck_c_fold_prefix};
+pub(crate) use imp::{adopt_staged_zc_fold, stage_zerocheck_c_fold_prefix, stage_zerocheck_c_fold_prefix_ready};
 
 /// Round-one C fold tune fix: warm-up input hooks (see
 /// `ENV_NO_ZC_FOLD_TUNE_FIX`).
@@ -31747,7 +32020,7 @@ pub(crate) use imp::{ZcAbJob, ZcAbResult, launch_zc_ab_completion, zc_ab_prewarm
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use imp::{
     ZcKJob, ZcKLayout, ZcKResult, launch_zc_k_prefix, zc_k_launch_share, zc_k_premap, zc_k_prewarm,
-    zc_k_prewarm_wanted, zc_k_verdict, zc_k_wait,
+    zc_k_prewarm_wanted, zc_k_verdict, zc_k_wait, zc_k_wait_stolen,
 };
 
 /// Tri pass 0 GPU arm (see `ENV_NO_ZC_T0_GPU`).

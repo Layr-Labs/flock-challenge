@@ -4091,7 +4091,51 @@ fn fold2_compact_and_round45_into_packed_b(
     if let Some(job) = gpu_job {
         let calibration = job.calibration();
         let chunks = job.chunks();
-        match crate::gpu_commit::zc_k_wait(job, hi_size) {
+        // Late-GPU steal (`gpu_commit::ENV_NO_ZC_K_STEAL`; timed launches of
+        // the v2 kernel only, the oracle probe keeps the record's join): if
+        // the GPU has not completed when the CPU queue drains, the CPU folds
+        // the GPU's chunks from the top of the share downward, lowering the
+        // kernel's boundary word to each chunk it claims and asking at every
+        // claim whether the buffer has completed. The boundary and the
+        // completion flag change only under the claim lock, and once
+        // completion is seen the boundary never moves again. The kernel skips
+        // a chunk only at or above a boundary value the CPU wrote, and every
+        // value written is the chunk the CPU claimed with it, so a chunk below
+        // the final boundary was never skipped (the completed buffer folded
+        // it) and never claimed (no CPU write); the join reads only those.
+        // `gpu_chunks` = the GPU's chunks (`0..gpu_chunks`) the CPU folds if
+        // the buffer failed.
+        let (result, gpu_chunks) = if job.steal_enabled() {
+            let mut lo = cpu_base;
+            let mut gpu_done = job.done();
+            if !gpu_done {
+                let claims = std::sync::Mutex::new((cpu_base, false));
+                crate::epool::run_hetero_chunks(cpu_base, |_| {
+                    let x_hi = {
+                        let mut g = claims.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.1 || g.0 == 0 {
+                            return;
+                        }
+                        if job.done() {
+                            g.1 = true;
+                            return;
+                        }
+                        g.0 -= 1;
+                        job.set_cut(g.0);
+                        g.0
+                    };
+                    chunk_body(x_hi);
+                });
+                (lo, gpu_done) = claims.into_inner().unwrap_or_else(|e| e.into_inner());
+                // `cpu_base` claim attempts: each claims a chunk or sees the
+                // completion, so the queue ends on one or the other.
+                assert!(gpu_done || lo == 0, "zc-k steal ended early");
+            }
+            (crate::gpu_commit::zc_k_wait_stolen(job, lo, gpu_done, hi_size), lo)
+        } else {
+            (crate::gpu_commit::zc_k_wait(job, hi_size), cpu_base)
+        };
+        match result {
             crate::gpu_commit::ZcKResult::Prefix { parts, a, b, len_a, len_b, b_ones } => {
                 if !b_ones {
                     // A b output of the GPU's chunks that the pack skips is
@@ -4120,15 +4164,16 @@ fn fold2_compact_and_round45_into_packed_b(
                             gpu_prefix = Some(KGpuPrefix { a, b, len_a, len_b });
                         }
                     }
-                } else {
-                    partials[..chunks].copy_from_slice(&parts);
+                } else if !parts.is_empty() {
+                    // `parts.len()` = `chunks`, or the steal's final boundary.
+                    partials[..parts.len()].copy_from_slice(&parts);
                     gpu_prefix = Some(KGpuPrefix { a, b, len_a, len_b });
                 }
             }
             crate::gpu_commit::ZcKResult::Failed => {
                 // The GPU failed after admission: the CPU folds the prefix
                 // chunks with the same kernel (the arm is now disabled).
-                crate::epool::run_hetero_chunks(cpu_base, &chunk_body);
+                crate::epool::run_hetero_chunks(gpu_chunks, &chunk_body);
             }
         }
     }
