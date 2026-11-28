@@ -8,6 +8,7 @@ use crate::field::gf2_128::aarch64::mul_two_const_sum_prep;
 use core::arch::aarch64::*;
 use core::mem::transmute;
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 struct WideNeon {
     lo: uint64x2_t,
@@ -61,6 +62,7 @@ impl KaraNeon {
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 unsafe fn tri_to_wide(value: TriNeon) -> WideNeon {
     unsafe {
@@ -72,6 +74,7 @@ unsafe fn tri_to_wide(value: TriNeon) -> WideNeon {
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 unsafe fn kara_to_wide(value: KaraNeon) -> WideNeon {
     unsafe {
@@ -266,10 +269,8 @@ unsafe fn mul_const_vec2(r: uint64x2_t, x0: uint64x2_t, x1: uint64x2_t) -> [uint
         let s2_hi = veorq_u64(vshlq_n_u64::<2>(r3), vshrq_n_u64::<62>(r2));
         let s7_lo = vshlq_n_u64::<7>(r2);
         let s7_hi = veorq_u64(vshlq_n_u64::<7>(r3), vshrq_n_u64::<57>(r2));
-        let t_lo = xor3_u64(r2, s1_lo, veorq_u64(s2_lo, s7_lo));
-        let t_hi = xor3_u64(r3, s1_hi, veorq_u64(s2_hi, s7_hi));
-        let out_lo = veorq_u64(r0, t_lo);
-        let out_hi = veorq_u64(r1, t_hi);
+        let out_lo = xor3_u64(xor3_u64(r0, r2, s1_lo), s2_lo, s7_lo);
+        let out_hi = xor3_u64(xor3_u64(r1, r3, s1_hi), s2_hi, s7_hi);
         [vzip1q_u64(out_lo, out_hi), vzip2q_u64(out_lo, out_hi)]
     }
 }
@@ -333,14 +334,13 @@ unsafe fn mul_two_const_sum_vec2(
         let s2_hi = veorq_u64(vshlq_n_u64::<2>(r3), vshrq_n_u64::<62>(r2));
         let s7_lo = vshlq_n_u64::<7>(r2);
         let s7_hi = veorq_u64(vshlq_n_u64::<7>(r3), vshrq_n_u64::<57>(r2));
-        let t_lo = xor3_u64(r2, s1_lo, veorq_u64(s2_lo, s7_lo));
-        let t_hi = xor3_u64(r3, s1_hi, veorq_u64(s2_hi, s7_hi));
-        let out_lo = veorq_u64(r0, t_lo);
-        let out_hi = veorq_u64(r1, t_hi);
+        let out_lo = xor3_u64(xor3_u64(r0, r2, s1_lo), s2_lo, s7_lo);
+        let out_hi = xor3_u64(xor3_u64(r1, r3, s1_hi), s2_hi, s7_hi);
         [vzip1q_u64(out_lo, out_hi), vzip2q_u64(out_lo, out_hi)]
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 unsafe fn xor_wide(acc: &mut WideNeon, value: WideNeon) {
     unsafe {
@@ -360,48 +360,46 @@ unsafe fn r3_overflow(r3: uint64x2_t) -> uint64x2_t {
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 unsafe fn reduce_wide(value: WideNeon) -> uint64x2_t {
     unsafe {
-        let zero = vdupq_n_u64(0);
-        let high = veorq_u64(value.hi, r3_overflow(vextq_u64::<1>(value.hi, zero)));
-        let shift1 = veorq_u64(
-            vshlq_n_u64::<1>(high),
-            vextq_u64::<1>(zero, vshrq_n_u64::<63>(high)),
+        let c87 = vdupq_n_u64(0x87);
+        let t1 = fused_pmull_hi_acc(vextq_u64::<1>(value.lo, value.hi), value.hi, c87);
+        fused_pmull_hi_acc(vzip1q_u64(value.lo, t1), t1, c87)
+    }
+}
+
+#[cfg(test)]
+#[inline(always)]
+unsafe fn reduce_wide_pair(first: WideNeon, second: WideNeon) -> [uint64x2_t; 2] {
+    unsafe { [reduce_wide(first), reduce_wide(second)] }
+}
+
+#[inline(always)]
+unsafe fn reduce_tri(value: TriNeon) -> uint64x2_t {
+    unsafe {
+        let c87 = vdupq_n_u64(0x87);
+        let t1 = fused_pmull_hi_acc(
+            veorq_u64(vextq_u64::<1>(value.ll, value.hh), value.cross),
+            value.hh,
+            c87,
         );
-        let shift2 = veorq_u64(
-            vshlq_n_u64::<2>(high),
-            vextq_u64::<1>(zero, vshrq_n_u64::<62>(high)),
-        );
-        let shift7 = veorq_u64(
-            vshlq_n_u64::<7>(high),
-            vextq_u64::<1>(zero, vshrq_n_u64::<57>(high)),
-        );
-        let folded = xor3_u64(high, shift1, veorq_u64(shift2, shift7));
-        veorq_u64(value.lo, folded)
+        fused_pmull_hi_acc(vzip1q_u64(value.ll, t1), t1, c87)
     }
 }
 
 #[inline(always)]
-unsafe fn reduce_wide_pair(first: WideNeon, second: WideNeon) -> [uint64x2_t; 2] {
+unsafe fn reduce_kara(value: KaraNeon) -> uint64x2_t {
     unsafe {
-        let r0 = vzip1q_u64(first.lo, second.lo);
-        let r1 = vzip2q_u64(first.lo, second.lo);
-        let r2 = vzip1q_u64(first.hi, second.hi);
-        let r3 = vzip2q_u64(first.hi, second.hi);
-
-        let r2 = veorq_u64(r2, r3_overflow(r3));
-        let s1_lo = vshlq_n_u64::<1>(r2);
-        let s1_hi = veorq_u64(vshlq_n_u64::<1>(r3), vshrq_n_u64::<63>(r2));
-        let s2_lo = vshlq_n_u64::<2>(r2);
-        let s2_hi = veorq_u64(vshlq_n_u64::<2>(r3), vshrq_n_u64::<62>(r2));
-        let s7_lo = vshlq_n_u64::<7>(r2);
-        let s7_hi = veorq_u64(vshlq_n_u64::<7>(r3), vshrq_n_u64::<57>(r2));
-        let t_lo = xor3_u64(r2, s1_lo, veorq_u64(s2_lo, s7_lo));
-        let t_hi = xor3_u64(r3, s1_hi, veorq_u64(s2_hi, s7_hi));
-        let out_lo = veorq_u64(r0, t_lo);
-        let out_hi = veorq_u64(r1, t_hi);
-        [vzip1q_u64(out_lo, out_hi), vzip2q_u64(out_lo, out_hi)]
+        let c87 = vdupq_n_u64(0x87);
+        let cross = xor3_u64(value.mm, value.ll, value.hh);
+        let t1 = fused_pmull_hi_acc(
+            veorq_u64(vextq_u64::<1>(value.ll, value.hh), cross),
+            value.hh,
+            c87,
+        );
+        fused_pmull_hi_acc(vzip1q_u64(value.ll, t1), t1, c87)
     }
 }
 
@@ -468,15 +466,15 @@ pub(super) unsafe fn round0_and_round1_lookahead(
             i += 4;
         }
 
-        let red = |value: WideNeon| transmute::<uint64x2_t, F128>(reduce_wide(value));
-        let c0 = red(tri_to_wide(a_c0));
-        let c2 = red(tri_to_wide(a_c2));
-        let c3 = red(tri_to_wide(a_c3));
-        let c5 = red(tri_to_wide(a_c5));
-        let c1 = red(tri_to_wide(a_c1_endpoint)) + c0 + c2;
-        let c4 = red(tri_to_wide(a_c4_endpoint)) + c3 + c5;
-        let u0 = c0 + red(tri_to_wide(a_u0_second));
-        let u2 = c2 + red(tri_to_wide(a_u2_second));
+        let red = |value: TriNeon| transmute::<uint64x2_t, F128>(reduce_tri(value));
+        let c0 = red(a_c0);
+        let c2 = red(a_c2);
+        let c3 = red(a_c3);
+        let c5 = red(a_c5);
+        let c1 = red(a_c1_endpoint) + c0 + c2;
+        let c4 = red(a_c4_endpoint) + c3 + c5;
+        let u0 = c0 + red(a_u0_second);
+        let u2 = c2 + red(a_u2_second);
         ((u0, u2), [c0, c1, c2, c3, c4, c5])
     }
 }
@@ -528,11 +526,12 @@ pub(super) unsafe fn fold_banked_slot<const BANKS: usize>(
             k += 1;
         }
 
-        let mut wide = tri_to_wide(a0);
-        xor_wide(&mut wide, tri_to_wide(a1));
-        xor_wide(&mut wide, tri_to_wide(a2));
-        xor_wide(&mut wide, tri_to_wide(a3));
-        transmute::<uint64x2_t, F128>(reduce_wide(wide))
+        let sum = TriNeon {
+            ll: veorq_u64(veorq_u64(a0.ll, a1.ll), veorq_u64(a2.ll, a3.ll)),
+            cross: veorq_u64(veorq_u64(a0.cross, a1.cross), veorq_u64(a2.cross, a3.cross)),
+            hh: veorq_u64(veorq_u64(a0.hh, a1.hh), veorq_u64(a2.hh, a3.hh)),
+        };
+        transmute::<uint64x2_t, F128>(reduce_tri(sum))
     }
 }
 
@@ -603,7 +602,7 @@ pub(super) unsafe fn fold_banked_slots2<const BANKS: usize>(
         second0.ll = veorq_u64(second0.ll, second1.ll);
         second0.hh = veorq_u64(second0.hh, second1.hh);
         second0.mm = veorq_u64(second0.mm, second1.mm);
-        let reduced = reduce_wide_pair(kara_to_wide(first0), kara_to_wide(second0));
+        let reduced = [reduce_kara(first0), reduce_kara(second0)];
         [
             transmute::<uint64x2_t, F128>(reduced[0]),
             transmute::<uint64x2_t, F128>(reduced[1]),
@@ -640,8 +639,8 @@ pub(super) unsafe fn fold_banked_slots4<const BANKS: usize>(
             bank += 1;
         }
 
-        let low = reduce_wide_pair(tri_to_wide(acc[0]), tri_to_wide(acc[1]));
-        let high = reduce_wide_pair(tri_to_wide(acc[2]), tri_to_wide(acc[3]));
+        let low = [reduce_tri(acc[0]), reduce_tri(acc[1])];
+        let high = [reduce_tri(acc[2]), reduce_tri(acc[3])];
         [
             transmute::<uint64x2_t, F128>(low[0]),
             transmute::<uint64x2_t, F128>(low[1]),
@@ -695,8 +694,8 @@ unsafe fn fold_banked_slots4_schoolbook<const BANKS: usize>(
             bank += 2;
         }
 
-        let low = reduce_wide_pair(kara_to_wide(acc[0]), kara_to_wide(acc[1]));
-        let high = reduce_wide_pair(kara_to_wide(acc[2]), kara_to_wide(acc[3]));
+        let low = [reduce_kara(acc[0]), reduce_kara(acc[1])];
+        let high = [reduce_kara(acc[2]), reduce_kara(acc[3])];
         [
             transmute::<uint64x2_t, F128>(low[0]),
             transmute::<uint64x2_t, F128>(low[1]),
@@ -842,13 +841,104 @@ pub(super) unsafe fn fold_banked_slots4_whole_into<const BANKS: usize>(
             bank += 2;
         }
 
-        let low = reduce_wide_pair(kara_to_wide(acc[0]), kara_to_wide(acc[1]));
-        let high = reduce_wide_pair(kara_to_wide(acc[2]), kara_to_wide(acc[3]));
-        let o = out.as_mut_ptr().cast::<u64>();
-        vst1q_u64(o, low[0]);
-        vst1q_u64(o.add(2), low[1]);
-        vst1q_u64(o.add(4), high[0]);
-        vst1q_u64(o.add(6), high[1]);
+        let low = [reduce_kara(acc[0]), reduce_kara(acc[1])];
+        let high = [reduce_kara(acc[2]), reduce_kara(acc[3])];
+        let o = out.as_mut_ptr();
+        store_pair_whole(o, low[0], low[1]);
+        store_pair_whole(o.add(2), high[0], high[1]);
+    }
+}
+
+/// Pre-unzip 64 fold weights into 32 L1-resident `(w_lo, w_hi, w_mid)` triples.
+#[inline] #[target_feature(enable = "aes")]
+pub(super) unsafe fn preunzip_fold_weights64(weight: &[F128; 64]) -> [[uint64x2_t; 3]; 32] {
+    unsafe {
+        let (wp, mut out) = (weight.as_ptr(), core::mem::MaybeUninit::<[[uint64x2_t; 3]; 32]>::uninit());
+        let dst = out.as_mut_ptr().cast::<[uint64x2_t; 3]>();
+        for p in 0..32 {
+            let (w0, w1) = load_pair_whole(wp.add(p * 2));
+            let (w_lo, w_hi) = (vuzp1q_u64(w0, w1), vuzp2q_u64(w0, w1));
+            dst.add(p).write([w_lo, w_hi, veorq_u64(w_lo, w_hi)]);
+        }
+        out.assume_init()
+    }
+}
+
+/// Eight-slot 64-bank fold with pre-unzipped weights, 24 pinned `v0..v23`
+/// Karatsuba accumulators (zero inner-loop spills), and 4 paired `stp q, q` stores.
+#[inline(never)] #[target_feature(enable = "aes")]
+pub(super) unsafe fn fold_banked_slots8_whole_into_preunzipped(
+    weight: &[[uint64x2_t; 3]; 32], input: &[F128], out: &mut [F128], odd_live: usize, odd_lo_tail: bool,
+) {
+    unsafe {
+        debug_assert!(input.len() >= 512 && out.len() >= 8);
+        macro_rules! slots8_step {
+            ($ldp:literal, $ll:literal, $hh:literal, $mm:literal) => { concat!(
+                $ldp, "uzp1 v29.2d, v27.2d, v28.2d\n", "uzp2 v30.2d, v27.2d, v28.2d\n", "eor v31.16b, v29.16b, v30.16b\n",
+                "pmull v27.1q, v29.1d, v24.1d\n", "eor v27.16b, v27.16b, ", $ll, ".16b\n",
+                "pmull2 ", $ll, ".1q, v29.2d, v24.2d\n", "eor ", $ll, ".16b, ", $ll, ".16b, v27.16b\n",
+                "pmull v28.1q, v30.1d, v25.1d\n", "eor v28.16b, v28.16b, ", $hh, ".16b\n",
+                "pmull2 ", $hh, ".1q, v30.2d, v25.2d\n", "eor ", $hh, ".16b, ", $hh, ".16b, v28.16b\n",
+                "pmull v27.1q, v31.1d, v26.1d\n", "eor v27.16b, v27.16b, ", $mm, ".16b\n",
+                "pmull2 ", $mm, ".1q, v31.2d, v26.2d\n", "eor ", $mm, ".16b, ", $mm, ".16b, v27.16b\n",
+            ) };
+        }
+        macro_rules! lo_tail_step {
+            ($p:literal, $ll:literal, $mm:literal) => { concat!(
+                "ldr q27, [", $p, "]\npmull v28.1q, v27.1d, v24.1d\neor ", $ll, ".16b, ", $ll, ".16b, v28.16b\n",
+                "pmull v29.1q, v27.1d, v26.1d\neor ", $mm, ".16b, ", $mm, ".16b, v29.16b\n",
+            ) };
+        }
+        let lo_tail = odd_lo_tail && odd_live < 64 && odd_live % 2 == 1;
+        let split = if odd_live >= 64 { 64 } else if lo_tail { odd_live - 1 } else { (odd_live + 1) & !1 };
+        let (x, mut raw) = (input.as_ptr(), core::mem::MaybeUninit::<[[uint64x2_t; 3]; 8]>::uninit());
+        core::arch::asm!(
+            "movi v0.2d, #0",  "movi v1.2d, #0",  "movi v2.2d, #0",  "movi v3.2d, #0",  "movi v4.2d, #0",  "movi v5.2d, #0",
+            "movi v6.2d, #0",  "movi v7.2d, #0",  "movi v8.2d, #0",  "movi v9.2d, #0",  "movi v10.2d, #0", "movi v11.2d, #0",
+            "movi v12.2d, #0", "movi v13.2d, #0", "movi v14.2d, #0", "movi v15.2d, #0", "movi v16.2d, #0", "movi v17.2d, #0",
+            "movi v18.2d, #0", "movi v19.2d, #0", "movi v20.2d, #0", "movi v21.2d, #0", "movi v22.2d, #0", "movi v23.2d, #0",
+            "cbz {cnt}, 4f", "2:", "ldr q26, [{wp}, #32]", "ldp q24, q25, [{wp}], #48",
+            slots8_step!("ldp q27, q28, [{p0}, #-1024]\n", "v0",  "v1",  "v2"),
+            slots8_step!("ldp q27, q28, [{p0}], #32\n",     "v3",  "v4",  "v5"),
+            slots8_step!("ldp q27, q28, [{p1}, #-1024]\n", "v6",  "v7",  "v8"),
+            slots8_step!("ldp q27, q28, [{p1}], #32\n",     "v9",  "v10", "v11"),
+            slots8_step!("ldp q27, q28, [{p2}, #-1024]\n", "v12", "v13", "v14"),
+            slots8_step!("ldp q27, q28, [{p2}], #32\n",     "v15", "v16", "v17"),
+            slots8_step!("ldp q27, q28, [{p3}, #-1024]\n", "v18", "v19", "v20"),
+            slots8_step!("ldp q27, q28, [{p3}], #32\n",     "v21", "v22", "v23"),
+            "subs {cnt}, {cnt}, #1", "b.ne 2b",
+            "4:", "cbz {lo_tail}, 5f", "ldr q24, [{wp}, #0]", "ldr q26, [{wp}, #32]",
+            lo_tail_step!("{p0}", "v3",  "v5"),  lo_tail_step!("{p1}", "v9",  "v11"),
+            lo_tail_step!("{p2}", "v15", "v17"), lo_tail_step!("{p3}", "v21", "v23"),
+            "5:", "cbz {tail}, 6f",
+            "sub {p0}, {p0}, #1024", "sub {p1}, {p1}, #1024", "sub {p2}, {p2}, #1024", "sub {p3}, {p3}, #1024",
+            "3:", "ldr q26, [{wp}, #32]", "ldp q24, q25, [{wp}], #48",
+            slots8_step!("ldp q27, q28, [{p0}], #32\n", "v0",  "v1",  "v2"),
+            slots8_step!("ldp q27, q28, [{p1}], #32\n", "v6",  "v7",  "v8"),
+            slots8_step!("ldp q27, q28, [{p2}], #32\n", "v12", "v13", "v14"),
+            slots8_step!("ldp q27, q28, [{p3}], #32\n", "v18", "v19", "v20"),
+            "subs {tail}, {tail}, #1", "b.ne 3b",
+            "6:",
+            "stp q0, q1, [{acc}, #0]",     "stp q2, q3, [{acc}, #32]",    "stp q4, q5, [{acc}, #64]",
+            "stp q6, q7, [{acc}, #96]",    "stp q8, q9, [{acc}, #128]",   "stp q10, q11, [{acc}, #160]",
+            "stp q12, q13, [{acc}, #192]", "stp q14, q15, [{acc}, #224]", "stp q16, q17, [{acc}, #256]",
+            "stp q18, q19, [{acc}, #288]", "stp q20, q21, [{acc}, #320]", "stp q22, q23, [{acc}, #352]",
+            wp = inout(reg) weight.as_ptr() => _, p0 = inout(reg) x.add(64) => _, p1 = inout(reg) x.add(192) => _,
+            p2 = inout(reg) x.add(320) => _, p3 = inout(reg) x.add(448) => _,
+            cnt = inout(reg) (split / 2) => _, tail = inout(reg) ((64 - split) / 2) => _,
+            lo_tail = in(reg) usize::from(lo_tail), acc = in(reg) raw.as_mut_ptr().cast::<uint64x2_t>(),
+            out("v0") _,  out("v1") _,  out("v2") _,  out("v3") _,  out("v4") _,  out("v5") _,  out("v6") _,  out("v7") _,
+            out("v8") _,  out("v9") _,  out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+            out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+            out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+            options(nostack),
+        );
+        let (acc, o) = (raw.assume_init(), out.as_mut_ptr());
+        for p in 0..4 {
+            let a = KaraNeon { ll: acc[p * 2][0], hh: acc[p * 2][1], mm: acc[p * 2][2] };
+            let b = KaraNeon { ll: acc[p * 2 + 1][0], hh: acc[p * 2 + 1][1], mm: acc[p * 2 + 1][2] };
+            store_pair_whole(o.add(p * 2), reduce_kara(a), reduce_kara(b));
+        }
     }
 }
 
@@ -894,12 +984,10 @@ pub(super) unsafe fn fold_bank_major_128x64_rows2(
                 row = row.add(128);
             }
 
-            let lo = reduce_wide_pair(kara_to_wide(acc[0]), kara_to_wide(acc[1]));
-            let hi = reduce_wide_pair(kara_to_wide(acc[2]), kara_to_wide(acc[3]));
-            vst1q_u64(out.add(lane).cast::<u64>(), lo[0]);
-            vst1q_u64(out.add(lane + 1).cast::<u64>(), lo[1]);
-            vst1q_u64(out.add(lane + 2).cast::<u64>(), hi[0]);
-            vst1q_u64(out.add(lane + 3).cast::<u64>(), hi[1]);
+            let lo = [reduce_kara(acc[0]), reduce_kara(acc[1])];
+            let hi = [reduce_kara(acc[2]), reduce_kara(acc[3])];
+            store_pair_whole(out.add(lane), lo[0], lo[1]);
+            store_pair_whole(out.add(lane + 2), hi[0], hi[1]);
             lane += 4;
         }
     }
@@ -947,12 +1035,10 @@ pub(super) unsafe fn fold_bank_major_64x128_rows2(
                 row = row.add(256);
             }
 
-            let lo = reduce_wide_pair(kara_to_wide(acc[0]), kara_to_wide(acc[1]));
-            let hi = reduce_wide_pair(kara_to_wide(acc[2]), kara_to_wide(acc[3]));
-            vst1q_u64(out.add(lane).cast::<u64>(), lo[0]);
-            vst1q_u64(out.add(lane + 1).cast::<u64>(), lo[1]);
-            vst1q_u64(out.add(lane + 2).cast::<u64>(), hi[0]);
-            vst1q_u64(out.add(lane + 3).cast::<u64>(), hi[1]);
+            let lo = [reduce_kara(acc[0]), reduce_kara(acc[1])];
+            let hi = [reduce_kara(acc[2]), reduce_kara(acc[3])];
+            store_pair_whole(out.add(lane), lo[0], lo[1]);
+            store_pair_whole(out.add(lane + 2), hi[0], hi[1]);
             lane += 4;
         }
     }
@@ -1007,7 +1093,7 @@ pub(super) unsafe fn round0(witness: &[F128], basis: &[F128]) -> (F128, F128) {
             left.hh = veorq_u64(left.hh, right.hh);
             left.cross = veorq_u64(left.cross, right.cross);
         }
-        let reduced = reduce_wide_pair(tri_to_wide(u0_a), tri_to_wide(u2_a));
+        let reduced = [reduce_tri(u0_a), reduce_tri(u2_a)];
         (
             transmute::<uint64x2_t, F128>(reduced[0]),
             transmute::<uint64x2_t, F128>(reduced[1]),
@@ -1076,7 +1162,7 @@ pub(super) unsafe fn round0_add_basis<D: FnMut(usize) -> F128>(
             left.hh = veorq_u64(left.hh, right.hh);
             left.cross = veorq_u64(left.cross, right.cross);
         }
-        let reduced = reduce_wide_pair(tri_to_wide(u0_a), tri_to_wide(u2_a));
+        let reduced = [reduce_tri(u0_a), reduce_tri(u2_a)];
         (
             transmute::<uint64x2_t, F128>(reduced[0]),
             transmute::<uint64x2_t, F128>(reduced[1]),
@@ -1148,7 +1234,7 @@ pub(super) unsafe fn round0_factorized_eq(f: &[F128], eq_tail: &[F128]) -> (F128
         o0.ll = veorq_u64(o0.ll, o1.ll);
         o0.hh = veorq_u64(o0.hh, o1.hh);
         o0.mm = veorq_u64(o0.mm, o1.mm);
-        let reduced = reduce_wide_pair(kara_to_wide(a0), kara_to_wide(o0));
+        let reduced = [reduce_kara(a0), reduce_kara(o0)];
         let s_reduced = veorq_u64(reduced[0], reduced[1]);
         (transmute(reduced[0]), transmute(s_reduced))
     }
@@ -1351,16 +1437,14 @@ unsafe fn fold_two_and_msg_impl<const PREP: bool>(
                 )
             };
 
-            vst1q_u64(nf.as_mut_ptr().add(t).cast::<u64>(), f0);
-            vst1q_u64(nf.as_mut_ptr().add(t + 1).cast::<u64>(), f1);
-            vst1q_u64(nb.as_mut_ptr().add(t).cast::<u64>(), b0);
-            vst1q_u64(nb.as_mut_ptr().add(t + 1).cast::<u64>(), b1);
+            store_pair_whole(nf.as_mut_ptr().add(t), f0, f1);
+            store_pair_whole(nb.as_mut_ptr().add(t), b0, b1);
 
             tri_acc_q(&mut u0, f0, b0);
             tri_acc_q(&mut u2, veorq_u64(f0, f1), veorq_u64(b0, b1));
             t += 2;
         }
-        let reduced = reduce_wide_pair(tri_to_wide(u0), tri_to_wide(u2));
+        let reduced = [reduce_tri(u0), reduce_tri(u2)];
         (
             transmute::<uint64x2_t, F128>(reduced[0]),
             transmute::<uint64x2_t, F128>(reduced[1]),
@@ -1449,16 +1533,14 @@ unsafe fn fold_two_and_msg_in_place_impl<const PREP: bool>(
                 )
             };
 
-            vst1q_u64(f_ptr.add(t).cast::<u64>(), f0);
-            vst1q_u64(f_ptr.add(t + 1).cast::<u64>(), f1);
-            vst1q_u64(b_ptr.add(t).cast::<u64>(), b0);
-            vst1q_u64(b_ptr.add(t + 1).cast::<u64>(), b1);
+            store_pair_whole(f_ptr.add(t), f0, f1);
+            store_pair_whole(b_ptr.add(t), b0, b1);
 
             tri_acc_q(&mut u0, f0, b0);
             tri_acc_q(&mut u2, veorq_u64(f0, f1), veorq_u64(b0, b1));
             t += 2;
         }
-        let reduced = reduce_wide_pair(tri_to_wide(u0), tri_to_wide(u2));
+        let reduced = [reduce_tri(u0), reduce_tri(u2)];
         (
             transmute::<uint64x2_t, F128>(reduced[0]),
             transmute::<uint64x2_t, F128>(reduced[1]),
@@ -1572,16 +1654,14 @@ unsafe fn fold_two_and_msg_with_scaled_basis_addend_impl<const PREP: bool>(
                 )
             };
 
-            vst1q_u64(nf.as_mut_ptr().add(t).cast::<u64>(), f0);
-            vst1q_u64(nf.as_mut_ptr().add(t + 1).cast::<u64>(), f1);
-            vst1q_u64(nb.as_mut_ptr().add(t).cast::<u64>(), b0);
-            vst1q_u64(nb.as_mut_ptr().add(t + 1).cast::<u64>(), b1);
+            store_pair_whole(nf.as_mut_ptr().add(t), f0, f1);
+            store_pair_whole(nb.as_mut_ptr().add(t), b0, b1);
 
             tri_acc_q(&mut u0, f0, b0);
             tri_acc_q(&mut u2, veorq_u64(f0, f1), veorq_u64(b0, b1));
             t += 2;
         }
-        let reduced = reduce_wide_pair(tri_to_wide(u0), tri_to_wide(u2));
+        let reduced = [reduce_tri(u0), reduce_tri(u2)];
         (
             transmute::<uint64x2_t, F128>(reduced[0]),
             transmute::<uint64x2_t, F128>(reduced[1]),
@@ -1666,8 +1746,7 @@ unsafe fn fold_two_and_msg_with_deferred_basis_and_scaled_local_addend_impl<cons
                     veorq_u64(f_even1, folded_f[1]),
                 )
             };
-            vst1q_u64(nf.as_mut_ptr().add(t).cast::<u64>(), f0);
-            vst1q_u64(nf.as_mut_ptr().add(t + 1).cast::<u64>(), f1);
+            store_pair_whole(nf.as_mut_ptr().add(t), f0, f1);
             t += 2;
         }
 
@@ -1708,8 +1787,7 @@ unsafe fn fold_two_and_msg_with_deferred_basis_and_scaled_local_addend_impl<cons
                     addend1,
                     b_even1,
                 );
-                vst1q_u64(nb.as_mut_ptr().add(t).cast::<u64>(), b0);
-                vst1q_u64(nb.as_mut_ptr().add(t + 1).cast::<u64>(), b1);
+                store_pair_whole(nb.as_mut_ptr().add(t), b0, b1);
                 t += 2;
             }
         } else {
@@ -1749,8 +1827,7 @@ unsafe fn fold_two_and_msg_with_deferred_basis_and_scaled_local_addend_impl<cons
                 );
                 let b0 = veorq_u64(partial_b0, deferred_delta_and_addend[0]);
                 let b1 = veorq_u64(partial_b1, deferred_delta_and_addend[1]);
-                vst1q_u64(nb.as_mut_ptr().add(t).cast::<u64>(), b0);
-                vst1q_u64(nb.as_mut_ptr().add(t + 1).cast::<u64>(), b1);
+                store_pair_whole(nb.as_mut_ptr().add(t), b0, b1);
                 t += 2;
             }
         }
@@ -1784,7 +1861,7 @@ unsafe fn fold_two_and_msg_with_deferred_basis_and_scaled_local_addend_impl<cons
             left.hh = veorq_u64(left.hh, right.hh);
             left.cross = veorq_u64(left.cross, right.cross);
         }
-        let reduced = reduce_wide_pair(tri_to_wide(u0_a), tri_to_wide(u2_a));
+        let reduced = [reduce_tri(u0_a), reduce_tri(u2_a)];
         (
             transmute::<uint64x2_t, F128>(reduced[0]),
             transmute::<uint64x2_t, F128>(reduced[1]),
@@ -1888,10 +1965,6 @@ unsafe fn fold2_two_and_msgs_impl(
                     let pw = mul_const_vec2(rb_q, veorq_u64(vf0, vf1), veorq_u64(vb0, vb1));
                     (veorq_u64(vf0, pw[0]), veorq_u64(vb0, pw[1]))
                 };
-                if !nt_stores {
-                    vst1q_u64(wf.as_mut_ptr().add(t + q).cast::<u64>(), wq_f);
-                    vst1q_u64(wb.as_mut_ptr().add(t + q).cast::<u64>(), wq_b);
-                }
                 w_regs_f[q] = wq_f;
                 w_regs_b[q] = wq_b;
             }
@@ -1900,6 +1973,11 @@ unsafe fn fold2_two_and_msgs_impl(
                 store_pair_nt(wf.as_mut_ptr().add(t + 2), w_regs_f[2], w_regs_f[3]);
                 store_pair_nt(wb.as_mut_ptr().add(t), w_regs_b[0], w_regs_b[1]);
                 store_pair_nt(wb.as_mut_ptr().add(t + 2), w_regs_b[2], w_regs_b[3]);
+            } else {
+                store_pair_whole(wf.as_mut_ptr().add(t), w_regs_f[0], w_regs_f[1]);
+                store_pair_whole(wf.as_mut_ptr().add(t + 2), w_regs_f[2], w_regs_f[3]);
+                store_pair_whole(wb.as_mut_ptr().add(t), w_regs_b[0], w_regs_b[1]);
+                store_pair_whole(wb.as_mut_ptr().add(t + 2), w_regs_b[2], w_regs_b[3]);
             }
             let s0f = veorq_u64(w_regs_f[0], w_regs_f[1]);
             let s0b = veorq_u64(w_regs_b[0], w_regs_b[1]);
@@ -1921,7 +1999,7 @@ unsafe fn fold2_two_and_msgs_impl(
             tri_acc_q(&mut a_c5, se_f, se_b);
             t += 4;
         }
-        let red = |w: TriNeon| transmute::<uint64x2_t, F128>(reduce_wide(tri_to_wide(w)));
+        let red = |w: TriNeon| transmute::<uint64x2_t, F128>(reduce_tri(w));
         let c0 = red(a_u0a);
         let c2v = red(a_u2a);
         let c1 = red(a_c1) + c0 + c2v;
@@ -2025,10 +2103,6 @@ unsafe fn fold2_two_and_msg_impl(
                     let pw = mul_const_vec2(rb_q, veorq_u64(vf0, vf1), veorq_u64(vb0, vb1));
                     (veorq_u64(vf0, pw[0]), veorq_u64(vb0, pw[1]))
                 };
-                if !nt_stores {
-                    vst1q_u64(wf.as_mut_ptr().add(t + q).cast::<u64>(), wq_f);
-                    vst1q_u64(wb.as_mut_ptr().add(t + q).cast::<u64>(), wq_b);
-                }
                 w_regs_f[q] = wq_f;
                 w_regs_b[q] = wq_b;
             }
@@ -2037,6 +2111,11 @@ unsafe fn fold2_two_and_msg_impl(
                 store_pair_nt(wf.as_mut_ptr().add(t + 2), w_regs_f[2], w_regs_f[3]);
                 store_pair_nt(wb.as_mut_ptr().add(t), w_regs_b[0], w_regs_b[1]);
                 store_pair_nt(wb.as_mut_ptr().add(t + 2), w_regs_b[2], w_regs_b[3]);
+            } else {
+                store_pair_whole(wf.as_mut_ptr().add(t), w_regs_f[0], w_regs_f[1]);
+                store_pair_whole(wf.as_mut_ptr().add(t + 2), w_regs_f[2], w_regs_f[3]);
+                store_pair_whole(wb.as_mut_ptr().add(t), w_regs_b[0], w_regs_b[1]);
+                store_pair_whole(wb.as_mut_ptr().add(t + 2), w_regs_b[2], w_regs_b[3]);
             }
 
             let s0f = veorq_u64(w_regs_f[0], w_regs_f[1]);
@@ -2055,7 +2134,7 @@ unsafe fn fold2_two_and_msg_impl(
             left.hh = veorq_u64(left.hh, right.hh);
             left.cross = veorq_u64(left.cross, right.cross);
         }
-        let reduced = reduce_wide_pair(tri_to_wide(a_u0a), tri_to_wide(a_u2a));
+        let reduced = [reduce_tri(a_u0a), reduce_tri(a_u2a)];
         (
             transmute::<uint64x2_t, F128>(reduced[0]),
             transmute::<uint64x2_t, F128>(reduced[1]),

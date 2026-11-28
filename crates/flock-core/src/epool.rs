@@ -504,14 +504,20 @@ const EPOOL_MIN_CHUNKS: usize = 4;
 static HOT_SPIN: AtomicBool = AtomicBool::new(false);
 /// `FLOCK_NO_EPOOL_HOT`, read by [`hot_spin_arm`].
 static HOT_SPIN_OFF: AtomicBool = AtomicBool::new(false);
+/// `FLOCK_NO_SPIN_CAP`, read by [`hot_spin_arm`].
+static SPIN_CAP_OFF: AtomicBool = AtomicBool::new(false);
 /// Upper bound on one hot spin, should [`hot_spin_release`] never be reached.
 const HOT_SPIN_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+/// `#3`: Cap continuous idle busy-spin on E-core helpers to 200 us without
+/// `std::thread::yield_now()` thrashing.
+const HOT_SPIN_IDLE_CAP: std::time::Duration = std::time::Duration::from_micros(200);
 
 /// Read the hot helper spin's kill switch (`FLOCK_NO_EPOOL_HOT`, any value)
 /// and make sure the helper pool exists. Called where the main pool's hot
 /// spin is armed, outside any timed interval.
 pub(crate) fn hot_spin_arm() {
     HOT_SPIN_OFF.store(std::env::var_os("FLOCK_NO_EPOOL_HOT").is_some(), Ordering::Relaxed);
+    SPIN_CAP_OFF.store(std::env::var_os("FLOCK_NO_SPIN_CAP").is_some(), Ordering::Relaxed);
     let _ = epool();
 }
 
@@ -545,13 +551,32 @@ const HOT_SPIN_YIELD_EVERY: u32 = 32;
 
 fn hot_spin_body(deadline: std::time::Instant) {
     let mut idle: u32 = 0;
+    let mut idle_since: Option<std::time::Instant> = None;
+    let spin_cap = !SPIN_CAP_OFF.load(Ordering::Relaxed);
     while HOT_SPIN.load(Ordering::Relaxed) {
         if let Some(rayon::Yield::Executed) = rayon::yield_now() {
             idle = 0;
+            idle_since = None;
             continue;
         }
         idle = idle.wrapping_add(1);
-        if idle % HOT_SPIN_YIELD_EVERY == 0 {
+        if spin_cap {
+            if idle % HOT_SPIN_YIELD_EVERY == 0 {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                match idle_since {
+                    None => idle_since = Some(now),
+                    Some(t0) if now.duration_since(t0) >= HOT_SPIN_IDLE_CAP => break,
+                    Some(_) => {}
+                }
+            } else {
+                for _ in 0..16 {
+                    std::hint::spin_loop();
+                }
+            }
+        } else if idle % HOT_SPIN_YIELD_EVERY == 0 {
             std::thread::yield_now();
             if std::time::Instant::now() >= deadline {
                 break;

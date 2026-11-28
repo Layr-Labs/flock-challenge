@@ -246,6 +246,7 @@ mod imp {
         }
         HOT_PROVE.store(false, Ordering::Relaxed);
         HOT_PROVE_OFF.store(std::env::var_os("FLOCK_NO_HOT_PROVE").is_some(), Ordering::Relaxed);
+        SPIN_CAP_OFF.store(std::env::var_os("FLOCK_NO_SPIN_CAP").is_some(), Ordering::Relaxed);
         crate::epool::hot_spin_arm();
         // Reserved workers park again from the commitment's join on, as before
         // the reserved-worker spin (`FLOCK_NO_RESV_PARK=1`, exact `1`, keeps
@@ -270,13 +271,21 @@ mod imp {
     const HOT_PROVE_RESERVED: usize = 4;
 
     const HOT_PROVE_YIELD_EVERY: u32 = 32;
+    /// `#3`: Cap continuous idle busy-spin in `HOT_PROVE` / `resv_hot_body` to
+    /// 200 us without `std::thread::yield_now()` thrashing (`FLOCK_NO_SPIN_CAP`
+    /// restores the unbounded yield-spin loop).
+    const HOT_PROVE_IDLE_CAP: Duration = Duration::from_micros(200);
+    static SPIN_CAP_OFF: AtomicBool = AtomicBool::new(false);
 
     fn pool_spin_body(deadline: Instant, leaves_at_witness: bool) {
         let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut idle: u32 = 0;
+        let mut idle_since: Option<Instant> = None;
+        let spin_cap = !SPIN_CAP_OFF.load(Ordering::Relaxed);
         while POOL_SPIN.load(Ordering::Relaxed) {
             if let Some(rayon::Yield::Executed) = rayon::yield_now() {
                 idle = 0;
+                idle_since = None;
                 continue;
             }
             if HOT_PROVE.load(Ordering::Relaxed) {
@@ -284,7 +293,23 @@ mod imp {
                     break;
                 }
                 idle = idle.wrapping_add(1);
-                if idle % HOT_PROVE_YIELD_EVERY == 0 {
+                if spin_cap {
+                    if idle % HOT_PROVE_YIELD_EVERY == 0 {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        match idle_since {
+                            None => idle_since = Some(now),
+                            Some(t0) if now.duration_since(t0) >= HOT_PROVE_IDLE_CAP => break,
+                            Some(_) => {}
+                        }
+                    } else {
+                        for _ in 0..16 {
+                            std::hint::spin_loop();
+                        }
+                    }
+                } else if idle % HOT_PROVE_YIELD_EVERY == 0 {
                     std::thread::yield_now();
                     if Instant::now() >= deadline {
                         break;
@@ -362,13 +387,37 @@ mod imp {
     }
 
     fn resv_hot_body(deadline: Instant) {
+        let spin_cap = !SPIN_CAP_OFF.load(Ordering::Relaxed);
+        let mut idle: u32 = 0;
+        let mut idle_since: Option<Instant> = None;
         while RESV_HOT.load(Ordering::Relaxed) && POOL_SPIN.load(Ordering::Relaxed) {
             if let Some(rayon::Yield::Executed) = rayon::yield_now() {
+                idle = 0;
+                idle_since = None;
                 continue;
             }
-            std::thread::yield_now();
-            if Instant::now() >= deadline {
-                break;
+            if spin_cap {
+                idle = idle.wrapping_add(1);
+                if idle % HOT_PROVE_YIELD_EVERY == 0 {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    match idle_since {
+                        None => idle_since = Some(now),
+                        Some(t0) if now.duration_since(t0) >= HOT_PROVE_IDLE_CAP => break,
+                        Some(_) => {}
+                    }
+                } else {
+                    for _ in 0..16 {
+                        std::hint::spin_loop();
+                    }
+                }
+            } else {
+                std::thread::yield_now();
+                if Instant::now() >= deadline {
+                    break;
+                }
             }
         }
     }
