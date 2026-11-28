@@ -5801,6 +5801,24 @@ static inline uint zck_clmul16(uint a, uint b) {
     return r0 | r1 | r2;
 }
 
+// Six-product degree-two Karatsuba on normalized mod-3 planes. Each
+// convolution digit has at most six summands, below the radix-eight carry
+// boundary; the three masks recover its GF(2) parity bits exactly.
+static inline uint zck_clmul16_6(
+    ushort a0, ushort a1, ushort a2, ushort b0, ushort b1, ushort b2)
+{
+    uint p0 = uint(a0) * uint(b0), p1 = uint(a1) * uint(b1), p2 = uint(a2) * uint(b2);
+    uint p01 = uint(ushort(a0 ^ a1)) * uint(ushort(b0 ^ b1));
+    uint p02 = uint(ushort(a0 ^ a2)) * uint(ushort(b0 ^ b2));
+    uint p12 = uint(ushort(a1 ^ a2)) * uint(ushort(b1 ^ b2));
+    uint t = p0 ^ p1;
+    uint q1 = p01 ^ t, q2 = p02 ^ t ^ p2, q3 = p12 ^ p1 ^ p2;
+    const uint m = 0x49249249u;
+    return ((p0 ^ (q3 << 3)) & m)
+         | (((q1 ^ (p2 << 3)) & m) << 1)
+         | ((q2 & m) << 2);
+}
+
 // 32x32 by one Karatsuba step over 16-bit halves (27 32-bit products instead
 // of the embedded kernel's 16 64-bit ones).
 static inline ulong zck_clmul32(uint a, uint b) {
@@ -5845,10 +5863,50 @@ static inline uint4 zck_clmul64_u(uint2 a, uint2 b) {
     return uint4(p0.x, p0.y ^ pm.x, p2.x ^ pm.y, p2.y);
 }
 
+static inline uint2 zck_clmul32_u6(uint a, uint b) {
+    uint al = a & 0xffffu, ah = a >> 16, bl = b & 0xffffu, bh = b >> 16;
+    const uint m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
+    // Normalize the four input halves once. The Karatsuba middle product uses
+    // their XORs, so it incurs no additional dynamic shifts.
+    ushort al0 = ushort(al & m0), al1 = ushort((al & m1) >> 1), al2 = ushort((al & m2) >> 2);
+    ushort ah0 = ushort(ah & m0), ah1 = ushort((ah & m1) >> 1), ah2 = ushort((ah & m2) >> 2);
+    ushort bl0 = ushort(bl & m0), bl1 = ushort((bl & m1) >> 1), bl2 = ushort((bl & m2) >> 2);
+    ushort bh0 = ushort(bh & m0), bh1 = ushort((bh & m1) >> 1), bh2 = ushort((bh & m2) >> 2);
+    uint lo = zck_clmul16_6(al0, al1, al2, bl0, bl1, bl2);
+    uint hi = zck_clmul16_6(ah0, ah1, ah2, bh0, bh1, bh2);
+    uint mid = zck_clmul16_6(
+        ushort(al0 ^ ah0), ushort(al1 ^ ah1), ushort(al2 ^ ah2),
+        ushort(bl0 ^ bh0), ushort(bl1 ^ bh1), ushort(bl2 ^ bh2)) ^ lo ^ hi;
+    return uint2(lo ^ (mid << 16), hi ^ (mid >> 16));
+}
+
+static inline uint4 zck_clmul64_u6(uint2 a, uint2 b) {
+    uint2 p0 = zck_clmul32_u6(a.x, b.x), p2 = zck_clmul32_u6(a.y, b.y);
+    uint2 pm = zck_clmul32_u6(a.x ^ a.y, b.x ^ b.y) ^ p0 ^ p2;
+    return uint4(p0.x, p0.y ^ pm.x, p2.x ^ pm.y, p2.y);
+}
+
 static inline uint4 zck_mul(uint4 a, uint4 b) {
     uint4 p0 = zck_clmul64_u(a.xy, b.xy);
     uint4 p2 = zck_clmul64_u(a.zw, b.zw);
     uint4 pm = zck_clmul64_u(a.xy ^ a.zw, b.xy ^ b.zw) ^ p0 ^ p2;
+    ulong r0 = (ulong(p0.y) << 32) | p0.x;
+    ulong r1 = (ulong(p0.w ^ pm.y) << 32) | (p0.z ^ pm.x);
+    ulong h0 = (ulong(p2.y ^ pm.w) << 32) | (p2.x ^ pm.z);
+    ulong h1 = (ulong(p2.w) << 32) | p2.z;
+    ulong t0 = h0 ^ (h0 << 1) ^ (h0 << 2) ^ (h0 << 7);
+    ulong t1 = h1 ^ (h1 << 1) ^ (h1 << 2) ^ (h1 << 7)
+             ^ (h0 >> 63) ^ (h0 >> 62) ^ (h0 >> 57);
+    ulong ov = (h1 >> 63) ^ (h1 >> 62) ^ (h1 >> 57);
+    t0 ^= ov ^ (ov << 1) ^ (ov << 2) ^ (ov << 7);
+    ulong l0 = r0 ^ t0, l1 = r1 ^ t1;
+    return uint4(uint(l0), uint(l0 >> 32), uint(l1), uint(l1 >> 32));
+}
+
+static inline uint4 zck_mul6(uint4 a, uint4 b) {
+    uint4 p0 = zck_clmul64_u6(a.xy, b.xy);
+    uint4 p2 = zck_clmul64_u6(a.zw, b.zw);
+    uint4 pm = zck_clmul64_u6(a.xy ^ a.zw, b.xy ^ b.zw) ^ p0 ^ p2;
     ulong r0 = (ulong(p0.y) << 32) | p0.x;
     ulong r1 = (ulong(p0.w ^ pm.y) << 32) | (p0.z ^ pm.x);
     ulong h0 = (ulong(p2.y ^ pm.w) << 32) | (p2.x ^ pm.z);
@@ -5985,7 +6043,7 @@ kernel void zc_k_fold_v2(
         }
     }
     uint t = ((tg % p.sb_per_chunk) * 256u + lid) >> 2u;
-    uint4 aw = zck_mul(consts[2u + t], a);
+    uint4 aw = zck_mul6(consts[2u + t], a);
     ushort qb = sl & ushort(0xFFFC);
     uint4 aw0 = simd_shuffle(aw, qb);
     uint4 aw1 = simd_shuffle(aw, ushort(qb + 1));
@@ -6008,8 +6066,8 @@ kernel void zc_k_fold_v2(
         x0 = aw1 ^ aw3; y0 = b1 ^ b3;
         x1 = aw0 ^ aw1 ^ aw2 ^ aw3; y1 = b0 ^ b1 ^ b2 ^ b3;
     }
-    uint4 r0 = zck_mul(x0, y0);
-    uint4 r1 = zck_mul(x1, y1);
+    uint4 r0 = zck_mul6(x0, y0);
+    uint4 r1 = zck_mul6(x1, y1);
     for (ushort off = 4; off < 32; off <<= 1) {
         r0 ^= simd_shuffle_xor(r0, off);
         r1 ^= simd_shuffle_xor(r1, off);
