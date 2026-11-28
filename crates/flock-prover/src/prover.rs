@@ -3027,6 +3027,13 @@ fn commit_with_round1_ab_precompute(
             if let Some(hook) = tail_fill {
                 hook(&pre.0);
             }
+            // `pcs::commit*` has finalized the graph and root, while the
+            // sibling AB precompute may still occupy the hetero queue.  Its
+            // published guest path has the same disjoint claim cursor as
+            // the main workers, so this otherwise-idle join worker can help
+            // only until the AB arm returns.  Keep this after `hook`: the
+            // staged C work must reach the GPU at graph completion.
+            flock_core::gpu_commit::help_ab_arm_tail();
             flock_core::tmark::mark("commit arm end");
             pre
         },

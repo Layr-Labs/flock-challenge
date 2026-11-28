@@ -4020,6 +4020,18 @@ pub(crate) fn ab_arm_done() -> bool {
     !AB_ARM_RUNNING.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// After the commit graph has completed, let its now-idle Rayon worker drain
+/// the still-published round-one AB queue until that arm returns.  This is
+/// deliberately narrower than [`help_pool_until`]: it is ranked-only, obeys
+/// the existing GPU-wait-help rollback, and never waits once AB is complete.
+/// The guest queue owns disjoint chunks, so this is scheduling-only.
+pub fn help_ab_arm_tail() -> usize {
+    if !crate::is_ranked_worker_process() || !gpu_wait_help_enabled() || ab_arm_done() {
+        return 0;
+    }
+    help_pool_until(ab_arm_done)
+}
+
 /// Kill switch for the CPU tail hash (`FLOCK_NO_HYBRID_CPU_TAIL_HASH`, any
 /// value: cb3 hashes the whole CPU suffix on the GPU behind cb2, as before).
 /// With it on, when the hybrid CPU NTT is done and its AB sibling has
