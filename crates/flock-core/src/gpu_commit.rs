@@ -16720,13 +16720,13 @@ kernel void blake3_pow_seg_tail(
         }
     }
 
-    /// The fine split is on by default again (the tuner measures the fine
-    /// sub-block arms in the untimed warm-up and keeps the coarse split when
-    /// no fine candidate beats it); `FLOCK_NO_HYBRID_FINE` forces it off.
+    /// The coarse split is the default: the fine sub-block arms are tuned only
+    /// when `FLOCK_HYBRID_FINE` is set (the warm-up then measures them and keeps
+    /// the coarse split when no fine candidate beats it).
     /// The split never changes proof bytes. Read once, at tune time.
     fn hybrid_fine_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_HYBRID_FINE").is_none())
+        *ON.get_or_init(|| std::env::var_os("FLOCK_HYBRID_FINE").is_some())
     }
 
     /// The `(cb2, cpu, cb3)` of split `k`'s cheapest fine sample.
