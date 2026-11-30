@@ -1560,7 +1560,7 @@ fn lc_sc_caller_first_enabled() -> bool {
 
 /// Pairs (evaluation) or quads (bind) per caller-first chunk, and the fewest
 /// a round needs before it is split at all.
-const LC_SC_CF_CHUNK: usize = 256;
+const LC_SC_CF_CHUNK: usize = 384;
 const LC_SC_CF_MIN: usize = 1024;
 
 fn lc_sc_caller_first(units: usize) -> bool {
