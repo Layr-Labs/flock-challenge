@@ -1062,6 +1062,71 @@ pub fn precompute_round1_ab_inner_packed_padded_with_tail(
 pub struct Round1AbProducer<'a> {
     pub unit_bytes: usize,
     pub produce: &'a (dyn Fn(usize, *mut u8, *mut u8, bool) + Sync),
+    /// The producer's certificate that every B row it writes has the
+    /// static bytes of the round-one static-B window rows (see
+    /// [`Round1AbStaticMaskReceipt`]); `None` for any other producer.
+    pub static_b_masks: Option<Round1AbStaticMaskReceipt>,
+}
+
+/// A producer's certificate for the B rows it writes: in every
+/// 16,384-bit block of every unit it materialises (into the scratch pair,
+/// cold or primed, and into the buffers), the bits the static-B window rows
+/// `3..=28` of the round-one AB precompute test are ones, by the producer's
+/// fixed row layout (in the ranked BLAKE3 writer: the two width-32
+/// linear-identity fields of every G record, B = all ones), independent of
+/// the witness. With it the precompute's unit window rows skip their per-row
+/// guards ([`ENV_NO_AB_STATIC_MASK_RECEIPT`] kills). It can only be minted
+/// by the code that writes the rows, through the `unsafe` constructor; no
+/// core entry point infers it from a buffer's shape or contents.
+#[derive(Clone, Copy, Debug)]
+pub struct Round1AbStaticMaskReceipt {
+    _private: (),
+}
+
+impl Round1AbStaticMaskReceipt {
+    /// # Safety
+    /// The [`Round1AbProducer`] that carries the receipt must write, for
+    /// every unit, B rows whose every 2 KiB block satisfies the static
+    /// bytes of window rows `3..=28` (`(word & mask) == expected` for every
+    /// word of `BSTATIC_MASKS[3..=28]`, all expected bytes ones), whatever
+    /// its witness; a primed scratch pair counts only if the producer's own
+    /// earlier fill left those bytes. A violation makes the round-one AB
+    /// transform, and so the proof, wrong.
+    pub const unsafe fn producer_writes_static_b_ones() -> Self {
+        Self { _private: () }
+    }
+}
+
+/// Kill switch for the producer-certified static B of the round-one AB
+/// window rows: any value of `FLOCK_NO_AB_STATIC_MASK_RECEIPT` makes every
+/// unit window call test its rows' static B bytes again, as the record
+/// does, whatever the producer certifies. Read once per process. The rows
+/// written are byte-identical.
+pub const ENV_NO_AB_STATIC_MASK_RECEIPT: &str = "FLOCK_NO_AB_STATIC_MASK_RECEIPT";
+
+fn ab_static_mask_receipt_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(ENV_NO_AB_STATIC_MASK_RECEIPT).is_none())
+}
+
+/// Test hook: whether every 2 KiB block of `b_packed` has the static bytes
+/// of the round-one static-B window rows (what a
+/// [`Round1AbStaticMaskReceipt`] certifies). Not used by any prove path.
+#[doc(hidden)]
+#[cfg(target_arch = "aarch64")]
+pub fn round1_ab_static_masks_hold(b_packed: &[u8]) -> bool {
+    kernels::aarch64::bstatic_window_masks_hold(b_packed)
+}
+
+/// Test hook: the static-B window rows of the unit `a_unit`/`b_unit`
+/// (whole 2 KiB blocks, the ranked unit layout) written by the guarded and
+/// by the certified unit form, for the main-pool and the helper instance,
+/// with non-temporal stores. Returns the four outputs, guarded then
+/// certified for main, then for helper. Not used by any prove path.
+#[doc(hidden)]
+#[cfg(target_arch = "aarch64")]
+pub fn round1_ab_window_rows_guarded_and_certified(a_unit: &[u8], b_unit: &[u8]) -> [Vec<u8>; 4] {
+    kernels::aarch64::bstatic_window_rows_guarded_and_certified(a_unit, b_unit)
 }
 
 /// Kill switch of the round-two A/B rebuild: with
@@ -1853,6 +1918,10 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
             nt,
             representation,
         );
+        // The producer certifies the static B bytes of the rows it writes
+        // (`FLOCK_NO_AB_STATIC_MASK_RECEIPT` kills): the unit window rows
+        // then skip their guards. Every unit's B rows come from `produce`.
+        let static_b_certified = producer.static_b_masks.is_some() && ab_static_mask_receipt_enabled();
         crate::epool::run_hetero_chunks_stateful_with_tail(
             n_jobs,
             || {
@@ -1864,7 +1933,9 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
                     [F8::ZERO; ELL],
                     AbUnitScratch::new(unit_bytes),
                     window_plan,
-                    ab_window_unit_worker_plan(window_plan).zip(window_runs),
+                    ab_window_unit_worker_plan(window_plan)
+                        .map(|unit| if static_b_certified { ab_window_unit_certified(unit) } else { unit })
+                        .zip(window_runs),
                     ab_mixed_row_worker_plan(),
                 )
             },
@@ -2283,6 +2354,36 @@ fn ab_window_unit_plan(rows: AbWindowRows) -> Option<AbWindowUnit> {
     } else {
         None
     }
+}
+
+/// The certified counterpart of a unit form from [`ab_window_unit_plan`]
+/// (see `bstatic_horner_window_unit_certified`): the same rows without the
+/// per-row static-B guards when the unit's B rows come from a producer
+/// with a [`Round1AbStaticMaskReceipt`]. Any other form is returned as is.
+#[cfg(target_arch = "aarch64")]
+fn ab_window_unit_certified(unit: AbWindowUnit) -> AbWindowUnit {
+    use kernels::aarch64::{
+        self as k, bstatic_horner_window_unit_certified as cert, bstatic_horner_window_unit_impl as guarded,
+    };
+    const MAIN: u32 = k::AB_Z_VARIANT
+        | k::ABV_INLINE_WINDOW
+        | k::ABV_KARA_XOR16
+        | k::ABV_BSTATIC_Z
+        | k::ABV_KARA_SLOT
+        | k::ABV_HORNER2;
+    const HELPER: u32 = k::AB_HZ_VARIANT | k::ABV_HORNER2;
+    if core::ptr::fn_addr_eq(unit, guarded::<{ MAIN | k::ABV_TRANSFORM_TRIM }, true> as AbWindowUnit) {
+        cert::<{ MAIN | k::ABV_TRANSFORM_TRIM }, true>
+    } else if core::ptr::fn_addr_eq(unit, guarded::<{ HELPER | k::ABV_TRANSFORM_TRIM }, true> as AbWindowUnit) {
+        cert::<{ HELPER | k::ABV_TRANSFORM_TRIM }, true>
+    } else {
+        unit
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn ab_window_unit_certified(unit: AbWindowUnit) -> AbWindowUnit {
+    unit
 }
 
 /// A worker's unit form of its `window_plan`; `None` with
@@ -4726,6 +4827,7 @@ pub(crate) fn stage_c_prelude_for_tail_fill(
     k_log: usize,
     useful_bits: usize,
     r: &[F128],
+    ready_stripes: usize,
 ) -> bool {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
@@ -4733,11 +4835,18 @@ pub(crate) fn stage_c_prelude_for_tail_fill(
             return false;
         }
         let (useful_bits, _) = crate::lincheck::stripe_fold_useful(c_lincheck, useful_bits);
-        crate::gpu_commit::stage_zerocheck_c_fold_prefix(c_lincheck, m, k_log, useful_bits, r)
+        crate::gpu_commit::stage_zerocheck_c_fold_prefix(
+            c_lincheck,
+            m,
+            k_log,
+            useful_bits,
+            r,
+            ready_stripes,
+        )
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     {
-        let _ = (c_lincheck, m, k_log, useful_bits, r);
+        let _ = (c_lincheck, m, k_log, useful_bits, r, ready_stripes);
         false
     }
 }
@@ -7483,6 +7592,7 @@ mod tests {
                             Some(Round1AbProducer {
                                 unit_bytes,
                                 produce: &produce,
+                                static_b_masks: None,
                             }),
                         );
                         assert_eq!(
@@ -7903,6 +8013,7 @@ mod tests {
             let producer = Round1AbProducer {
                 unit_bytes,
                 produce: &produce,
+                static_b_masks: None,
             };
             let out = if with_scratch_expected {
                 // SAFETY: both buffers are live for `2^m / 8` bytes and are

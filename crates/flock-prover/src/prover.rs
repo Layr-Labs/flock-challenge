@@ -1141,6 +1141,10 @@ struct AbStripeEmitter<'a> {
     /// byte lets producers publish with a store rather than an RMW shared
     /// by 64 groups. `finish` reads these marks after AB production completes.
     emitted: Box<[std::sync::atomic::AtomicU8]>,
+    /// Ordering of the `emitted` stores: Release when a commit-tail prefix
+    /// may be staged from the marks ([`AbStripeEmitter::ready_prefix`],
+    /// `FLOCK_NO_COMMIT_TAIL_PREFIX` keeps the record's Relaxed stores).
+    mark_order: std::sync::atomic::Ordering,
     epoch: u64,
     /// Words of a block the rows and the fixed-input checks read.
     read_words: usize,
@@ -1189,6 +1193,11 @@ impl<'a> AbStripeEmitter<'a> {
             emitted: (0..n_groups)
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
                 .collect(),
+            mark_order: if zerocheck::commit_tail_prefix_enabled() {
+                std::sync::atomic::Ordering::Release
+            } else {
+                std::sync::atomic::Ordering::Relaxed
+            },
             epoch: AB_STRIPE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             read_words: rows
                 .iter()
@@ -1261,7 +1270,7 @@ impl<'a> AbStripeEmitter<'a> {
             if self.fixed_inputs && !fixed_inputs_hold(&st.words, 0, group_f128, AB_STRIPE_WORDS) {
                 self.mismatch.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            self.emitted[group].store(1, std::sync::atomic::Ordering::Relaxed);
+            self.emitted[group].store(1, self.mark_order);
         });
     }
 
@@ -1329,7 +1338,21 @@ impl<'a> AbStripeEmitter<'a> {
                 }
             }
         }
-        self.emitted[group].store(1, std::sync::atomic::Ordering::Relaxed);
+        self.emitted[group].store(1, self.mark_order);
+    }
+
+    /// Number of leading groups `[0, n)` already emitted, every one complete
+    /// and published to the caller: each mark is stored with Release after
+    /// the group's last stripe write (and its fixed-input check), and is
+    /// read here with Acquire. Emitted groups are never written again by
+    /// the producer; only [`Self::finish`] (identical bytes, missing groups
+    /// only on a non-ranked queue) and the fixed-input fallback (after
+    /// retiring any staged prefix) touch the stripe afterwards.
+    fn ready_prefix(&self) -> usize {
+        self.emitted
+            .iter()
+            .position(|m| m.load(std::sync::atomic::Ordering::Acquire) == 0)
+            .unwrap_or(self.n_groups)
     }
 
     /// After every unit was produced (the AB arm has joined its workers):
@@ -2837,6 +2860,33 @@ mod deferred_stripe_tests {
 /// `zerocheck::stage_commit_tail_fill`.
 type CommitTailFillHook<'a> = Box<dyn FnOnce(&Commitment) + Send + 'a>;
 
+/// Commit-tail prefix staging (`FLOCK_NO_COMMIT_TAIL_PREFIX`; source:
+/// e-man07 8e464b83/ae6e4983, piyushjha0409 2185732e): when the commit graph
+/// completes before the AB producer has emitted the whole lincheck stripe,
+/// the hook may still stage the GPU C-fold share from the contiguous prefix
+/// of emitted groups. `open` serialises the hook against the producer's
+/// `finish`: the hook stages only while it is open and no fixed-input
+/// mismatch is visible; `finish` closes it and, on a mismatch (the stripe
+/// is then rewritten with the 177-row fallback), retires whatever was
+/// staged before rewriting.
+struct StripePrefixGate<'a> {
+    emitter: &'a AbStripeEmitter<'a>,
+    mismatch: &'a std::sync::atomic::AtomicBool,
+    open: std::sync::Mutex<bool>,
+}
+
+impl StripePrefixGate<'_> {
+    /// Producer side, before any stripe rewrite and before publishing the
+    /// stripe as ready.
+    fn close(&self) {
+        let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
+        *open = false;
+        if self.mismatch.load(std::sync::atomic::Ordering::Acquire) {
+            zerocheck::retire_commit_tail_fill();
+        }
+    }
+}
+
 /// Build the commit-tail-fill hook for one prove: `None` when the fill is
 /// killed (`FLOCK_NO_COMMIT_TAIL_FILL=1`), off the ranked lincheck-C-reuse
 /// shape, or the challenger cannot fork. The hook — run at commit-graph
@@ -2850,6 +2900,7 @@ fn make_commit_tail_fill_hook<'a, Ch: Challenger>(
     stripe_ready: &'a std::sync::atomic::AtomicBool,
     stripe_ptr: usize,
     stripe_len: usize,
+    prefix_gate: Option<&'a StripePrefixGate<'a>>,
 ) -> Option<CommitTailFillHook<'a>>
 where
     Ch: 'a,
@@ -2861,6 +2912,35 @@ where
     let forked = challenger.fork()?;
     Some(Box::new(move |commitment: &Commitment| {
         if !stripe_ready.load(std::sync::atomic::Ordering::Acquire) {
+            // Prefix staging: the GPU share reads only stripes below its
+            // `stripe_hi`; stage it if those are all emitted already.
+            if let Some(gate) = prefix_gate {
+                let open = gate.open.lock().unwrap_or_else(|p| p.into_inner());
+                if *open && !gate.mismatch.load(std::sync::atomic::Ordering::Acquire) {
+                    let ready = gate.emitter.ready_prefix();
+                    if ready > 0 {
+                        // SAFETY: the stripe allocation lives through
+                        // zerocheck; groups `[0, ready)` (one group = one
+                        // fold stripe, `2^k_log` bytes) are complete and
+                        // acquired above, never written again unless `close`
+                        // first retires the staged prefix (it waits on this
+                        // lock); the suffix is neither read by the CPU here
+                        // nor by the staged dispatch.
+                        unsafe {
+                            flock_core::zerocheck::stage_commit_tail_fill_prefix(
+                                forked,
+                                r1cs,
+                                commitment,
+                                stripe_ptr as *const u8,
+                                stripe_len,
+                                padding,
+                                ready,
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
             // The stripe fill lost the race to the graph; staging would
             // read torn bytes. Skip — the incumbent zerocheck-entry
             // submit runs.
@@ -3219,6 +3299,7 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
                 &stripe_ready,
                 stripe.as_ptr() as usize,
                 stripe.len(),
+                None,
             );
             (run_commit(hook, None, ab_producer, None), stripe)
         }
@@ -3274,6 +3355,34 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
             let stripe_ready = std::sync::atomic::AtomicBool::new(false);
             let stripe_ptr = stripe.as_ptr() as usize;
             let stripe_len = stripe.len();
+            // Stripe from the AB producer (`FLOCK_NO_STRIPE_IN_AB` kills): the
+            // fused round-one AB queue holds each quad's complete a and b
+            // blocks in L1, and z = a AND b word for word (C = I), so the
+            // queue emits the root stripe of every 8-block group from the
+            // two quads it produces back to back. No E-core stripe arm and no
+            // 512 MiB re-read of z inside the commit window.
+            let stripe_in_ab = root_rows.is_some()
+                && ab_producer.is_some()
+                && zerocheck::univariate_skip_optimized::zc_ab_producer_fused_active()
+                && std::env::var_os("FLOCK_NO_STRIPE_IN_AB").is_none();
+            let ab_emitter = stripe_in_ab.then(|| {
+                AbStripeEmitter::new(
+                    flock_core::epool::SyncPtr(stripe_ptr as *mut u8),
+                    stripe_len,
+                    1usize << k_log,
+                    root_rows.expect("checked above"),
+                    fixed_root_rows.is_some(),
+                    &input_mismatch,
+                )
+            });
+            let prefix_gate = ab_emitter
+                .as_ref()
+                .filter(|_| zerocheck::commit_tail_prefix_enabled())
+                .map(|emitter| StripePrefixGate {
+                    emitter,
+                    mismatch: &input_mismatch,
+                    open: std::sync::Mutex::new(true),
+                });
             let tail_fill_hook = make_commit_tail_fill_hook(
                 &*challenger,
                 r1cs,
@@ -3281,6 +3390,7 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
                 &stripe_ready,
                 stripe_ptr,
                 stripe_len,
+                prefix_gate.as_ref(),
             );
             // One shared chunk queue for the stripe. The E-workers own it
             // (helper-only broadcast, as before); main-pool workers that
@@ -3316,26 +3426,8 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
             });
             let stripe_queue = flock_core::epool::HelpQueue::new(n_stripe_jobs, &stripe_job_fn);
             let stripe_help = || stripe_queue.help();
-            // Stripe from the AB producer (`FLOCK_NO_STRIPE_IN_AB` kills): the
-            // fused round-one AB queue holds each quad's complete a and b
-            // blocks in L1, and z = a AND b word for word (C = I), so the
-            // queue emits the root stripe of every 8-block group from the
-            // two quads it produces back to back. No E-core stripe arm and no
-            // 512 MiB re-read of z inside the commit window.
-            let stripe_in_ab = root_rows.is_some()
-                && ab_producer.is_some()
-                && zerocheck::univariate_skip_optimized::zc_ab_producer_fused_active()
-                && std::env::var_os("FLOCK_NO_STRIPE_IN_AB").is_none();
-            let pre = if stripe_in_ab {
+            let pre = if let Some(emitter) = ab_emitter.as_ref() {
                 let base = ab_producer.expect("checked above");
-                let emitter = AbStripeEmitter::new(
-                    flock_core::epool::SyncPtr(stripe_ptr as *mut u8),
-                    stripe_len,
-                    1usize << k_log,
-                    root_rows.expect("checked above"),
-                    fixed_root_rows.is_some(),
-                    &input_mismatch,
-                );
                 // `primed`: the scratch pair has been filled before by this
                 // producer, which may then leave its per-block constants in
                 // place.  Either way the pair holds the unit's complete a and
@@ -3347,6 +3439,9 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
                 let finish = || {
                     let t = std::time::Instant::now();
                     let missing = emitter.finish(&z_packed, &stripe_job_fn);
+                    if let Some(gate) = prefix_gate.as_ref() {
+                        gate.close();
+                    }
                     let mismatch = input_mismatch.load(std::sync::atomic::Ordering::Acquire);
                     if mismatch {
                         if let Some((n_jobs, job)) = &fallback_job {
@@ -3374,6 +3469,8 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
                     Some(zerocheck::univariate_skip_optimized::Round1AbProducer {
                         unit_bytes: base.unit_bytes,
                         produce: &produce,
+                        // `emit` only reads the pair `base` filled.
+                        static_b_masks: base.static_b_masks,
                     }),
                     Some(&finish),
                 )

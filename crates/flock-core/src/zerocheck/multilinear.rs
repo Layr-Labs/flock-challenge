@@ -3938,6 +3938,7 @@ fn fold2_compact_and_round45_into_packed_b(
                 share,
                 out_chunk / 256 * 244,
                 out_chunk / 64 * b_block,
+                k_xb,
             )
         } else {
             None
@@ -7870,7 +7871,7 @@ mod tests {
                         len,
                         published,
                         rebuild_from,
-                        Round1AbProducer { unit_bytes, produce: &produce },
+                        Round1AbProducer { unit_bytes, produce: &produce, static_b_masks: None },
                     )
                 };
                 let (got, got_m1, got_mi, got_la) = uni_skip_fold_and_round_pair_compact_padded_lookahead(
@@ -7936,7 +7937,7 @@ mod tests {
                     calls.store(0, Ordering::Relaxed);
                     first_primed.store(0, Ordering::Relaxed);
                     let scope = unsafe { round2_ab_rebuild_scope(a.as_ptr(), b.as_ptr(), a.len(), 0, 0,
-                        Round1AbProducer { unit_bytes: UNIT, produce: &produce }) };
+                        Round1AbProducer { unit_bytes: UNIT, produce: &produce, static_b_masks: None }) };
                     let r = round2_ab_rebuild_take(&a, &b).unwrap();
                     // Nonzero allocation offsets catch compact pointer rebases.
                     let mut want_a = vec![LA_POISON; 2 * LO + 512];
@@ -8029,7 +8030,7 @@ mod tests {
             for (tail, head) in [(false, false), (true, false), (true, true)] {
                 for pieces in [false, true] {
                     let scope = unsafe { round2_ab_rebuild_scope(a.as_ptr(), b.as_ptr(), a.len(), 0, 0,
-                        Round1AbProducer { unit_bytes: UNIT, produce: &produce }) };
+                        Round1AbProducer { unit_bytes: UNIT, produce: &produce, static_b_masks: None }) };
                     let r = round2_ab_rebuild_take(&a, &b).unwrap();
                     let mut want_a = vec![LA_POISON; 2 * LO + 512];
                     let mut got_a = want_a.clone();

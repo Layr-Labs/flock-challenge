@@ -472,6 +472,61 @@ pub fn stage_commit_tail_fill<C: Challenger>(
     c_lincheck: &[u8],
     padding: &PaddingSpec,
 ) {
+    // SAFETY: the caller's contract above (the whole stripe is written).
+    unsafe {
+        stage_commit_tail_fill_prefix(
+            forked,
+            r1cs,
+            commitment,
+            c_lincheck.as_ptr(),
+            c_lincheck.len(),
+            padding,
+            usize::MAX,
+        )
+    }
+}
+
+/// Commit-tail prefix staging (`FLOCK_NO_COMMIT_TAIL_PREFIX`, any value,
+/// read once, restores the record's full-ready-only staging): the commit
+/// graph may complete while the AB producer still emits the suffix of the
+/// lincheck stripe. Then the same GPU share can still be staged when every
+/// stripe it reads (`[0, plan.stripe_hi)`) is already complete.
+pub fn commit_tail_prefix_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_COMMIT_TAIL_PREFIX").is_none())
+}
+
+/// Retire a parked commit-tail prefix, if any (it is then never adopted).
+/// The stripe producer calls this before rewriting a stripe a prefix may
+/// have been staged from.
+pub fn retire_commit_tail_fill() {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    crate::gpu_commit::retire_staged_zc_fold();
+}
+
+/// [`stage_commit_tail_fill`] over a stripe of which only the first
+/// `ready_stripes` fold stripes (8 blocks = `2^k_log` bytes each) may be
+/// complete (`usize::MAX`: all of it).
+///
+/// # Safety
+/// `stripe_ptr .. stripe_ptr + stripe_len` is the live stripe allocation,
+/// kept alive and at that address through zerocheck. Its stripes below
+/// `ready_stripes` are fully written, published to this thread (acquire),
+/// and not written again unless [`retire_commit_tail_fill`] runs first. No
+/// CPU code here reads stripe bytes: only the address and length are used
+/// (Metal wrap, root-stripe registration lookup), and the GPU dispatch
+/// reads stripes below its `stripe_hi <= ready_stripes` only.
+pub unsafe fn stage_commit_tail_fill_prefix<C: Challenger>(
+    forked: C,
+    r1cs: &crate::r1cs::BlockR1cs,
+    commitment: &crate::pcs::Commitment,
+    stripe_ptr: *const u8,
+    stripe_len: usize,
+    padding: &PaddingSpec,
+    ready_stripes: usize,
+) {
+    // SAFETY: see the contract; the view is used for its address and length.
+    let c_lincheck: &[u8] = unsafe { std::slice::from_raw_parts(stripe_ptr, stripe_len) };
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         let mut forked = forked;
@@ -503,17 +558,19 @@ pub fn stage_commit_tail_fill<C: Challenger>(
             padding.k_log,
             padding.useful_bits_per_block,
             &r,
+            ready_stripes,
         );
         if crate::zc_timing_env_on() {
             eprintln!(
-                "[commit-tail-fill] stage at graph completion: staged={staged} {:.2} ms",
+                "[commit-tail-fill] stage at graph completion: staged={staged} ready_stripes={} {:.2} ms",
+                if ready_stripes == usize::MAX { "all".to_string() } else { ready_stripes.to_string() },
                 t_stage.elapsed().as_secs_f64() * 1e3
             );
         }
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     {
-        let _ = (forked, r1cs, commitment, c_lincheck, padding);
+        let _ = (forked, r1cs, commitment, c_lincheck, padding, ready_stripes);
     }
 }
 
