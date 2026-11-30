@@ -596,7 +596,7 @@ pub(crate) fn hash_ranked_blake3_parent_chunk(read: &[Hash], write: &mut [Hash])
 /// ranked 1 KiB leaves) that the worst-case tail wait — the last chunk
 /// claimed by an efficiency core — is a fraction of a millisecond, while an
 /// atomic claim per 240 leaves stays far below dispatch noise.
-const BLAKE3_LEAF_QUEUE_CHUNK: usize = 240;
+const BLAKE3_LEAF_QUEUE_CHUNK: usize = 224;
 
 /// Parents per queue chunk in the batched BLAKE3 parent path (see `epool`).
 /// Must be a multiple of 12 so every full group runs entirely through the
