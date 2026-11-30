@@ -1889,6 +1889,238 @@ fn prove_padded_capture_with_mode<Ch: Challenger>(
     (proof, claim, captured)
 }
 
+/// Pre-kick lincheck's witness-stripe z-fold at the end of zerocheck once
+/// `mlv_rhos` is complete (`x_outer = mlv[k_log - k_skip..]`). Runs on a
+/// dedicated persistent OS thread (not a Rayon worker) and is waited from the
+/// main prover thread (outside `flock_core::in_pool`), which makes Rayon
+/// work-stealing stack-inversion deadlocks impossible.
+/// `FLOCK_NO_LAST_RHO_Z_FOLD=1` kills.
+mod last_rho_z_fold {
+    use super::*;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
+
+    // 0 = empty, 1 = prepared, 2 = running, 3 = done, 4 = transition.
+    pub(super) static STATE: AtomicU8 = AtomicU8::new(0);
+
+    pub(super) struct Prepared {
+        pub z_addr: usize,
+        pub z_len: usize,
+        pub m: usize,
+        pub k_log: usize,
+        pub k_skip: usize,
+        pub useful_bits: usize,
+        pub inner_rest_len: usize,
+    }
+
+    pub(super) struct Job {
+        pub prep: Prepared,
+        pub x_outer: Vec<F128>,
+    }
+
+    pub(super) struct Done {
+        pub z_addr: usize,
+        pub z_len: usize,
+        pub m: usize,
+        pub k_log: usize,
+        pub k_skip: usize,
+        pub useful_bits: usize,
+        pub x_outer: Vec<F128>,
+        pub z_vec: Vec<F128>,
+    }
+
+    pub(super) static PREPARED: Mutex<Option<Prepared>> = Mutex::new(None);
+    pub(super) static DONE: Mutex<Option<Done>> = Mutex::new(None);
+
+    pub(super) struct Worker {
+        pub(super) pending: Mutex<Option<Job>>,
+        pub(super) cv: Condvar,
+    }
+
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+
+    pub(super) fn worker() -> &'static Worker {
+        WORKER.get_or_init(|| {
+            let _ = std::thread::Builder::new()
+                .name("flock-last-rho-z-fold".into())
+                .spawn(|| {
+                    crate::set_calling_thread_prover_qos();
+                    let w = WORKER.wait();
+                    loop {
+                        let job = {
+                            let mut g = w.pending.lock().unwrap_or_else(|e| e.into_inner());
+                            while g.is_none() {
+                                g = w.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                            }
+                            g.take().unwrap()
+                        };
+                        let p = job.prep;
+                        let x_outer = job.x_outer;
+                        // SAFETY: `prepare_last_rho_z_fold` contract —
+                        // `LastRhoZFoldGuard` waits for `STATE != 2` before
+                        // `z_packed` or `RootStripe` can be released.
+                        let z_packed = unsafe {
+                            std::slice::from_raw_parts(p.z_addr as *const u8, p.z_len)
+                        };
+                        let eq_x_outer = build_z_fold_eq_table(
+                            p.m,
+                            p.k_log,
+                            p.k_skip,
+                            p.useful_bits,
+                            &x_outer,
+                        );
+                        let (fold_useful, roots) = stripe_fold_useful(z_packed, p.useful_bits);
+                        let mut z_vec = partial_fold_packed_z_best_gpu_split(
+                            z_packed,
+                            p.m,
+                            p.k_log,
+                            fold_useful,
+                            eq_x_outer.as_slice(),
+                        );
+                        if let Some(roots) = roots {
+                            (roots.expand)(&mut z_vec);
+                        }
+                        *DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Done {
+                            z_addr: p.z_addr,
+                            z_len: p.z_len,
+                            m: p.m,
+                            k_log: p.k_log,
+                            k_skip: p.k_skip,
+                            useful_bits: p.useful_bits,
+                            x_outer,
+                            z_vec,
+                        });
+                        STATE.store(3, Ordering::Release);
+                    }
+                });
+            Worker {
+                pending: Mutex::new(None),
+                cv: Condvar::new(),
+            }
+        })
+    }
+
+    pub(super) fn enabled() -> bool {
+        static ON: LazyLock<bool> = LazyLock::new(|| {
+            !std::env::var("FLOCK_NO_LAST_RHO_Z_FOLD").is_ok_and(|v| v == "1")
+                && std::env::var_os("FLOCK_NO_LINCHECK_JOIN").is_none()
+        });
+        *ON
+    }
+
+    /// Cancel any prepared task or wait for a running task to finish and take
+    /// any finished result. Must be called from a non-Rayon thread (the main
+    /// prover thread) when `STATE == 2` so no Rayon sub-task is beneath us.
+    pub(super) fn settle() -> Option<Done> {
+        loop {
+            match STATE.load(Ordering::Acquire) {
+                0 => return None,
+                1 => {
+                    if STATE.compare_exchange(1, 4, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                        *PREPARED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        STATE.store(0, Ordering::Release);
+                        return None;
+                    }
+                }
+                2 | 4 => std::hint::spin_loop(),
+                3 => {
+                    if STATE.compare_exchange(3, 4, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                        let done = DONE.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        STATE.store(0, Ordering::Release);
+                        return done;
+                    }
+                }
+                _ => std::hint::spin_loop(),
+            }
+        }
+    }
+
+    pub(super) fn is_active() -> bool {
+        matches!(STATE.load(Ordering::Acquire), 2 | 3)
+    }
+}
+
+/// Returns true if a kicked last-ρ z-fold is currently in flight or ready.
+pub fn last_rho_z_fold_active() -> bool {
+    last_rho_z_fold::is_active()
+}
+
+/// Keeps `z_packed` (and any registered `RootStripe`) live until any kicked
+/// z-fold has finished. Dropping joins any in-flight fold so raw pointers
+/// cannot dangle.
+pub struct LastRhoZFoldGuard;
+
+impl Drop for LastRhoZFoldGuard {
+    fn drop(&mut self) {
+        let _ = last_rho_z_fold::settle();
+    }
+}
+
+/// Register RowMajor `z_packed` for a last-ρ z-fold kick from zerocheck's
+/// tail. Caller guarantees `z_packed` (and its `RootStripe`, if any) stays
+/// live and unmutated until the returned [`LastRhoZFoldGuard`] is dropped.
+pub fn prepare_last_rho_z_fold(
+    z_packed: &[u8],
+    m: usize,
+    k_log: usize,
+    k_skip: usize,
+    useful_bits: usize,
+) -> LastRhoZFoldGuard {
+    use std::sync::atomic::Ordering;
+    let _ = last_rho_z_fold::settle();
+    if last_rho_z_fold::enabled() && rayon::current_num_threads() > 1 && m >= k_log && k_log >= k_skip
+    {
+        // Ensure the persistent worker thread is spawned ahead of the timed kick.
+        let _ = last_rho_z_fold::worker();
+        *last_rho_z_fold::PREPARED.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(last_rho_z_fold::Prepared {
+                z_addr: z_packed.as_ptr() as usize,
+                z_len: z_packed.len(),
+                m,
+                k_log,
+                k_skip,
+                useful_bits,
+                inner_rest_len: k_log - k_skip,
+            });
+        last_rho_z_fold::STATE.store(1, Ordering::Release);
+    }
+    LastRhoZFoldGuard
+}
+
+/// Kick the prepared z-fold once `mlv` has all `inner_rest_len + n_log`
+/// challenges. Compute-only, zero transcript effect.
+pub fn kick_last_rho_z_fold(mlv: &[F128]) {
+    use std::sync::atomic::Ordering;
+    if last_rho_z_fold::STATE.load(Ordering::Acquire) != 1 {
+        return;
+    }
+    if last_rho_z_fold::STATE
+        .compare_exchange(1, 4, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let prep = last_rho_z_fold::PREPARED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let Some(p) = prep else {
+        last_rho_z_fold::STATE.store(0, Ordering::Release);
+        return;
+    };
+    if mlv.len() != p.inner_rest_len + (p.m - p.k_log) {
+        *last_rho_z_fold::PREPARED.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+        last_rho_z_fold::STATE.store(1, Ordering::Release);
+        return;
+    }
+    let x_outer = mlv[p.inner_rest_len..].to_vec();
+    last_rho_z_fold::STATE.store(2, Ordering::Release);
+    let w = last_rho_z_fold::worker();
+    *w.pending.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(last_rho_z_fold::Job { prep: p, x_outer });
+    w.cv.notify_one();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prove_padded_inner<Ch: Challenger>(
     z_packed: &[u8],
@@ -1996,6 +2228,24 @@ fn prove_padded_inner<Ch: Challenger>(
     let ((mut comb_vec, eq_inner), mut z_vec) =
         if std::env::var_os("FLOCK_NO_LINCHECK_JOIN").is_some() {
             (comb_branch(), z_branch())
+        } else if last_rho_z_fold::is_active() {
+            // Kicked z-fold is already running (or done) on the pool; run
+            // `comb_branch` on this worker immediately, then settle and
+            // validate the kicked result (falling back to `z_branch` on any
+            // mismatch).
+            let comb = comb_branch();
+            let kicked = last_rho_z_fold::settle().and_then(|d| {
+                (d.z_addr == z_packed.as_ptr() as usize
+                    && d.z_len == z_packed.len()
+                    && d.m == m
+                    && d.k_log == k_log
+                    && d.k_skip == k_skip
+                    && d.useful_bits == useful_bits
+                    && d.x_outer == x_ab.x_outer)
+                    .then_some(d.z_vec)
+            });
+            let z = kicked.unwrap_or_else(z_branch);
+            (comb, z)
         } else {
             rayon::join(comb_branch, z_branch)
         };
