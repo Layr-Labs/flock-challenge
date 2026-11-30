@@ -97,16 +97,14 @@ pub fn zc_timing_env_on() -> bool {
 /// file next to the proof path back and forth.
 pub static PUBLISH_WARM_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
-/// Fire [`PUBLISH_WARM_HOOK`] (if installed) without waiting for it: on the
-/// efficiency-core helper pool when present, else on the main Rayon pool.
+/// Fire [`PUBLISH_WARM_HOOK`] (if installed) without waiting for it: the
+/// hook wakes a thread the publisher parked before readiness and returns.
 /// The caller continues immediately; nothing in the proof depends on whether
-/// or when the hook runs.
+/// or when the hook's work runs.
 pub(crate) fn spawn_publish_warm_hook() {
     if let Some(&hook) = PUBLISH_WARM_HOOK.get() {
-        match crate::epool::helper_pool() {
-            Some(pool) => pool.spawn(hook),
-            None => rayon::spawn(hook),
-        }
+        // The hook only wakes the publisher's own parked thread.
+        hook();
     }
 }
 

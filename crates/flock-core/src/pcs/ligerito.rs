@@ -10826,10 +10826,12 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     let mut recursive_proofs: Vec<RecursiveProof> = Vec::new();
 
     for i in 0..r {
-        if i + 2 == r || r == 1 {
+        if i + 3 == r || (r < 3 && i == 0) {
             // Publish-path warm-up (x86 fd1b67de item 20): fire the
-            // publisher's hook on an idle helper during the last two (small)
-            // levels so it is done well before the publication rename.
+            // publisher's hook three levels before the end. From the last
+            // two levels (about 0.1 ms here) its two renames were still
+            // running when the publication renamed in the same directory,
+            // and that rename then waited for them.
             // Proof-neutral; no-op unless the ranked publisher installed it.
             crate::spawn_publish_warm_hook();
         }
