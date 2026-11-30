@@ -4726,6 +4726,7 @@ pub(crate) fn stage_c_prelude_for_tail_fill(
     k_log: usize,
     useful_bits: usize,
     r: &[F128],
+    ready_stripes: usize,
 ) -> bool {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
@@ -4733,11 +4734,18 @@ pub(crate) fn stage_c_prelude_for_tail_fill(
             return false;
         }
         let (useful_bits, _) = crate::lincheck::stripe_fold_useful(c_lincheck, useful_bits);
-        crate::gpu_commit::stage_zerocheck_c_fold_prefix(c_lincheck, m, k_log, useful_bits, r)
+        crate::gpu_commit::stage_zerocheck_c_fold_prefix(
+            c_lincheck,
+            m,
+            k_log,
+            useful_bits,
+            r,
+            ready_stripes,
+        )
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     {
-        let _ = (c_lincheck, m, k_log, useful_bits, r);
+        let _ = (c_lincheck, m, k_log, useful_bits, r, ready_stripes);
         false
     }
 }
