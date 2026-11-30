@@ -264,6 +264,26 @@ impl DeferredAb<'_> {
         self.n_quads
     }
 
+    /// The certificate that [`Self::fill_quad_to`] writes B rows with the
+    /// static bytes of the round-one AB window rows
+    /// (`flock_core::zerocheck::univariate_skip_optimized::Round1AbStaticMaskReceipt`),
+    /// for the AB producer built on this handle only. Every bit those rows
+    /// test lies in one of the two width-32 linear-identity fields of a G
+    /// record (`GS_BASE + G_STRIDE * g + REC_LIN0/REC_LIN1`), whose B row the
+    /// split quad builder writes as all ones (`lin!`: b = MAX) for every
+    /// input, cold or primed scratch, published or not; nothing else writes
+    /// the scratch pair between fills. Checked against the generator in
+    /// `producer_static_masks_match_guarded_windows`.
+    pub(crate) fn static_b_mask_receipt(
+        &self,
+    ) -> flock_core::zerocheck::univariate_skip_optimized::Round1AbStaticMaskReceipt {
+        // SAFETY: as documented above; the receipt travels only with the
+        // `Round1AbProducer` whose `produce` is this handle's `fill_quad_to`.
+        unsafe {
+            flock_core::zerocheck::univariate_skip_optimized::Round1AbStaticMaskReceipt::producer_writes_static_b_ones()
+        }
+    }
+
     /// Write the a and b rows of quad `q` (compressions `4q..4q+4`) into
     #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
     pub(crate) fn fill_quad(
@@ -5733,6 +5753,7 @@ impl Blake3Setup {
                         Some(flock_core::zerocheck::univariate_skip_optimized::Round1AbProducer {
                             unit_bytes: DeferredAb::UNIT_BYTES,
                             produce: &ab_produce,
+                            static_b_masks: Some(deferred.static_b_mask_receipt()),
                         })
                     }
                     Some(deferred) => {
@@ -5789,6 +5810,7 @@ impl Blake3Setup {
                                         flock_core::zerocheck::univariate_skip_optimized::Round1AbProducer {
                                             unit_bytes: DeferredAb::UNIT_BYTES,
                                             produce: &r2_rebuild_only_produce,
+                                            static_b_masks: None,
                                         },
                                     )
                                 }
@@ -7683,6 +7705,114 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The static-B receipt of the deferred AB producer
+    /// (`DeferredAb::static_b_mask_receipt`, `FLOCK_NO_AB_STATIC_MASK_RECEIPT`):
+    /// the B rows `fill_quad` writes, into a cold and a primed scratch pair
+    /// (the scratch the round-one AB window rows read) and into the
+    /// published buffer, have the static bytes of window rows `3..=28` in
+    /// every block, for random and seeded inputs (several inits), both a/b
+    /// kernel input forms; and on that scratch the guarded and the certified
+    /// unit window rows (main-pool and helper instances) write the same
+    /// bytes. A same-sized B buffer from elsewhere (random) fails the masks,
+    /// and there the certified rows differ, so the receipt is load-bearing
+    /// and only the producer may mint it. Statement side: every bit the
+    /// masks pin selects only the constant-one wire in `B_0`.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn producer_static_masks_match_guarded_windows() {
+        use flock_core::zerocheck::univariate_skip_optimized::{
+            round1_ab_static_masks_hold, round1_ab_window_rows_guarded_and_certified,
+        };
+        const U32S: usize = 4 * (K / 32);
+        const UNIT: usize = DeferredAb::UNIT_BYTES;
+        let as_bytes = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let mut rng = Rng::new(0x5eed_57a7_1c0b_0001);
+        let blocks: Vec<Compression> = (0..32)
+            .map(|_| {
+                (
+                    std::array::from_fn(|_| rng.next_u32()),
+                    std::array::from_fn(|_| rng.next_u32()),
+                    u64::from(rng.next_u32()) << 32 | u64::from(rng.next_u32()),
+                    rng.next_u32(),
+                    rng.next_u32(),
+                )
+            })
+            .collect();
+        let n_quads = blocks.len() / 4;
+        let mut units = 0usize;
+        for spec_init in [None, Some(0u64), Some(u64::MAX), Some(0x0123_4567_89ab_cdef)] {
+            for input_mem in [true, false] {
+                let mut a = vec![0x1111_1111u32; n_quads * U32S];
+                let mut b = vec![0x2222_2222u32; n_quads * U32S];
+                // Cold scratch: bytes that satisfy no mask.
+                let mut scratch = vec![0x3333_3333u32; 2 * U32S];
+                let handle = super::DeferredAb {
+                    blocks: &blocks,
+                    spec_init,
+                    gen_ilp: true,
+                    a: a.as_mut_ptr(),
+                    b: b.as_mut_ptr(),
+                    n_quads,
+                    primed_scratch: true,
+                    copy_drain: true,
+                    input_mem,
+                    seed_in_place: true,
+                    rebuild_only: false,
+                };
+                let _receipt = handle.static_b_mask_receipt();
+                for q in 0..n_quads {
+                    let sa = scratch.as_mut_ptr().cast::<u8>();
+                    let sb = unsafe { scratch.as_mut_ptr().add(U32S) }.cast::<u8>();
+                    handle.fill_quad(q, sa, sb, q > 0);
+                    let a_unit = as_bytes(&scratch[..U32S]);
+                    let b_unit = as_bytes(&scratch[U32S..]);
+                    assert_eq!(b_unit.len(), UNIT);
+                    let at = format!("init {spec_init:?} mem {input_mem} quad {q}");
+                    assert!(round1_ab_static_masks_hold(&b_unit), "scratch B misses a static byte: {at}");
+                    let [mg, mc, hg, hc] = round1_ab_window_rows_guarded_and_certified(&a_unit, &b_unit);
+                    assert!(mg.iter().any(|&x| x != 0x3c), "{at}");
+                    assert_eq!(mc, mg, "main-pool rows: {at}");
+                    assert_eq!(hc, hg, "helper rows: {at}");
+                    units += 1;
+                }
+                assert!(round1_ab_static_masks_hold(&as_bytes(&b)), "published B: init {spec_init:?}");
+            }
+        }
+        assert_eq!(units, 4 * 2 * n_quads);
+
+        // A same-sized B from elsewhere: the masks fail and the guards matter.
+        let a_unit: Vec<u8> = (0..UNIT).map(|_| rng.next_u32() as u8).collect();
+        let b_unit: Vec<u8> = (0..UNIT).map(|_| rng.next_u32() as u8).collect();
+        assert!(!round1_ab_static_masks_hold(&b_unit));
+        let [mg, mc, hg, hc] = round1_ab_window_rows_guarded_and_certified(&a_unit, &b_unit);
+        assert_ne!(mc, mg);
+        assert_ne!(hc, hg);
+
+        // Statement side: the masks pin only bits whose B_0 row is the
+        // constant-one wire, all of them in the G records' lin-identity fields.
+        let r1cs = build_block_r1cs(3);
+        let pin = r1cs.const_pin.expect("a constant-one pin");
+        // The checker on an all-ones block, one bit cleared at a time,
+        // enumerates the pinned bits.
+        let mut pinned = 0usize;
+        let all_ones = vec![0xffu8; K / 8];
+        assert!(round1_ab_static_masks_hold(&all_ones));
+        for bit in 0..K {
+            let mut probe = all_ones.clone();
+            probe[bit / 8] ^= 1 << (bit % 8);
+            if round1_ab_static_masks_hold(&probe) {
+                continue;
+            }
+            pinned += 1;
+            assert_eq!(r1cs.b_0.rows[bit].as_slice(), [pin], "bit {bit}: B_0 row is not the constant-one wire");
+            let g = (bit - GS_BASE) / G_STRIDE;
+            let off = (bit - GS_BASE) % G_STRIDE;
+            assert!(bit >= GS_BASE && g < N_G && off >= REC_LIN0, "bit {bit} outside the lin-identity fields");
+        }
+        // 2,864 bits the guards test, plus the window rows' other static bytes.
+        assert!(pinned >= 2_864, "{pinned}");
     }
 
     /// Round-two A/B rebuild (`FLOCK_NO_R2_AB_REBUILD`): the rows round two

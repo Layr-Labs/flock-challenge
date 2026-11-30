@@ -10,6 +10,10 @@
 // witness. Each live arm is its own monomorphized body; a window's static
 // rows can run as one unrolled sequence of direct calls (no per-row jump).
 //
+// With `ABV_B_CERTIFIED` in `V` the row guards are compiled out: the
+// producer of the B rows certifies their static bytes (see
+// `bstatic_horner_window_unit_certified`).
+//
 // `V` selects the form of a body at compile time (`ABV_KARA`: the table
 // apply in the Karatsuba form, 18 loads per word instead of 32;
 // `ABV_INLINE_WINDOW`: a window's rows as one function body). `V = 0` is the
@@ -33,9 +37,18 @@ fn bstatic_horner_fallback(
 }
 
 /// One static-B arm `BLK = w * 16 + b_med` (3..=28) in the h4 Horner layout.
+///
+/// Build time: the out-of-line arms (the per-row entry's 26 instances, `V = 0`)
+/// never run on the ranked path; its window rows take the window kernels,
+/// which inline `bstatic_horner_blk_body` themselves. Unless the build sets
+/// `--cfg flock_bstatic_full_arms` (or builds the tests), each arm's body is
+/// the generic h4 kernel for the arm's `b_med`, which is what the full body
+/// runs whenever a row's static bytes do not match, so every arm writes the
+/// same bytes for any witness. The symbol, the signature and every call site
+/// stay as they are; only the bodies the optimiser has to work through shrink.
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, unexpected_cfgs)]
 fn bstatic_horner_blk<const BLK: usize, const V: u32>(
     a_packed: &[u8],
     b_packed: &[u8],
@@ -46,9 +59,32 @@ fn bstatic_horner_blk<const BLK: usize, const V: u32>(
     out: &mut [u8; 64],
     nt_store: bool,
 ) {
+    #[cfg(any(test, flock_bstatic_full_arms))]
     bstatic_horner_blk_body::<BLK, V, false>(
         a_packed, b_packed, inv_table, chunk_byte_base, partials, kara, out, nt_store,
     );
+    #[cfg(not(any(test, flock_bstatic_full_arms)))]
+    {
+        // The parameters the full body reads stay live (`partials` and the two
+        // slice lengths, which the h4 kernel does not read; `kara` the full
+        // body never reads at `V = 0`), so the optimiser keeps every caller's
+        // call sequence as it was; the move of `BLK` keeps the 26 arms distinct
+        // functions, so none is folded into another and every call keeps its
+        // target. The asm touches no memory and runs only in a hollow arm.
+        let _ = kara;
+        unsafe {
+            core::arch::asm!(
+                "mov {t}, #{blk} // {p} {al} {bl}",
+                t = out(reg) _,
+                blk = const BLK,
+                p = in(reg) partials.as_ptr(),
+                al = in(reg) a_packed.len(),
+                bl = in(reg) b_packed.len(),
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        shift_reduce_inner_ab_fused_neon_h4::<0>(a_packed, b_packed, inv_table, chunk_byte_base, BLK % 16, out, nt_store);
+    }
 }
 
 /// Body of [`bstatic_horner_blk`]. `kara` is [`ab_kara_tables`] when `V`
@@ -218,7 +254,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
         let carry_not = vreinterpretq_u8_u16(vdupq_n_u16(!HORNER_CARRY_X16));
         let acc = match BLK {
             3 => {
-                if ((!bw!(1) & 0x0000ffffffffffff) | (!bw!(4) & 0xffff000000000000) | (!bw!(5) & 0x000000ffffffffff)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(1) & 0x0000ffffffffffff) | (!bw!(4) & 0xffff000000000000) | (!bw!(5) & 0x000000ffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -257,7 +293,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             4 => {
-                if ((!bw!(0) & 0xffff000000000000) | (!bw!(1) & 0x000000ffffffffff) | (!bw!(4) & 0xffffff0000000000) | (!bw!(5) & 0x00000000ffffffff)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(0) & 0xffff000000000000) | (!bw!(1) & 0x000000ffffffffff) | (!bw!(4) & 0xffffff0000000000) | (!bw!(5) & 0x00000000ffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -296,7 +332,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             5 => {
-                if ((!bw!(0) & 0xffffffff00000000) | (!bw!(1) & 0x0000000000ffffff) | (!bw!(4) & 0xffffffffff000000) | (!bw!(5) & 0x000000000000ffff)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(0) & 0xffffffff00000000) | (!bw!(1) & 0x0000000000ffffff) | (!bw!(4) & 0xffffffffff000000) | (!bw!(5) & 0x000000000000ffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -335,7 +371,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             6 => {
-                if ((!bw!(0) & 0xffffffffff000000) | (!bw!(1) & 0x000000000000ffff) | (!bw!(4) & 0xffffffffffff0000)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(0) & 0xffffffffff000000) | (!bw!(1) & 0x000000000000ffff) | (!bw!(4) & 0xffffffffffff0000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -374,7 +410,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             7 => {
-                if ((!bw!(0) & 0xffffffffffffff00) | (!bw!(4) & 0x00ffffffffffffff)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(0) & 0xffffffffffffff00) | (!bw!(4) & 0x00ffffffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -413,7 +449,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             8 => {
-                if ((!bw!(0) & 0x00ffffffffffffff) | (!bw!(4) & 0x0000ffffffffffff) | (!bw!(7) & 0xffff000000000000)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(0) & 0x00ffffffffffffff) | (!bw!(4) & 0x0000ffffffffffff) | (!bw!(7) & 0xffff000000000000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -452,7 +488,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             9 => {
-                if ((!bw!(0) & 0x000000ffffffffff) | (!bw!(3) & 0xffffff0000000000) | (!bw!(4) & 0x00000000ffffffff) | (!bw!(7) & 0xffffff0000000000)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(0) & 0x000000ffffffffff) | (!bw!(3) & 0xffffff0000000000) | (!bw!(4) & 0x00000000ffffffff) | (!bw!(7) & 0xffffff0000000000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -491,7 +527,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             10 => {
-                if ((!bw!(0) & 0x00000000ffffffff) | (!bw!(3) & 0xffffffff00000000) | (!bw!(4) & 0x0000000000ffffff) | (!bw!(7) & 0xffffffffff000000)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(0) & 0x00000000ffffffff) | (!bw!(3) & 0xffffffff00000000) | (!bw!(4) & 0x0000000000ffffff) | (!bw!(7) & 0xffffffffff000000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -530,7 +566,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             11 => {
-                if ((!bw!(0) & 0x000000000000ffff) | (!bw!(3) & 0xffffffffffff0000) | (!bw!(7) & 0xffffffffffff0000)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(0) & 0x000000000000ffff) | (!bw!(3) & 0xffffffffffff0000) | (!bw!(7) & 0xffffffffffff0000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -569,7 +605,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             12 => {
-                if ((!bw!(3) & 0xffffffffffffff00) | (!bw!(7) & 0x00ffffffffffffff)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(3) & 0xffffffffffffff00) | (!bw!(7) & 0x00ffffffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -608,7 +644,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             13 => {
-                if ((!bw!(3) & 0x0000ffffffffffff) | (!bw!(7) & 0x0000ffffffffffff)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(3) & 0x0000ffffffffffff) | (!bw!(7) & 0x0000ffffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -647,7 +683,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             14 => {
-                if ((!bw!(2) & 0xffff000000000000) | (!bw!(3) & 0x000000ffffffffff) | (!bw!(6) & 0xffffff0000000000) | (!bw!(7) & 0x00000000ffffffff)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(2) & 0xffff000000000000) | (!bw!(3) & 0x000000ffffffffff) | (!bw!(6) & 0xffffff0000000000) | (!bw!(7) & 0x00000000ffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -686,7 +722,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             15 => {
-                if ((!bw!(2) & 0xffffffff00000000) | (!bw!(3) & 0x0000000000ffffff) | (!bw!(6) & 0xffffffff00000000) | (!bw!(7) & 0x0000000000ffffff)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(2) & 0xffffffff00000000) | (!bw!(3) & 0x0000000000ffffff) | (!bw!(6) & 0xffffffff00000000) | (!bw!(7) & 0x0000000000ffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -725,7 +761,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             16 => {
-                if ((!bw!(2) & 0xffffffffff000000) | (!bw!(3) & 0x000000000000ffff) | (!bw!(6) & 0xffffffffffff0000)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(2) & 0xffffffffff000000) | (!bw!(3) & 0x000000000000ffff) | (!bw!(6) & 0xffffffffffff0000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -764,7 +800,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             17 => {
-                if ((!bw!(2) & 0xffffffffffffff00) | (!bw!(6) & 0xffffffffffffff00)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(2) & 0xffffffffffffff00) | (!bw!(6) & 0xffffffffffffff00)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -803,7 +839,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             18 => {
-                if ((!bw!(2) & 0x00ffffffffffffff) | (!bw!(6) & 0x0000ffffffffffff)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(2) & 0x00ffffffffffffff) | (!bw!(6) & 0x0000ffffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -842,7 +878,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             19 => {
-                if ((!bw!(1) & 0xffff000000000000) | (!bw!(2) & 0x000000ffffffffff) | (!bw!(5) & 0xffff000000000000) | (!bw!(6) & 0x000000ffffffffff)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(1) & 0xffff000000000000) | (!bw!(2) & 0x000000ffffffffff) | (!bw!(5) & 0xffff000000000000) | (!bw!(6) & 0x000000ffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -881,7 +917,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             20 => {
-                if ((!bw!(1) & 0xffffff0000000000) | (!bw!(2) & 0x00000000ffffffff) | (!bw!(5) & 0xffffffff00000000) | (!bw!(6) & 0x0000000000ffffff)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(1) & 0xffffff0000000000) | (!bw!(2) & 0x00000000ffffffff) | (!bw!(5) & 0xffffffff00000000) | (!bw!(6) & 0x0000000000ffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -920,7 +956,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             21 => {
-                if ((!bw!(1) & 0xffffffffff000000) | (!bw!(2) & 0x000000000000ffff) | (!bw!(5) & 0xffffffffff000000) | (!bw!(6) & 0x000000000000ffff)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(1) & 0xffffffffff000000) | (!bw!(2) & 0x000000000000ffff) | (!bw!(5) & 0xffffffffff000000) | (!bw!(6) & 0x000000000000ffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -959,7 +995,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             22 => {
-                if ((!bw!(1) & 0xffffffffffff0000) | (!bw!(5) & 0xffffffffffffff00)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(1) & 0xffffffffffff0000) | (!bw!(5) & 0xffffffffffffff00)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -998,7 +1034,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             23 => {
-                if ((!bw!(1) & 0x00ffffffffffffff) | (!bw!(5) & 0x00ffffffffffffff)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(1) & 0x00ffffffffffffff) | (!bw!(5) & 0x00ffffffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -1037,7 +1073,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             24 => {
-                if ((!bw!(1) & 0x0000ffffffffffff) | (!bw!(4) & 0xffff000000000000) | (!bw!(5) & 0x000000ffffffffff)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(1) & 0x0000ffffffffffff) | (!bw!(4) & 0xffff000000000000) | (!bw!(5) & 0x000000ffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -1076,7 +1112,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             25 => {
-                if ((!bw!(0) & 0xffffff0000000000) | (!bw!(1) & 0x00000000ffffffff) | (!bw!(4) & 0xffffff0000000000) | (!bw!(5) & 0x00000000ffffffff)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(0) & 0xffffff0000000000) | (!bw!(1) & 0x00000000ffffffff) | (!bw!(4) & 0xffffff0000000000) | (!bw!(5) & 0x00000000ffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -1115,7 +1151,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             26 => {
-                if ((!bw!(0) & 0xffffffff00000000) | (!bw!(1) & 0x0000000000ffffff) | (!bw!(4) & 0xffffffffff000000) | (!bw!(5) & 0x000000000000ffff)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(0) & 0xffffffff00000000) | (!bw!(1) & 0x0000000000ffffff) | (!bw!(4) & 0xffffffffff000000) | (!bw!(5) & 0x000000000000ffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -1154,7 +1190,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             27 => {
-                if ((!bw!(0) & 0xffffffffffff0000) | (!bw!(4) & 0xffffffffffff0000)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(0) & 0xffffffffffff0000) | (!bw!(4) & 0xffffffffffff0000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -1193,7 +1229,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             28 => {
-                if ((!bw!(0) & 0xffffffffffffff00) | (!bw!(4) & 0x00ffffffffffffff)) != 0 {
+                if V & ABV_B_CERTIFIED == 0 && ((!bw!(0) & 0xffffffffffffff00) | (!bw!(4) & 0x00ffffffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -1606,6 +1642,304 @@ const AB_UNIT_HELPER: u32 = AB_HZ_VARIANT | ABV_HORNER2;
 /// The fused-product form the unit rows take ([`ABV_FUSE`]).
 #[cfg(target_arch = "aarch64")]
 const AB_FUSE_FORM: u32 = ABV_FUSE;
+
+/// Producer-certified static B: the row bodies skip their static-byte
+/// guard (the per-row test and its masked words) and take the static form
+/// directly. Valid only when every B word a row's guard tests has the ones
+/// it tests for, which the caller knows from the producer that wrote the
+/// buffer (`Round1AbStaticMaskReceipt`), never from the dimensions. Only
+/// the two unit instances of [`bstatic_horner_window_unit_certified`] carry
+/// it; every other instance keeps its guards.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const ABV_B_CERTIFIED: u32 = 1 << 22;
+
+/// [`bstatic_horner_window_unit_impl`] for B rows whose static bytes the
+/// producer certifies (see [`ABV_B_CERTIFIED`]): where `unit_impl` would
+/// run the main-pool or the helper unit instance with non-temporal stores
+/// (every switch at its default), the same instance without the row
+/// guards; anything else (a kill switch, cached stores, the switch still
+/// unread, another instance) is `unit_impl` itself, guards included. A row
+/// whose guard passes runs the same static body either way, so with the
+/// certificate true the bytes are those of `unit_impl`.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn bstatic_horner_window_unit_certified<const V: u32, const HOIST: bool>(
+    x_outer: usize,
+    window_mask: usize,
+    a_packed: &[u8],
+    b_packed: &[u8],
+    inv_table: &InvNttTableByteSingleGf8,
+    chunk_byte_base: usize,
+    partials: [&'static [[u8; 64]; 248]; 2],
+    out_unit: &mut [u8],
+    nt_store: bool,
+) {
+    const { assert!(V & ABV_B_CERTIFIED == 0) };
+    if nt_store && AB_ROWS_NT_CONST.get() == Some(&true) {
+        if const { V == AB_UNIT_MAIN | ABV_TRANSFORM_TRIM && HOIST } {
+            if ab_z_out3_enabled() && ab_fuse_enabled() && ab_sparse_scale_enabled() && ab_kara_lanez_enabled() {
+                bstatic_horner_window_unit_nt::<
+                    {
+                        AB_UNIT_MAIN
+                            | ABV_Z_OUT3
+                            | AB_FUSE_FORM
+                            | ABV_TRANSFORM_TRIM
+                            | ABV_SPARSE_SCALE
+                            | ABV_KARA_LANEZ
+                            | ABV_B_CERTIFIED
+                    },
+                    true,
+                    true,
+                >(x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials, out_unit);
+                return;
+            }
+        } else if const { V == AB_UNIT_HELPER | ABV_TRANSFORM_TRIM } {
+            if ab_fuse_e_enabled() {
+                bstatic_horner_window_unit_nt::<
+                    { AB_UNIT_HELPER | AB_FUSE_FORM | ABV_TRANSFORM_TRIM | ABV_B_CERTIFIED },
+                    HOIST,
+                    true,
+                >(x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials, out_unit);
+                return;
+            }
+        }
+    }
+    bstatic_horner_window_unit_impl::<V, HOIST>(
+        x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials, out_unit, nt_store,
+    );
+}
+
+/// Whether every 16,384-bit block of `b_packed` (whole 2 KiB blocks) has
+/// the static bytes of the window rows `3..=28` ([`BSTATIC_MASKS`]): the
+/// words the row guards of [`bstatic_horner_blk_body`] test (a subset, see
+/// `window_guards_are_static_masks`). Tests and checks only.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn bstatic_window_masks_hold(b_packed: &[u8]) -> bool {
+    const BLOCK_BYTES: usize = 2 * 16 * 64;
+    assert!(b_packed.len().is_multiple_of(BLOCK_BYTES));
+    b_packed.chunks_exact(BLOCK_BYTES).all(|block| {
+        (BSTATIC_HORNER_WINDOW_ROWS[0].0..BSTATIC_HORNER_WINDOW_ROWS[0].1)
+            .chain(16 + BSTATIC_HORNER_WINDOW_ROWS[1].0..16 + BSTATIC_HORNER_WINDOW_ROWS[1].1)
+            .all(|blk| {
+                (0..8).all(|k| {
+                    let off = blk * 64 + k * N_CHUNKS;
+                    let word = u64::from_le_bytes(block[off..off + 8].try_into().unwrap());
+                    let (mask, expected) = BSTATIC_MASKS[blk][k];
+                    word & mask == expected
+                })
+            })
+    })
+}
+
+/// The static-B window rows of a unit of whole 2 KiB blocks (chunk 0 is
+/// window 0), written by the guarded unit form
+/// ([`bstatic_horner_window_unit_impl`]) and by
+/// [`bstatic_horner_window_unit_certified`], for the main-pool and the
+/// helper instance (both with the complemented basis, as the ranked workers
+/// run them), non-temporal stores, the ranked inverse table. Returns
+/// `[main guarded, main certified, helper guarded, helper certified]`;
+/// rows outside the windows keep the fill `0x3c`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn bstatic_window_rows_guarded_and_certified(a_unit: &[u8], b_unit: &[u8]) -> [Vec<u8>; 4] {
+    use crate::ntt::AdditiveNttGf8;
+    const OUTER_BYTES: usize = 16 * 64;
+    const MAIN: u32 = AB_UNIT_MAIN | ABV_TRANSFORM_TRIM;
+    const HELPER: u32 = AB_UNIT_HELPER | ABV_TRANSFORM_TRIM;
+    assert_eq!(a_unit.len(), b_unit.len());
+    assert!(a_unit.len().is_multiple_of(2 * OUTER_BYTES));
+    let table =
+        InvNttTableByteSingleGf8::new(&AdditiveNttGf8::new(6, F8::ZERO), &AdditiveNttGf8::new(6, F8(1 << 6)));
+    let partials = bstatic_partials(&table);
+    let p = [partials, partials];
+    // Resolve the store-flavour switch so both forms reach their unit arms.
+    let _ = ab_rows_nt_const_enabled();
+    let n = a_unit.len() / OUTER_BYTES;
+    let run = |f: &dyn Fn(&mut [u8])| {
+        let mut out = vec![0x3cu8; n * OUTER_BYTES];
+        f(&mut out);
+        out
+    };
+    [
+        run(&|o| bstatic_horner_window_unit_impl::<MAIN, true>(0, 1, a_unit, b_unit, &table, 0, p, o, true)),
+        run(&|o| bstatic_horner_window_unit_certified::<MAIN, true>(0, 1, a_unit, b_unit, &table, 0, p, o, true)),
+        run(&|o| bstatic_horner_window_unit_impl::<HELPER, true>(0, 1, a_unit, b_unit, &table, 0, p, o, true)),
+        run(&|o| bstatic_horner_window_unit_certified::<HELPER, true>(0, 1, a_unit, b_unit, &table, 0, p, o, true)),
+    ]
+}
+
+/// The certified unit instances write the guarded instances' bytes
+/// whenever B has the static bytes, and the guarded instances take the
+/// generic row for any single flipped guard bit: units of 8, 2 and 4
+/// chunks, B with the static bytes (random elsewhere, all-zero elsewhere,
+/// all ones), random, zero and all-ones A; then for every one of the 2,864
+/// guard bits, B with that bit cleared through the guarded form equals the
+/// generic h4 row for the affected row.
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn certified_window_rows_match_guarded() {
+    use crate::ntt::AdditiveNttGf8;
+    const OUTER_BYTES: usize = 16 * 64;
+    let mut state = 0xC3A7_1F1E_D0B5_7A71u64;
+    let mut next = move || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let set_static = |b: &mut [u8]| {
+        for (chunk, out) in b.chunks_exact_mut(OUTER_BYTES).enumerate() {
+            let w = chunk & 1;
+            for b_med in 0..16usize {
+                if w * 16 + b_med > 30 {
+                    continue;
+                }
+                for k in 0..N_CHUNKS {
+                    let off = b_med * 64 + k * N_CHUNKS;
+                    let (mask, expected) = BSTATIC_MASKS[w * 16 + b_med][k];
+                    let word = u64::from_le_bytes(out[off..off + 8].try_into().unwrap());
+                    out[off..off + 8].copy_from_slice(&((word & !mask) | expected).to_le_bytes());
+                }
+            }
+        }
+    };
+    let mut checked = 0usize;
+    for n in [8usize, 2, 4] {
+        let total = n * OUTER_BYTES;
+        for b_case in 0..3usize {
+            let mut b: Vec<u8> = match b_case {
+                0 => (0..total).map(|_| next() as u8).collect(),
+                1 => vec![0u8; total],
+                _ => vec![0xffu8; total],
+            };
+            set_static(&mut b);
+            assert!(bstatic_window_masks_hold(&b));
+            for a_case in 0..3usize {
+                let a: Vec<u8> = match a_case {
+                    0 => (0..total).map(|_| next() as u8).collect(),
+                    1 => vec![0u8; total],
+                    _ => vec![0xffu8; total],
+                };
+                let [mg, mc, hg, hc] = bstatic_window_rows_guarded_and_certified(&a, &b);
+                let at = format!("n={n} b={b_case} a={a_case}");
+                assert!(mg.iter().any(|&x| x != 0x3c), "{at}");
+                assert_eq!(mc, mg, "main {at}");
+                assert_eq!(hc, hg, "helper {at}");
+                assert_eq!(hg, mg, "helper vs main {at}");
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 3 * 3 * 3);
+    // Random B (static bytes not set): the certified instances really run
+    // without guards, so they differ from the guarded ones.
+    {
+        let total = 8 * OUTER_BYTES;
+        let a: Vec<u8> = (0..total).map(|_| next() as u8).collect();
+        let b: Vec<u8> = (0..total).map(|_| next() as u8).collect();
+        assert!(!bstatic_window_masks_hold(&b));
+        let [mg, mc, hg, hc] = bstatic_window_rows_guarded_and_certified(&a, &b);
+        assert_ne!(mc, mg);
+        assert_ne!(hc, hg);
+    }
+
+    // Every guard bit flipped alone: the static bytes no longer hold, the
+    // guarded form takes the generic row there and equals the generic h4
+    // kernel on that row; every other row is unchanged.
+    let table =
+        InvNttTableByteSingleGf8::new(&AdditiveNttGf8::new(6, F8::ZERO), &AdditiveNttGf8::new(6, F8(1 << 6)));
+    let total = 2 * OUTER_BYTES;
+    let a: Vec<u8> = (0..total).map(|_| next() as u8).collect();
+    let mut b: Vec<u8> = (0..total).map(|_| next() as u8).collect();
+    set_static(&mut b);
+    let [base, ..] = bstatic_window_rows_guarded_and_certified(&a, &b);
+    let src = include_str!("aarch64_bstatic_horner_gen.rs");
+    let mut flips = 0usize;
+    for blk in 3..=28usize {
+        let head = format!("\n            {blk} => {{\n                if V & ABV_B_CERTIFIED == 0 && ");
+        let at = src.find(&head).unwrap();
+        let line = src[at + head.len()..].lines().next().unwrap();
+        let (w, b_med) = (blk / 16, blk % 16);
+        let mut generic = [0u8; 64];
+        let mut flipped = b.clone();
+        for part in line.split("!bw!(").skip(1) {
+            let k: usize = part[..part.find(')').unwrap()].parse().unwrap();
+            let hex = &part[part.find("& 0x").unwrap() + 4..];
+            let mask = u64::from_str_radix(&hex[..16], 16).unwrap();
+            for bit in 0..64 {
+                if mask >> bit & 1 == 0 {
+                    continue;
+                }
+                let byte = w * OUTER_BYTES + b_med * 64 + k * N_CHUNKS + bit / 8;
+                flipped[byte] ^= 1 << (bit % 8);
+                assert!(!bstatic_window_masks_hold(&flipped));
+                let [got, ..] = bstatic_horner_window_unit_impl_guarded_for_test(&a, &flipped);
+                shift_reduce_inner_ab_fused_neon_h4::<0>(&a, &flipped, &table, w * OUTER_BYTES, b_med, &mut generic, false);
+                let row = w * OUTER_BYTES + b_med * 64;
+                assert_eq!(&got[row..row + 64], &generic[..], "row {blk} K{k} bit {bit}");
+                assert_eq!(&got[..row], &base[..row], "row {blk} K{k} bit {bit}: earlier rows");
+                assert_eq!(&got[row + 64..], &base[row + 64..], "row {blk} K{k} bit {bit}: later rows");
+                flipped[byte] ^= 1 << (bit % 8);
+                flips += 1;
+            }
+        }
+    }
+    assert_eq!(flips, 2864);
+}
+
+/// The main-pool guarded unit rows only (the flip loop's 2,864 runs).
+#[cfg(all(test, target_arch = "aarch64"))]
+fn bstatic_horner_window_unit_impl_guarded_for_test(a: &[u8], b: &[u8]) -> [Vec<u8>; 1] {
+    use crate::ntt::AdditiveNttGf8;
+    let table =
+        InvNttTableByteSingleGf8::new(&AdditiveNttGf8::new(6, F8::ZERO), &AdditiveNttGf8::new(6, F8(1 << 6)));
+    let partials = bstatic_partials(&table);
+    let mut out = vec![0x3cu8; a.len()];
+    bstatic_horner_window_unit_impl::<{ AB_UNIT_MAIN | ABV_TRANSFORM_TRIM }, true>(
+        0, 1, a, b, &table, 0, [partials, partials], &mut out, true,
+    );
+    [out]
+}
+
+/// The guard of every window row (`3..=28`) tests ones within the row's
+/// [`BSTATIC_MASKS`] static bytes, all of which are ones, so
+/// [`bstatic_window_masks_hold`] implies every guard passes; and the
+/// windows are exactly rows `3..16` and `16..29`. Read from this file's
+/// source, so a regenerated guard or mask table fails here.
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn window_guards_are_static_masks() {
+    assert_eq!(BSTATIC_HORNER_WINDOW_ROWS[0], (3, 16));
+    assert_eq!(BSTATIC_HORNER_WINDOW_ROWS[1], (0, 13));
+    let src = include_str!("aarch64_bstatic_horner_gen.rs");
+    let mut rows = 0;
+    let mut terms = 0;
+    for blk in 3..=28usize {
+        let head = format!("\n            {blk} => {{\n                if V & ABV_B_CERTIFIED == 0 && ");
+        let at = src.find(&head).unwrap_or_else(|| panic!("row {blk}: no certified guard"));
+        let line = src[at + head.len()..].lines().next().unwrap();
+        assert!(line.ends_with(" != 0 {"), "row {blk}: {line}");
+        rows += 1;
+        for part in line.split("!bw!(").skip(1) {
+            let k: usize = part[..part.find(')').unwrap()].parse().unwrap();
+            let hex = &part[part.find("& 0x").unwrap() + 4..];
+            let mask = u64::from_str_radix(&hex[..16], 16).unwrap();
+            let (static_mask, expected) = BSTATIC_MASKS[blk][k];
+            assert_eq!(mask & !static_mask, 0, "row {blk} K{k}: guard bit outside the static bytes");
+            assert_eq!(expected & mask, mask, "row {blk} K{k}: guard tests a static zero");
+            terms += 1;
+        }
+    }
+    assert_eq!((rows, terms), (26, 80));
+    // Every static byte of a window row is a one, so a certified B (all
+    // static bytes ones) passes every guard.
+    for blk in 3..=28usize {
+        for (mask, expected) in BSTATIC_MASKS[blk] {
+            assert_eq!(mask & expected, mask, "row {blk}: a static zero");
+        }
+    }
+}
 
 /// [`bstatic_horner_window_unit_impl`] while the switch is unread: reads it,
 /// then runs the form it picks.

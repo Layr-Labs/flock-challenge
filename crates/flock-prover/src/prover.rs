@@ -3374,6 +3374,8 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
                     Some(zerocheck::univariate_skip_optimized::Round1AbProducer {
                         unit_bytes: base.unit_bytes,
                         produce: &produce,
+                        // `emit` only reads the pair `base` filled.
+                        static_b_masks: base.static_b_masks,
                     }),
                     Some(&finish),
                 )
