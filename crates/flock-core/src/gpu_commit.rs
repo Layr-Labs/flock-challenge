@@ -1711,7 +1711,7 @@ pub const ENV_SPLIT_CPU_TILT: &str = "FLOCK_SPLIT_CPU_TILT";
 
 /// Default CPU-ward tilt of the tuned commit split, in 256ths of the
 /// position range (see [`ENV_NO_SPLIT_CPU_TILT`]).
-pub(crate) const SPLIT_CPU_TILT_256: usize = 4;
+pub(crate) const SPLIT_CPU_TILT_256: usize = 6;
 
 /// The tilt in 256ths (see [`ENV_NO_SPLIT_CPU_TILT`]).
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
@@ -4274,13 +4274,91 @@ pub(crate) fn gpu_commit_enabled() -> bool {
     const GPU_COMMIT_DEFAULT: bool = true;
     GPU_COMMIT_DEFAULT
         && cfg!(all(target_os = "macos", target_arch = "aarch64"))
-        && std::env::var_os(ENV_NO_GPU_COMMIT).is_none()
+        && gpu_commit_env_clear()
 }
 
 /// True after untimed warmup permanently selected the ranked GPU path.
 /// The opt-out only restores speculative CPU buffers; it does not disable GPU.
 pub(crate) fn gpu_commit_latched_on() -> bool {
-    std::env::var_os(ENV_NO_LAZY_GPU_CODEWORD).is_none() && imp::gpu_commit_latched_on()
+    lazy_gpu_codeword_env_clear() && imp::gpu_commit_latched_on()
+}
+
+/// Kill switch for keeping the GPU commit's gate environment reads once per
+/// process (`FLOCK_NO_GPU_ENV_ONCE`, any value: every gate below reads its
+/// variable from the process environment on every call, as before). Read
+/// once per process.
+pub const ENV_NO_GPU_ENV_ONCE: &str = "FLOCK_NO_GPU_ENV_ONCE";
+
+pub(crate) fn gpu_env_once_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_GPU_ENV_ONCE).is_none());
+    *ON
+}
+
+/// `FLOCK_NO_GPU_COMMIT` unset (the environment term of
+/// [`gpu_commit_enabled`]). The process environment does not change while a
+/// worker runs, so the first answer is kept; `FLOCK_NO_GPU_ENV_ONCE`
+/// restores the per-call lookup.
+#[inline]
+fn gpu_commit_env_clear() -> bool {
+    if gpu_env_once_enabled() {
+        static CLEAR: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_GPU_COMMIT).is_none());
+        return *CLEAR;
+    }
+    std::env::var_os(ENV_NO_GPU_COMMIT).is_none()
+}
+
+/// `FLOCK_NO_LAZY_GPU_CODEWORD` unset (the environment term of
+/// [`gpu_commit_latched_on`]), kept the same way.
+#[inline]
+fn lazy_gpu_codeword_env_clear() -> bool {
+    if gpu_env_once_enabled() {
+        static CLEAR: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_LAZY_GPU_CODEWORD).is_none());
+        return *CLEAR;
+    }
+    std::env::var_os(ENV_NO_LAZY_GPU_CODEWORD).is_none()
+}
+
+/// `FLOCK_NO_GPU_TABLE_REUSE` unset (the shared-table term of the final
+/// leaf pass, the g4x2 dead-lane pass and the table share of the three NTT
+/// tile encoders), kept the same way.
+#[inline]
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) fn gpu_table_reuse_env_clear() -> bool {
+    if gpu_env_once_enabled() {
+        static CLEAR: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GPU_TABLE_REUSE").is_none());
+        return *CLEAR;
+    }
+    std::env::var_os("FLOCK_NO_GPU_TABLE_REUSE").is_none()
+}
+
+/// `FLOCK_COMMIT_TIMING` set (the commit's timing trace term), kept the same
+/// way.
+#[inline]
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) fn commit_timing_env_on() -> bool {
+    if gpu_env_once_enabled() {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_COMMIT_TIMING").is_some());
+        return *ON;
+    }
+    std::env::var_os("FLOCK_COMMIT_TIMING").is_some()
+}
+
+/// `FLOCK_GPU_COMMIT_DEBUG` set (the GPU commit's debug trace term), kept
+/// the same way.
+#[inline]
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) fn gpu_commit_debug_env_on() -> bool {
+    if gpu_env_once_enabled() {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_GPU_COMMIT_DEBUG").is_some());
+        return *ON;
+    }
+    std::env::var_os("FLOCK_GPU_COMMIT_DEBUG").is_some()
 }
 
 /// Build the flat breadth-first twiddle table for `log_d` layers: layer `l`
@@ -5801,6 +5879,24 @@ static inline uint zck_clmul16(uint a, uint b) {
     return r0 | r1 | r2;
 }
 
+// Six-product degree-two Karatsuba on normalized mod-3 planes. Each
+// convolution digit has at most six summands, below the radix-eight carry
+// boundary; the three masks recover its GF(2) parity bits exactly.
+static inline uint zck_clmul16_6(
+    ushort a0, ushort a1, ushort a2, ushort b0, ushort b1, ushort b2)
+{
+    uint p0 = uint(a0) * uint(b0), p1 = uint(a1) * uint(b1), p2 = uint(a2) * uint(b2);
+    uint p01 = uint(ushort(a0 ^ a1)) * uint(ushort(b0 ^ b1));
+    uint p02 = uint(ushort(a0 ^ a2)) * uint(ushort(b0 ^ b2));
+    uint p12 = uint(ushort(a1 ^ a2)) * uint(ushort(b1 ^ b2));
+    uint t = p0 ^ p1;
+    uint q1 = p01 ^ t, q2 = p02 ^ t ^ p2, q3 = p12 ^ p1 ^ p2;
+    const uint m = 0x49249249u;
+    return ((p0 ^ (q3 << 3)) & m)
+         | (((q1 ^ (p2 << 3)) & m) << 1)
+         | ((q2 & m) << 2);
+}
+
 // 32x32 by one Karatsuba step over 16-bit halves (27 32-bit products instead
 // of the embedded kernel's 16 64-bit ones).
 static inline ulong zck_clmul32(uint a, uint b) {
@@ -5845,10 +5941,50 @@ static inline uint4 zck_clmul64_u(uint2 a, uint2 b) {
     return uint4(p0.x, p0.y ^ pm.x, p2.x ^ pm.y, p2.y);
 }
 
+static inline uint2 zck_clmul32_u6(uint a, uint b) {
+    uint al = a & 0xffffu, ah = a >> 16, bl = b & 0xffffu, bh = b >> 16;
+    const uint m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
+    // Normalize the four input halves once. The Karatsuba middle product uses
+    // their XORs, so it incurs no additional dynamic shifts.
+    ushort al0 = ushort(al & m0), al1 = ushort((al & m1) >> 1), al2 = ushort((al & m2) >> 2);
+    ushort ah0 = ushort(ah & m0), ah1 = ushort((ah & m1) >> 1), ah2 = ushort((ah & m2) >> 2);
+    ushort bl0 = ushort(bl & m0), bl1 = ushort((bl & m1) >> 1), bl2 = ushort((bl & m2) >> 2);
+    ushort bh0 = ushort(bh & m0), bh1 = ushort((bh & m1) >> 1), bh2 = ushort((bh & m2) >> 2);
+    uint lo = zck_clmul16_6(al0, al1, al2, bl0, bl1, bl2);
+    uint hi = zck_clmul16_6(ah0, ah1, ah2, bh0, bh1, bh2);
+    uint mid = zck_clmul16_6(
+        ushort(al0 ^ ah0), ushort(al1 ^ ah1), ushort(al2 ^ ah2),
+        ushort(bl0 ^ bh0), ushort(bl1 ^ bh1), ushort(bl2 ^ bh2)) ^ lo ^ hi;
+    return uint2(lo ^ (mid << 16), hi ^ (mid >> 16));
+}
+
+static inline uint4 zck_clmul64_u6(uint2 a, uint2 b) {
+    uint2 p0 = zck_clmul32_u6(a.x, b.x), p2 = zck_clmul32_u6(a.y, b.y);
+    uint2 pm = zck_clmul32_u6(a.x ^ a.y, b.x ^ b.y) ^ p0 ^ p2;
+    return uint4(p0.x, p0.y ^ pm.x, p2.x ^ pm.y, p2.y);
+}
+
 static inline uint4 zck_mul(uint4 a, uint4 b) {
     uint4 p0 = zck_clmul64_u(a.xy, b.xy);
     uint4 p2 = zck_clmul64_u(a.zw, b.zw);
     uint4 pm = zck_clmul64_u(a.xy ^ a.zw, b.xy ^ b.zw) ^ p0 ^ p2;
+    ulong r0 = (ulong(p0.y) << 32) | p0.x;
+    ulong r1 = (ulong(p0.w ^ pm.y) << 32) | (p0.z ^ pm.x);
+    ulong h0 = (ulong(p2.y ^ pm.w) << 32) | (p2.x ^ pm.z);
+    ulong h1 = (ulong(p2.w) << 32) | p2.z;
+    ulong t0 = h0 ^ (h0 << 1) ^ (h0 << 2) ^ (h0 << 7);
+    ulong t1 = h1 ^ (h1 << 1) ^ (h1 << 2) ^ (h1 << 7)
+             ^ (h0 >> 63) ^ (h0 >> 62) ^ (h0 >> 57);
+    ulong ov = (h1 >> 63) ^ (h1 >> 62) ^ (h1 >> 57);
+    t0 ^= ov ^ (ov << 1) ^ (ov << 2) ^ (ov << 7);
+    ulong l0 = r0 ^ t0, l1 = r1 ^ t1;
+    return uint4(uint(l0), uint(l0 >> 32), uint(l1), uint(l1 >> 32));
+}
+
+static inline uint4 zck_mul6(uint4 a, uint4 b) {
+    uint4 p0 = zck_clmul64_u6(a.xy, b.xy);
+    uint4 p2 = zck_clmul64_u6(a.zw, b.zw);
+    uint4 pm = zck_clmul64_u6(a.xy ^ a.zw, b.xy ^ b.zw) ^ p0 ^ p2;
     ulong r0 = (ulong(p0.y) << 32) | p0.x;
     ulong r1 = (ulong(p0.w ^ pm.y) << 32) | (p0.z ^ pm.x);
     ulong h0 = (ulong(p2.y ^ pm.w) << 32) | (p2.x ^ pm.z);
@@ -5985,7 +6121,7 @@ kernel void zc_k_fold_v2(
         }
     }
     uint t = ((tg % p.sb_per_chunk) * 256u + lid) >> 2u;
-    uint4 aw = zck_mul(consts[2u + t], a);
+    uint4 aw = zck_mul6(consts[2u + t], a);
     ushort qb = sl & ushort(0xFFFC);
     uint4 aw0 = simd_shuffle(aw, qb);
     uint4 aw1 = simd_shuffle(aw, ushort(qb + 1));
@@ -6008,8 +6144,8 @@ kernel void zc_k_fold_v2(
         x0 = aw1 ^ aw3; y0 = b1 ^ b3;
         x1 = aw0 ^ aw1 ^ aw2 ^ aw3; y1 = b0 ^ b1 ^ b2 ^ b3;
     }
-    uint4 r0 = zck_mul(x0, y0);
-    uint4 r1 = zck_mul(x1, y1);
+    uint4 r0 = zck_mul6(x0, y0);
+    uint4 r1 = zck_mul6(x1, y1);
     for (ushort off = 4; off < 32; off <<= 1) {
         r0 ^= simd_shuffle_xor(r0, off);
         r1 ^= simd_shuffle_xor(r1, off);
@@ -9678,7 +9814,7 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
             && super::pass_tune_enabled()
             && super::gpu_mixed_final_selected(log_d, log_d - 4, 4)
             && super::select_gpu_parent3(n_leaves, super::gpu_parent3_enabled())
-            && std::env::var_os("FLOCK_NO_GPU_TABLE_REUSE").is_none()
+            && super::gpu_table_reuse_env_clear()
     }
 
     pub(crate) unsafe fn encode_ntt_and_merkle(
@@ -13163,7 +13299,7 @@ kernel void blake3_pow_seg_tail(
         let text = *TEXT.get_or_init(|| {
             super::gpu_dead_lane_enabled() && with_g4x2_dead_lanes(g4x2_msl_source()).is_some()
         });
-        text && !gpu.pso_ntt4g4x2.is_null() && std::env::var_os("FLOCK_NO_GPU_TABLE_REUSE").is_none()
+        text && !gpu.pso_ntt4g4x2.is_null() && super::gpu_table_reuse_env_clear()
     }
 
     /// [`super::select_from_z_zero_store_from`] for this process and
@@ -13256,7 +13392,7 @@ kernel void blake3_pow_seg_tail(
         unsafe {
             gpu.set_buffer(enc, data_buf, 0, 0);
             gpu.set_buffer(enc, tw_buf, 0, 1);
-            let share_log = if std::env::var_os("FLOCK_NO_GPU_TABLE_REUSE").is_some() {
+            let share_log = if !super::gpu_table_reuse_env_clear() {
                 0usize
             } else {
                 2usize
@@ -13341,7 +13477,7 @@ kernel void blake3_pow_seg_tail(
         unsafe {
             gpu.set_buffer(enc, data_buf, 0, 0);
             gpu.set_buffer(enc, tw_buf, 0, 1);
-            let share_log = if std::env::var_os("FLOCK_NO_GPU_TABLE_REUSE").is_some() {
+            let share_log = if !super::gpu_table_reuse_env_clear() {
                 0usize
             } else {
                 2usize
@@ -13421,7 +13557,7 @@ kernel void blake3_pow_seg_tail(
         unsafe {
             gpu.set_buffer(enc, data_buf, 0, 0);
             gpu.set_buffer(enc, tw_buf, 0, 1);
-            let share_log = if std::env::var_os("FLOCK_NO_GPU_TABLE_REUSE").is_some() {
+            let share_log = if !super::gpu_table_reuse_env_clear() {
                 0usize
             } else {
                 2usize
@@ -14773,8 +14909,7 @@ kernel void blake3_pow_seg_tail(
     }
 
     fn debug_enabled() -> bool {
-        std::env::var_os("FLOCK_COMMIT_TIMING").is_some()
-            || std::env::var_os("FLOCK_GPU_COMMIT_DEBUG").is_some()
+        super::commit_timing_env_on() || super::gpu_commit_debug_env_on()
     }
 
     /// Observability for poisoned process-global locks. The poisoning panic
@@ -14782,7 +14917,7 @@ kernel void blake3_pow_seg_tail(
     /// `catch_unwind`); the score-relevant symptom — a GPU arm silently
     /// degraded or recovered — must be visible under FLOCK_GPU_COMMIT_DEBUG.
     fn note_poisoned_lock(tag: &str, recovered: bool) {
-        if std::env::var_os("FLOCK_GPU_COMMIT_DEBUG").is_some() {
+        if super::gpu_commit_debug_env_on() {
             eprintln!(
                 "[gpu-commit] {tag}: poisoned lock {}",
                 if recovered {
@@ -17193,7 +17328,7 @@ kernel void blake3_pow_seg_tail(
         {
             return;
         }
-        let dbg = debug_enabled() || std::env::var_os("FLOCK_COMMIT_TIMING").is_some();
+        let dbg = debug_enabled() || super::commit_timing_env_on();
         if super::ranked_exact_contention_tune_pending() {
             // The outer warmup join will replay its real A/B branch beside a
             // balanced broad sweep. Avoid double-tuning against a synthetic
@@ -17500,7 +17635,7 @@ kernel void blake3_pow_seg_tail(
             return;
         }
 
-        let dbg = debug_enabled() || std::env::var_os("FLOCK_COMMIT_TIMING").is_some();
+        let dbg = debug_enabled() || super::commit_timing_env_on();
         let latch = latch_lock();
         let LatchState::On(latched) = &*latch else {
             finish_ranked_exact_contention_tune(params, cpu_tree, 0);
@@ -18862,7 +18997,7 @@ kernel void blake3_pow_seg_tail(
         let tree = unsafe {
             super::GpuMerkleTree::new(gpu.buffer_contents(tree_buf).cast::<Hash>(), total_nodes)
         };
-        if std::env::var_os("FLOCK_COMMIT_TIMING").is_some() || debug_enabled() {
+        if super::commit_timing_env_on() || debug_enabled() {
             eprintln!("[commit-timing] gpu-commit: graph {graph_ms:.2} ms + zero-copy tree");
         }
         // The replicated input codeword was never read by the from-z graph;
@@ -19134,7 +19269,7 @@ kernel void blake3_pow_seg_tail(
                 total_nodes,
             )
         };
-        if std::env::var_os("FLOCK_COMMIT_TIMING").is_some() || debug_enabled() {
+        if super::commit_timing_env_on() || debug_enabled() {
             let wall_ms = stream.started.elapsed().as_secs_f64() * 1e3;
             eprintln!(
                 "[commit-timing] gpu-commit: streamed witness+graph window {wall_ms:.2} ms + zero-copy tree"
@@ -22662,8 +22797,9 @@ kernel void zc_eq_rows(
     /// job in the fold state (guard released) instead of returning it — the
     /// staging thread is a rayon pool worker inside the commit join, not the
     /// thread that runs zerocheck. Returns whether a prefix was parked.
-    pub(crate) fn stage_zerocheck_c_fold_prefix(
+    fn stage_zerocheck_c_fold_prefix_inner(
         z_packed: &[u8],
+        identity: (usize, usize),
         m: usize,
         k_log: usize,
         useful_bits: usize,
@@ -22749,8 +22885,8 @@ kernel void zc_eq_rows(
                     n_claims,
                     submitted,
                     r: r.to_vec(),
-                    z_ptr: z_packed.as_ptr() as usize,
-                    z_len: z_packed.len(),
+                    z_ptr: identity.0,
+                    z_len: identity.1,
                     eq_len,
                     eq_owned,
                     eq_gpu,
@@ -22770,6 +22906,37 @@ kernel void zc_eq_rows(
             }
         }
         // `guard` drops here: the lock is released with the prefix parked.
+    }
+
+    pub(crate) fn stage_zerocheck_c_fold_prefix(
+        z_packed: &[u8], m: usize, k_log: usize, useful_bits: usize, r: &[F128],
+    ) -> bool {
+        stage_zerocheck_c_fold_prefix_inner(
+            z_packed, (z_packed.as_ptr() as usize, z_packed.len()), m, k_log, useful_bits, r)
+    }
+
+    /// Submit only when this initialized prefix covers every stripe the
+    /// current tuned GPU share will read. The backing allocation identity is
+    /// retained for full-stripe adoption, while Metal wraps only `prefix`.
+    pub(crate) fn stage_zerocheck_c_fold_prefix_ready(
+        prefix: &[u8], full_ptr: usize, full_len: usize, m: usize, k_log: usize,
+        useful_bits: usize, r: &[F128],
+    ) -> bool {
+        // The untimed warm-up must use the incumbent full-ready route to
+        // calibrate its split; never let a prefix race choose its startup
+        // heuristic.
+        if FoldArm::Zc.tuned().load(std::sync::atomic::Ordering::Acquire) == usize::MAX {
+            return false;
+        }
+        let k = 1usize << k_log;
+        if prefix.as_ptr() as usize != full_ptr || prefix.len() > full_len || prefix.len() % k != 0 {
+            return false;
+        }
+        let claims = crate::lincheck::oblock_claim_count(m, k_log);
+        let claim_lo = FoldArm::Zc.claims_for(claims);
+        let required = crate::lincheck::oblock_claim_stripe_base(claim_lo);
+        if claim_lo == 0 || required > prefix.len() / k { return false; }
+        stage_zerocheck_c_fold_prefix_inner(prefix, (full_ptr, full_len), m, k_log, useful_bits, r)
     }
 
     /// Commit-tail fill, adoption half: if a parked prefix matches this
@@ -23207,7 +23374,7 @@ kernel void zc_eq_rows(
         #[test]
         fn cpu_tilt_moves_the_split_by_256ths() {
             use super::{hybrid_split_valid, split_cpu_share256 as c, tilt_split_toward_cpu as t};
-            assert_eq!(crate::gpu_commit::SPLIT_CPU_TILT_256, 4);
+            assert_eq!(crate::gpu_commit::SPLIT_CPU_TILT_256, 6);
             assert_eq!(t(5, 0, true), 5);
             // Coarse k=5 (cpu 80/256) + 4 -> k=5, m=4 (cpu 84/256).
             assert_eq!(t(5, 4, true), 5 + 16 * 4);
@@ -31709,7 +31876,7 @@ pub(crate) use imp::zc_fold_prewarm;
 /// `ENV_NO_COMMIT_TAIL_FILL`).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use imp::{adopt_staged_zc_fold, stage_zerocheck_c_fold_prefix};
+pub(crate) use imp::{adopt_staged_zc_fold, stage_zerocheck_c_fold_prefix, stage_zerocheck_c_fold_prefix_ready};
 
 /// Round-one C fold tune fix: warm-up input hooks (see
 /// `ENV_NO_ZC_FOLD_TUNE_FIX`).
