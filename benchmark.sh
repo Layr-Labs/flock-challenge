@@ -70,14 +70,38 @@ scratch="${output_dir}/scratch"
 rm -f score.json "${output_dir}/score.json" "${output_dir}/summary.md"
 
 sandbox_profile=""
-cleanup() { [[ -z "${sandbox_profile}" ]] || rm -f "${sandbox_profile}"; }
+metal_cache=""
+cleanup() {
+  [[ -z "${sandbox_profile}" ]] || rm -f "${sandbox_profile}"
+  [[ -z "${metal_cache}" ]] || rm -rf "${metal_cache}"
+}
 trap cleanup EXIT
 
 # Only the candidate worker enters this profile. It may read the system, but it
-# cannot use the network, create descendants, or write outside private scratch.
+# cannot use the network, create descendants, or write outside private scratch
+# and macOS's per-user Metal shader cache (wiped before and after each job).
 if [[ "$(uname -s)" == Darwin ]] && command -v sandbox-exec >/dev/null; then
   [[ "${scratch}" != *'"'* && "${scratch}" != *$'\n'* ]] || {
     echo "scratch path cannot contain quotes or newlines" >&2
+    exit 1
+  }
+  darwin_cache_dir="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)"
+  [[ -n "${darwin_cache_dir}" && -d "${darwin_cache_dir}" ]] || {
+    echo "DARWIN_USER_CACHE_DIR is unavailable" >&2
+    exit 1
+  }
+  darwin_cache_dir="$(cd "${darwin_cache_dir}" && pwd -P)"
+  [[ "${darwin_cache_dir}" != "/" && "${darwin_cache_dir}" != *'"'* && "${darwin_cache_dir}" != *"\\"* && "${darwin_cache_dir}" != *$'\n'* ]] || {
+    echo "DARWIN_USER_CACHE_DIR resolved to an invalid path" >&2
+    exit 1
+  }
+  metal_cache="${darwin_cache_dir%/}/com.apple.metal"
+  # Remove without trailing slash before recreating so a symlink planted by a
+  # previous run is unlinked rather than followed.
+  rm -rf "${metal_cache}"
+  mkdir -p "${metal_cache}"
+  [[ -d "${metal_cache}" && ! -L "${metal_cache}" ]] || {
+    echo "Metal cache path is not a real directory: ${metal_cache}" >&2
     exit 1
   }
   sandbox_profile="$(mktemp -t flock-benchmark.XXXXXX.sb)"
@@ -88,6 +112,7 @@ if [[ "$(uname -s)" == Darwin ]] && command -v sandbox-exec >/dev/null; then
     '(deny process-fork)' \
     '(deny file-write*)' \
     "(allow file-write* (subpath \"${scratch}\"))" \
+    "(allow file-write* (subpath \"${metal_cache}\"))" \
     > "${sandbox_profile}"
 elif [[ "${FLOCK_REQUIRE_SANDBOX:-0}" == 1 ]]; then
   echo "sandbox-exec is required for the ranked benchmark" >&2
