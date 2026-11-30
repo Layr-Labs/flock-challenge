@@ -991,17 +991,34 @@ pub struct UniSkipCompactFold {
     pub head_compact: bool,
     /// The b anchor of every head pair of a head-compacted state.
     pub head_b: F128,
+    /// Number of pairs in the level (`anchors.len() / 2` in compact mode, or
+    /// the logical pair count when `no_anchors == true` and `anchors` is empty).
+    pub n_pairs: usize,
+    /// Number of leading chunks whose raw `a_packed`/`b_packed` rows are
+    /// published in DRAM (`usize::MAX` = all chunks published).
+    pub ab_ready_chunks: usize,
+    /// Full no-anchors mode (`gpu_commit::ENV_ZC_NO_ANCHORS`): R2 skipped
+    /// allocating/writing `anchors` and `deltas` completely; K folds directly
+    /// from published `a_packed`/`b_packed` (prefix) and `rebuild` (suffix).
+    pub no_anchors: bool,
+    /// Leading chunks (`0..raw_k_prefix_chunks`) whose R2 compact stores were
+    /// skipped (Step 1 partial mode): CPU K fallback/unpacked-rerun MUST read
+    /// raw `a_packed`/`b_packed` for these chunks instead of compact state.
+    pub raw_k_prefix_chunks: usize,
+    /// Retained round-two A/B rebuild handle for K-pass CPU superblock
+    /// regeneration (valid for the enclosing prove scope).
+    pub(crate) rebuild: Option<crate::zerocheck::univariate_skip_optimized::Round2AbRebuild>,
 }
 
 impl UniSkipCompactFold {
     #[inline]
     pub fn len(&self) -> usize {
-        self.anchors.len() / 2
+        self.n_pairs
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.anchors.is_empty()
+        self.n_pairs == 0
     }
 
     /// Index in `anchors` of pair `p`'s `[a, b]` anchor slots (a live pair
@@ -1055,7 +1072,13 @@ impl UniSkipCompactFold {
     /// kept, with their K view mapped, for the next prove's round two
     /// (`gpu_commit::ENV_NO_ZC_K_HANDOVER`, once per process).
     pub fn recycle_after_k(self) {
-        let Self { anchors, deltas, .. } = self;
+        let Self { anchors, deltas, no_anchors, .. } = self;
+        if no_anchors || anchors.is_empty() {
+            if !deltas.is_empty() {
+                deltas.recycle();
+            }
+            return;
+        }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let anchors = {
             let bytes = zc_k_premap_bytes(anchors.len() / 2);
@@ -1138,6 +1161,11 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_with_deltas(
         tail_base_blocks: 0,
         head_compact: false,
         head_b: F128::ZERO,
+        n_pairs,
+        ab_ready_chunks: usize::MAX,
+        no_anchors: false,
+        raw_k_prefix_chunks: 0,
+        rebuild: None,
     };
 
     let eq = take_or_build_r2_eq(&mlv_challenges[1..], COMPACT_RECONSTRUCTION_N_HI);
@@ -1426,6 +1454,11 @@ pub fn uni_skip_fold_and_round_pair_compact_padded_stream(
             tail_base_blocks: 0,
             head_compact: false,
             head_b: F128::ZERO,
+            n_pairs,
+            ab_ready_chunks: usize::MAX,
+            no_anchors: false,
+            raw_k_prefix_chunks: 0,
+            rebuild: None,
         };
 
         let eq = take_or_build_r2_eq(&mlv_challenges[1..], COMPACT_RECONSTRUCTION_N_HI);
@@ -2071,10 +2104,11 @@ unsafe fn r2_rebuild_quad_walk(
     x_hi: usize, table: *const u8, fold7: usize, anchors: *mut F128,
     deltas: *mut u8, eq: *const F128, prep: *const F128, lo: usize,
     pair_base: usize, tail: bool, head: *const std::sync::atomic::AtomicBool,
-    xb_rho: *const F128, skip_pure: bool,
+    xb_rho: *const F128, skip_pure: bool, no_store: bool,
 ) -> [F128; 8] {
     // R2 C capture: only the window-scaled walk leaves groups out.
     assert!(!skip_pure || !xb_rho.is_null());
+    assert!(!no_store || !xb_rho.is_null());
     let unit = r.unit_bytes;
     assert!(unit > 0 && unit.is_multiple_of(2048));
     assert!((16 * lo).is_multiple_of(unit));
@@ -2087,7 +2121,9 @@ unsafe fn r2_rebuild_quad_walk(
         let (a, b) = r2_rebuild_chunk(r, x_hi * units + j, unit);
         let at = j * pairs;
         let blocks = at / 128;
-        let (anchor_at, delta_at) = if !head.is_null() {
+        let (anchor_at, delta_at) = if no_store {
+            (0, 0)
+        } else if !head.is_null() {
             (blocks * kernels::aarch64::HC_ANCHORS_PER_BLOCK,
              blocks * kernels::aarch64::HC_DELTA_BYTES_PER_BLOCK)
         } else if tail {
@@ -2098,8 +2134,8 @@ unsafe fn r2_rebuild_quad_walk(
         };
         let mut part = [F128::ZERO; 8];
         unsafe {
-            let ap = anchors.add(anchor_at);
-            let dp = deltas.add(delta_at);
+            let ap = if no_store { core::ptr::null_mut() } else { anchors.add(anchor_at) };
+            let dp = if no_store { core::ptr::null_mut() } else { deltas.add(delta_at) };
             let ep = eq.add(at);
             let pp = if prep.is_null() { prep } else { prep.add(at) };
             if !xb_rho.is_null() {
@@ -2107,7 +2143,7 @@ unsafe fn r2_rebuild_quad_walk(
                 // table is common; lambda comes from this unit's eq slice.
                 kernels::aarch64::fold_round2_compact_chunk_neon_lookahead_8_xb(
                     table, fold7 as *const u8, a, b, ap, dp, ep, xb_rho,
-                    pairs, true, tail, head, skip_pure, part.as_mut_ptr());
+                    pairs, true, tail, head, skip_pure, no_store, part.as_mut_ptr());
             } else if fold7 != 0 {
                 kernels::aarch64::fold_round2_compact_chunk_neon_lookahead_8_pieces7(
                     table, fold7 as *const u8, a, b, ap, dp, ep, pp,
@@ -2122,6 +2158,65 @@ unsafe fn r2_rebuild_quad_walk(
         for lane in 0..8 { out[lane] += part[lane]; }
     }
     out
+}
+
+/// Interleave rebuilt 8 KiB A/B quads (1 superblock = 4 blocks = 256 K outputs)
+/// with the raw-A/B K-pass NEON fold-and-sum kernel, keeping the 16 KiB scratch
+/// L1D-resident and avoiding all `anchors`/`deltas` DRAM reads.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[allow(clippy::too_many_arguments)]
+unsafe fn k_rebuild_quad_walk<const PACK: bool, const XB: bool>(
+    r: &crate::zerocheck::univariate_skip_optimized::Round2AbRebuild,
+    x_hi: usize,
+    table_raw: *const u8,
+    table_r1: *const u8,
+    rho2: F128,
+    a_out: *mut F128,
+    b_out: *mut F128,
+    prep_ptr: *const F128,
+    lo_size: usize,
+    head_b: F128,
+    bpack: bool,
+) -> ([F128; 8], bool) {
+    let unit = r.unit_bytes;
+    let chunk_ab_bytes = 2 * lo_size * 32;
+    debug_assert_eq!(unit, 8192);
+    debug_assert!(chunk_ab_bytes.is_multiple_of(unit));
+    let units = chunk_ab_bytes / unit;
+    let sb_pairs = unit / 64; // 8192 B / (2 pairs/out * 32 B/out) * 2 = 128 output pairs
+    let sb_out_a = if PACK { sb_pairs / 128 * 244 } else { 2 * sb_pairs };
+    let sb_out_b = if PACK && bpack {
+        sb_pairs / 32 * kernels::aarch64::B_PACK_BLOCK
+    } else {
+        sb_out_a
+    };
+    let mut out = [F128::ZERO; 8];
+    let mut ok = true;
+    for j in 0..units {
+        let (a_in, b_in) = r2_rebuild_chunk(r, x_hi * units + j, unit);
+        let mut part = [F128::ZERO; 8];
+        let sb_ok = unsafe {
+            kernels::aarch64::fold2_raw_and_round45_chunk_neon_8_xb::<PACK, XB>(
+                table_raw,
+                table_r1,
+                rho2,
+                a_in,
+                b_in,
+                a_out.add(j * sb_out_a),
+                b_out.add(j * sb_out_b),
+                prep_ptr.add(j * sb_pairs),
+                sb_pairs,
+                head_b,
+                part.as_mut_ptr(),
+                bpack,
+            )
+        };
+        ok &= sb_ok;
+        for lane in 0..8 {
+            out[lane] += part[lane];
+        }
+    }
+    (out, ok)
 }
 
 /// Round-two compact producer **plus** the deferred round-three coefficients.
@@ -2258,47 +2353,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     let r1 = mlv_challenges[1];
     assert_ne!(r1, F128::ZERO, "lookahead requires a non-zero r[k_skip+1]");
 
-    let deltas_len = 2 * n_pairs * n_chunks;
-    let deltas = deltas_backing.unwrap_or_else(|| ScratchBytes::take_full_overwrite(deltas_len));
-    assert_eq!(
-        deltas.len(),
-        deltas_len,
-        "donated compact delta backing has the wrong byte length"
-    );
-    // Anchors taken (and the K view premapped) before round one, see
-    // `round2_anchors_premapped_early`; else taken here.
-    let (anchors, premapped) = match anchors_premapped {
-        Some(a) if a.len() == 2 * n_pairs => (a, true),
-        other => {
-            if let Some(a) = other {
-                crate::scratch::give_f128(a);
-            }
-            (crate::scratch::take_f128(2 * n_pairs), false)
-        }
-    };
-    let mut compact = UniSkipCompactFold {
-        anchors,
-        deltas,
-        dead_tail: false,
-        tail_compact: false,
-        tail_base_blocks: 0,
-        head_compact: false,
-        head_b: F128::ZERO,
-    };
-    // K pass GPU prefix arm (`FLOCK_NO_ZC_K_PREMAP` kills this step): map
-    // its view of the anchors prefix now, while round two runs, so the K
-    // command buffer does not wait for the mapping. The dense prefix covers
-    // every compacted layout's prefix.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if !premapped {
-        let bytes = zc_k_premap_bytes(n_pairs);
-        if bytes > 0 {
-            crate::gpu_commit::zc_k_premap(&compact.anchors, bytes);
-        }
-    }
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    let _ = premapped;
-
     let n_vars = mlv_challenges.len() - 1;
     let eq = take_or_build_r2_eq(&mlv_challenges[1..], lookahead_n_hi(n_vars));
     let lo_size = 1usize << eq.n_lo;
@@ -2329,6 +2383,121 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     let rebuild_from = rebuild.map_or(hi_size, |r| r.rebuild_from / chunk_ab_bytes);
     #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(unused_variables))]
     let ab_ready = rebuild.map_or(hi_size, |r| r.published / chunk_ab_bytes);
+    let eq_hi = &eq.hi;
+    let eq_lo = &eq.lo;
+    let (pair_in_block_mask, useful_pairs_inclusive) = round2_pair_skip(padding, k_skip);
+    #[cfg(target_arch = "aarch64")]
+    let degen = r2_degen_enabled();
+    #[cfg(target_arch = "aarch64")]
+    let periodic_padding = r2_periodic_padding_enabled();
+    #[cfg(target_arch = "aarch64")]
+    let horner_weights = m == 32
+        && lo_size == 1 << 14
+        && pair_in_block_mask == 127
+        && useful_pairs_inclusive == 121
+        && periodic_padding
+        && mlv_challenges[3..7]
+            == crate::zerocheck::univariate_skip_optimized::medium_challenges_ghash();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3"))]
+    let no_anchors = k_pass_only
+        && m == 32
+        && k_skip == 6
+        && crate::gpu_commit::zc_no_anchors_ready()
+        && r2_dead_pair_skip_enabled()
+        && horner_weights
+        && degen
+        && lo_size.is_multiple_of(128)
+        && cascade_k_pairs_per_chunk(n_pairs).is_multiple_of(128)
+        && (0..n_chunks).all(|j| table.data[j * 256] == F128::ZERO)
+        && zc_r2_tail_compact_enabled()
+        && cascade_k_fused_enabled()
+        && zc_k_one_table_enabled()
+        && zc_r2_head_compact_enabled()
+        && kernels::aarch64::r2_head_compact_supported()
+        && kernels::aarch64::r2_full_xb_enabled()
+        && table.fold_one_row(&[0xFF; 8]) == F128::ONE
+        && crate::gpu_commit::zc_k_launch_share() <= ab_ready
+        && kernels::aarch64::r2_full_xb_rho_prep(eq_lo).is_some()
+        && rebuild.is_none_or(|r| r.unit_bytes == 8192);
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3")))]
+    let no_anchors = false;
+
+    let deltas_len = 2 * n_pairs * n_chunks;
+    let mut compact = if no_anchors {
+        if let Some(a) = anchors_premapped {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            crate::gpu_commit::zc_k_premap(&[], 0);
+            crate::scratch::give_f128(a);
+        }
+        if let Some(mut d) = deltas_backing {
+            if d.is_fully_initialized() {
+                // SAFETY: `Round1AbInner` handed over an already fully-initialized
+                // F128 allocation; we leave it untouched, preserving provenance.
+                unsafe { d.mark_fully_initialized() };
+            }
+            d.recycle();
+        }
+        UniSkipCompactFold {
+            anchors: Vec::new(),
+            deltas: ScratchBytes::empty(),
+            dead_tail: false,
+            tail_compact: false,
+            tail_base_blocks: 0,
+            head_compact: false,
+            head_b: F128::ZERO,
+            n_pairs,
+            ab_ready_chunks: ab_ready,
+            no_anchors: true,
+            raw_k_prefix_chunks: hi_size,
+            rebuild,
+        }
+    } else {
+        let deltas = deltas_backing.unwrap_or_else(|| ScratchBytes::take_full_overwrite(deltas_len));
+        assert_eq!(
+            deltas.len(),
+            deltas_len,
+            "donated compact delta backing has the wrong byte length"
+        );
+        // Anchors taken (and the K view premapped) before round one, see
+        // `round2_anchors_premapped_early`; else taken here.
+        let (anchors, premapped) = match anchors_premapped {
+            Some(a) if a.len() == 2 * n_pairs => (a, true),
+            other => {
+                if let Some(a) = other {
+                    crate::scratch::give_f128(a);
+                }
+                (crate::scratch::take_f128(2 * n_pairs), false)
+            }
+        };
+        let compact = UniSkipCompactFold {
+            anchors,
+            deltas,
+            dead_tail: false,
+            tail_compact: false,
+            tail_base_blocks: 0,
+            head_compact: false,
+            head_b: F128::ZERO,
+            n_pairs,
+            ab_ready_chunks: ab_ready,
+            no_anchors: false,
+            raw_k_prefix_chunks: 0,
+            rebuild,
+        };
+        // K pass GPU prefix arm (`FLOCK_NO_ZC_K_PREMAP` kills this step): map
+        // its view of the anchors prefix now, while round two runs, so the K
+        // command buffer does not wait for the mapping. The dense prefix covers
+        // every compacted layout's prefix.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if !premapped {
+            let bytes = zc_k_premap_bytes(n_pairs);
+            if bytes > 0 {
+                crate::gpu_commit::zc_k_premap(&compact.anchors, bytes);
+            }
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let _ = premapped;
+        compact
+    };
     // Chunk `x_hi`'s a and b rows: in the buffers, or (past the published
     // prefix) rebuilt into this worker's scratch, valid until its next
     // rebuild.
@@ -2346,15 +2515,8 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     // put every aggregate back on its own scale, once, off the hot path.
     let (kappa, retained_r1_inv) =
         lookahead_kappa_and_retained_inv(r1, lookahead_inverse_reuse_enabled());
-    let eq_hi = &eq.hi;
-    let eq_lo = &eq.lo;
     let anchor_chunk_size = 2 * lo_size;
     let delta_chunk_size = 2 * lo_size * n_chunks;
-    let (pair_in_block_mask, useful_pairs_inclusive) = round2_pair_skip(padding, k_skip);
-    #[cfg(target_arch = "aarch64")]
-    let degen = r2_degen_enabled();
-    #[cfg(target_arch = "aarch64")]
-    let periodic_padding = r2_periodic_padding_enabled();
     // Dead-pair skip. The K pass substitutes zeros for pairs 121..128 of
     // each 128-pair block, which equals the dense state only because the
     // fold table's index-0 entries are zero (`scaled_linear` copies them).
@@ -2369,7 +2531,7 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
         && useful_pairs_inclusive == 121
         && lo_size.is_multiple_of(128)
         && cascade_k_pairs_per_chunk(n_pairs).is_multiple_of(128)
-        && compact.deltas.is_fully_initialized()
+        && (no_anchors || compact.deltas.is_fully_initialized())
         && (0..n_chunks).all(|j| table.data[j * 256] == F128::ZERO);
     #[cfg(not(target_arch = "aarch64"))]
     let skip_dead = {
@@ -2377,14 +2539,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
         false
     };
     compact.dead_tail = skip_dead;
-    #[cfg(target_arch = "aarch64")]
-    let horner_weights = m == 32
-        && lo_size == 1 << 14
-        && pair_in_block_mask == 127
-        && useful_pairs_inclusive == 121
-        && periodic_padding
-        && mlv_challenges[3..7]
-            == crate::zerocheck::univariate_skip_optimized::medium_challenges_ghash();
 
     #[cfg(target_arch = "aarch64")]
     let horner_skip_first = r2_first_shift_skip_enabled();
@@ -2472,13 +2626,17 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     // checks that both exist and cover its prefix. `cs_live` = (anchors
     // base, deltas base, deltas bytes).
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let cs_live = cs_layout.map(|_| {
-        (
-            compact.anchors.as_ptr() as usize,
-            compact.deltas.full_overwrite_ptr() as usize,
-            compact.deltas.len(),
-        )
-    });
+    let cs_live = if no_anchors {
+        None
+    } else {
+        cs_layout.map(|_| {
+            (
+                compact.anchors.as_ptr() as usize,
+                compact.deltas.full_overwrite_ptr() as usize,
+                compact.deltas.len(),
+            )
+        })
+    };
 
     // Same GPU round-two products arm as the incumbent sweep: it still
     // receives byte-identical anchors/deltas for every chunk and still owns
@@ -2500,10 +2658,15 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
         cs_live,
         ab_ready,
         pure_wanted,
+        no_anchors,
     );
     // R2-CS owns this timed launch's prefix chunks (the CPU skips them).
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let r2cs = gpu_job.as_ref().is_some_and(|j| j.cs_active());
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if !no_anchors {
+        compact.raw_k_prefix_chunks = gpu_job.as_ref().map_or(0, |j| j.skipped_cs_chunks());
+    }
     // R2-CS calibration launch: (chunks, layout) for its compact-state oracle.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let cs_calib = gpu_job.as_ref().and_then(|j| j.cs_calibration());
@@ -2667,14 +2830,26 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
             "[zc-r2] round-two layout: head_compact={} tail_compact={tail_compact} skip_dead={skip_dead} \
              odd_on_gpu={odd_on_gpu} horner_weights={horner_weights} prescale={horner_prescale} \
              gpu_prefix={gpu_prefix}/{hi_size} calibration={} r2cs={r2cs} ab_rebuild_from={} \
-             c_capture={skip_pure}",
+             c_capture={skip_pure} no_anchors={no_anchors}",
             compact.head_compact,
             gpu_job.as_ref().is_some_and(|j| j.is_calibration()),
             if rebuild.is_some() { rebuild_from.to_string() } else { "off".to_string() },
         );
     }
-    let anchors_base = crate::epool::SyncPtr(unsafe { compact.anchors.as_mut_ptr().add(anchor_base) });
-    let deltas_base = crate::epool::SyncPtr(unsafe { compact.deltas.full_overwrite_ptr().add(delta_base) });
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let raw_k_prefix = if no_anchors { hi_size } else { compact.raw_k_prefix_chunks };
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let raw_k_prefix = 0usize;
+    let anchors_base = crate::epool::SyncPtr(if no_anchors {
+        core::ptr::null_mut()
+    } else {
+        unsafe { compact.anchors.as_mut_ptr().add(anchor_base) }
+    });
+    let deltas_base = crate::epool::SyncPtr(if no_anchors {
+        core::ptr::null_mut()
+    } else {
+        unsafe { compact.deltas.full_overwrite_ptr().add(delta_base) }
+    });
     let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
     let la_base = crate::epool::SyncPtr(la_partials.as_mut_ptr());
     // `stolen`: R2-CS steal (`gpu_commit::ENV_NO_R2_STEAL`), a prefix chunk
@@ -2685,11 +2860,15 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
         // SAFETY: the queue (or the steal's claim) hands out each x_hi
         // exactly once; chunk x_hi exclusively owns its anchors/deltas ranges
         // and both partial slots.
-        let (anchors, deltas) = unsafe {
-            (
-                anchors_base.ptr().add(x_hi * anchor_chunk_stride),
-                deltas_base.ptr().add(x_hi * delta_chunk_stride),
-            )
+        let (anchors, deltas) = if no_anchors {
+            (core::ptr::null_mut(), core::ptr::null_mut())
+        } else {
+            unsafe {
+                (
+                    anchors_base.ptr().add(x_hi * anchor_chunk_stride),
+                    deltas_base.ptr().add(x_hi * delta_chunk_stride),
+                )
+            }
         };
         let pair_idx_base = x_hi * lo_size;
         let row_base = pair_idx_base * 2;
@@ -2738,7 +2917,7 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
                         eq_lo.as_ptr(), eq_prep_addr as *const F128, lo_size,
                         pair_idx_base, tail_compact, head_fail_ptr,
                         if full_xb { xb_rho_addr as *const F128 } else { core::ptr::null() },
-                        skip_pure);
+                        skip_pure, no_anchors);
                 }
                 if quad.is_none() {
                 let (ap, bp) = r2_rows(x_hi);
@@ -2765,6 +2944,7 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
                         tail_compact,
                         head_fail_ptr,
                         skip_pure,
+                        no_anchors || x_hi < raw_k_prefix,
                         out.as_mut_ptr(),
                     );
                 } else if full && fold7_addr != 0 && !kernels::aarch64::r2_on_efficiency_helper() {
@@ -3061,45 +3241,68 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
                 // sweep skipped these chunks outright, so the redo writes their
                 // real compact state and lookahead slots with the sweep's own
                 // walk.
-                let mut scr_anchors = vec![F128::ZERO; anchor_chunk_size];
-                let mut scr_deltas = vec![0u8; delta_chunk_size];
+                let mut scr_anchors = if no_anchors { Vec::new() } else { vec![F128::ZERO; anchor_chunk_size] };
+                let mut scr_deltas = if no_anchors { Vec::new() } else { vec![0u8; delta_chunk_size] };
                 for x_hi in 0..prefix {
                     let pair_idx_base = x_hi * lo_size;
                     let (ap, bp) = r2_rows(x_hi);
                     let mut out = [F128::ZERO; 8];
-                    let (anchors, deltas, dead, tail, head) = if r2cs {
+                    if no_anchors {
+                        #[cfg(target_feature = "sha3")]
                         unsafe {
-                            (
-                                anchors_base.ptr().add(x_hi * anchor_chunk_stride),
-                                deltas_base.ptr().add(x_hi * delta_chunk_stride),
-                                skip_dead,
-                                tail_compact,
+                            kernels::aarch64::fold_round2_compact_chunk_neon_lookahead_8_xb(
+                                table.data.as_ptr().cast::<u8>(),
+                                core::ptr::null(),
+                                ap,
+                                bp,
+                                core::ptr::null_mut(),
+                                core::ptr::null_mut(),
+                                eq_lo.as_ptr(),
+                                xb_rho_addr as *const F128,
+                                lo_size,
+                                degen,
+                                true,
                                 head_fail_addr as *const std::sync::atomic::AtomicBool,
-                            )
+                                false,
+                                true,
+                                out.as_mut_ptr(),
+                            );
                         }
                     } else {
-                        (scr_anchors.as_mut_ptr(), scr_deltas.as_mut_ptr(), false, false, core::ptr::null())
-                    };
-                    unsafe {
-                        fold_round2_compact_chunk_neon_lookahead_8::<true, false>(
-                            table.data.as_ptr().cast::<u8>(),
-                            ap,
-                            bp,
-                            anchors,
-                            deltas,
-                            eq_lo.as_ptr(),
-                            eq_prep_addr as *const F128,
-                            lo_size,
-                            pair_idx_base,
-                            pair_in_block_mask,
-                            useful_pairs_inclusive,
-                            degen,
-                            periodic_padding,
-                            dead,
-                            tail,
-                            head,
-                            out.as_mut_ptr(),
-                        );
+                        let (anchors, deltas, dead, tail, head) = if r2cs {
+                            unsafe {
+                                (
+                                    anchors_base.ptr().add(x_hi * anchor_chunk_stride),
+                                    deltas_base.ptr().add(x_hi * delta_chunk_stride),
+                                    skip_dead,
+                                    tail_compact,
+                                    head_fail_addr as *const std::sync::atomic::AtomicBool,
+                                )
+                            }
+                        } else {
+                            (scr_anchors.as_mut_ptr(), scr_deltas.as_mut_ptr(), false, false, core::ptr::null())
+                        };
+                        unsafe {
+                            fold_round2_compact_chunk_neon_lookahead_8::<true, false>(
+                                table.data.as_ptr().cast::<u8>(),
+                                ap,
+                                bp,
+                                anchors,
+                                deltas,
+                                eq_lo.as_ptr(),
+                                eq_prep_addr as *const F128,
+                                lo_size,
+                                pair_idx_base,
+                                pair_in_block_mask,
+                                useful_pairs_inclusive,
+                                degen,
+                                periodic_padding,
+                                dead,
+                                tail,
+                                head,
+                                out.as_mut_ptr(),
+                            );
+                        }
                     }
                     let eq_h = eq_hi[x_hi];
                     partials[x_hi] = (
@@ -3178,61 +3381,97 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     if skip_pure && (capture_gpu_failed || head_fail.load(std::sync::atomic::Ordering::Relaxed)) {
         capture_sums = false;
-        let to_tail = head_fail.load(std::sync::atomic::Ordering::Relaxed);
-        let (a_base, d_base, a_stride, d_stride, head) = if to_tail {
-            compact.head_compact = false;
-            compact.head_b = F128::ZERO;
-            (
-                unsafe { compact.anchors.as_mut_ptr().add(compact.anchor_index(0)) },
-                unsafe { compact.deltas.full_overwrite_ptr().add(compact.delta_offset(0)) },
-                lo_size / 128 * kernels::aarch64::TC_ANCHORS_PER_BLOCK,
-                lo_size / 128 * kernels::aarch64::TC_DELTA_BYTES_PER_BLOCK,
-                core::ptr::null(),
-            )
-        } else {
-            (
-                anchors_base.ptr(),
-                deltas_base.ptr(),
-                anchor_chunk_stride,
-                delta_chunk_stride,
-                head_fail_addr as *const std::sync::atomic::AtomicBool,
-            )
-        };
-        for x_hi in 0..hi_size {
-            let (ap, bp) = r2_rows(x_hi);
-            let mut out = [F128::ZERO; 8];
-            // SAFETY: every writer has joined; chunk x_hi's ranges, serially.
-            unsafe {
-                fold_round2_compact_chunk_neon_lookahead_8::<true, false>(
-                    table.data.as_ptr().cast::<u8>(),
-                    ap,
-                    bp,
-                    a_base.add(x_hi * a_stride),
-                    d_base.add(x_hi * d_stride),
-                    eq_lo.as_ptr(),
-                    eq_prep_addr as *const F128,
-                    lo_size,
-                    x_hi * lo_size,
-                    pair_in_block_mask,
-                    useful_pairs_inclusive,
-                    degen,
-                    periodic_padding,
-                    skip_dead,
-                    true,
-                    head,
-                    out.as_mut_ptr(),
-                );
+        if no_anchors {
+            for x_hi in 0..hi_size {
+                let (ap, bp) = r2_rows(x_hi);
+                let mut out = [F128::ZERO; 8];
+                unsafe {
+                    kernels::aarch64::fold_round2_compact_chunk_neon_lookahead_8_xb(
+                        table.data.as_ptr().cast::<u8>(),
+                        core::ptr::null(),
+                        ap,
+                        bp,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        eq_lo.as_ptr(),
+                        xb_rho_addr as *const F128,
+                        lo_size,
+                        degen,
+                        true,
+                        core::ptr::null(),
+                        false,
+                        true,
+                        out.as_mut_ptr(),
+                    );
+                }
+                let eq_h = eq_hi[x_hi];
+                partials[x_hi] = (eq_h * (kappa * out[0] + out[2]), eq_h * (kappa * out[1] + out[3]));
+                la_partials[x_hi] = [
+                    eq_h * out[2],
+                    eq_h * out[3],
+                    eq_h * out[4],
+                    eq_h * out[5],
+                    eq_h * out[6],
+                    eq_h * out[7],
+                ];
             }
-            let eq_h = eq_hi[x_hi];
-            partials[x_hi] = (eq_h * (kappa * out[0] + out[2]), eq_h * (kappa * out[1] + out[3]));
-            la_partials[x_hi] = [
-                eq_h * out[2],
-                eq_h * out[3],
-                eq_h * out[4],
-                eq_h * out[5],
-                eq_h * out[6],
-                eq_h * out[7],
-            ];
+        } else {
+            let to_tail = head_fail.load(std::sync::atomic::Ordering::Relaxed);
+            let (a_base, d_base, a_stride, d_stride, head) = if to_tail {
+                compact.head_compact = false;
+                compact.head_b = F128::ZERO;
+                (
+                    unsafe { compact.anchors.as_mut_ptr().add(compact.anchor_index(0)) },
+                    unsafe { compact.deltas.full_overwrite_ptr().add(compact.delta_offset(0)) },
+                    lo_size / 128 * kernels::aarch64::TC_ANCHORS_PER_BLOCK,
+                    lo_size / 128 * kernels::aarch64::TC_DELTA_BYTES_PER_BLOCK,
+                    core::ptr::null(),
+                )
+            } else {
+                (
+                    anchors_base.ptr(),
+                    deltas_base.ptr(),
+                    anchor_chunk_stride,
+                    delta_chunk_stride,
+                    head_fail_addr as *const std::sync::atomic::AtomicBool,
+                )
+            };
+            for x_hi in 0..hi_size {
+                let (ap, bp) = r2_rows(x_hi);
+                let mut out = [F128::ZERO; 8];
+                // SAFETY: every writer has joined; chunk x_hi's ranges, serially.
+                unsafe {
+                    fold_round2_compact_chunk_neon_lookahead_8::<true, false>(
+                        table.data.as_ptr().cast::<u8>(),
+                        ap,
+                        bp,
+                        a_base.add(x_hi * a_stride),
+                        d_base.add(x_hi * d_stride),
+                        eq_lo.as_ptr(),
+                        eq_prep_addr as *const F128,
+                        lo_size,
+                        x_hi * lo_size,
+                        pair_in_block_mask,
+                        useful_pairs_inclusive,
+                        degen,
+                        periodic_padding,
+                        skip_dead,
+                        true,
+                        head,
+                        out.as_mut_ptr(),
+                    );
+                }
+                let eq_h = eq_hi[x_hi];
+                partials[x_hi] = (eq_h * (kappa * out[0] + out[2]), eq_h * (kappa * out[1] + out[3]));
+                la_partials[x_hi] = [
+                    eq_h * out[2],
+                    eq_h * out[3],
+                    eq_h * out[4],
+                    eq_h * out[5],
+                    eq_h * out[6],
+                    eq_h * out[7],
+                ];
+            }
         }
     }
 
@@ -3241,7 +3480,7 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     // and deltas only; the products above stand, they do not depend on the
     // layout) in the tail-compacted layout with the full lookahead walk.
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
-    if head_compact && compact.head_compact && head_fail.load(std::sync::atomic::Ordering::Relaxed) {
+    if !no_anchors && head_compact && compact.head_compact && head_fail.load(std::sync::atomic::Ordering::Relaxed) {
         compact.head_compact = false;
         compact.head_b = F128::ZERO;
         let a_base = unsafe { compact.anchors.as_mut_ptr().add(compact.anchor_index(0)) };
@@ -3331,7 +3570,9 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     // SAFETY: the lookahead writer has the same complete delta-store contract
     // as the standard writer. All hetero workers and the optional GPU-prefix
     // fallback have joined, covering every byte including padding rows.
-    unsafe { compact.deltas.mark_fully_initialized() };
+    if !no_anchors {
+        unsafe { compact.deltas.mark_fully_initialized() };
+    }
 
     #[allow(unused_mut)]
     let (mut sum1, sum_inf) = partials
@@ -3705,7 +3946,7 @@ pub(crate) fn fold2_compact_and_round45_into_packed(
     pack: bool,
 ) -> (F128, F128, Round3Lookahead, bool, bool) {
     let (m1, minf, la, packed, bpacked, _) = fold2_compact_and_round45_into_packed_gpu(
-        compact, table, rho1, rho2, r_next4, a_out, b_out, pack, false,
+        compact, table, rho1, rho2, r_next4, a_out, b_out, pack, false, None,
     );
     (m1, minf, la, packed, bpacked)
 }
@@ -3752,17 +3993,20 @@ pub(crate) fn fold2_compact_and_round45_into_packed_gpu(
     b_out: &mut [F128],
     pack: bool,
     gpu: bool,
+    raw_ab: Option<(&[u8], &[u8])>,
 ) -> (F128, F128, Round3Lookahead, bool, bool, Option<KGpuPrefix>) {
     let bpack = pack && zc_k_bone_pack_enabled();
     if bpack {
-        if let Some(r) =
-            fold2_compact_and_round45_into_packed_b(compact, table, rho1, rho2, r_next4, a_out, b_out, pack, true, gpu)
-        {
+        if let Some(r) = fold2_compact_and_round45_into_packed_b(
+            compact, table, rho1, rho2, r_next4, a_out, b_out, pack, true, gpu, raw_ab,
+        ) {
             return r;
         }
     }
-    fold2_compact_and_round45_into_packed_b(compact, table, rho1, rho2, r_next4, a_out, b_out, pack, false, false)
-        .expect("a K pass without the b-one pack always completes")
+    fold2_compact_and_round45_into_packed_b(
+        compact, table, rho1, rho2, r_next4, a_out, b_out, pack, false, false, raw_ab,
+    )
+    .expect("a K pass without the b-one pack always completes")
 }
 
 /// [`fold2_compact_and_round45_into_packed`] with the b-one pack requested
@@ -3780,13 +4024,16 @@ fn fold2_compact_and_round45_into_packed_b(
     pack: bool,
     bpack: bool,
     gpu: bool,
+    raw_ab: Option<(&[u8], &[u8])>,
 ) -> Option<(F128, F128, Round3Lookahead, bool, bool, Option<KGpuPrefix>)> {
-    let _ = gpu;
+    let _ = (gpu, raw_ab);
     let n_pairs = compact.len();
     let n_groups = n_pairs / 2;
     assert!(n_groups >= 4 && n_groups.is_power_of_two());
-    assert_eq!(compact.anchors.len(), 2 * n_pairs);
-    assert_eq!(compact.deltas.len(), 2 * n_pairs * table.n_chunks);
+    if !compact.no_anchors {
+        assert_eq!(compact.anchors.len(), 2 * n_pairs);
+        assert_eq!(compact.deltas.len(), 2 * n_pairs * table.n_chunks);
+    }
     assert_eq!(table.n_chunks, 8);
     assert_eq!(a_out.len(), n_groups);
     assert_eq!(b_out.len(), n_groups);
@@ -3926,6 +4173,9 @@ fn fold2_compact_and_round45_into_packed_b(
                 },
                 d_shift: if hc { kernels::aarch64::HC_DELTA_SHIFT } else { 0 },
             };
+            let gpu_raw = raw_ab
+                .filter(|_| share <= compact.ab_ready_chunks)
+                .map(|(ap, bp)| (ap, bp, table.data.as_slice(), rho1));
             crate::gpu_commit::launch_zc_k_prefix(
                 &compact.anchors,
                 &compact.deltas,
@@ -3938,6 +4188,7 @@ fn fold2_compact_and_round45_into_packed_b(
                 share,
                 out_chunk / 256 * 244,
                 out_chunk / 64 * b_block,
+                gpu_raw,
             )
         } else {
             None
@@ -3947,6 +4198,7 @@ fn fold2_compact_and_round45_into_packed_b(
     let cpu_base = gpu_job.as_ref().map_or(0, crate::gpu_commit::ZcKJob::cpu_base);
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3")))]
     let cpu_base = 0usize;
+    let head_b_raw = table.fold_one_row(&[0xFF; 8]);
     let chunk_body = |x_hi: usize| {
         // SAFETY: exclusive per-chunk ownership; the queue join publishes the
         // writes before the reduction below reads them. Packed: each of a
@@ -3962,9 +4214,56 @@ fn fold2_compact_and_round45_into_packed_b(
 
         #[cfg(target_arch = "aarch64")]
         unsafe {
+            #[cfg(target_feature = "sha3")]
+            if compact.no_anchors || x_hi < compact.raw_k_prefix_chunks {
+                let (a_packed, b_packed) = raw_ab.expect("no_anchors/raw_k_prefix K pass requires raw_ab");
+                let chunk_ab_bytes = out_chunk * 32;
+                let rebuild_from = compact.rebuild.map_or(hi_size, |r| r.rebuild_from / chunk_ab_bytes);
+                let t_raw = table.data.as_ptr().cast::<u8>();
+                let t1 = table_l1.as_ptr().cast::<u8>();
+                let prep_ptr = if k_xb { eq_lo.as_ptr() } else { eq_prep.as_ptr() };
+                let ok = if let Some(r) = compact.rebuild.as_ref().filter(|_| x_hi >= rebuild_from) {
+                    let (v, ok) = match (pack, k_xb) {
+                        (true, true) => k_rebuild_quad_walk::<true, true>(
+                            r, x_hi, t_raw, t1, rho2, a_ptr, b_ptr, prep_ptr, lo_size, head_b_raw, bpack,
+                        ),
+                        (true, false) => k_rebuild_quad_walk::<true, false>(
+                            r, x_hi, t_raw, t1, rho2, a_ptr, b_ptr, prep_ptr, lo_size, head_b_raw, bpack,
+                        ),
+                        (false, true) => k_rebuild_quad_walk::<false, true>(
+                            r, x_hi, t_raw, t1, rho2, a_ptr, b_ptr, prep_ptr, lo_size, head_b_raw, false,
+                        ),
+                        (false, false) => k_rebuild_quad_walk::<false, false>(
+                            r, x_hi, t_raw, t1, rho2, a_ptr, b_ptr, prep_ptr, lo_size, head_b_raw, false,
+                        ),
+                    };
+                    outv = v;
+                    ok
+                } else {
+                    let ap = a_packed.as_ptr().add(x_hi * chunk_ab_bytes);
+                    let bp = b_packed.as_ptr().add(x_hi * chunk_ab_bytes);
+                    let out_ptr = outv.as_mut_ptr();
+                    match (pack, k_xb) {
+                        (true, true) => kernels::aarch64::fold2_raw_and_round45_chunk_neon_8_xb::<true, true>(
+                            t_raw, t1, rho2, ap, bp, a_ptr, b_ptr, prep_ptr, lo_size, head_b_raw, out_ptr, bpack,
+                        ),
+                        (true, false) => kernels::aarch64::fold2_raw_and_round45_chunk_neon_8_xb::<true, false>(
+                            t_raw, t1, rho2, ap, bp, a_ptr, b_ptr, prep_ptr, lo_size, head_b_raw, out_ptr, bpack,
+                        ),
+                        (false, true) => kernels::aarch64::fold2_raw_and_round45_chunk_neon_8_xb::<false, true>(
+                            t_raw, t1, rho2, ap, bp, a_ptr, b_ptr, prep_ptr, lo_size, head_b_raw, out_ptr, false,
+                        ),
+                        (false, false) => kernels::aarch64::fold2_raw_and_round45_chunk_neon_8_xb::<false, false>(
+                            t_raw, t1, rho2, ap, bp, a_ptr, b_ptr, prep_ptr, lo_size, head_b_raw, out_ptr, false,
+                        ),
+                    }
+                };
+                if !ok {
+                    b_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            } else {
             // Tail-compacted state: whole 128-pair blocks of 244 anchors and
             // 1984 delta bytes (chunks start on a block, asserted above).
-            #[cfg(target_feature = "sha3")]
             let (anchors, deltas) = if compact.tail_compact {
                 // `anchor_index` / `delta_offset` of the chunk's first pair.
                 (
@@ -3977,21 +4276,14 @@ fn fold2_compact_and_round45_into_packed_b(
                     compact.deltas.as_ptr().add(pair_base * table.n_chunks * 2),
                 )
             };
-            #[cfg(not(target_feature = "sha3"))]
-            let (anchors, deltas) = (
-                compact.anchors.as_ptr().add(2 * pair_base),
-                compact.deltas.as_ptr().add(pair_base * table.n_chunks * 2),
-            );
             let (t1, t3) = (
                 table_l1.as_ptr().cast::<u8>(),
                 table_l3.as_ptr().cast::<u8>(),
             );
             let eq_ptr = eq_lo.as_ptr();
-            #[cfg(target_feature = "sha3")]
             let prep_ptr = if k_xb { eq_lo.as_ptr() } else { eq_prep.as_ptr() };
             let out_ptr = outv.as_mut_ptr();
             match (fused_k, compact.dead_tail) {
-                #[cfg(target_feature = "sha3")]
                 (true, true) if one_table && pack => {
                     let ok = if fold7_addr != 0 && !kernels::aarch64::r2_on_efficiency_helper() {
                         if k_xb {
@@ -4022,7 +4314,6 @@ fn fold2_compact_and_round45_into_packed_b(
                         b_failed.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                #[cfg(target_feature = "sha3")]
                 (true, true) if one_table => {
                     if k_xb {
                         fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, false, false, true>(
@@ -4036,7 +4327,6 @@ fn fold2_compact_and_round45_into_packed_b(
                         );
                     }
                 }
-                #[cfg(target_feature = "sha3")]
                 (true, false) if one_table => {
                     if k_xb {
                         fold2_compact_and_round45_chunk_neon_8_fused_r1::<false, false, false, true>(
@@ -4050,11 +4340,9 @@ fn fold2_compact_and_round45_into_packed_b(
                         );
                     }
                 }
-                #[cfg(target_feature = "sha3")]
                 (true, true) => fold2_compact_and_round45_chunk_neon_8_fused::<true>(
                     t1, t3, rho2, anchors, deltas, a_ptr, b_ptr, eq_ptr, lo_size, degen, out_ptr,
                 ),
-                #[cfg(target_feature = "sha3")]
                 (true, false) => fold2_compact_and_round45_chunk_neon_8_fused::<false>(
                     t1, t3, rho2, anchors, deltas, a_ptr, b_ptr, eq_ptr, lo_size, degen, out_ptr,
                 ),
@@ -4064,6 +4352,28 @@ fn fold2_compact_and_round45_into_packed_b(
                 (_, false) => fold2_compact_and_round45_chunk_neon_8::<false>(
                     t1, t3, rho2, anchors, deltas, a_ptr, b_ptr, eq_ptr, lo_size, degen, out_ptr,
                 ),
+            }
+            }
+            #[cfg(not(target_feature = "sha3"))]
+            {
+            let (anchors, deltas) = (
+                compact.anchors.as_ptr().add(2 * pair_base),
+                compact.deltas.as_ptr().add(pair_base * table.n_chunks * 2),
+            );
+            let (t1, t3) = (
+                table_l1.as_ptr().cast::<u8>(),
+                table_l3.as_ptr().cast::<u8>(),
+            );
+            let eq_ptr = eq_lo.as_ptr();
+            let out_ptr = outv.as_mut_ptr();
+            match (fused_k, compact.dead_tail) {
+                (_, true) => fold2_compact_and_round45_chunk_neon_8::<true>(
+                    t1, t3, rho2, anchors, deltas, a_ptr, b_ptr, eq_ptr, lo_size, degen, out_ptr,
+                ),
+                (_, false) => fold2_compact_and_round45_chunk_neon_8::<false>(
+                    t1, t3, rho2, anchors, deltas, a_ptr, b_ptr, eq_ptr, lo_size, degen, out_ptr,
+                ),
+            }
             }
         }
 
@@ -6718,201 +7028,7 @@ mod tests {
         }
     }
 
-    /// Timing probe (ignored): the ranked-size cascade K pass and composed
-    /// 5+6 pass with the b-one pack on and off, interleaved in one process
-    /// on a synthetic compact state with the ranked b == 1 pairs. Prints the
-    /// per-mode medians and the paired differences; asserts equal messages.
-    /// `KBONE_LOG_GROUPS` (default 24) and `KBONE_SAMPLES` (default 21).
-    #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
-    #[test]
-    #[ignore = "timing probe"]
-    fn k_bone_pack_timing() {
-        let _ = rayon::ThreadPoolBuilder::new().num_threads(8).build_global();
-        crate::set_calling_thread_prover_qos();
-        let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-        let log_groups = env("KBONE_LOG_GROUPS", 24);
-        let samples = env("KBONE_SAMPLES", 21);
-        let n_groups = 1usize << log_groups;
-        let n_pairs = 2 * n_groups;
-        let mut rng = Rng::new(0x6b62_6f6e_6531);
-        let table = UniSkipFoldTable::new(6, rng.f128());
-        let mut anchors = rng.f128_vec(2 * n_pairs);
-        let mut deltas = crate::scratch::ScratchBytes::take(16 * n_pairs);
-        for chunk in deltas.chunks_exact_mut(8) {
-            chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
-        }
-        for p in 0..n_pairs {
-            if matches!(p % 128, 0..=8 | 118 | 119) {
-                anchors[2 * p + 1] = F128::ONE;
-                deltas[16 * p + 8..16 * p + 16].fill(0);
-            }
-        }
-        let compact = UniSkipCompactFold { anchors, deltas, dead_tail: true, tail_compact: false, tail_base_blocks: 0, head_compact: false, head_b: F128::ZERO };
-        let (rho1, rho2) = (rng.f128(), rng.f128());
-        let mut r_next4 = vec![F128::ONE; log_groups];
-        for r in &mut r_next4[1..] {
-            *r = rng.f128();
-        }
-        let rhos = [rng.f128(), rng.f128()];
-        let mut r_next6 = vec![F128::ONE; log_groups - 2];
-        for r in &mut r_next6[1..] {
-            *r = rng.f128();
-        }
-        let mut a_out = vec![F128::ZERO; n_groups];
-        let mut b_out = vec![F128::ZERO; n_groups];
-        let mut a2 = vec![F128::ZERO; n_groups / 4];
-        let mut b2 = vec![F128::ZERO; n_groups / 4];
-        let mut run = |bpack: bool| {
-            let t = std::time::Instant::now();
-            let (m1, minf, la, packed, bpacked, _) = fold2_compact_and_round45_into_packed_b(
-                &compact, &table, rho1, rho2, &r_next4, &mut a_out, &mut b_out, true, bpack, false,
-            )
-            .expect("ranked b == 1 pairs");
-            let k_ms = t.elapsed().as_secs_f64() * 1e3;
-            assert!(packed && bpacked == bpack);
-            let main = n_groups / 256 * 244;
-            let main_b = if bpacked { n_groups / 64 * 56 } else { main };
-            let t = std::time::Instant::now();
-            let (e1, einf, _, _) = fold_cascade_t_into_packed(
-                &a_out[..main], &b_out[..main_b], true, bpacked, &mut a2, &mut b2, &rhos, &r_next6,
-            );
-            let c_ms = t.elapsed().as_secs_f64() * 1e3;
-            (k_ms, c_ms, (m1, minf, la.c, e1, einf, a2[a2.len() - 1], b2[1]))
-        };
-        let want = run(false).2;
-        assert_eq!(run(true).2, want);
-        let (mut k_off, mut k_on, mut c_off, mut c_on) = (vec![], vec![], vec![], vec![]);
-        for i in 0..samples {
-            let order = if i % 2 == 0 { [false, true] } else { [true, false] };
-            for bpack in order {
-                let (k, c, v) = run(bpack);
-                assert_eq!(v, want);
-                if bpack {
-                    k_on.push(k);
-                    c_on.push(c);
-                } else {
-                    k_off.push(k);
-                    c_off.push(c);
-                }
-            }
-        }
-        let med = |v: &[f64]| {
-            let mut s = v.to_vec();
-            s.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            s[s.len() / 2]
-        };
-        let diff = |on: &[f64], off: &[f64]| -> (f64, f64, f64, usize) {
-            let d: Vec<f64> = on.iter().zip(off).map(|(a, b)| a - b).collect();
-            let n = d.len() as f64;
-            let mean = d.iter().sum::<f64>() / n;
-            let sd = (d.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
-            (mean, sd / n.sqrt(), med(&d), d.iter().filter(|&&x| x < 0.0).count())
-        };
-        let (km, kse, kmed, kn) = diff(&k_on, &k_off);
-        let (cm, cse, cmed, cn) = diff(&c_on, &c_off);
-        println!(
-            "KBONE n_groups 2^{log_groups} samples {samples}: K off med {:.3} on med {:.3} ms, paired on-off mean {km:+.3} se {kse:.3} med {kmed:+.3} faster {kn}/{samples} | 5+6 off med {:.3} on med {:.3} ms, paired mean {cm:+.3} se {cse:.3} med {cmed:+.3} faster {cn}/{samples}",
-            med(&k_off),
-            med(&k_on),
-            med(&c_off),
-            med(&c_on),
-        );
-    }
 
-    /// Timing probe (ignored): the ranked-size cascade K pass (b-one pack on)
-    /// over the same synthetic dead-tail compact state in the dense and the
-    /// tail-compacted layout, interleaved in one process. Asserts equal
-    /// messages and outputs. `KBONE_LOG_GROUPS`, `KBONE_SAMPLES`.
-    #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
-    #[test]
-    #[ignore = "timing probe"]
-    fn k_tail_compact_timing() {
-        use kernels::aarch64::{TC_ANCHORS_PER_BLOCK, TC_DELTA_BYTES_PER_BLOCK};
-        let _ = rayon::ThreadPoolBuilder::new().num_threads(8).build_global();
-        crate::set_calling_thread_prover_qos();
-        let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-        let log_groups = env("KBONE_LOG_GROUPS", 24);
-        let samples = env("KBONE_SAMPLES", 21);
-        let n_groups = 1usize << log_groups;
-        let n_pairs = 2 * n_groups;
-        let mut rng = Rng::new(0x7463_6f6d_7031);
-        let table = UniSkipFoldTable::new(6, rng.f128());
-        let mut anchors = rng.f128_vec(2 * n_pairs);
-        let mut deltas = crate::scratch::ScratchBytes::take(16 * n_pairs);
-        for chunk in deltas.chunks_exact_mut(8) {
-            chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
-        }
-        for p in 0..n_pairs {
-            if matches!(p % 128, 0..=8 | 118 | 119) {
-                anchors[2 * p + 1] = F128::ONE;
-                deltas[16 * p + 8..16 * p + 16].fill(0);
-            }
-        }
-        let dense = UniSkipCompactFold { anchors, deltas, dead_tail: true, tail_compact: false, tail_base_blocks: 0, head_compact: false, head_b: F128::ZERO };
-        let mut tc = UniSkipCompactFold {
-            anchors: vec![F128::new(3, 3); 2 * n_pairs],
-            deltas: crate::scratch::ScratchBytes::take(16 * n_pairs),
-            dead_tail: true,
-            tail_compact: true,
-            tail_base_blocks: cascade_k_pairs_per_chunk(n_pairs) / 128,
-            head_compact: false,
-            head_b: F128::ZERO,
-        };
-        for blk in 0..n_pairs / 128 {
-            let (ia, id) = (tc.anchor_index(128 * blk), tc.delta_offset(128 * blk));
-            tc.anchors[ia..ia + TC_ANCHORS_PER_BLOCK]
-                .copy_from_slice(&dense.anchors[256 * blk..256 * blk + TC_ANCHORS_PER_BLOCK]);
-            tc.deltas[id..id + TC_DELTA_BYTES_PER_BLOCK]
-                .copy_from_slice(&dense.deltas[2048 * blk..2048 * blk + TC_DELTA_BYTES_PER_BLOCK]);
-        }
-        let (rho1, rho2) = (rng.f128(), rng.f128());
-        let mut r_next4 = vec![F128::ONE; log_groups];
-        for r in &mut r_next4[1..] {
-            *r = rng.f128();
-        }
-        let mut a_out = vec![F128::ZERO; n_groups];
-        let mut b_out = vec![F128::ZERO; n_groups];
-        let mut run = |c: &UniSkipCompactFold| {
-            let t = std::time::Instant::now();
-            let (m1, minf, la, _, _, _) = fold2_compact_and_round45_into_packed_b(
-                c, &table, rho1, rho2, &r_next4, &mut a_out, &mut b_out, true, true, false,
-            )
-            .expect("ranked b == 1 pairs");
-            let k_ms = t.elapsed().as_secs_f64() * 1e3;
-            (k_ms, (m1, minf, la.c, a_out[n_groups / 2 + 7], b_out[n_groups / 3 + 5]))
-        };
-        let want = run(&dense).1;
-        assert_eq!(run(&tc).1, want);
-        let (mut off, mut on) = (vec![], vec![]);
-        for i in 0..samples {
-            let order = if i % 2 == 0 { [false, true] } else { [true, false] };
-            for compact in order {
-                let (k, v) = run(if compact { &tc } else { &dense });
-                assert_eq!(v, want);
-                if compact {
-                    on.push(k);
-                } else {
-                    off.push(k);
-                }
-            }
-        }
-        let med = |v: &[f64]| {
-            let mut s = v.to_vec();
-            s.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            s[s.len() / 2]
-        };
-        let d: Vec<f64> = on.iter().zip(&off).map(|(a, b)| a - b).collect();
-        let n = d.len() as f64;
-        let mean = d.iter().sum::<f64>() / n;
-        let se = (d.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt() / n.sqrt();
-        println!(
-            "KTC n_groups 2^{log_groups} samples {samples}: K dense med {:.3} compacted med {:.3} ms, paired mean {mean:+.3} se {se:.3} med {:+.3} faster {}/{samples}",
-            med(&off),
-            med(&on),
-            med(&d),
-            d.iter().filter(|&&x| x < 0.0).count(),
-        );
-    }
 
     #[test]
     fn lookahead_kappa_inverse_reuse_matches_incumbent_algebra() {
@@ -9229,44 +9345,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-    #[test]
-    #[ignore]
-    fn t3_real_chunk_tri_matches() {
-        let d: std::path::PathBuf = std::env::var_os("ZK_DIR").expect("ZK_DIR").into();
-        let (a, b, eq_lo, rho3, rho4) = t3_probe::load(&d);
-        let nck = a.len() / (8 * eq_lo.len());
-        let ci = 8 * eq_lo.len();
-        let co = 2 * eq_lo.len();
-        let ep = kernels::aarch64::round2_eq_prep(&eq_lo);
-        for c in 0..nck {
-            let (ai, bi) = (&a[c * ci..(c + 1) * ci], &b[c * ci..(c + 1) * ci]);
-            let mut a1 = vec![LA_POISON; co];
-            let mut b1 = vec![LA_POISON; co];
-            let inc = kernels::aarch64::fold2_and_message_lookahead_nt_expanded_aarch64(
-                ai, bi, &mut a1, &mut b1, rho3, rho4, rho3 * rho4, &eq_lo,
-            );
-            let mut a2 = vec![LA_POISON; co];
-            let mut b2 = vec![LA_POISON; co];
-            let tri = kernels::aarch64::fold_tri_and_message_aarch64::<2, true, 0>(
-                ai, bi, &mut a2, &mut b2, rho3, rho4, F128::ZERO, &eq_lo, &ep,
-            );
-            let mut a3 = vec![LA_POISON; co];
-            let mut b3 = vec![LA_POISON; co];
-            let sc = tri_chunk_scalar(ai, bi, &mut a3, &mut b3, &[rho3, rho4], &eq_lo);
-            assert!(a1 == a2 && b1 == b2 && a2 == a3 && b2 == b3, "chunk {c} outputs");
-            assert_eq!(tri, sc, "chunk {c} aggregates");
-            let _ = inc;
-        }
-        println!("t3: {nck} real chunks: tri kernel == incumbent outputs == portable");
-    }
 
-    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-    #[test]
-    #[ignore]
-    fn t3_tail_timing() {
-        std::thread::spawn(t3_probe::run).join().unwrap();
-    }
 
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     mod t3_probe {

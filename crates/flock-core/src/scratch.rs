@@ -894,6 +894,16 @@ enum ScratchBytesBacking {
 }
 
 impl ScratchBytes {
+    /// Empty zero-length byte backing (zero allocation, for no-anchors mode).
+    pub(crate) fn empty() -> Self {
+        Self {
+            backing: ScratchBytesBacking::U8(Vec::new()),
+            fully_initialized: true,
+            release_tag: None,
+            release_ready: false,
+        }
+    }
+
     /// Take ordinary byte storage from the byte pool.
     pub fn take(n: usize) -> Self {
         Self {

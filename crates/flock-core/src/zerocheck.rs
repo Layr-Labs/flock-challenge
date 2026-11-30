@@ -1093,13 +1093,15 @@ fn prove_packed_padded_inner<C: Challenger>(
                     &mut b_out,
                     tri_steps > 0 && multilinear::zc_k_dead_pack_enabled(),
                     true,
+                    Some((a_packed, b_packed)),
                 );
             if tail_round_timing {
                 eprintln!(
-                    "[zc-tail-rounds] K double fold + round4 (cascade +W', out n={n_groups}, dead_tail={}, tail_compact={}, head_compact={}, packed={packed}, bpacked={bpacked}): {:.2} ms",
+                    "[zc-tail-rounds] K double fold + round4 (cascade +W', out n={n_groups}, dead_tail={}, tail_compact={}, head_compact={}, no_anchors={}, packed={packed}, bpacked={bpacked}): {:.2} ms",
                     compact_mlv.dead_tail,
                     compact_mlv.tail_compact,
                     compact_mlv.head_compact,
+                    compact_mlv.no_anchors,
                     t_k.elapsed().as_secs_f64() * 1e3
                 );
             }
@@ -1650,6 +1652,12 @@ fn prove_packed_padded_inner<C: Challenger>(
             );
         }
     }
+
+    // Last ML ρ is in (`x_outer = mlv[k_log - k_skip..]` is complete). Kick
+    // any prepared lincheck z-fold so its eq-table build and GPU/CPU fold
+    // overlap with final bind + FS observations + lincheck entry. Compute
+    // only, zero transcript effect; no-op when not prepared or short mlv.
+    crate::lincheck::kick_last_rho_z_fold(&mlv_rhos);
 
     if hetero_trace {
         eprintln!(
