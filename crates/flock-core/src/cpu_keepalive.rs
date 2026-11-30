@@ -154,8 +154,28 @@ pub fn keepalive_join() {
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 mod imp {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::LazyLock;
     use std::time::{Duration, Instant};
+
+    /// Process-wide monotonic origin for atomic keep-alive deadlines.
+    static MONO_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+    /// Shared pool-spin deadline in nanoseconds since [`MONO_EPOCH`]. Reset in
+    /// [`pool_spin_witness_done`] so a long ready→seed gap never causes hot
+    /// workers to exit mid-proof.
+    static POOL_SPIN_DEADLINE_NS: AtomicU64 = AtomicU64::new(0);
+
+    #[inline]
+    fn now_ns() -> u64 {
+        MONO_EPOCH.elapsed().as_nanos().min(u64::MAX as u128) as u64
+    }
+
+    #[inline]
+    fn rearm_pool_spin_deadline() {
+        let dl = now_ns().saturating_add(MAX_KEEPALIVE.as_nanos() as u64);
+        POOL_SPIN_DEADLINE_NS.store(dl, Ordering::Release);
+    }
 
     /// Upper bound on how long the keep-alive spins before self-terminating,
     /// independent of [`stop`]. The real ready→seed gap is short (single- to
@@ -253,13 +273,13 @@ mod imp {
         let resv_park = !std::env::var("FLOCK_NO_RESV_PARK").is_ok_and(|v| v == "1");
         RESV_HOT_OFF.store(resv_park || std::env::var_os("FLOCK_NO_RESV_HOT").is_some(), Ordering::Relaxed);
         crate::lock_spin_arm();
-        let deadline = Instant::now() + MAX_KEEPALIVE;
+        rearm_pool_spin_deadline();
         rayon::spawn_broadcast(move |ctx| {
             // Leave one core to the seed-pipe thread's hot poll.
             if ctx.index() + 1 == ctx.num_threads() {
                 return;
             }
-            pool_spin_body(deadline, ctx.index() + HOT_PROVE_RESERVED >= ctx.num_threads());
+            pool_spin_body(ctx.index() + HOT_PROVE_RESERVED >= ctx.num_threads());
         });
         true
     }
@@ -271,7 +291,7 @@ mod imp {
 
     const HOT_PROVE_YIELD_EVERY: u32 = 32;
 
-    fn pool_spin_body(deadline: Instant, leaves_at_witness: bool) {
+    fn pool_spin_body(leaves_at_witness: bool) {
         let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut idle: u32 = 0;
         while POOL_SPIN.load(Ordering::Relaxed) {
@@ -286,7 +306,7 @@ mod imp {
                 idle = idle.wrapping_add(1);
                 if idle % HOT_PROVE_YIELD_EVERY == 0 {
                     std::thread::yield_now();
-                    if Instant::now() >= deadline {
+                    if now_ns() >= POOL_SPIN_DEADLINE_NS.load(Ordering::Relaxed) {
                         break;
                     }
                 } else {
@@ -303,7 +323,7 @@ mod imp {
                 x ^= x >> 29;
             }
             std::hint::black_box(x);
-            if Instant::now() >= deadline {
+            if now_ns() >= POOL_SPIN_DEADLINE_NS.load(Ordering::Relaxed) {
                 break;
             }
         }
@@ -329,6 +349,9 @@ mod imp {
         if HOT_PROVE_OFF.load(Ordering::Relaxed) {
             pool_spin_release();
         } else if POOL_SPIN.load(Ordering::Relaxed) {
+            // Re-arm the 2s deadline for the prove phase so a long ready→seed
+            // wait never drops hot workers out of the spin mid-proof.
+            rearm_pool_spin_deadline();
             HOT_PROVE.store(true, Ordering::Release);
             // The helper pool's workers stay hot for the same interval.
             crate::epool::hot_spin_start();

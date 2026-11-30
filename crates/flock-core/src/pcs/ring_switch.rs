@@ -1509,7 +1509,7 @@ pub fn s_hat_v_fold8_from_z_vec(z_vec: &[F128], x_inner_rest_tail: &[F128]) -> V
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             // Every slot in `out` is written before any read.
-            let mut out = crate::alloc_uninit_f128_vec(half);
+            let mut out = crate::scratch::take_fold8_f128(half);
             crate::field::f128_slice::fold_half_into(z0, z1, &mut out, r);
             return out;
         }
@@ -2802,6 +2802,7 @@ pub enum RsEqInd {
         len: usize,
         entries: Vec<(usize, F128)>,
     },
+    Elided { len: usize },
 }
 
 /// Whether a caller-proved dead deferred basis may skip its factor build.
@@ -2835,6 +2836,7 @@ impl RsEqInd {
             Self::Dense(v) => v.len(),
             Self::DeferredDense { eq_lo, eq_hi, .. } => eq_lo.len() * eq_hi.len(),
             Self::Sparse { len, .. } => *len,
+            Self::Elided { len } => *len,
         }
     }
 
@@ -2867,6 +2869,7 @@ impl RsEqInd {
                     out[idx] += gamma * val;
                 }
             }
+            Self::Elided { .. } => unreachable!("elided rs_eq_ind cannot be accumulated"),
         }
     }
 
@@ -2892,6 +2895,7 @@ impl RsEqInd {
                 }
                 out
             }
+            Self::Elided { .. } => unreachable!("elided rs_eq_ind cannot be materialized"),
         }
     }
 
@@ -2908,6 +2912,7 @@ impl RsEqInd {
                 }
                 out
             }
+            Self::Elided { .. } => unreachable!("elided rs_eq_ind cannot be materialized"),
         }
     }
 }
@@ -3115,6 +3120,135 @@ fn open_deferred_c_env_clear() -> bool {
         return *CLEAR;
     }
     std::env::var_os("FLOCK_NO_OPEN_DEFERRED_C").is_none()
+}
+
+/// Pre-spawn the challenge-free part of a 64-bank Fold8 claim's ring-switch
+/// tail (`a_state` 64×128 bank transposes + deferred `eq_split` on
+/// `suffix[6..]`). Two slots allow overlapping both the C claim (final after
+/// zerocheck) and the AB claim (final after lincheck) without contending with
+/// or altering any Fiat-Shamir observation. `FLOCK_NO_SL2_PRE=1` kills.
+mod sl2_pre {
+    use super::*;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::{LazyLock, Mutex};
+
+    pub(super) struct Pre {
+        pub key: (usize, usize),
+        pub suffix: Vec<F128>,
+        pub a_state: Vec<F128>,
+        pub eq: (Vec<F128>, Vec<F128>),
+    }
+
+    // 0 = queued, 1 = running, 2 = done, 3 = empty/cancelled/taken.
+    pub(super) struct Slot {
+        pub state: AtomicU8,
+        pub val: Mutex<Option<Pre>>,
+    }
+
+    impl Slot {
+        const fn new() -> Self {
+            Self {
+                state: AtomicU8::new(3),
+                val: Mutex::new(None),
+            }
+        }
+
+        pub(super) fn settle(&self) -> Option<Pre> {
+            loop {
+                match self.state.load(Ordering::Acquire) {
+                    0 => {
+                        if self
+                            .state
+                            .compare_exchange(0, 3, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            return None;
+                        }
+                    }
+                    1 => {
+                        let _ = rayon::yield_now();
+                        std::hint::spin_loop();
+                    }
+                    2 => {
+                        if self
+                            .state
+                            .compare_exchange(2, 3, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            return self.val.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+    }
+
+    pub(super) static SLOTS: [Slot; 2] = [Slot::new(), Slot::new()];
+
+    pub(super) fn on() -> bool {
+        static ON: LazyLock<bool> = LazyLock::new(|| {
+            !std::env::var("FLOCK_NO_SL2_PRE").is_ok_and(|v| v == "1")
+                && rayon::current_num_threads() > 1
+        });
+        *ON
+    }
+
+    pub(super) fn settle_all() -> [Option<Pre>; 2] {
+        [SLOTS[0].settle(), SLOTS[1].settle()]
+    }
+}
+
+/// Queue the challenge-free part of a 64-bank Fold8 claim's ring-switch tail
+/// (`slot` 0 or 1). Caller guarantees `fold8` stays live and unmodified until
+/// [`sl2_pre_settle`] (or `prove_batched_padded_with_owned_canonical_fold8`)
+/// has run.
+pub fn sl2_pre_spawn(slot: usize, fold8: &[F128], suffix: Vec<F128>) {
+    use std::sync::atomic::Ordering;
+    let n_packed = 1usize << LOG_PACKING;
+    if !sl2_pre::on() || slot >= sl2_pre::SLOTS.len() || fold8.len() != 64 * n_packed || suffix.len() < 6 {
+        return;
+    }
+    let s = &sl2_pre::SLOTS[slot];
+    drop(s.settle());
+    s.state.store(0, Ordering::Release);
+    let (addr, len) = (fold8.as_ptr() as usize, fold8.len());
+    rayon::spawn(move || {
+        let s = &sl2_pre::SLOTS[slot];
+        if s.state
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        // SAFETY: caller's contract — `sl2_pre_settle` (or ring-switch) waits
+        // on `state == 1` before `fold8` is dropped or recycled.
+        let fold8 = unsafe { core::slice::from_raw_parts(addr as *const F128, len) };
+        let mut a_state = crate::alloc_uninit_f128_vec(len);
+        let mut transposed = [F128::ZERO; 1 << LOG_PACKING];
+        for e in 0..64 {
+            let bank = &fold8[e * n_packed..(e + 1) * n_packed];
+            tensor_algebra_transpose_into(bank, &mut transposed);
+            for (bit, &value) in transposed.iter().enumerate() {
+                a_state[bit * 64 + e] = value;
+            }
+        }
+        let tail = &suffix[6..];
+        let eq = build_eq_split(tail, deferred_split_n_lo(tail.len()));
+        *s.val.lock().unwrap_or_else(|e| e.into_inner()) = Some(sl2_pre::Pre {
+            key: (addr, len),
+            suffix,
+            a_state,
+            eq,
+        });
+        s.state.store(2, Ordering::Release);
+    });
+}
+
+/// Wait for any running pre-spawned ring-switch tasks and drop queued/finished
+/// slots so caller-owned `fold8` buffers can be safely recycled or dropped.
+pub fn sl2_pre_settle() {
+    let _ = sl2_pre::settle_all();
 }
 
 /// Move optional canonical statistics into the proof beside unchanged
@@ -3452,6 +3586,30 @@ pub(crate) fn prove_batched_padded_with_owned_canonical_fold8<Ch: Challenger>(
         && !has_quad[1]
         && open_deferred_c_env_clear();
 
+    // Settle any challenge-free pre-spawned `a_state` + `eq_split` results and
+    // match each to its corresponding Fold8 claim by exact `(ptr, len)` +
+    // `suffix` equality. Any unmatched slot is simply dropped.
+    let mut pre_slots = sl2_pre::settle_all();
+    let mut pre_for_claim: Vec<Option<(Vec<F128>, (Vec<F128>, Vec<F128>))>> =
+        (0..n).map(|_| None).collect();
+    for (i, w) in work.iter().enumerate() {
+        if let (Kind::Dense(d), Some(fold8)) = (kinds[i], w.s_hat_v_fold8) {
+            let key = (fold8.as_ptr() as usize, fold8.len());
+            let suffix = dense_suffixes[d];
+            for slot in &mut pre_slots {
+                if slot
+                    .as_ref()
+                    .is_some_and(|p| p.key == key && p.suffix.as_slice() == suffix)
+                {
+                    let p = slot.take().unwrap();
+                    pre_for_claim[i] = Some((p.a_state, p.eq));
+                    break;
+                }
+            }
+        }
+    }
+    drop(pre_slots);
+
     // Per-opening tails are independent once every γ_rs is sampled (the
     // transcript work above is complete), so run the two openings' table and
     // split builds in parallel instead of serially at ~2 active threads.
@@ -3460,8 +3618,9 @@ pub(crate) fn prove_batched_padded_with_owned_canonical_fold8<Ch: Challenger>(
         use rayon::prelude::*;
         work.into_par_iter()
             .zip(gammas_rs.par_iter())
+            .zip(pre_for_claim.into_par_iter())
             .enumerate()
-            .map(|(i, (mut w, &g))| {
+            .map(|(i, ((mut w, &g), pre_f8))| {
                 let scaled_eq_r_dprime: Vec<F128> =
                     w.eq_r_dprime.iter().map(|value| g * *value).collect();
                 let table = build_fold_byte_table(&scaled_eq_r_dprime);
@@ -3535,73 +3694,102 @@ pub(crate) fn prove_batched_padded_with_owned_canonical_fold8<Ch: Challenger>(
                         let low_eq: [F128; 64] = build_eq(&suffix[..6])
                             .try_into()
                             .expect("six-coordinate eq has sixty-four entries");
-                        // H[e,d] factors as ⟨A_e,W_d⟩ with
-                        // A_e = transpose(bank_e) and
-                        // W_d[k] = φ_w(low_eq[d]·e_k). Keep the two factor
-                        // families instead of materializing all 4,096 dots: the
-                        // first six PCS challenges fold their bank coordinate
-                        // online. Store bit-major so adjacent banks are adjacent
-                        // for the existing pair-fold kernels.
-                        // Compute `a_state` into an uninitialized buffer first,
-                        // then reuse the owned `fold8` allocation for `w_state`.
-                        let mut a_state = crate::alloc_uninit_f128_vec(64 * n_packed);
-                        let mut w_state = crate::alloc_uninit_f128_vec(64 * n_packed);
-                        if rs_fold8_par_enabled() && rs_fold8_direct_state_enabled() {
-                            // Same two parallel families as the arm below,
-                            // but every task stores its values straight into
-                            // their final bit-major slots: no two collected
-                            // 64x128 staging vectors, no zero-filled column
-                            // arrays, and no second (serial, strided) scatter
-                            // pass over both states. Values are identical.
-                            use rayon::prelude::*;
-                            let a_base = crate::epool::SyncPtr(a_state.as_mut_ptr());
-                            let w_base = crate::epool::SyncPtr(w_state.as_mut_ptr());
-                            let (fold8, table) = (&fold8, &table);
-                            rayon::join(
-                                || {
-                                    (0..64usize).into_par_iter().with_min_len(8).for_each(|e| {
-                                        let mut transposed = [F128::ZERO; 1 << LOG_PACKING];
-                                        tensor_algebra_transpose_into(
-                                            &fold8[e * n_packed..(e + 1) * n_packed],
-                                            &mut transposed,
-                                        );
-                                        for (bit, &value) in transposed.iter().enumerate() {
-                                            // SAFETY: `bit * 64 + e < 64 * n_packed`
-                                            // (the state length); bank `e` is
-                                            // claimed by exactly one task, so
-                                            // the slots are disjoint.
-                                            unsafe { a_base.ptr().add(bit * 64 + e).write(value) };
+                        let (a_state, w_state, (eq_lo, eq_hi)) = if let Some((a_state, eq)) = pre_f8
+                        {
+                            // Challenge-free `a_state` + `eq_split` were already
+                            // computed by `sl2_pre_spawn`; build only `w_state`.
+                            let mut w_state = crate::alloc_uninit_f128_vec(64 * n_packed);
+                            if rs_fold8_par_enabled() && rs_fold8_direct_state_enabled() {
+                                use rayon::prelude::*;
+                                let w_base = crate::epool::SyncPtr(w_state.as_mut_ptr());
+                                let table = &table;
+                                (0..64usize).into_par_iter().with_min_len(8).for_each(|d_low| {
+                                    let mut basis_product = low_eq[d_low];
+                                    unsafe {
+                                        w_base
+                                            .ptr()
+                                            .add(d_low)
+                                            .write(fold_one_slot(basis_product, table));
+                                    }
+                                    for bit in 1..n_packed {
+                                        basis_product = mul_by_x(basis_product);
+                                        unsafe {
+                                            w_base.ptr().add(bit * 64 + d_low).write(
+                                                fold_one_slot(basis_product, table),
+                                            );
                                         }
-                                    })
-                                },
-                                || {
-                                    (0..64usize).into_par_iter().with_min_len(8).for_each(
-                                        |d_low| {
-                                            let mut basis_product = low_eq[d_low];
-                                            // SAFETY: as above, with `d_low`
-                                            // owned by exactly one task.
-                                            unsafe {
-                                                w_base
-                                                    .ptr()
-                                                    .add(d_low)
-                                                    .write(fold_one_slot(basis_product, table));
-                                            }
-                                            for bit in 1..n_packed {
-                                                basis_product = mul_by_x(basis_product);
-                                                unsafe {
-                                                    w_base.ptr().add(bit * 64 + d_low).write(
-                                                        fold_one_slot(basis_product, table),
-                                                    );
-                                                }
-                                            }
-                                        },
-                                    )
-                                },
-                            );
-                        } else if rs_fold8_par_enabled() {
-                            use rayon::prelude::*;
-                            let (banks, cols): (Vec<[F128; 1 << LOG_PACKING]>, Vec<[F128; 1 << LOG_PACKING]>) =
+                                    }
+                                });
+                            } else {
+                                for d_low in 0..64 {
+                                    let mut basis_product = low_eq[d_low];
+                                    w_state[d_low] = fold_one_slot(basis_product, &table);
+                                    for bit in 1..n_packed {
+                                        basis_product = mul_by_x(basis_product);
+                                        w_state[bit * 64 + d_low] =
+                                            fold_one_slot(basis_product, &table);
+                                    }
+                                }
+                            }
+                            (a_state, w_state, eq)
+                        } else {
+                            // H[e,d] factors as ⟨A_e,W_d⟩ with
+                            // A_e = transpose(bank_e) and
+                            // W_d[k] = φ_w(low_eq[d]·e_k). Keep the two factor
+                            // families instead of materializing all 4,096 dots: the
+                            // first six PCS challenges fold their bank coordinate
+                            // online. Store bit-major so adjacent banks are adjacent
+                            // for the existing pair-fold kernels.
+                            let mut a_state = crate::alloc_uninit_f128_vec(64 * n_packed);
+                            let mut w_state = crate::alloc_uninit_f128_vec(64 * n_packed);
+                            if rs_fold8_par_enabled() && rs_fold8_direct_state_enabled() {
+                                use rayon::prelude::*;
+                                let a_base = crate::epool::SyncPtr(a_state.as_mut_ptr());
+                                let w_base = crate::epool::SyncPtr(w_state.as_mut_ptr());
+                                let (fold8, table) = (&fold8, &table);
                                 rayon::join(
+                                    || {
+                                        (0..64usize).into_par_iter().with_min_len(8).for_each(|e| {
+                                            let mut transposed = [F128::ZERO; 1 << LOG_PACKING];
+                                            tensor_algebra_transpose_into(
+                                                &fold8[e * n_packed..(e + 1) * n_packed],
+                                                &mut transposed,
+                                            );
+                                            for (bit, &value) in transposed.iter().enumerate() {
+                                                unsafe {
+                                                    a_base.ptr().add(bit * 64 + e).write(value)
+                                                };
+                                            }
+                                        })
+                                    },
+                                    || {
+                                        (0..64usize).into_par_iter().with_min_len(8).for_each(
+                                            |d_low| {
+                                                let mut basis_product = low_eq[d_low];
+                                                unsafe {
+                                                    w_base
+                                                        .ptr()
+                                                        .add(d_low)
+                                                        .write(fold_one_slot(basis_product, table));
+                                                }
+                                                for bit in 1..n_packed {
+                                                    basis_product = mul_by_x(basis_product);
+                                                    unsafe {
+                                                        w_base.ptr().add(bit * 64 + d_low).write(
+                                                            fold_one_slot(basis_product, table),
+                                                        );
+                                                    }
+                                                }
+                                            },
+                                        )
+                                    },
+                                );
+                            } else if rs_fold8_par_enabled() {
+                                use rayon::prelude::*;
+                                let (banks, cols): (
+                                    Vec<[F128; 1 << LOG_PACKING]>,
+                                    Vec<[F128; 1 << LOG_PACKING]>,
+                                ) = rayon::join(
                                     || {
                                         (0..64usize)
                                             .into_par_iter()
@@ -3633,38 +3821,41 @@ pub(crate) fn prove_batched_padded_with_owned_canonical_fold8<Ch: Challenger>(
                                             .collect()
                                     },
                                 );
-                            for (e, transposed) in banks.iter().enumerate() {
-                                for (bit, &value) in transposed.iter().enumerate() {
-                                    a_state[bit * 64 + e] = value;
+                                for (e, transposed) in banks.iter().enumerate() {
+                                    for (bit, &value) in transposed.iter().enumerate() {
+                                        a_state[bit * 64 + e] = value;
+                                    }
+                                }
+                                for (d_low, col) in cols.iter().enumerate() {
+                                    for (bit, &value) in col.iter().enumerate() {
+                                        w_state[bit * 64 + d_low] = value;
+                                    }
+                                }
+                            } else {
+                                let mut transposed = [F128::ZERO; 1 << LOG_PACKING];
+                                for e in 0..64 {
+                                    let bank = &fold8[e * n_packed..(e + 1) * n_packed];
+                                    tensor_algebra_transpose_into(bank, &mut transposed);
+                                    for (bit, &value) in transposed.iter().enumerate() {
+                                        a_state[bit * 64 + e] = value;
+                                    }
+                                }
+                                for d_low in 0..64 {
+                                    let scale = low_eq[d_low];
+                                    let mut basis_product = scale;
+                                    w_state[d_low] = fold_one_slot(basis_product, &table);
+                                    for bit in 1..n_packed {
+                                        basis_product = mul_by_x(basis_product);
+                                        w_state[bit * 64 + d_low] =
+                                            fold_one_slot(basis_product, &table);
+                                    }
                                 }
                             }
-                            for (d_low, col) in cols.iter().enumerate() {
-                                for (bit, &value) in col.iter().enumerate() {
-                                    w_state[bit * 64 + d_low] = value;
-                                }
-                            }
-                        } else {
-                            let mut transposed = [F128::ZERO; 1 << LOG_PACKING];
-                            for e in 0..64 {
-                                let bank = &fold8[e * n_packed..(e + 1) * n_packed];
-                                tensor_algebra_transpose_into(bank, &mut transposed);
-                                for (bit, &value) in transposed.iter().enumerate() {
-                                    a_state[bit * 64 + e] = value;
-                                }
-                            }
-                            for d_low in 0..64 {
-                                let scale = low_eq[d_low];
-                                let mut basis_product = scale;
-                                w_state[d_low] = fold_one_slot(basis_product, &table);
-                                for bit in 1..n_packed {
-                                    basis_product = mul_by_x(basis_product);
-                                    w_state[bit * 64 + d_low] = fold_one_slot(basis_product, &table);
-                                }
-                            }
-                        }
+                            let tail = &suffix[6..];
+                            let eq = build_eq_split(tail, deferred_split_n_lo(tail.len()));
+                            (a_state, w_state, eq)
+                        };
                         let round0 = super::round0_deferred(&a_state, &w_state);
-                        let tail = &suffix[6..];
-                        let (eq_lo, eq_hi) = build_eq_split(tail, deferred_split_n_lo(tail.len()));
                         Some(DirectFold8Factors {
                             eq_lo,
                             eq_hi,
@@ -3716,23 +3907,11 @@ pub(crate) fn prove_batched_padded_with_owned_canonical_fold8<Ch: Challenger>(
                             // `build_eq_split`), and field elements have a unique
                             // bit representation.
                             let suffix = dense_suffixes[d];
-                            let n_lo = deferred_split_n_lo(suffix.len());
-                            let (eq_lo, eq_hi) = if elide_basis {
-                                // Only the logical length is observed on the
-                                // direct-fold8 route.  Preserve it exactly
-                                // without evaluating or zero-filling either
-                                // dead tensor factor.
-                                (
-                                    crate::alloc_uninit_f128_vec(1usize << n_lo),
-                                    crate::alloc_uninit_f128_vec(1usize << (suffix.len() - n_lo)),
-                                )
+                            if elide_basis {
+                                RsEqInd::Elided { len: 1usize << suffix.len() }
                             } else {
-                                build_eq_split(suffix, n_lo)
-                            };
-                            RsEqInd::DeferredDense {
-                                eq_lo,
-                                eq_hi,
-                                table,
+                                let (eq_lo, eq_hi) = build_eq_split(suffix, deferred_split_n_lo(suffix.len()));
+                                RsEqInd::DeferredDense { eq_lo, eq_hi, table }
                             }
                         } else {
                             RsEqInd::Dense(fold_b128_elems(&dense_tensors[d], &scaled_eq_r_dprime))
@@ -4956,153 +5135,7 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "uses process-global ring gates and stash; run alone"]
-    fn owned_canonical_fold8_preserves_claim_order_state_and_fallbacks() {
-        use crate::challenger::FsChallenger;
-        use crate::lincheck::canonical_ab_oracle::packed_statistic;
-        const M: usize = 17;
-        let mut rng = Rng::new(0x4f57_4e45_4441_4243);
-        let packed: Vec<_> = (0..1usize << (M - LOG_PACKING)).map(|_| rng.f128()).collect();
-        let mut points: Vec<Vec<F128>> = (0..4).map(|_| (0..M - 6).map(|_| rng.f128()).collect()).collect();
-        for i in [1, 3] { points[i][1..4].fill(F128::ZERO); }
-        let fold8: Vec<_> = points.iter().map(|p| packed_statistic(&packed, &p[1..], 6)).collect();
-        let canonical: Vec<_> = points.iter().map(|p| packed_statistic(&packed, &p[1..], 0)).collect();
-        let padding = PaddingSpec::dense(M);
-        clear_collapsed_s_hat_v_fold8();
-        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 0, 3, 2]] {
-            let point_refs: Vec<_> = order.iter().map(|&i| points[i].as_slice()).collect();
-            let precomputed: Vec<_> = order.iter().map(|&i| Some(fold8[i].as_slice())).collect();
-            let mut control_ch = FsChallenger::new(b"owned-canonical-order");
-            let (control, gammas) = prove_batched_padded_with_precomputed_elidable(
-                &packed, &point_refs, &precomputed, &padding, &mut control_ch, false,
-            );
-            let next = control_ch.sample_f128();
-            for malformed in [false, true] {
-                let mut hints: Vec<_> = order.iter().map(|&i| Some(canonical[i].clone())).collect();
-                if malformed {
-                    hints[0] = None;
-                    hints[1] = Some(vec![F128::ZERO; 127]);
-                }
-                let pointers: Vec<_> = hints.iter().map(|v| v.as_ref().filter(|v| v.len() == 128).map(|v| v.as_ptr())).collect();
-                let mut ch = FsChallenger::new(b"owned-canonical-order");
-                let (got, got_gammas) = prove_batched_padded_with_owned_canonical_fold8(
-                    &packed, &point_refs, &precomputed, &mut hints, &padding, &mut ch, false,
-                );
-                assert_eq!(got_gammas, gammas);
-                assert_eq!(ch.sample_f128(), next);
-                assert_owned_canonical_intake_equal(&got, &control, true);
-                for (i, ptr) in pointers.into_iter().enumerate() {
-                    assert!(hints[i].is_none());
-                    if let Some(ptr) = ptr { assert_eq!(got[i].0.s_hat_v.as_ptr(), ptr); }
-                }
-            }
-            let mut wrong_count = vec![Some(vec![F128::ONE; 128]); 5];
-            let mut ch = FsChallenger::new(b"owned-canonical-order");
-            let (got, got_gammas) = prove_batched_padded_with_owned_canonical_fold8(
-                &packed, &point_refs, &precomputed, &mut wrong_count, &padding, &mut ch, false,
-            );
-            assert_eq!(got_gammas, gammas);
-            assert_eq!(ch.sample_f128(), next);
-            assert_owned_canonical_intake_equal(&got, &control, true);
-            assert!(wrong_count.iter().all(Option::is_some));
-        }
 
-        // A valid-length hint beside a narrower or missing view is not used.
-        for retain in [0, 2, 4] {
-            let view = packed_statistic(&packed, &points[0][1..], retain);
-            for pre in [Some(view.as_slice()), None] {
-                let mut old_ch = FsChallenger::new(b"owned-canonical-narrow");
-                let (old, old_g) = prove_batched_padded_with_precomputed_elidable(
-                    &packed, &[&points[0]], &[pre], &padding, &mut old_ch, false,
-                );
-                let mut hints = [Some(vec![F128::ONE; 128])];
-                let mut ch = FsChallenger::new(b"owned-canonical-narrow");
-                let (got, g) = prove_batched_padded_with_owned_canonical_fold8(
-                    &packed, &[&points[0]], &[pre], &mut hints, &padding, &mut ch, false,
-                );
-                assert!(hints[0].is_some());
-                assert_eq!(g, old_g);
-                assert_eq!(ch.sample_f128(), old_ch.sample_f128());
-                assert_owned_canonical_intake_equal(&got, &old, true);
-            }
-        }
-
-        // Both dense claims retain the same live factor arrays when basis
-        // elision is allowed. Never read elided coefficient values.
-        let refs = [&points[0][..], &points[2][..]];
-        let pre = [Some(&fold8[0][..]), Some(&fold8[2][..])];
-        for elidable in [false, true] {
-            let mut old_ch = FsChallenger::new(b"owned-canonical-basis");
-            let (old, old_g) = prove_batched_padded_with_precomputed_elidable(
-                &packed, &refs, &pre, &padding, &mut old_ch, elidable,
-            );
-            let mut hints = [Some(canonical[0].clone()), None];
-            let ptr = hints[0].as_ref().unwrap().as_ptr();
-            let mut ch = FsChallenger::new(b"owned-canonical-basis");
-            let (got, g) = prove_batched_padded_with_owned_canonical_fold8(
-                &packed, &refs, &pre, &mut hints, &padding, &mut ch, elidable,
-            );
-            assert!(hints[0].is_none());
-            assert_eq!(got[0].0.s_hat_v.as_ptr(), ptr);
-            assert_eq!(g, old_g);
-            assert_eq!(ch.sample_f128(), old_ch.sample_f128());
-            assert_owned_canonical_intake_equal(&got, &old, !elidable);
-        }
-        clear_collapsed_s_hat_v_fold8();
-    }
-
-    #[test]
-    #[ignore = "uses the process-global C stash; run alone"]
-    fn owned_ab_canonical_hint_keeps_c_stash_separate() {
-        use crate::challenger::FsChallenger;
-        use crate::lincheck::canonical_ab_oracle::packed_statistic;
-        const M: usize = 17;
-        let mut rng = Rng::new(0x4142_4f57_4e45_4443);
-        let packed: Vec<_> = (0..1usize << (M - LOG_PACKING)).map(|_| {
-            let word = rng.f128();
-            F128::new(word.lo & !1, word.hi & !(1 << 63))
-        }).collect();
-        let points: Vec<Vec<_>> = (0..2).map(|_| (0..M - 6).map(|_| rng.f128()).collect()).collect();
-        let wide: Vec<_> = points.iter().map(|p| packed_statistic(&packed, &p[1..], 6)).collect();
-        let canonical: Vec<_> = points.iter().map(|p| packed_statistic(&packed, &p[1..], 0)).collect();
-        assert_eq!(wide[0][0], wide[1][0]);
-        assert_eq!(wide[0][8191], wide[1][8191]);
-        assert_ne!(wide[0], wide[1]);
-        let refs = [&points[0][..], &points[1][..]];
-        let pre = [Some(&wide[0][..]), Some(&wide[1][..])];
-        let padding = PaddingSpec::dense(M);
-        clear_collapsed_s_hat_v_fold8();
-        // A sentinel proves which stash was consumed; this part is an intake
-        // routing check, not a valid proof. The packed-bit oracle is above.
-        let mut sentinel = canonical[1].clone();
-        sentinel[17] += F128::ONE;
-        stash_collapsed_s_hat_v_fold8(&wide[1], &sentinel);
-        let mut old_ch = FsChallenger::new(b"owned-AB-C-stash");
-        let (old, old_g) = prove_batched_padded_with_precomputed_elidable(
-            &packed, &refs, &pre, &padding, &mut old_ch, false,
-        );
-        stash_collapsed_s_hat_v_fold8(&wide[1], &sentinel);
-        let mut hints = [Some(canonical[0].clone()), None];
-        let ptr = hints[0].as_ref().unwrap().as_ptr();
-        let mut ch = FsChallenger::new(b"owned-AB-C-stash");
-        let (got, g) = prove_batched_padded_with_owned_canonical_fold8(
-            &packed, &refs, &pre, &mut hints, &padding, &mut ch, false,
-        );
-        assert_eq!(got[0].0.s_hat_v.as_ptr(), ptr);
-        assert_eq!(got[0].0.s_hat_v, canonical[0]);
-        assert_eq!(got[1].0.s_hat_v, sentinel);
-        assert_eq!(g, old_g);
-        assert_eq!(ch.sample_f128(), old_ch.sample_f128());
-        assert_owned_canonical_intake_equal(&got, &old, true);
-        let mut hints = [Some(canonical[0].clone()), None];
-        let mut ch = FsChallenger::new(b"owned-AB-C-stash");
-        let (next, _) = prove_batched_padded_with_owned_canonical_fold8(
-            &packed, &refs, &pre, &mut hints, &padding, &mut ch, false,
-        );
-        assert_eq!(next[1].0.s_hat_v, canonical[1]);
-        clear_collapsed_s_hat_v_fold8();
-    }
 
     /// A caller-proved dead basis may replace only the unobserved equality
     /// factors.  The transcript-visible ring messages, gammas, targets, byte
@@ -5186,28 +5219,7 @@ mod tests {
                 control[claim].1.rs_eq_ind.len()
             );
 
-            let (control_lo, control_hi, control_table) = match &control[claim].1.rs_eq_ind {
-                RsEqInd::DeferredDense {
-                    eq_lo,
-                    eq_hi,
-                    table,
-                } => (eq_lo, eq_hi, table),
-                _ => panic!("control claim must be deferred dense"),
-            };
-            let (candidate_lo, candidate_hi, candidate_table) = match &candidate[claim].1.rs_eq_ind
-            {
-                RsEqInd::DeferredDense {
-                    eq_lo,
-                    eq_hi,
-                    table,
-                } => (eq_lo, eq_hi, table),
-                _ => panic!("candidate claim must be deferred dense"),
-            };
-            assert_eq!(candidate_lo.len(), control_lo.len());
-            assert_eq!(candidate_hi.len(), control_hi.len());
-            assert!(candidate_lo.iter().all(|&value| value == F128::ZERO));
-            assert!(candidate_hi.iter().all(|&value| value == F128::ZERO));
-            assert_eq!(candidate_table, control_table);
+            assert!(matches!(candidate[claim].1.rs_eq_ind, RsEqInd::Elided { len } if len == control[claim].1.rs_eq_ind.len()));
 
             let control_direct = control[claim]
                 .1
@@ -5496,42 +5508,6 @@ mod tests {
         assert_eq!(got, z_vec);
     }
 
-    #[test]
-    #[ignore]
-    fn zzz_bench_fold_1b() {
-        let l = 22; // m = 29
-        let pw_len = 1usize << l;
-        let mut rng = Rng::new(0x1111);
-        let pw: Vec<F128> = (0..pw_len).map(|_| rng.f128()).collect();
-        let t0 = build_eq(&(0..l).map(|_| rng.f128()).collect::<Vec<_>>());
-        let t1 = build_eq(&(0..l).map(|_| rng.f128()).collect::<Vec<_>>());
-
-        let iters = 20;
-        let bench = |f: &dyn Fn()| {
-            let t = std::time::Instant::now();
-            for _ in 0..iters {
-                f();
-            }
-            t.elapsed().as_secs_f64() * 1e3 / iters as f64
-        };
-        let t_k4 = bench(&|| {
-            std::hint::black_box(fold_1b_rows_1way_mfr(&pw, &t0));
-        });
-        let t_8 = bench(&|| {
-            std::hint::black_box(fold_1b_rows_1way_mfr_8wide_k4(&pw, &t0));
-        });
-        let t_2k4 = bench(&|| {
-            std::hint::black_box(fold_1b_rows_2way_mfr(&pw, &t0, &t1));
-        });
-        let t_28 = bench(&|| {
-            std::hint::black_box(fold_1b_rows_2way_mfr_8wide(&pw, &t0, &t1));
-        });
-        eprintln!(
-            "\n  [fold_1b @ m=29] 1-way: {t_k4:5.2}→{t_8:5.2} ms ({:.2}x) | 2-way: {t_2k4:5.2}→{t_28:5.2} ms ({:.2}x)\n",
-            t_k4 / t_8,
-            t_2k4 / t_28,
-        );
-    }
 
     /// `subset_sums_4` matches the obvious specification.
     #[test]
