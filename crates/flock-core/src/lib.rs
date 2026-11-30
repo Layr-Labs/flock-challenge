@@ -233,7 +233,7 @@ mod ranked_start_pause_tests {
 /// 0 = not resolved, 1 = spin before blocking, 2 = block at once.
 static LOCK_SPIN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// `try_lock` attempts [`lock_spin`] makes before it blocks.
-const LOCK_SPIN_TRIES: u32 = 4096;
+const LOCK_SPIN_TRIES: u32 = 8192;
 
 /// Resolve the [`lock_spin`] switch from the environment
 /// (`FLOCK_NO_LOCK_SPIN`, any value, makes every caller block at once).
