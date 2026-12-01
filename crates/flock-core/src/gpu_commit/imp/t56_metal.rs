@@ -24,263 +24,217 @@
 //! GF(2^128) product, XOR or table expansion.
 
 use super::*;
-use crate::gpu_commit::zc_t56::{self, BANKS, CONSTS, IN_A, IN_B, OUT, SLOTS};
+use crate::gpu_commit::zc_t56::{self, BANKS, IN_A, IN_B, OUT, SLOTS};
+
+const T56_CONSTS: usize = 4064;
 
 const ZC_T56_MSL_SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
-
-// 16x16 carry-less product via native ushort 16x16->32 imad on Apple Silicon GPUs.
-static inline uint clmul16_m3_u16(ushort a0, ushort a1, ushort a2, ushort b0, ushort b1, ushort b2) {
-    uint r0 = (uint(a0) * uint(b0) ^ uint(a1) * uint(b2) ^ uint(a2) * uint(b1)) & 0x49249249u;
-    uint r1 = (uint(a0) * uint(b1) ^ uint(a1) * uint(b0) ^ uint(a2) * uint(b2)) & 0x92492492u;
-    uint r2 = (uint(a0) * uint(b2) ^ uint(a1) * uint(b1) ^ uint(a2) * uint(b0)) & 0x24924924u;
-    return r0 | r1 | r2;
-}
-
-static inline uint2 clmul32_u16(uint a, uint b) {
-    const ushort m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
-    ushort al = ushort(a), ah = ushort(a >> 16);
-    ushort bl = ushort(b), bh = ushort(b >> 16);
-    ushort al0 = al & m0, al1 = al & m1, al2 = al & m2;
-    ushort ah0 = ah & m0, ah1 = ah & m1, ah2 = ah & m2;
-    ushort bl0 = bl & m0, bl1 = bl & m1, bl2 = bl & m2;
-    ushort bh0 = bh & m0, bh1 = bh & m1, bh2 = bh & m2;
-    uint lo = clmul16_m3_u16(al0, al1, al2, bl0, bl1, bl2);
-    uint hi = clmul16_m3_u16(ah0, ah1, ah2, bh0, bh1, bh2);
-    uint mid = clmul16_m3_u16(al0 ^ ah0, al1 ^ ah1, al2 ^ ah2, bl0 ^ bh0, bl1 ^ bh1, bl2 ^ bh2) ^ lo ^ hi;
-    return uint2(lo ^ (mid << 16), hi ^ (mid >> 16));
-}
-
-static inline uint4 clmul64_u16(uint2 a, uint2 b) {
-    uint2 p0 = clmul32_u16(a.x, b.x);
-    uint2 p2 = clmul32_u16(a.y, b.y);
-    uint2 pm = clmul32_u16(a.x ^ a.y, b.x ^ b.y) ^ p0 ^ p2;
-    return uint4(p0.x, p0.y ^ pm.x, p2.x ^ pm.y, p2.y);
-}
-
-struct U256k { ulong r0; ulong r1; ulong r2; ulong r3; };
-
-static inline U256k clmul128(uint4 a, uint4 b) {
-    uint4 p0 = clmul64_u16(a.xy, b.xy);
-    uint4 p2 = clmul64_u16(a.zw, b.zw);
-    uint4 pm = clmul64_u16(a.xy ^ a.zw, b.xy ^ b.zw) ^ p0 ^ p2;
-    U256k r;
-    r.r0 = (ulong(p0.y) << 32) | p0.x;
-    r.r1 = (ulong(p0.w ^ pm.y) << 32) | (p0.z ^ pm.x);
-    r.r2 = (ulong(p2.y ^ pm.w) << 32) | (p2.x ^ pm.z);
-    r.r3 = (ulong(p2.w) << 32) | p2.z;
-    return r;
-}
-
-// Reduce a 255-bit product mod x^128 + x^7 + x^2 + x + 1.
-static inline uint4 gf_reduce(U256k p) {
-    ulong h0 = p.r2, h1 = p.r3;
-    ulong t0 = h0 ^ (h0 << 1) ^ (h0 << 2) ^ (h0 << 7);
-    ulong t1 = h1 ^ (h1 << 1) ^ (h1 << 2) ^ (h1 << 7)
-             ^ (h0 >> 63) ^ (h0 >> 62) ^ (h0 >> 57);
-    ulong ov = (h1 >> 63) ^ (h1 >> 62) ^ (h1 >> 57);
-    t0 ^= ov ^ (ov << 1) ^ (ov << 2) ^ (ov << 7);
-    ulong l0 = p.r0 ^ t0, l1 = p.r1 ^ t1;
-    return uint4(uint(l0), uint(l0 >> 32), uint(l1), uint(l1 >> 32));
-}
-
-// Multiply a 16-byte value by a challenge through its 16 byte-bank nibble
-// tables using extract_bits (same 32 entries XORed together).
-static inline uint4 gf_shl16(uint4 a) {
-    uint h = a.w >> 16;
-    return uint4((a.x << 16) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h),
-                 (a.y << 16) | (a.x >> 16), (a.z << 16) | (a.y >> 16), (a.w << 16) | (a.z >> 16));
-}
-
-static inline uint4 gf_shl32(uint4 a) {
-    uint h = a.w;
-    return uint4(h ^ (h << 1) ^ (h << 2) ^ (h << 7),
-                 a.x ^ (h >> 31) ^ (h >> 30) ^ (h >> 25), a.y, a.z);
-}
-
-// Multiply by rho_a via 4 byte tables (word-32 Horner, 16 SRAM loads vs 32).
-static inline uint4 mul_rho32(uint4 x, threadgroup const uint4* tab) {
-    uchar4 b3 = as_type<uchar4>(x.w);
-    uint4 a = tab[b3.x] ^ tab[256u + b3.y] ^ tab[512u + b3.z] ^ tab[768u + b3.w];
-    uchar4 b2 = as_type<uchar4>(x.z);
-    a = gf_shl32(a) ^ tab[b2.x] ^ tab[256u + b2.y] ^ tab[512u + b2.z] ^ tab[768u + b2.w];
-    uchar4 b1 = as_type<uchar4>(x.y);
-    a = gf_shl32(a) ^ tab[b1.x] ^ tab[256u + b1.y] ^ tab[512u + b1.z] ^ tab[768u + b1.w];
-    uchar4 b0 = as_type<uchar4>(x.x);
-    a = gf_shl32(a) ^ tab[b0.x] ^ tab[256u + b0.y] ^ tab[512u + b0.z] ^ tab[768u + b0.w];
-    return a;
-}
-
-// Multiply by rho_b via 2 byte tables (byte-16 Horner, 16 SRAM loads vs 32).
-static inline uint4 mul_rho16b(uint4 x, threadgroup const uint4* tab) {
-    uchar4 b3 = as_type<uchar4>(x.w);
-    uint4 a = tab[b3.z] ^ tab[256u + b3.w];
-    a = gf_shl16(a) ^ tab[b3.x] ^ tab[256u + b3.y];
-    uchar4 b2 = as_type<uchar4>(x.z);
-    a = gf_shl16(a) ^ tab[b2.z] ^ tab[256u + b2.w];
-    a = gf_shl16(a) ^ tab[b2.x] ^ tab[256u + b2.y];
-    uchar4 b1 = as_type<uchar4>(x.y);
-    a = gf_shl16(a) ^ tab[b1.z] ^ tab[256u + b1.w];
-    a = gf_shl16(a) ^ tab[b1.x] ^ tab[256u + b1.y];
-    uchar4 b0 = as_type<uchar4>(x.x);
-    a = gf_shl16(a) ^ tab[b0.z] ^ tab[256u + b0.w];
-    a = gf_shl16(a) ^ tab[b0.x] ^ tab[256u + b0.y];
-    return a;
-}
-
-static inline ulong4 acc_mul(ulong4 acc, uint4 x, uint4 y) {
-    U256k p = clmul128(x, y);
-    return acc ^ ulong4(p.r0, p.r1, p.r2, p.r3);
-}
-
-// v ^ v of lane (lane ^ m) of the simdgroup.
-static inline uint4 xor_lanes(uint4 v, ushort m) {
-    return v ^ simd_shuffle_xor(v, m);
-}
-
-static inline ulong4 xor_lanes4(ulong4 v, ushort m) {
-    uint4 lo = uint4(uint(v.x), uint(v.y), uint(v.z), uint(v.w));
-    uint4 hi = uint4(uint(v.x >> 32), uint(v.y >> 32), uint(v.z >> 32), uint(v.w >> 32));
-    lo = simd_shuffle_xor(lo, m);
-    hi = simd_shuffle_xor(hi, m);
-    return v ^ ulong4(ulong(lo.x) | (ulong(hi.x) << 32), ulong(lo.y) | (ulong(hi.y) << 32),
-                      ulong(lo.z) | (ulong(hi.z) << 32), ulong(lo.w) | (ulong(hi.w) << 32));
-}
-
-// Ranked chunk geometry: 128 packed superblocks of 244 a entries and 512
-// b-one-packed blocks of 56 b entries in, 8192 outputs out per array.
-constant uint T56_IN_A = 31232u;
-constant uint T56_IN_B = 28672u;
-constant uint T56_OUT = 8192u;
-
-struct T56Params { uint tg_base; uint pad0; uint pad1; uint pad2; };
-
+static inline uint c16(ushort a0,ushort a1,ushort a2,ushort b0,ushort b1,ushort b2){
+uint r0=(uint(a0)*uint(b0)^uint(a1)*uint(b2)^uint(a2)*uint(b1))&0x49249249u;
+uint r1=(uint(a0)*uint(b1)^uint(a1)*uint(b0)^uint(a2)*uint(b2))&0x92492492u;
+uint r2=(uint(a0)*uint(b2)^uint(a1)*uint(b1)^uint(a2)*uint(b0))&0x24924924u;
+return r0|r1|r2;}
+struct M32{ushort l0,l1,l2,h0,h1,h2;};
+static inline M32 m32(uint a){const ushort m0=0x9249u,m1=0x2492u,m2=0x4924u;
+ushort al=ushort(a),ah=ushort(a>>16);
+return{ushort(al&m0),ushort(al&m1),ushort(al&m2),ushort(ah&m0),ushort(ah&m1),ushort(ah&m2)};}
+static inline M32 x32(M32 x,M32 y){
+return{ushort(x.l0^y.l0),ushort(x.l1^y.l1),ushort(x.l2^y.l2),ushort(x.h0^y.h0),ushort(x.h1^y.h1),ushort(x.h2^y.h2)};}
+static inline uint2 c32(M32 a,M32 b){
+uint lo=c16(a.l0,a.l1,a.l2,b.l0,b.l1,b.l2),hi=c16(a.h0,a.h1,a.h2,b.h0,b.h1,b.h2);
+uint mid=c16(a.l0^a.h0,a.l1^a.h1,a.l2^a.h2,b.l0^b.h0,b.l1^b.h1,b.l2^b.h2)^lo^hi;
+return uint2(lo^(mid<<16),hi^(mid>>16));}
+static inline uint4 c64(M32 a0,M32 a1,M32 b0,M32 b1){
+uint2 p0=c32(a0,b0),p2=c32(a1,b1),pm=c32(x32(a0,a1),x32(b0,b1))^p0^p2;
+return uint4(p0.x,p0.y^pm.x,p2.x^pm.y,p2.y);}
+struct U256u{uint4 lo;uint4 hi;};
+static inline U256u clmul128_u(uint4 a,uint4 b){
+M32 a0=m32(a.x),a1=m32(a.y),a2=m32(a.z),a3=m32(a.w);
+M32 b0=m32(b.x),b1=m32(b.y),b2=m32(b.z),b3=m32(b.w);
+uint4 p0=c64(a0,a1,b0,b1),p2=c64(a2,a3,b2,b3);
+uint4 pm=c64(x32(a0,a2),x32(a1,a3),x32(b0,b2),x32(b1,b3))^p0^p2;
+return{uint4(p0.x,p0.y,p0.z^pm.x,p0.w^pm.y),uint4(p2.x^pm.z,p2.y^pm.w,p2.z,p2.w)};}
+static inline uint4 gf_reduce_u(U256u p){
+uint h0=p.hi.x,h1=p.hi.y,h2=p.hi.z,h3=p.hi.w,ov=(h3>>31)^(h3>>30)^(h3>>25);
+uint t0=h0^(h0<<1)^(h0<<2)^(h0<<7)^ov^(ov<<1)^(ov<<2)^(ov<<7);
+uint t1=h1^(h1<<1)^(h1<<2)^(h1<<7)^(h0>>31)^(h0>>30)^(h0>>25);
+uint t2=h2^(h2<<1)^(h2<<2)^(h2<<7)^(h1>>31)^(h1>>30)^(h1>>25);
+uint t3=h3^(h3<<1)^(h3<<2)^(h3<<7)^(h2>>31)^(h2>>30)^(h2>>25);
+return p.lo^uint4(t0,t1,t2,t3);}
+static inline U256u acc_mul_u(U256u acc,uint4 x,uint4 y){U256u p=clmul128_u(x,y);return{acc.lo^p.lo,acc.hi^p.hi};}
+static inline uint4 gf_shl16(uint4 a){uint h=a.w>>16;
+return uint4((a.x<<16)^((h<<7)^(h<<2)^(h<<1)^h),(a.y<<16)|(a.x>>16),(a.z<<16)|(a.y>>16),(a.w<<16)|(a.z>>16));}
+static inline uint4 gf_shl32(uint4 a){uint h=a.w;
+return uint4(h^(h<<1)^(h<<2)^(h<<7),a.x^(h>>31)^(h>>30)^(h>>25),a.y,a.z);}
+static inline uint4 mul_rho32_c(uint4 x,constant uint4* t){
+uchar4 b3=as_type<uchar4>(x.w);uint4 a=t[b3.x]^t[256u+b3.y]^t[512u+b3.z]^t[768u+b3.w];
+uchar4 b2=as_type<uchar4>(x.z);a=gf_shl32(a)^t[b2.x]^t[256u+b2.y]^t[512u+b2.z]^t[768u+b2.w];
+uchar4 b1=as_type<uchar4>(x.y);a=gf_shl32(a)^t[b1.x]^t[256u+b1.y]^t[512u+b1.z]^t[768u+b1.w];
+uchar4 b0=as_type<uchar4>(x.x);return gf_shl32(a)^t[b0.x]^t[256u+b0.y]^t[512u+b0.z]^t[768u+b0.w];}
+static inline uint4 mul_rho16b_tg(uint4 x,threadgroup const uint4* t){
+uchar4 b3=as_type<uchar4>(x.w);uint4 a=t[b3.z]^t[256u+b3.w];a=gf_shl16(a)^t[b3.x]^t[256u+b3.y];
+uchar4 b2=as_type<uchar4>(x.z);a=gf_shl16(a)^t[b2.z]^t[256u+b2.w];a=gf_shl16(a)^t[b2.x]^t[256u+b2.y];
+uchar4 b1=as_type<uchar4>(x.y);a=gf_shl16(a)^t[b1.z]^t[256u+b1.w];a=gf_shl16(a)^t[b1.x]^t[256u+b1.y];
+uchar4 b0=as_type<uchar4>(x.x);a=gf_shl16(a)^t[b0.z]^t[256u+b0.w];return gf_shl16(a)^t[b0.x]^t[256u+b0.y];}
+static inline uint4 mul_rho16b_c(uint4 x,constant uint4* t){
+uchar4 b3=as_type<uchar4>(x.w);uint4 a=t[b3.z]^t[256u+b3.w];a=gf_shl16(a)^t[b3.x]^t[256u+b3.y];
+uchar4 b2=as_type<uchar4>(x.z);a=gf_shl16(a)^t[b2.z]^t[256u+b2.w];a=gf_shl16(a)^t[b2.x]^t[256u+b2.y];
+uchar4 b1=as_type<uchar4>(x.y);a=gf_shl16(a)^t[b1.z]^t[256u+b1.w];a=gf_shl16(a)^t[b1.x]^t[256u+b1.y];
+uchar4 b0=as_type<uchar4>(x.x);a=gf_shl16(a)^t[b0.z]^t[256u+b0.w];return gf_shl16(a)^t[b0.x]^t[256u+b0.y];}
+static inline uint4 xor_lanes(uint4 v,ushort m){return v^simd_shuffle_xor(v,m);}
+constant uint T56_IN_A=31232u,T56_IN_B=28672u,T56_OUT=8192u;
+struct T56Params{uint tg_base,pad0,pad1,pad2;};
 kernel void zc_t56_fold(
-    device const uint4* a_in   [[buffer(0)]],
-    device const uint4* b_in   [[buffer(1)]],
-    device uint4*       a_out  [[buffer(2)]],
-    device uint4*       b_out  [[buffer(3)]],
-    device const uint4* consts [[buffer(4)]],
-    device ulong4*      banks  [[buffer(5)]],
-    constant T56Params& p      [[buffer(6)]],
-    device const uint*  cut    [[buffer(7)]],
-    uint tg_rel [[threadgroup_position_in_grid]],
-    uint lid [[thread_index_in_threadgroup]])
-{
-    // 24 KiB total: 1024 uint4s for rho_a word-32 Horner + 512 uint4s for rho_b
-    // byte-16 Horner; aliased as red[256] (8 KiB) after the fold loop finishes.
-    threadgroup uint4 tab[1536];
-    threadgroup uint cut_tg;
-    const uint tg = p.tg_base + tg_rel;
-    if (lid == 0u) { cut_tg = cut[0]; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if ((tg >> 2) >= cut_tg) { return; }
-    {
-        const uint lo = lid & 15u;
-        const uint hi = lid >> 4u;
-        tab[lid]         = consts[lo] ^ consts[16u + hi];
-        tab[256u + lid]  = consts[32u + lo] ^ consts[48u + hi];
-        tab[512u + lid]  = consts[64u + lo] ^ consts[80u + hi];
-        tab[768u + lid]  = consts[96u + lo] ^ consts[112u + hi];
-        tab[1024u + lid] = consts[512u + lo] ^ consts[528u + hi];
-        tab[1280u + lid] = consts[544u + lo] ^ consts[560u + hi];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+device const uint4* a_in[[buffer(0)]],device const uint4* b_in[[buffer(1)]],
+device uint4* a_out[[buffer(2)]],device uint4* b_out[[buffer(3)]],
+constant uint4* consts[[buffer(4)]],device ulong4* banks[[buffer(5)]],
+constant T56Params& p[[buffer(6)]],device const uint* cut[[buffer(7)]],
+uint tg_rel[[threadgroup_position_in_grid]],uint lid[[thread_index_in_threadgroup]]){
+threadgroup uint4 tab_j[512];
+threadgroup uint cut_tg;
+const uint tg=p.tg_base+tg_rel;
+if(lid==0u){cut_tg=cut[0];}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if((tg>>2)>=cut_tg){return;}
+constant uint4* tab_ra=consts,*tab_rb=consts+1024u,*tab_g=consts+2048u,*j_nibs=consts+3584u,*qs_tab=consts+4032u;
+const uint chunk=tg>>2,quarter=tg&3u,l=lid&7u,g=(lid>>3)&3u,sg=lid>>5,lo=lid&15u,hi=lid>>4u;
+const uint4 one=uint4(1u,0u,0u,0u);
+const bool sel_b=((l^(l>>1u))&1u)!=0u;
+device const uint4* ai=a_in+ulong(chunk)*T56_IN_A,*bi=b_in+ulong(chunk)*T56_IN_B;
+device uint4* ao=a_out+ulong(chunk)*T56_OUT,*bo=b_out+ulong(chunk)*T56_OUT;
+U256u acc_a={uint4(0u),uint4(0u)},acc_b={uint4(0u),uint4(0u)},acc_c={uint4(0u),uint4(0u)},acc_d={uint4(0u),uint4(0u)};
+uint4 qa=uint4(0u),qb=uint4(0u);
+for(uint j=0u;j<8u;j++){
+if(j!=0u){
+constant uint4* jn=j_nibs+(j-1u)*64u;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+tab_j[lid]=jn[lo]^jn[16u+hi];tab_j[256u+lid]=jn[32u+lo]^jn[48u+hi];
+threadgroup_barrier(mem_flags::mem_threadgroup);}
+const uint o=(quarter<<11)+(j<<8)+lid,y=o>>3,blk=y>>1,hsel=y&1u;
+const bool tail=(hsel!=0u)&&(l==7u);
+const uint sup=(blk>>2)*244u;
+uint4 a0,a1,a2,a3;
+if(tail){a0=ai[sup+240u+(blk&3u)];a1=uint4(0u);a2=uint4(0u);a3=uint4(0u);}
+else{const uint pi=sup+60u*(blk&3u)+(hsel<<5)+(l<<2);a0=ai[pi];a1=ai[pi+1u];a2=ai[pi+2u];a3=ai[pi+3u];}
+const uint bm=blk*56u;uint4 b0,b1,b2,b3;
+if(hsel==0u&&l==0u){b0=one;b1=one;b2=one;b3=one;}
+else if(tail){b0=bi[bm+55u];b1=uint4(0u);b2=uint4(0u);b3=uint4(0u);}
+else{const uint q=bm+(hsel<<5)+(l<<2)-4u;b0=bi[q];b1=bi[q+1u];b2=bi[q+2u];b3=(hsel!=0u&&l==6u)?one:bi[q+3u];}
+const uint4 fa0=a0^mul_rho32_c(a0^a1,tab_ra),fa1=a2^mul_rho32_c(a2^a3,tab_ra),fa=fa0^mul_rho32_c(fa0^fa1,tab_rb);
+const uint4 fb0=b0^mul_rho32_c(b0^b1,tab_ra),fb1=b2^mul_rho32_c(b2^b3,tab_ra),fb=fb0^mul_rho32_c(fb0^fb1,tab_rb);
+ao[o]=fa;bo[o]=fb;
+const uint4 wa=(j==0u)?fa:mul_rho16b_tg(fa,tab_j);
+const uint4 pa=xor_lanes(wa,ushort(1)),pb=xor_lanes(fb,ushort(1));
+const uint4 ea=xor_lanes(wa,ushort(2)),eb=xor_lanes(fb,ushort(2));
+const uint4 qsa=xor_lanes(ea,ushort(1)),qsb=xor_lanes(eb,ushort(1));
+const uint4 ha=xor_lanes(wa,ushort(4)),hb=xor_lanes(fb,ushort(4));
+const uint4 h1a=xor_lanes(ha,ushort(1)),h1b=xor_lanes(hb,ushort(1));
+const uint4 h2a=xor_lanes(ha,ushort(2)),h2b=xor_lanes(hb,ushort(2));
+const uint4 hha=xor_lanes(h1a,ushort(2)),hhb=xor_lanes(h1b,ushort(2));
+acc_b=acc_mul_u(acc_b,sel_b?pa:ea,sel_b?pb:eb);
+if((l&3u)==(j&3u)){qa=qsa;qb=qsb;}
+const uint4 ca=l<4u?ha:(sel_b?h1a:h2a),cb=l<4u?hb:(sel_b?h1b:h2b);
+acc_c=acc_mul_u(acc_c,ca,cb);
+acc_a=acc_mul_u(acc_a,l==0u?hha:wa,l==0u?hhb:fb);
+if((j&3u)==3u){acc_d=acc_mul_u(acc_d,qa,qb);}}
+uint4 ra=gf_reduce_u(acc_a),rb=gf_reduce_u(acc_b),rc=gf_reduce_u(acc_c),rd=gf_reduce_u(acc_d);
+if(g!=0u){constant uint4* gt=tab_g+(g-1u)*512u;
+ra=mul_rho16b_c(ra,gt);rb=mul_rho16b_c(rb,gt);rc=mul_rho16b_c(rc,gt);rd=mul_rho16b_c(rd,gt);}
+ra=xor_lanes(xor_lanes(ra,ushort(8)),ushort(16));rb=xor_lanes(xor_lanes(rb,ushort(8)),ushort(16));
+rc=xor_lanes(xor_lanes(rc,ushort(8)),ushort(16));rd=xor_lanes(xor_lanes(rd,ushort(8)),ushort(16));
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if((lid&31u)<8u){const uint base=sg*32u+l;
+tab_j[base]=ra;tab_j[base+8u]=rb;tab_j[base+16u]=rc;tab_j[base+24u]=rd;}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+U256u w=clmul128_u(qs_tab[quarter*8u+sg],tab_j[lid]);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+tab_j[lid]=w.lo;tab_j[256u+lid]=w.hi;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if(lid<32u){uint4 slo=tab_j[lid],shi=tab_j[256u+lid];
+for(uint k=1u;k<8u;k++){slo^=tab_j[(k<<5)+lid];shi^=tab_j[256u+(k<<5)+lid];}
+banks[(ulong(tg)<<5)+lid]=ulong4(
+ulong(slo.x)|(ulong(slo.y)<<32),ulong(slo.z)|(ulong(slo.w)<<32),
+ulong(shi.x)|(ulong(shi.y)<<32),ulong(shi.z)|(ulong(shi.w)<<32));}}
+"#;
 
-    const uint chunk = tg >> 2;
-    const uint quarter = tg & 3u;
-    const uint l = lid & 7u;
-    const uint4 one = uint4(1u, 0u, 0u, 0u);
-    // Round b: pair sums at lanes 1, 2, 5, 6, even/odd quad sums at 0, 3,
-    // 4, 7; round c: halves at lanes 0..3, half-pair sums at 5, 6 and 4, 7.
-    const bool sel_b = ((l ^ (l >> 1u)) & 1u) != 0u;
-    device const uint4* ai = a_in + ulong(chunk) * T56_IN_A;
-    device const uint4* bi = b_in + ulong(chunk) * T56_IN_B;
-    device uint4* ao = a_out + ulong(chunk) * T56_OUT;
-    device uint4* bo = b_out + ulong(chunk) * T56_OUT;
-    device const uint4* eq_odd = consts + 1024u;
-    ulong4 acc_a = ulong4(0ul), acc_b = ulong4(0ul), acc_c = ulong4(0ul), acc_d = ulong4(0ul);
-    uint4 qa = uint4(0u), qb = uint4(0u);
-    for (uint j = 0u; j < 8u; j++) {
-        const uint o = (quarter << 11) + (j << 8) + lid;
-        const uint y = o >> 3;
-        const uint blk = y >> 1;
-        const uint hsel = y & 1u;
-        const bool tail = (hsel != 0u) && (l == 7u);
-        const uint sup = (blk >> 2) * 244u;
-        uint4 a0, a1, a2, a3;
-        if (tail) {
-            a0 = ai[sup + 240u + (blk & 3u)];
-            a1 = uint4(0u); a2 = uint4(0u); a3 = uint4(0u);
-        } else {
-            const uint p = sup + 60u * (blk & 3u) + (hsel << 5) + (l << 2);
-            a0 = ai[p]; a1 = ai[p + 1u]; a2 = ai[p + 2u]; a3 = ai[p + 3u];
-        }
-        // b-one-packed: block blk's inputs 4..58 at 56 blk + 0..54 and its
-        // input 60 at 56 blk + 55; inputs 0..3 and 59 are one, 61..63 zero.
-        const uint bm = blk * 56u;
-        uint4 b0, b1, b2, b3;
-        if (hsel == 0u && l == 0u) {
-            b0 = one; b1 = one; b2 = one; b3 = one;
-        } else if (tail) {
-            b0 = bi[bm + 55u];
-            b1 = uint4(0u); b2 = uint4(0u); b3 = uint4(0u);
-        } else {
-            const uint q = bm + (hsel << 5) + (l << 2) - 4u;
-            b0 = bi[q]; b1 = bi[q + 1u]; b2 = bi[q + 2u];
-            if (hsel != 0u && l == 6u) { b3 = one; } else { b3 = bi[q + 3u]; }
-        }
-        const uint4 fa0 = a0 ^ mul_rho32(a0 ^ a1, tab);
-        const uint4 fa1 = a2 ^ mul_rho32(a2 ^ a3, tab);
-        const uint4 fa = fa0 ^ mul_rho16b(fa0 ^ fa1, tab + 1024);
-        const uint4 fb0 = b0 ^ mul_rho32(b0 ^ b1, tab);
-        const uint4 fb1 = b2 ^ mul_rho32(b2 ^ b3, tab);
-        const uint4 fb = fb0 ^ mul_rho16b(fb0 ^ fb1, tab + 1024);
-        ao[o] = fa;
-        bo[o] = fb;
-        const uint4 wa = gf_reduce(clmul128(eq_odd[y], fa));
-        const uint4 pa = xor_lanes(wa, ushort(1)), pb = xor_lanes(fb, ushort(1));
-        const uint4 ea = xor_lanes(wa, ushort(2)), eb = xor_lanes(fb, ushort(2));
-        const uint4 qsa = xor_lanes(ea, ushort(1)), qsb = xor_lanes(eb, ushort(1));
-        const uint4 ha = xor_lanes(wa, ushort(4)), hb = xor_lanes(fb, ushort(4));
-        const uint4 h1a = xor_lanes(ha, ushort(1)), h1b = xor_lanes(hb, ushort(1));
-        const uint4 h2a = xor_lanes(ha, ushort(2)), h2b = xor_lanes(hb, ushort(2));
-        const uint4 hha = xor_lanes(h1a, ushort(2)), hhb = xor_lanes(h1b, ushort(2));
-        acc_b = acc_mul(acc_b, sel_b ? pa : ea, sel_b ? pb : eb);
-        if ((l & 3u) == (j & 3u)) { qa = qsa; qb = qsb; }
-        const uint4 ca = l < 4u ? ha : (sel_b ? h1a : h2a);
-        const uint4 cb = l < 4u ? hb : (sel_b ? h1b : h2b);
-        acc_c = acc_mul(acc_c, ca, cb);
-        acc_a = acc_mul(acc_a, l == 0u ? hha : wa, l == 0u ? hhb : fb);
-        if ((j & 3u) == 3u) { acc_d = acc_mul(acc_d, qa, qb); }
+fn fill_bt_bytes(dst: &mut [F128], rho: F128, n_bytes: usize) {
+    let mut pw = [F128::ZERO; 32];
+    pw[0] = rho;
+    for p in 1..(8 * n_bytes) {
+        pw[p] = crate::field::mul_by_x(pw[p - 1]);
     }
-    acc_a = xor_lanes4(acc_a, ushort(8));
-    acc_b = xor_lanes4(acc_b, ushort(8));
-    acc_c = xor_lanes4(acc_c, ushort(8));
-    acc_d = xor_lanes4(acc_d, ushort(8));
-    acc_a = xor_lanes4(acc_a, ushort(16));
-    acc_b = xor_lanes4(acc_b, ushort(16));
-    acc_c = xor_lanes4(acc_c, ushort(16));
-    acc_d = xor_lanes4(acc_d, ushort(16));
-    // Retire every table reader before reusing `tab` as the 8 KiB reduction buffer.
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    threadgroup ulong4* red = reinterpret_cast<threadgroup ulong4*>(tab);
-    if ((lid & 31u) < 8u) {
-        const uint base = (lid >> 5) * 32u + l;
-        red[base] = acc_a;
-        red[base + 8u] = acc_b;
-        red[base + 16u] = acc_c;
-        red[base + 24u] = acc_d;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lid < 32u) {
-        ulong4 s = red[lid];
-        for (uint k = 1u; k < 8u; k++) { s ^= red[(k << 5) + lid]; }
-        banks[(ulong(tg) << 5) + lid] = s;
+    for k in 0..n_bytes {
+        let bank = &mut dst[k * 256..(k + 1) * 256];
+        bank[0] = F128::ZERO;
+        let base = 8 * k;
+        for v in 1..256usize {
+            bank[v] = bank[v & (v - 1)] + pw[base + v.trailing_zeros() as usize];
+        }
     }
 }
-"#;
+
+fn fill_nib_bytes(dst: &mut [F128], rho: F128, n_bytes: usize) {
+    let mut pw = [F128::ZERO; 16];
+    pw[0] = rho;
+    for p in 1..(8 * n_bytes) {
+        pw[p] = crate::field::mul_by_x(pw[p - 1]);
+    }
+    for k in 0..n_bytes {
+        for h in 0..2 {
+            let bank = &mut dst[k * 32 + h * 16..k * 32 + (h + 1) * 16];
+            bank[0] = F128::ZERO;
+            let base = 8 * k + 4 * h;
+            for v in 1..16usize {
+                bank[v] = bank[v & (v - 1)] + pw[base + v.trailing_zeros() as usize];
+            }
+        }
+    }
+}
+
+fn t56_tensor_consts_into(out: &mut [F128], rho_a: F128, rho_b: F128, eq_lo: &[F128]) -> bool {
+    let e0 = eq_lo[3];
+    if e0 == F128::ZERO {
+        return false;
+    }
+    let inv0 = e0.inv();
+    let q_f: [F128; 4] = core::array::from_fn(|q| eq_lo[4 * (q << 8) + 3]);
+    let j_f: [F128; 8] = core::array::from_fn(|j| if j == 0 { F128::ONE } else { eq_lo[4 * (j << 5) + 3] * inv0 });
+    let s_f: [F128; 8] = core::array::from_fn(|sg| if sg == 0 { F128::ONE } else { eq_lo[4 * (sg << 2) + 3] * inv0 });
+    let g_f: [F128; 4] = core::array::from_fn(|g| if g == 0 { F128::ONE } else { eq_lo[4 * g + 3] * inv0 });
+    let mut qs = [F128::ZERO; 32];
+    for q in 0..4 {
+        for sg in 0..8 {
+            qs[q * 8 + sg] = q_f[q] * s_f[sg];
+        }
+    }
+    let mut jg = [F128::ZERO; 32];
+    for j in 0..8 {
+        for g in 0..4 {
+            jg[j * 4 + g] = j_f[j] * g_f[g];
+        }
+    }
+    for y in 0..zc_t56::GROUPS {
+        let q = y >> 8;
+        let j = (y >> 5) & 7;
+        let sg = (y >> 2) & 7;
+        let g = y & 3;
+        if qs[q * 8 + sg] * jg[j * 4 + g] != eq_lo[4 * y + 3] {
+            return false;
+        }
+    }
+    fill_bt_bytes(&mut out[0..1024], rho_a, 4);
+    fill_bt_bytes(&mut out[1024..2048], rho_b, 4);
+    for gi in 1..4 {
+        fill_bt_bytes(&mut out[2048 + (gi - 1) * 512..2048 + gi * 512], g_f[gi], 2);
+    }
+    for ji in 1..8 {
+        fill_nib_bytes(&mut out[3584 + (ji - 1) * 64..3584 + ji * 64], j_f[ji], 2);
+    }
+    out[4032..4064].copy_from_slice(&qs);
+    true
+}
 
 /// The fold pipeline and the device it was built on, built once per
 /// process (prewarm thread, else the first launch); `None` = the source did
@@ -401,7 +355,7 @@ static ZC_T56_FIRED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 
 unsafe fn zc_t56_alloc(gpu: &Gpu, cap: usize) -> Result<ZcT56, String> {
     let mut made: Vec<Id> = Vec::with_capacity(5);
-    for len in [CONSTS * 16, cap * BANKS * 32, cap * OUT * 16, cap * OUT * 16, 16] {
+    for len in [T56_CONSTS * 16, cap * BANKS * 32, cap * OUT * 16, cap * OUT * 16, 16] {
         match unsafe { gpu.new_buffer(len) } {
             Ok(b) => made.push(b),
             Err(e) => {
@@ -553,8 +507,10 @@ pub(crate) fn launch_zc_t56_prefix(
     }
     unsafe {
         // The previous job was joined, so nothing in flight reads these.
-        let consts = std::slice::from_raw_parts_mut(gpu.buffer_contents(state.consts_buf).cast::<F128>(), CONSTS);
-        zc_t56::consts_into(consts, rho_a, rho_b, eq_lo);
+        let consts = std::slice::from_raw_parts_mut(gpu.buffer_contents(state.consts_buf).cast::<F128>(), T56_CONSTS);
+        if !t56_tensor_consts_into(consts, rho_a, rho_b, eq_lo) {
+            return None;
+        }
         let pool = gpu.pool_push();
         let submitted = (|| -> Result<Id, String> {
             let cb = gpu.command_buffer()?;
@@ -754,8 +710,10 @@ pub(crate) fn launch_zc_t56_loop(
         return None;
     }
     unsafe {
-        let consts = std::slice::from_raw_parts_mut(gpu.buffer_contents(state.consts_buf).cast::<F128>(), CONSTS);
-        zc_t56::consts_into(consts, rho_a, rho_b, eq_lo);
+        let consts = std::slice::from_raw_parts_mut(gpu.buffer_contents(state.consts_buf).cast::<F128>(), T56_CONSTS);
+        if !t56_tensor_consts_into(consts, rho_a, rho_b, eq_lo) {
+            return None;
+        }
         let cut = gpu.buffer_contents(state.cut_buf).cast::<u32>();
         cut.write_volatile(zc_t56::HI as u32);
         let base = state.next_value;

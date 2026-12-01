@@ -239,15 +239,37 @@ impl Dual {
         } else {
             None
         };
-        let dot_pair = |a: &[F128], b: &[F128]| -> [F128; 2] {
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        let prep8 = if lane_weights.len() == 8
+            && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_C2_PREP64").is_none())
+        {
+            Some(crate::field::f128_slice::prepare_fold_weight_8(
+                lane_weights.as_slice().try_into().unwrap(),
+            ))
+        } else {
+            None
+        };
+        let dot_quad = |r0: &[F128], r1: &[F128], r2: &[F128], r3: &[F128]| -> [F128; 4] {
             #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
             if let Some(ref prep) = prep64 {
-                if a.len() == 64 && b.len() == 64 {
-                    let shared = c2_shared_tail_enabled() && a[ROW_HEAD..] == b[ROW_HEAD..];
-                    return crate::field::f128_slice::fold_pair64_prep64(prep, a, b, shared);
+                if r0.len() == 64 && r1.len() == 64 && r2.len() == 64 && r3.len() == 64 {
+                    let st = c2_shared_tail_enabled();
+                    let s01 = st && r0[ROW_HEAD..] == r1[ROW_HEAD..];
+                    let s23 = st && r2[ROW_HEAD..] == r3[ROW_HEAD..];
+                    return crate::field::f128_slice::fold_quad64_prep64(
+                        prep, r0, r1, r2, r3, s01, s23,
+                    );
                 }
             }
-            row_dot_pair(a, b, &lane_weights)
+            #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+            if let Some(ref prep) = prep8 {
+                if r0.len() == 8 && r1.len() == 8 && r2.len() == 8 && r3.len() == 8 {
+                    return crate::field::f128_slice::fold_quad8_prep8(prep, r0, r1, r2, r3);
+                }
+            }
+            let [a, b] = row_dot_pair(r0, r1, &lane_weights);
+            let [c, d] = row_dot_pair(r2, r3, &lane_weights);
+            [a, b, c, d]
         };
         let weights: Vec<F128> = if queries.is_empty() {
             Vec::new()
@@ -282,8 +304,14 @@ impl Dual {
                     let base = q & !mask;
                     let qoff = q - base;
                     let mut cache = [F128::ZERO; 16];
-                    for j in (0..cache_len).step_by(2) {
-                        [cache[j], cache[j + 1]] = dot_pair(row(base + j), row(base + j + 1));
+                    for j in (0..cache_len).step_by(4) {
+                        let q4 = dot_quad(
+                            row(base + j),
+                            row(base + j + 1),
+                            row(base + j + 2),
+                            row(base + j + 3),
+                        );
+                        cache[j..j + 4].copy_from_slice(&q4);
                     }
                     let enf = w.mul_unreduced(cache[qoff]);
                     *stage_out = invert_local_staged(
@@ -323,8 +351,14 @@ impl Dual {
                 let base = q & !mask;
                 let qoff = q - base;
                 let mut cache = [F128::ZERO; 16];
-                for j in (0..cache_len).step_by(2) {
-                    [cache[j], cache[j + 1]] = dot_pair(row(base + j), row(base + j + 1));
+                for j in (0..cache_len).step_by(4) {
+                    let q4 = dot_quad(
+                        row(base + j),
+                        row(base + j + 1),
+                        row(base + j + 2),
+                        row(base + j + 3),
+                    );
+                    cache[j..j + 4].copy_from_slice(&q4);
                 }
                 enf_sum ^= w.mul_unreduced(cache[qoff]);
                 *stage_out = invert_local_staged(

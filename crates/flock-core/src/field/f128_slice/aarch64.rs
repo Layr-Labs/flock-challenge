@@ -449,14 +449,14 @@ pub(super) unsafe fn round0_and_round1_lookahead(
         debug_assert_eq!(witness.len(), basis.len());
         debug_assert!(witness.len().is_multiple_of(4));
 
-        let mut a_c0 = TriNeon::zero();
-        let mut a_c1_endpoint = TriNeon::zero();
-        let mut a_c2 = TriNeon::zero();
-        let mut a_u0_second = TriNeon::zero();
-        let mut a_u2_second = TriNeon::zero();
-        let mut a_c3 = TriNeon::zero();
-        let mut a_c4_endpoint = TriNeon::zero();
-        let mut a_c5 = TriNeon::zero();
+        let mut a_c0 = KaraNeon::zero();
+        let mut a_c1_endpoint = KaraNeon::zero();
+        let mut a_c2 = KaraNeon::zero();
+        let mut a_u0_second = KaraNeon::zero();
+        let mut a_u2_second = KaraNeon::zero();
+        let mut a_c3 = KaraNeon::zero();
+        let mut a_c4_endpoint = KaraNeon::zero();
+        let mut a_c5 = KaraNeon::zero();
 
         let mut i = 0usize;
         while i < witness.len() {
@@ -473,33 +473,24 @@ pub(super) unsafe fn round0_and_round1_lookahead(
             let sb0 = veorq_u64(b0, b1);
             let sa1 = veorq_u64(a2, a3);
             let sb1 = veorq_u64(b2, b3);
-            tri_acc_q(&mut a_c0, a0, b0);
-            tri_acc_q(&mut a_c1_endpoint, a1, b1);
-            tri_acc_q(&mut a_c2, sa0, sb0);
-            tri_acc_q(&mut a_u0_second, a2, b2);
-            tri_acc_q(&mut a_u2_second, sa1, sb1);
-
-            let even_a = veorq_u64(a0, a2);
-            let even_b = veorq_u64(b0, b2);
+            kara_acc_pair(&mut a_c0, &mut a_c1_endpoint, a0, b0, a1, b1);
+            kara_acc_pair(&mut a_c2, &mut a_u2_second, sa0, sb0, sa1, sb1);
+            kara_acc_pair(&mut a_u0_second, &mut a_c3, a2, b2, veorq_u64(a0, a2), veorq_u64(b0, b2));
             let odd_a = veorq_u64(a1, a3);
             let odd_b = veorq_u64(b1, b3);
-            let sum_a = veorq_u64(even_a, odd_a);
-            let sum_b = veorq_u64(even_b, odd_b);
-            tri_acc_q(&mut a_c3, even_a, even_b);
-            tri_acc_q(&mut a_c4_endpoint, odd_a, odd_b);
-            tri_acc_q(&mut a_c5, sum_a, sum_b);
+            kara_acc_pair(&mut a_c4_endpoint, &mut a_c5, odd_a, odd_b, veorq_u64(veorq_u64(a0, a2), odd_a), veorq_u64(veorq_u64(b0, b2), odd_b));
             i += 4;
         }
 
         let red = |value: WideNeon| transmute::<uint64x2_t, F128>(reduce_wide(value));
-        let c0 = red(tri_to_wide(a_c0));
-        let c2 = red(tri_to_wide(a_c2));
-        let c3 = red(tri_to_wide(a_c3));
-        let c5 = red(tri_to_wide(a_c5));
-        let c1 = red(tri_to_wide(a_c1_endpoint)) + c0 + c2;
-        let c4 = red(tri_to_wide(a_c4_endpoint)) + c3 + c5;
-        let u0 = c0 + red(tri_to_wide(a_u0_second));
-        let u2 = c2 + red(tri_to_wide(a_u2_second));
+        let c0 = red(kara_to_wide(a_c0));
+        let c2 = red(kara_to_wide(a_c2));
+        let c3 = red(kara_to_wide(a_c3));
+        let c5 = red(kara_to_wide(a_c5));
+        let c1 = red(kara_to_wide(a_c1_endpoint)) + c0 + c2;
+        let c4 = red(kara_to_wide(a_c4_endpoint)) + c3 + c5;
+        let u0 = c0 + red(kara_to_wide(a_u0_second));
+        let u2 = c2 + red(kara_to_wide(a_u2_second));
         ((u0, u2), [c0, c1, c2, c3, c4, c5])
     }
 }
@@ -1050,6 +1041,175 @@ pub(super) unsafe fn fold_pair64_prep64(
     }
 }
 
+#[repr(C, align(16))]
+pub(crate) struct PreparedFoldWeight8 {
+    triples: [[F128; 3]; 4],
+}
+
+#[target_feature(enable = "aes")]
+pub(super) unsafe fn prepare_fold_weight_8(weight: &[F128; 8]) -> PreparedFoldWeight8 {
+    let mut triples = [[F128::ZERO; 3]; 4];
+    unsafe {
+        let w = weight.as_ptr();
+        for p in 0..4 {
+            let (w0, w1) = load_pair_whole(w.add(2 * p));
+            let w_lo = vuzp1q_u64(w0, w1);
+            let w_hi = vuzp2q_u64(w0, w1);
+            let w_mid = veorq_u64(w_lo, w_hi);
+            triples[p][0] = transmute::<uint64x2_t, F128>(w_lo);
+            triples[p][1] = transmute::<uint64x2_t, F128>(w_hi);
+            triples[p][2] = transmute::<uint64x2_t, F128>(w_mid);
+        }
+    }
+    PreparedFoldWeight8 { triples }
+}
+
+/// Four-row 8-bank dot product `[r0·w, r1·w, r2·w, r3·w]` sharing pre-unzipped
+/// weights (`PreparedFoldWeight8`).
+#[inline]
+#[target_feature(enable = "aes")]
+pub(super) unsafe fn fold_quad8_prep8(
+    prep: &PreparedFoldWeight8,
+    r0: &[F128],
+    r1: &[F128],
+    r2: &[F128],
+    r3: &[F128],
+) -> [F128; 4] {
+    unsafe {
+        debug_assert!(r0.len() >= 8 && r1.len() >= 8 && r2.len() >= 8 && r3.len() >= 8);
+        let mut acc = [KaraNeon::zero(); 4];
+        let mut wp = prep.triples.as_ptr().cast::<F128>();
+        let mut p0 = r0.as_ptr();
+        let mut p1 = r1.as_ptr();
+        let mut p2 = r2.as_ptr();
+        let mut p3 = r3.as_ptr();
+        for _ in 0..4 {
+            let (w_lo, w_hi) = load_pair_whole(wp);
+            let w_mid = load_whole(wp.add(2));
+            let (a0, a1) = load_pair_whole(p0);
+            kara_acc_two_banks(&mut acc[0], a0, a1, w_lo, w_hi, w_mid);
+            let (b0, b1) = load_pair_whole(p1);
+            kara_acc_two_banks(&mut acc[1], b0, b1, w_lo, w_hi, w_mid);
+            let (c0, c1) = load_pair_whole(p2);
+            kara_acc_two_banks(&mut acc[2], c0, c1, w_lo, w_hi, w_mid);
+            let (d0, d1) = load_pair_whole(p3);
+            kara_acc_two_banks(&mut acc[3], d0, d1, w_lo, w_hi, w_mid);
+            wp = wp.add(3);
+            p0 = p0.add(2);
+            p1 = p1.add(2);
+            p2 = p2.add(2);
+            p3 = p3.add(2);
+        }
+        let lo = reduce_wide_pair(kara_to_wide(acc[0]), kara_to_wide(acc[1]));
+        let hi = reduce_wide_pair(kara_to_wide(acc[2]), kara_to_wide(acc[3]));
+        [
+            transmute::<uint64x2_t, F128>(lo[0]),
+            transmute::<uint64x2_t, F128>(lo[1]),
+            transmute::<uint64x2_t, F128>(hi[0]),
+            transmute::<uint64x2_t, F128>(hi[1]),
+        ]
+    }
+}
+
+/// Four-row 64-bank dot product `[r0·w, r1·w, r2·w, r3·w]` sharing pre-unzipped
+/// weights (`PreparedFoldWeight64`). When `shared01` (resp. `shared23`) is true,
+/// banks `58..64` are computed once per equal pair and XORed into both accumulators.
+#[inline]
+#[target_feature(enable = "aes")]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn fold_quad64_prep64(
+    prep: &PreparedFoldWeight64,
+    r0: &[F128],
+    r1: &[F128],
+    r2: &[F128],
+    r3: &[F128],
+    shared01: bool,
+    shared23: bool,
+) -> [F128; 4] {
+    unsafe {
+        debug_assert!(r0.len() >= 64 && r1.len() >= 64 && r2.len() >= 64 && r3.len() >= 64);
+        let mut acc = [KaraNeon::zero(); 4];
+        let mut wp = prep.triples.as_ptr().cast::<F128>();
+        let mut p0 = r0.as_ptr();
+        let mut p1 = r1.as_ptr();
+        let mut p2 = r2.as_ptr();
+        let mut p3 = r3.as_ptr();
+        let end = if shared01 || shared23 { 58usize } else { 64usize };
+        let mut bank = 0usize;
+        while bank < end {
+            let (w_lo, w_hi) = load_pair_whole(wp);
+            let w_mid = load_whole(wp.add(2));
+            let (a0, a1) = load_pair_whole(p0);
+            kara_acc_two_banks(&mut acc[0], a0, a1, w_lo, w_hi, w_mid);
+            let (b0, b1) = load_pair_whole(p1);
+            kara_acc_two_banks(&mut acc[1], b0, b1, w_lo, w_hi, w_mid);
+            let (c0, c1) = load_pair_whole(p2);
+            kara_acc_two_banks(&mut acc[2], c0, c1, w_lo, w_hi, w_mid);
+            let (d0, d1) = load_pair_whole(p3);
+            kara_acc_two_banks(&mut acc[3], d0, d1, w_lo, w_hi, w_mid);
+            wp = wp.add(3);
+            p0 = p0.add(2);
+            p1 = p1.add(2);
+            p2 = p2.add(2);
+            p3 = p3.add(2);
+            bank += 2;
+        }
+        if shared01 || shared23 {
+            let mut t01 = KaraNeon::zero();
+            let mut t23 = KaraNeon::zero();
+            for _ in 0..3 {
+                let (w_lo, w_hi) = load_pair_whole(wp);
+                let w_mid = load_whole(wp.add(2));
+                if shared01 {
+                    let (a0, a1) = load_pair_whole(p0);
+                    kara_acc_two_banks(&mut t01, a0, a1, w_lo, w_hi, w_mid);
+                } else {
+                    let (a0, a1) = load_pair_whole(p0);
+                    kara_acc_two_banks(&mut acc[0], a0, a1, w_lo, w_hi, w_mid);
+                    let (b0, b1) = load_pair_whole(p1);
+                    kara_acc_two_banks(&mut acc[1], b0, b1, w_lo, w_hi, w_mid);
+                }
+                if shared23 {
+                    let (c0, c1) = load_pair_whole(p2);
+                    kara_acc_two_banks(&mut t23, c0, c1, w_lo, w_hi, w_mid);
+                } else {
+                    let (c0, c1) = load_pair_whole(p2);
+                    kara_acc_two_banks(&mut acc[2], c0, c1, w_lo, w_hi, w_mid);
+                    let (d0, d1) = load_pair_whole(p3);
+                    kara_acc_two_banks(&mut acc[3], d0, d1, w_lo, w_hi, w_mid);
+                }
+                wp = wp.add(3);
+                p0 = p0.add(2);
+                p1 = p1.add(2);
+                p2 = p2.add(2);
+                p3 = p3.add(2);
+            }
+            if shared01 {
+                for a in &mut acc[0..2] {
+                    a.ll = veorq_u64(a.ll, t01.ll);
+                    a.hh = veorq_u64(a.hh, t01.hh);
+                    a.mm = veorq_u64(a.mm, t01.mm);
+                }
+            }
+            if shared23 {
+                for a in &mut acc[2..4] {
+                    a.ll = veorq_u64(a.ll, t23.ll);
+                    a.hh = veorq_u64(a.hh, t23.hh);
+                    a.mm = veorq_u64(a.mm, t23.mm);
+                }
+            }
+        }
+        let lo = reduce_wide_pair(kara_to_wide(acc[0]), kara_to_wide(acc[1]));
+        let hi = reduce_wide_pair(kara_to_wide(acc[2]), kara_to_wide(acc[3]));
+        [
+            transmute::<uint64x2_t, F128>(lo[0]),
+            transmute::<uint64x2_t, F128>(lo[1]),
+            transmute::<uint64x2_t, F128>(hi[0]),
+            transmute::<uint64x2_t, F128>(hi[1]),
+        ]
+    }
+}
+
 /// Fixed 128-bank by 64-lane bank-major fold for the ranked zerocheck AB
 /// completion. Two consecutive weights are unzipped once and shared across
 /// four adjacent lanes with macro-fused [`KaraNeon`] accumulators.
@@ -1171,10 +1331,11 @@ pub(super) unsafe fn round0(witness: &[F128], basis: &[F128]) -> (F128, F128) {
         debug_assert_eq!(witness.len(), basis.len());
         debug_assert!(witness.len().is_multiple_of(2));
 
-        let mut u0_a = TriNeon::zero();
-        let mut u0_b = TriNeon::zero();
-        let mut u2_a = TriNeon::zero();
-        let mut u2_b = TriNeon::zero();
+        // Two KaraNeon accumulators: the two `u0` products of a 4-slot step
+        // share one unzipped Karatsuba pass, as do the two `u2` products
+        // (12 carry-less multiplies per step instead of 16).
+        let mut u0 = KaraNeon::zero();
+        let mut u2 = KaraNeon::zero();
 
         let n = witness.len();
         let main = n & !3;
@@ -1186,26 +1347,26 @@ pub(super) unsafe fn round0(witness: &[F128], basis: &[F128]) -> (F128, F128) {
             let (a2, a3) = load_pair_whole(wp.add(i + 2));
             let (b0, b1) = load_pair_whole(bp.add(i));
             let (b2, b3) = load_pair_whole(bp.add(i + 2));
-            tri_acc_q(&mut u0_a, a0, b0);
-            tri_acc_q(&mut u0_b, a2, b2);
-            tri_acc_q(&mut u2_a, veorq_u64(a0, a1), veorq_u64(b0, b1));
-            tri_acc_q(&mut u2_b, veorq_u64(a2, a3), veorq_u64(b2, b3));
+            let b02_lo = vuzp1q_u64(b0, b2);
+            let b02_hi = vuzp2q_u64(b0, b2);
+            let b02_mid = veorq_u64(b02_lo, b02_hi);
+            kara_acc_two_banks(&mut u0, a0, a2, b02_lo, b02_hi, b02_mid);
+            let s01 = veorq_u64(b0, b1);
+            let s23 = veorq_u64(b2, b3);
+            let s_lo = vuzp1q_u64(s01, s23);
+            let s_hi = vuzp2q_u64(s01, s23);
+            let s_mid = veorq_u64(s_lo, s_hi);
+            kara_acc_two_banks(&mut u2, veorq_u64(a0, a1), veorq_u64(a2, a3), s_lo, s_hi, s_mid);
             i += 4;
         }
         while i < n {
             let (a0, a1) = load_pair_whole(wp.add(i));
             let (b0, b1) = load_pair_whole(bp.add(i));
-            tri_acc_q(&mut u0_a, a0, b0);
-            tri_acc_q(&mut u2_a, veorq_u64(a0, a1), veorq_u64(b0, b1));
+            kara_acc_pair(&mut u0, &mut u2, a0, b0, veorq_u64(a0, a1), veorq_u64(b0, b1));
             i += 2;
         }
 
-        for (left, right) in [(&mut u0_a, u0_b), (&mut u2_a, u2_b)] {
-            left.ll = veorq_u64(left.ll, right.ll);
-            left.hh = veorq_u64(left.hh, right.hh);
-            left.cross = veorq_u64(left.cross, right.cross);
-        }
-        let reduced = reduce_wide_pair(tri_to_wide(u0_a), tri_to_wide(u2_a));
+        let reduced = reduce_wide_pair(kara_to_wide(u0), kara_to_wide(u2));
         (
             transmute::<uint64x2_t, F128>(reduced[0]),
             transmute::<uint64x2_t, F128>(reduced[1]),
@@ -1504,59 +1665,68 @@ unsafe fn fold_two_and_msg_impl<const PREP: bool>(
     unsafe {
         let r_q = transmute::<F128, uint64x2_t>(r);
         let r_prep = const_prep(r_q);
-        let mut u0 = TriNeon::zero();
-        let mut u2 = TriNeon::zero();
+        let mut u0_a = TriNeon::zero();
+        let mut u0_b = TriNeon::zero();
+        let mut u2_a = TriNeon::zero();
+        let mut u2_b = TriNeon::zero();
+        let main = nf.len() & !3;
         let mut t = 0;
+        macro_rules! step_pair {
+            ($t_idx:expr, $u0:expr, $u2:expr) => {{
+                let source = 2 * (base + $t_idx);
+                let (f_even0, f_odd0) = load_pair_whole(f.as_ptr().add(source));
+                let (f_even1, f_odd1) = load_pair_whole(f.as_ptr().add(source + 2));
+                let (b_even0, b_odd0) = load_pair_whole(b.as_ptr().add(source));
+                let (b_even1, b_odd1) = load_pair_whole(b.as_ptr().add(source + 2));
+                let (f0, f1) = if PREP {
+                    (
+                        mul_const_prep_xor(r_prep, veorq_u64(f_even0, f_odd0), f_even0),
+                        mul_const_prep_xor(r_prep, veorq_u64(f_even1, f_odd1), f_even1),
+                    )
+                } else {
+                    let folded_f = mul_const_vec2_pmred(
+                        r_q,
+                        veorq_u64(f_even0, f_odd0),
+                        veorq_u64(f_even1, f_odd1),
+                    );
+                    (veorq_u64(f_even0, folded_f[0]), veorq_u64(f_even1, folded_f[1]))
+                };
+                let (b0, b1) = if PREP {
+                    (
+                        mul_const_prep_xor(r_prep, veorq_u64(b_even0, b_odd0), b_even0),
+                        mul_const_prep_xor(r_prep, veorq_u64(b_even1, b_odd1), b_even1),
+                    )
+                } else {
+                    let folded_b = mul_const_vec2_pmred(
+                        r_q,
+                        veorq_u64(b_even0, b_odd0),
+                        veorq_u64(b_even1, b_odd1),
+                    );
+                    (veorq_u64(b_even0, folded_b[0]), veorq_u64(b_even1, folded_b[1]))
+                };
+                vst1q_u64(nf.as_mut_ptr().add($t_idx).cast::<u64>(), f0);
+                vst1q_u64(nf.as_mut_ptr().add($t_idx + 1).cast::<u64>(), f1);
+                vst1q_u64(nb.as_mut_ptr().add($t_idx).cast::<u64>(), b0);
+                vst1q_u64(nb.as_mut_ptr().add($t_idx + 1).cast::<u64>(), b1);
+                tri_acc_q($u0, f0, b0);
+                tri_acc_q($u2, veorq_u64(f0, f1), veorq_u64(b0, b1));
+            }};
+        }
+        while t < main {
+            step_pair!(t, &mut u0_a, &mut u2_a);
+            step_pair!(t + 2, &mut u0_b, &mut u2_b);
+            t += 4;
+        }
         while t < nf.len() {
-            let source = 2 * (base + t);
-            let (f_even0, f_odd0) = load_pair_whole(f.as_ptr().add(source));
-            let (f_even1, f_odd1) = load_pair_whole(f.as_ptr().add(source + 2));
-            let (b_even0, b_odd0) = load_pair_whole(b.as_ptr().add(source));
-            let (b_even1, b_odd1) = load_pair_whole(b.as_ptr().add(source + 2));
-
-            let (f0, f1) = if PREP {
-                (
-                    mul_const_prep_xor(r_prep, veorq_u64(f_even0, f_odd0), f_even0),
-                    mul_const_prep_xor(r_prep, veorq_u64(f_even1, f_odd1), f_even1),
-                )
-            } else {
-                let folded_f = mul_const_vec2_pmred(
-                    r_q,
-                    veorq_u64(f_even0, f_odd0),
-                    veorq_u64(f_even1, f_odd1),
-                );
-                (
-                    veorq_u64(f_even0, folded_f[0]),
-                    veorq_u64(f_even1, folded_f[1]),
-                )
-            };
-            let (b0, b1) = if PREP {
-                (
-                    mul_const_prep_xor(r_prep, veorq_u64(b_even0, b_odd0), b_even0),
-                    mul_const_prep_xor(r_prep, veorq_u64(b_even1, b_odd1), b_even1),
-                )
-            } else {
-                let folded_b = mul_const_vec2_pmred(
-                    r_q,
-                    veorq_u64(b_even0, b_odd0),
-                    veorq_u64(b_even1, b_odd1),
-                );
-                (
-                    veorq_u64(b_even0, folded_b[0]),
-                    veorq_u64(b_even1, folded_b[1]),
-                )
-            };
-
-            vst1q_u64(nf.as_mut_ptr().add(t).cast::<u64>(), f0);
-            vst1q_u64(nf.as_mut_ptr().add(t + 1).cast::<u64>(), f1);
-            vst1q_u64(nb.as_mut_ptr().add(t).cast::<u64>(), b0);
-            vst1q_u64(nb.as_mut_ptr().add(t + 1).cast::<u64>(), b1);
-
-            tri_acc_q(&mut u0, f0, b0);
-            tri_acc_q(&mut u2, veorq_u64(f0, f1), veorq_u64(b0, b1));
+            step_pair!(t, &mut u0_a, &mut u2_a);
             t += 2;
         }
-        let reduced = reduce_wide_pair(tri_to_wide(u0), tri_to_wide(u2));
+        for (left, right) in [(&mut u0_a, u0_b), (&mut u2_a, u2_b)] {
+            left.ll = veorq_u64(left.ll, right.ll);
+            left.hh = veorq_u64(left.hh, right.hh);
+            left.cross = veorq_u64(left.cross, right.cross);
+        }
+        let reduced = reduce_wide_pair(tri_to_wide(u0_a), tri_to_wide(u2_a));
         (
             transmute::<uint64x2_t, F128>(reduced[0]),
             transmute::<uint64x2_t, F128>(reduced[1]),
@@ -1602,59 +1772,68 @@ unsafe fn fold_two_and_msg_in_place_impl<const PREP: bool>(
         let half = f.len() / 2;
         let r_q = transmute::<F128, uint64x2_t>(r);
         let r_prep = const_prep(r_q);
-        let mut u0 = TriNeon::zero();
-        let mut u2 = TriNeon::zero();
+        let mut u0_a = TriNeon::zero();
+        let mut u0_b = TriNeon::zero();
+        let mut u2_a = TriNeon::zero();
+        let mut u2_b = TriNeon::zero();
+        let main = half & !3;
         let mut t = 0;
+        macro_rules! step_pair {
+            ($t_idx:expr, $u0:expr, $u2:expr) => {{
+                let source = 2 * $t_idx;
+                let (f_even0, f_odd0) = load_pair_whole(f_ptr.add(source));
+                let (f_even1, f_odd1) = load_pair_whole(f_ptr.add(source + 2));
+                let (b_even0, b_odd0) = load_pair_whole(b_ptr.add(source));
+                let (b_even1, b_odd1) = load_pair_whole(b_ptr.add(source + 2));
+                let (f0, f1) = if PREP {
+                    (
+                        mul_const_prep_xor(r_prep, veorq_u64(f_even0, f_odd0), f_even0),
+                        mul_const_prep_xor(r_prep, veorq_u64(f_even1, f_odd1), f_even1),
+                    )
+                } else {
+                    let folded_f = mul_const_vec2_pmred(
+                        r_q,
+                        veorq_u64(f_even0, f_odd0),
+                        veorq_u64(f_even1, f_odd1),
+                    );
+                    (veorq_u64(f_even0, folded_f[0]), veorq_u64(f_even1, folded_f[1]))
+                };
+                let (b0, b1) = if PREP {
+                    (
+                        mul_const_prep_xor(r_prep, veorq_u64(b_even0, b_odd0), b_even0),
+                        mul_const_prep_xor(r_prep, veorq_u64(b_even1, b_odd1), b_even1),
+                    )
+                } else {
+                    let folded_b = mul_const_vec2_pmred(
+                        r_q,
+                        veorq_u64(b_even0, b_odd0),
+                        veorq_u64(b_even1, b_odd1),
+                    );
+                    (veorq_u64(b_even0, folded_b[0]), veorq_u64(b_even1, folded_b[1]))
+                };
+                vst1q_u64(f_ptr.add($t_idx).cast::<u64>(), f0);
+                vst1q_u64(f_ptr.add($t_idx + 1).cast::<u64>(), f1);
+                vst1q_u64(b_ptr.add($t_idx).cast::<u64>(), b0);
+                vst1q_u64(b_ptr.add($t_idx + 1).cast::<u64>(), b1);
+                tri_acc_q($u0, f0, b0);
+                tri_acc_q($u2, veorq_u64(f0, f1), veorq_u64(b0, b1));
+            }};
+        }
+        while t < main {
+            step_pair!(t, &mut u0_a, &mut u2_a);
+            step_pair!(t + 2, &mut u0_b, &mut u2_b);
+            t += 4;
+        }
         while t < half {
-            let source = 2 * t;
-            let (f_even0, f_odd0) = load_pair_whole(f_ptr.add(source));
-            let (f_even1, f_odd1) = load_pair_whole(f_ptr.add(source + 2));
-            let (b_even0, b_odd0) = load_pair_whole(b_ptr.add(source));
-            let (b_even1, b_odd1) = load_pair_whole(b_ptr.add(source + 2));
-
-            let (f0, f1) = if PREP {
-                (
-                    mul_const_prep_xor(r_prep, veorq_u64(f_even0, f_odd0), f_even0),
-                    mul_const_prep_xor(r_prep, veorq_u64(f_even1, f_odd1), f_even1),
-                )
-            } else {
-                let folded_f = mul_const_vec2_pmred(
-                    r_q,
-                    veorq_u64(f_even0, f_odd0),
-                    veorq_u64(f_even1, f_odd1),
-                );
-                (
-                    veorq_u64(f_even0, folded_f[0]),
-                    veorq_u64(f_even1, folded_f[1]),
-                )
-            };
-            let (b0, b1) = if PREP {
-                (
-                    mul_const_prep_xor(r_prep, veorq_u64(b_even0, b_odd0), b_even0),
-                    mul_const_prep_xor(r_prep, veorq_u64(b_even1, b_odd1), b_even1),
-                )
-            } else {
-                let folded_b = mul_const_vec2_pmred(
-                    r_q,
-                    veorq_u64(b_even0, b_odd0),
-                    veorq_u64(b_even1, b_odd1),
-                );
-                (
-                    veorq_u64(b_even0, folded_b[0]),
-                    veorq_u64(b_even1, folded_b[1]),
-                )
-            };
-
-            vst1q_u64(f_ptr.add(t).cast::<u64>(), f0);
-            vst1q_u64(f_ptr.add(t + 1).cast::<u64>(), f1);
-            vst1q_u64(b_ptr.add(t).cast::<u64>(), b0);
-            vst1q_u64(b_ptr.add(t + 1).cast::<u64>(), b1);
-
-            tri_acc_q(&mut u0, f0, b0);
-            tri_acc_q(&mut u2, veorq_u64(f0, f1), veorq_u64(b0, b1));
+            step_pair!(t, &mut u0_a, &mut u2_a);
             t += 2;
         }
-        let reduced = reduce_wide_pair(tri_to_wide(u0), tri_to_wide(u2));
+        for (left, right) in [(&mut u0_a, u0_b), (&mut u2_a, u2_b)] {
+            left.ll = veorq_u64(left.ll, right.ll);
+            left.hh = veorq_u64(left.hh, right.hh);
+            left.cross = veorq_u64(left.cross, right.cross);
+        }
+        let reduced = reduce_wide_pair(tri_to_wide(u0_a), tri_to_wide(u2_a));
         (
             transmute::<uint64x2_t, F128>(reduced[0]),
             transmute::<uint64x2_t, F128>(reduced[1]),
@@ -1709,75 +1888,87 @@ unsafe fn fold_two_and_msg_with_scaled_basis_addend_impl<const PREP: bool>(
         let r_prep = const_prep(r_q);
         let scale_q = transmute::<F128, uint64x2_t>(scale);
         let scale_prep = const_prep(scale_q);
-        let mut u0 = TriNeon::zero();
-        let mut u2 = TriNeon::zero();
+        let mut u0_a = TriNeon::zero();
+        let mut u0_b = TriNeon::zero();
+        let mut u2_a = TriNeon::zero();
+        let mut u2_b = TriNeon::zero();
+        let main = nf.len() & !3;
         let mut t = 0usize;
-        while t < nf.len() {
-            let source = 2 * (base + t);
-            let (f_even0, f_odd0) = load_pair_whole(f.as_ptr().add(source));
-            let (f_even1, f_odd1) = load_pair_whole(f.as_ptr().add(source + 2));
-            let (f0, f1) = if PREP {
-                (
-                    mul_const_prep_xor(r_prep, veorq_u64(f_even0, f_odd0), f_even0),
-                    mul_const_prep_xor(r_prep, veorq_u64(f_even1, f_odd1), f_even1),
-                )
-            } else {
-                let folded_f = mul_const_vec2_pmred(
-                    r_q,
-                    veorq_u64(f_even0, f_odd0),
-                    veorq_u64(f_even1, f_odd1),
-                );
-                (
-                    veorq_u64(f_even0, folded_f[0]),
-                    veorq_u64(f_even1, folded_f[1]),
-                )
-            };
-
-            let (b_even0, b_odd0) = load_pair_whole(b.as_ptr().add(source));
-            let (b_even1, b_odd1) = load_pair_whole(b.as_ptr().add(source + 2));
-            let (addend0, addend1) = load_pair_whole(basis_addend.as_ptr().add(t));
-            let (b0, b1) = if PREP {
-                (
-                    mul_two_const_sum_prep_xor(
-                        r_prep,
+        macro_rules! step_pair {
+            ($t_idx:expr, $u0:expr, $u2:expr) => {{
+                let source = 2 * (base + $t_idx);
+                let (f_even0, f_odd0) = load_pair_whole(f.as_ptr().add(source));
+                let (f_even1, f_odd1) = load_pair_whole(f.as_ptr().add(source + 2));
+                let (f0, f1) = if PREP {
+                    (
+                        mul_const_prep_xor(r_prep, veorq_u64(f_even0, f_odd0), f_even0),
+                        mul_const_prep_xor(r_prep, veorq_u64(f_even1, f_odd1), f_even1),
+                    )
+                } else {
+                    let folded_f = mul_const_vec2_pmred(
+                        r_q,
+                        veorq_u64(f_even0, f_odd0),
+                        veorq_u64(f_even1, f_odd1),
+                    );
+                    (veorq_u64(f_even0, folded_f[0]), veorq_u64(f_even1, folded_f[1]))
+                };
+                let (b_even0, b_odd0) = load_pair_whole(b.as_ptr().add(source));
+                let (b_even1, b_odd1) = load_pair_whole(b.as_ptr().add(source + 2));
+                let (addend0, addend1) = load_pair_whole(basis_addend.as_ptr().add($t_idx));
+                let (b0, b1) = if PREP {
+                    (
+                        mul_two_const_sum_prep_xor(
+                            r_prep,
+                            veorq_u64(b_even0, b_odd0),
+                            scale_prep,
+                            addend0,
+                            b_even0,
+                        ),
+                        mul_two_const_sum_prep_xor(
+                            r_prep,
+                            veorq_u64(b_even1, b_odd1),
+                            scale_prep,
+                            addend1,
+                            b_even1,
+                        ),
+                    )
+                } else {
+                    let folded_b_with_addend = mul_two_const_sum_vec2_pmred(
+                        r_q,
                         veorq_u64(b_even0, b_odd0),
-                        scale_prep,
-                        addend0,
-                        b_even0,
-                    ),
-                    mul_two_const_sum_prep_xor(
-                        r_prep,
                         veorq_u64(b_even1, b_odd1),
-                        scale_prep,
+                        scale_q,
+                        addend0,
                         addend1,
-                        b_even1,
-                    ),
-                )
-            } else {
-                let folded_b_with_addend = mul_two_const_sum_vec2_pmred(
-                    r_q,
-                    veorq_u64(b_even0, b_odd0),
-                    veorq_u64(b_even1, b_odd1),
-                    scale_q,
-                    addend0,
-                    addend1,
-                );
-                (
-                    veorq_u64(b_even0, folded_b_with_addend[0]),
-                    veorq_u64(b_even1, folded_b_with_addend[1]),
-                )
-            };
-
-            vst1q_u64(nf.as_mut_ptr().add(t).cast::<u64>(), f0);
-            vst1q_u64(nf.as_mut_ptr().add(t + 1).cast::<u64>(), f1);
-            vst1q_u64(nb.as_mut_ptr().add(t).cast::<u64>(), b0);
-            vst1q_u64(nb.as_mut_ptr().add(t + 1).cast::<u64>(), b1);
-
-            tri_acc_q(&mut u0, f0, b0);
-            tri_acc_q(&mut u2, veorq_u64(f0, f1), veorq_u64(b0, b1));
+                    );
+                    (
+                        veorq_u64(b_even0, folded_b_with_addend[0]),
+                        veorq_u64(b_even1, folded_b_with_addend[1]),
+                    )
+                };
+                vst1q_u64(nf.as_mut_ptr().add($t_idx).cast::<u64>(), f0);
+                vst1q_u64(nf.as_mut_ptr().add($t_idx + 1).cast::<u64>(), f1);
+                vst1q_u64(nb.as_mut_ptr().add($t_idx).cast::<u64>(), b0);
+                vst1q_u64(nb.as_mut_ptr().add($t_idx + 1).cast::<u64>(), b1);
+                tri_acc_q($u0, f0, b0);
+                tri_acc_q($u2, veorq_u64(f0, f1), veorq_u64(b0, b1));
+            }};
+        }
+        while t < main {
+            step_pair!(t, &mut u0_a, &mut u2_a);
+            step_pair!(t + 2, &mut u0_b, &mut u2_b);
+            t += 4;
+        }
+        while t < nf.len() {
+            step_pair!(t, &mut u0_a, &mut u2_a);
             t += 2;
         }
-        let reduced = reduce_wide_pair(tri_to_wide(u0), tri_to_wide(u2));
+        for (left, right) in [(&mut u0_a, u0_b), (&mut u2_a, u2_b)] {
+            left.ll = veorq_u64(left.ll, right.ll);
+            left.hh = veorq_u64(left.hh, right.hh);
+            left.cross = veorq_u64(left.cross, right.cross);
+        }
+        let reduced = reduce_wide_pair(tri_to_wide(u0_a), tri_to_wide(u2_a));
         (
             transmute::<uint64x2_t, F128>(reduced[0]),
             transmute::<uint64x2_t, F128>(reduced[1]),
@@ -1844,135 +2035,106 @@ unsafe fn fold_two_and_msg_with_deferred_basis_and_scaled_local_addend_impl<cons
     unsafe {
         let r_q = transmute::<F128, uint64x2_t>(r);
         let r_prep = const_prep(r_q);
-        let mut t = 0usize;
-        while t < nf.len() {
-            let source = 2 * (base + t);
-            let (f_even0, f_odd0) = load_pair_whole(f.as_ptr().add(source));
-            let (f_even1, f_odd1) = load_pair_whole(f.as_ptr().add(source + 2));
-            let (f0, f1) = if PREP {
-                (
-                    mul_const_prep_xor(r_prep, veorq_u64(f_even0, f_odd0), f_even0),
-                    mul_const_prep_xor(r_prep, veorq_u64(f_even1, f_odd1), f_even1),
-                )
-            } else {
-                let folded_f =
-                    mul_const_vec2(r_q, veorq_u64(f_even0, f_odd0), veorq_u64(f_even1, f_odd1));
-                (
-                    veorq_u64(f_even0, folded_f[0]),
-                    veorq_u64(f_even1, folded_f[1]),
-                )
-            };
-            vst1q_u64(nf.as_mut_ptr().add(t).cast::<u64>(), f0);
-            vst1q_u64(nf.as_mut_ptr().add(t + 1).cast::<u64>(), f1);
-            t += 2;
-        }
-
         let alpha_q = transmute::<F128, uint64x2_t>(alpha);
         let alpha_r_q = transmute::<F128, uint64x2_t>(alpha_r);
         let gamma_q = transmute::<F128, uint64x2_t>(gamma);
-        if PREP {
-            let alpha_one_plus_r_prep = const_prep(veorq_u64(alpha_q, alpha_r_q));
-            let alpha_r_prep = const_prep(alpha_r_q);
-            let gamma_prep = const_prep(gamma_q);
-            let mut t = 0usize;
-            while t < nb.len() {
-                let source = 2 * (base + t);
-                let (b_even0, b_odd0) = load_pair_whole(b.as_ptr().add(source));
-                let (b_even1, b_odd1) = load_pair_whole(b.as_ptr().add(source + 2));
-                let (d_even0, d_odd0) = load_pair_whole(deferred_basis.as_ptr().add(source));
-                let (d_even1, d_odd1) = load_pair_whole(deferred_basis.as_ptr().add(source + 2));
-                let (addend0, addend1) = load_pair_whole(local_addend.as_ptr().add(t));
-                let b0 = mul_four_const_sum_prep_xor(
-                    r_prep,
-                    veorq_u64(b_even0, b_odd0),
-                    alpha_one_plus_r_prep,
-                    d_even0,
-                    alpha_r_prep,
-                    d_odd0,
-                    gamma_prep,
-                    addend0,
-                    b_even0,
-                );
-                let b1 = mul_four_const_sum_prep_xor(
-                    r_prep,
-                    veorq_u64(b_even1, b_odd1),
-                    alpha_one_plus_r_prep,
-                    d_even1,
-                    alpha_r_prep,
-                    d_odd1,
-                    gamma_prep,
-                    addend1,
-                    b_even1,
-                );
-                vst1q_u64(nb.as_mut_ptr().add(t).cast::<u64>(), b0);
-                vst1q_u64(nb.as_mut_ptr().add(t + 1).cast::<u64>(), b1);
-                t += 2;
-            }
-        } else {
-            let mut t = 0usize;
-            while t < nb.len() {
-                let source = 2 * (base + t);
-                let b_even0 = vld1q_u64(b.as_ptr().add(source).cast::<u64>());
-                let b_odd0 = vld1q_u64(b.as_ptr().add(source + 1).cast::<u64>());
-                let b_even1 = vld1q_u64(b.as_ptr().add(source + 2).cast::<u64>());
-                let b_odd1 = vld1q_u64(b.as_ptr().add(source + 3).cast::<u64>());
-                let deferred_even0 = vld1q_u64(deferred_basis.as_ptr().add(source).cast::<u64>());
-                let deferred_even1 = vld1q_u64(deferred_basis.as_ptr().add(source + 2).cast::<u64>());
-                let incumbent_and_deferred_even = mul_two_const_sum_vec2(
-                    r_q,
-                    veorq_u64(b_even0, b_odd0),
-                    veorq_u64(b_even1, b_odd1),
-                    alpha_q,
-                    deferred_even0,
-                    deferred_even1,
-                );
-                let partial_b0 = veorq_u64(b_even0, incumbent_and_deferred_even[0]);
-                let partial_b1 = veorq_u64(b_even1, incumbent_and_deferred_even[1]);
-
-                let deferred_even0 = vld1q_u64(deferred_basis.as_ptr().add(source).cast::<u64>());
-                let deferred_odd0 = vld1q_u64(deferred_basis.as_ptr().add(source + 1).cast::<u64>());
-                let deferred_even1 = vld1q_u64(deferred_basis.as_ptr().add(source + 2).cast::<u64>());
-                let deferred_odd1 = vld1q_u64(deferred_basis.as_ptr().add(source + 3).cast::<u64>());
-                let addend0 = vld1q_u64(local_addend.as_ptr().add(t).cast::<u64>());
-                let addend1 = vld1q_u64(local_addend.as_ptr().add(t + 1).cast::<u64>());
-                let deferred_delta_and_addend = mul_two_const_sum_vec2(
-                    alpha_r_q,
-                    veorq_u64(deferred_even0, deferred_odd0),
-                    veorq_u64(deferred_even1, deferred_odd1),
-                    gamma_q,
-                    addend0,
-                    addend1,
-                );
-                let b0 = veorq_u64(partial_b0, deferred_delta_and_addend[0]);
-                let b1 = veorq_u64(partial_b1, deferred_delta_and_addend[1]);
-                vst1q_u64(nb.as_mut_ptr().add(t).cast::<u64>(), b0);
-                vst1q_u64(nb.as_mut_ptr().add(t + 1).cast::<u64>(), b1);
-                t += 2;
-            }
-        }
-
+        let alpha_one_plus_r_prep = const_prep(veorq_u64(alpha_q, alpha_r_q));
+        let alpha_r_prep = const_prep(alpha_r_q);
+        let gamma_prep = const_prep(gamma_q);
         let mut u0_a = TriNeon::zero();
         let mut u0_b = TriNeon::zero();
         let mut u2_a = TriNeon::zero();
         let mut u2_b = TriNeon::zero();
         let main = nf.len() & !3;
         let mut t = 0usize;
+        macro_rules! step_pair {
+            ($t_idx:expr, $u0:expr, $u2:expr) => {{
+                let source = 2 * (base + $t_idx);
+                let (f_even0, f_odd0) = load_pair_whole(f.as_ptr().add(source));
+                let (f_even1, f_odd1) = load_pair_whole(f.as_ptr().add(source + 2));
+                let (f0, f1) = if PREP {
+                    (
+                        mul_const_prep_xor(r_prep, veorq_u64(f_even0, f_odd0), f_even0),
+                        mul_const_prep_xor(r_prep, veorq_u64(f_even1, f_odd1), f_even1),
+                    )
+                } else {
+                    let folded_f = mul_const_vec2(
+                        r_q,
+                        veorq_u64(f_even0, f_odd0),
+                        veorq_u64(f_even1, f_odd1),
+                    );
+                    (veorq_u64(f_even0, folded_f[0]), veorq_u64(f_even1, folded_f[1]))
+                };
+                vst1q_u64(nf.as_mut_ptr().add($t_idx).cast::<u64>(), f0);
+                vst1q_u64(nf.as_mut_ptr().add($t_idx + 1).cast::<u64>(), f1);
+
+                let (b_even0, b_odd0) = load_pair_whole(b.as_ptr().add(source));
+                let (b_even1, b_odd1) = load_pair_whole(b.as_ptr().add(source + 2));
+                let (d_even0, d_odd0) = load_pair_whole(deferred_basis.as_ptr().add(source));
+                let (d_even1, d_odd1) = load_pair_whole(deferred_basis.as_ptr().add(source + 2));
+                let (addend0, addend1) = load_pair_whole(local_addend.as_ptr().add($t_idx));
+                let (b0, b1) = if PREP {
+                    (
+                        mul_four_const_sum_prep_xor(
+                            r_prep,
+                            veorq_u64(b_even0, b_odd0),
+                            alpha_one_plus_r_prep,
+                            d_even0,
+                            alpha_r_prep,
+                            d_odd0,
+                            gamma_prep,
+                            addend0,
+                            b_even0,
+                        ),
+                        mul_four_const_sum_prep_xor(
+                            r_prep,
+                            veorq_u64(b_even1, b_odd1),
+                            alpha_one_plus_r_prep,
+                            d_even1,
+                            alpha_r_prep,
+                            d_odd1,
+                            gamma_prep,
+                            addend1,
+                            b_even1,
+                        ),
+                    )
+                } else {
+                    let incumbent_and_deferred_even = mul_two_const_sum_vec2(
+                        r_q,
+                        veorq_u64(b_even0, b_odd0),
+                        veorq_u64(b_even1, b_odd1),
+                        alpha_q,
+                        d_even0,
+                        d_even1,
+                    );
+                    let partial_b0 = veorq_u64(b_even0, incumbent_and_deferred_even[0]);
+                    let partial_b1 = veorq_u64(b_even1, incumbent_and_deferred_even[1]);
+                    let deferred_delta_and_addend = mul_two_const_sum_vec2(
+                        alpha_r_q,
+                        veorq_u64(d_even0, d_odd0),
+                        veorq_u64(d_even1, d_odd1),
+                        gamma_q,
+                        addend0,
+                        addend1,
+                    );
+                    (
+                        veorq_u64(partial_b0, deferred_delta_and_addend[0]),
+                        veorq_u64(partial_b1, deferred_delta_and_addend[1]),
+                    )
+                };
+                vst1q_u64(nb.as_mut_ptr().add($t_idx).cast::<u64>(), b0);
+                vst1q_u64(nb.as_mut_ptr().add($t_idx + 1).cast::<u64>(), b1);
+                tri_acc_q($u0, f0, b0);
+                tri_acc_q($u2, veorq_u64(f0, f1), veorq_u64(b0, b1));
+            }};
+        }
         while t < main {
-            let (f0, f1) = load_pair_whole(nf.as_ptr().add(t));
-            let (f2, f3) = load_pair_whole(nf.as_ptr().add(t + 2));
-            let (b0, b1) = load_pair_whole(nb.as_ptr().add(t));
-            let (b2, b3) = load_pair_whole(nb.as_ptr().add(t + 2));
-            tri_acc_q(&mut u0_a, f0, b0);
-            tri_acc_q(&mut u0_b, f2, b2);
-            tri_acc_q(&mut u2_a, veorq_u64(f0, f1), veorq_u64(b0, b1));
-            tri_acc_q(&mut u2_b, veorq_u64(f2, f3), veorq_u64(b2, b3));
+            step_pair!(t, &mut u0_a, &mut u2_a);
+            step_pair!(t + 2, &mut u0_b, &mut u2_b);
             t += 4;
         }
         while t < nf.len() {
-            let (f0, f1) = load_pair_whole(nf.as_ptr().add(t));
-            let (b0, b1) = load_pair_whole(nb.as_ptr().add(t));
-            tri_acc_q(&mut u0_a, f0, b0);
-            tri_acc_q(&mut u2_a, veorq_u64(f0, f1), veorq_u64(b0, b1));
+            step_pair!(t, &mut u0_a, &mut u2_a);
             t += 2;
         }
         for (left, right) in [(&mut u0_a, u0_b), (&mut u2_a, u2_b)] {
