@@ -28,6 +28,7 @@ pub mod univariate_skip_optimized;
 
 use multilinear::{
     UniSkipFoldTable, eval_round3_lookahead, fold_and_compute_round_pair_into,
+    fold_round_pair_serial_kernel,
     fold_compact_and_compute_round_pair, fold_in_place_pair, fold2_in_place_pair, fold2_compact_and_round4_into,
     fold2_plain_and_round6_into, fold2_plain_and_round67_into,
     eq_drop_first, fold_in_place_and_round_pair_with_eq, interpolate_at_z_combined,
@@ -1599,7 +1600,7 @@ fn prove_packed_padded_inner<C: Challenger>(
         let mut r_next = vec![F128::ONE; log_n_before - 1];
         r_next[1..].copy_from_slice(&r[k_skip + i + 2..]);
 
-        let (m1, mi) = if log_n_before >= 15 {
+        let (m1, mi) = if log_n_before >= zc_tail_par_min_log() {
             let half = a_mlv.len() / 2;
             let (m1, mi) = fold_and_compute_round_pair_into(
                 &a_mlv,
@@ -1625,7 +1626,28 @@ fn prove_packed_padded_inner<C: Challenger>(
             } else {
                 univariate_skip::build_eq(&r_next[1..])
             };
-            if zc_tail_fused_fold_enabled() {
+            let kernel = if zc_tail_fused_fold_enabled() {
+                fold_round_pair_serial_kernel(
+                    &a_mlv,
+                    &b_mlv,
+                    &mut a_nxt,
+                    &mut b_nxt,
+                    rho_prev,
+                    r_next[0],
+                    &tail_eq,
+                )
+            } else {
+                None
+            };
+            if let Some(msg) = kernel {
+                // Folded outputs are in the scratch pair: swap them in.
+                let half = a_mlv.len() / 2;
+                std::mem::swap(&mut a_mlv, &mut a_nxt);
+                std::mem::swap(&mut b_mlv, &mut b_nxt);
+                a_mlv.truncate(half);
+                b_mlv.truncate(half);
+                msg
+            } else if zc_tail_fused_fold_enabled() {
                 fold_in_place_and_round_pair_with_eq(
                     &mut a_mlv,
                     &mut b_mlv,
@@ -1884,6 +1906,14 @@ pub fn verify<C: Challenger>(
 /// See the serial tail rounds of the prover: `FLOCK_NO_ZC_TAIL_EQ_REUSE=1`
 /// (any value) builds every serial round's equality table afresh. Read once
 /// per process.
+/// Smallest round size (log2) the tail runs on the parallel fold path. 15 was
+/// tuned against the scalar serial path; the round at 2^14 has enough work
+/// (16K pairs) to amortise the pool wake. `FLOCK_NO_ZC_TAIL_PAR14=1` restores 15.
+fn zc_tail_par_min_log() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| if std::env::var_os("FLOCK_NO_ZC_TAIL_PAR14").is_some() { 15 } else { 14 })
+}
+
 fn zc_tail_eq_reuse_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_TAIL_EQ_REUSE").is_none())

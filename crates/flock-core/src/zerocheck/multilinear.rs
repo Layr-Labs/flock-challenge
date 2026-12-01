@@ -798,6 +798,58 @@ pub fn fold_in_place_and_round_pair_with_eq(
     (r_0 * g_one.reduce(), g_inf.reduce())
 }
 
+/// `FLOCK_NO_ZC_TAIL_SERIAL_KERNEL` (any value) keeps the scalar serial
+/// tail round ([`fold_in_place_and_round_pair_with_eq`]). Read once.
+#[cfg(target_arch = "aarch64")]
+fn zc_tail_serial_kernel_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_TAIL_SERIAL_KERNEL").is_none())
+}
+
+/// The serial tail round through the fused NEON fold+message kernel the
+/// parallel rounds use (one chunk, `eq_remaining` = its `eq_lo`): writes the
+/// folded tables into `a_out`/`b_out` (the caller swaps them in) and returns
+/// the same `(r_0 * G(1), G(inf))` as [`fold_and_compute_round_pair_into`]'s
+/// single-chunk case. Same field values per output and same sums (deferred
+/// reduction is F2-linear), so the bytes match the scalar loop. `None` when
+/// the kernel does not apply (non-aarch64, switch set, tiny or mis-sized).
+pub fn fold_round_pair_serial_kernel(
+    a: &[F128],
+    b: &[F128],
+    a_out: &mut [F128],
+    b_out: &mut [F128],
+    r_fold: F128,
+    r_0: F128,
+    eq_remaining: &[F128],
+) -> Option<(F128, F128)> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let n = a.len();
+        let half = n / 2;
+        if n >= 16
+            && n.is_power_of_two()
+            && b.len() == n
+            && a_out.len() >= half
+            && b_out.len() >= half
+            && eq_remaining.len() == n / 4
+            && zc_tail_serial_kernel_enabled()
+        {
+            let (p1, pinf) = fold_and_message_aarch64(
+                a,
+                b,
+                &mut a_out[..half],
+                &mut b_out[..half],
+                r_fold,
+                eq_remaining,
+                false,
+            );
+            return Some((r_0 * p1, pinf));
+        }
+    }
+    let _ = (a, b, a_out, b_out, r_fold, r_0, eq_remaining);
+    None
+}
+
 /// The equality table of a challenge suffix one shorter: `eq(r[1..])[x] =
 /// eq(r)[2x] + eq(r)[2x + 1]`, since `eq(r_0, 0) + eq(r_0, 1) = 1` exactly.
 /// One XOR per entry where a fresh table takes one product per entry.
