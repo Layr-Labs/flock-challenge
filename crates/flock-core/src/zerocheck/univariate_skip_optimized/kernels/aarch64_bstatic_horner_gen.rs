@@ -107,21 +107,39 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 apply_word_into_4_regs_v::<V, false>(plain, plain_sw, kplain, bw!($k))
             };
         }
+        macro_rules! bimg_s_shape {
+            ($k:literal, [], [0]) => { apply_word_z_sparse::<1, false>(plain, kplain, !bw!($k)) };
+            ($k:literal, [], [7]) => { apply_word_z_sparse::<1, true>(plain, kplain, !bw!($k)) };
+            ($k:literal, [(0, 1)], []) => { apply_word_z_sparse::<2, false>(plain, kplain, !bw!($k)) };
+            ($k:literal, [(6, 7)], []) => { apply_word_z_sparse::<2, true>(plain, kplain, !bw!($k)) };
+            ($k:literal, [(0, 1)], [2]) => { apply_word_z_sparse::<3, false>(plain, kplain, !bw!($k)) };
+            ($k:literal, [(5, 6)], [7]) => { apply_word_z_sparse::<3, true>(plain, kplain, !bw!($k)) };
+            ($k:literal, [(0, 1), (2, 3)], []) => { apply_word_z_sparse::<4, false>(plain, kplain, !bw!($k)) };
+            ($k:literal, [(4, 5), (6, 7)], []) => { apply_word_z_sparse::<4, true>(plain, kplain, !bw!($k)) };
+            ($k:literal, [(0, 1), (2, 3)], [4]) => { apply_word_z_sparse::<5, false>(plain, kplain, !bw!($k)) };
+            ($k:literal, [(3, 4), (5, 6)], [7]) => { apply_word_z_sparse::<5, true>(plain, kplain, !bw!($k)) };
+            ($k:literal, [(0, 1), (2, 3), (4, 5)], []) => { apply_word_z_sparse::<6, false>(plain, kplain, !bw!($k)) };
+            ($k:literal, [(2, 3), (4, 5), (6, 7)], []) => { apply_word_z_sparse::<6, true>(plain, kplain, !bw!($k)) };
+        }
         macro_rules! bimg_s {
-            ($blk:literal, $k:literal, [$(($j0:literal, $j1:literal)),*], [$($js:literal),*]) => {{
-                let pp = pbase.add(($blk * 8 + $k) * 64);
-                #[allow(unused_mut)]
-                let (mut db0, mut db1, mut db2, mut db3) = transform_partial_seed::<V>(pp);
-                #[allow(unused_variables)]
-                let b_word = transform_partial_word::<V>(bw!($k));
-                if V & ABV_NOSW != 0 {
-                    $(xor_vary_ext::<$j0, $j1>(plain, b_word, [&mut db0, &mut db1, &mut db2, &mut db3]);)*
-                    $(xor_vary_ext::<$js, 8>(plain, b_word, [&mut db0, &mut db1, &mut db2, &mut db3]);)*
+            ($blk:literal, $k:literal, [$(($j0:tt, $j1:tt)),*], [$($js:tt),*]) => {{
+                if V & ABV_Z_SPARSE_ALL != 0 {
+                    bimg_s_shape!($k, [$(($j0, $j1)),*], [$($js),*])
                 } else {
-                    $(xor_vary_pair::<$j0, $j1>(plain, plain_sw, b_word, &mut db0, &mut db1, &mut db2, &mut db3);)*
-                    $(xor_vary_single::<$js>(plain, plain_sw, b_word, &mut db0, &mut db1, &mut db2, &mut db3);)*
+                    let pp = pbase.add(($blk * 8 + $k) * 64);
+                    #[allow(unused_mut)]
+                    let (mut db0, mut db1, mut db2, mut db3) = transform_partial_seed::<V>(pp);
+                    #[allow(unused_variables)]
+                    let b_word = transform_partial_word::<V>(bw!($k));
+                    if V & ABV_NOSW != 0 {
+                        $(xor_vary_ext::<$j0, $j1>(plain, b_word, [&mut db0, &mut db1, &mut db2, &mut db3]);)*
+                        $(xor_vary_ext::<$js, 8>(plain, b_word, [&mut db0, &mut db1, &mut db2, &mut db3]);)*
+                    } else {
+                        $(xor_vary_pair::<$j0, $j1>(plain, plain_sw, b_word, &mut db0, &mut db1, &mut db2, &mut db3);)*
+                        $(xor_vary_single::<$js>(plain, plain_sw, b_word, &mut db0, &mut db1, &mut db2, &mut db3);)*
+                    }
+                    (db0, db1, db2, db3)
                 }
-                (db0, db1, db2, db3)
             }};
         }
         // A static b word with four or more varying bytes: 4 partial loads
@@ -130,7 +148,9 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
         // whole-word image is the partial image plus the varying rows.
         macro_rules! bimg_sk {
             ($blk:literal, $k:literal, $pairs:tt, $singles:tt) => {{
-                if V & ABV_KARA != 0 {
+                if V & ABV_Z_SPARSE_ALL != 0 {
+                    bimg_s_shape!($k, $pairs, $singles)
+                } else if V & ABV_KARA != 0 {
                     apply_word_into_4_regs_v::<V, false>(plain, plain_sw, kplain, bw!($k))
                 } else {
                     bimg_s!($blk, $k, $pairs, $singles)
@@ -142,7 +162,9 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
         // image; otherwise the incumbent form `$inc`.
         macro_rules! bimg_lz {
             ($blk:literal, $k:literal, $nb:literal, $inc:expr) => {{
-                if V & ABV_BSTATIC_Z != 0 {
+                if V & ABV_Z_SPARSE_ALL != 0 {
+                    apply_word_z_sparse::<$nb, false>(plain, kplain, !bw!($k))
+                } else if V & ABV_BSTATIC_Z != 0 {
                     let pp = pbase.add(($blk * 8 + $k) * 64);
                     let (z0, z1, z2, z3) = apply_word_z_low::<$nb>(
                         plain, kplain, transform_partial_word::<V>(bw!($k)),
@@ -1478,7 +1500,7 @@ pub(crate) fn bstatic_horner_window_unit_impl<const V: u32, const HOIST: bool>(
                             // no separate unit instance).
                             if ab_sparse_scale_enabled() && ab_kara_lanez_enabled() {
                                 bstatic_horner_window_unit_nt::<
-                                    { BASE | AB_FUSE_FORM | ABV_TRANSFORM_TRIM | ABV_SPARSE_SCALE | ABV_KARA_LANEZ },
+                                    { BASE | AB_FUSE_FORM | ABV_TRANSFORM_TRIM | ABV_SPARSE_SCALE | ABV_KARA_LANEZ | ABV_Z_SPARSE_ALL },
                                     true,
                                     true,
                                 >(
@@ -1511,14 +1533,34 @@ pub(crate) fn bstatic_horner_window_unit_impl<const V: u32, const HOIST: bool>(
                     )
                 }
             } else if const { V & !ABV_TRANSFORM_TRIM == AB_UNIT_HELPER } {
-                // The helper threads' half-pair z rows with the fused
-                // products ([`ABV_FUSE`], `FLOCK_NO_ZC_AB_FUSE_E` kills), with
-                // the same bounds checks (`HOIST`: one per window).
+                // Share the main z-basis + lanez + sparse-z unit kernel on
+                // efficiency-core helpers too (fewer loads than 24-load HZ and
+                // eliminates the duplicate ~96 KiB helper monomorphization).
                 if ab_fuse_e_enabled() {
                     if const { V & ABV_TRANSFORM_TRIM != 0 } {
-                        bstatic_horner_window_unit_nt::<{ AB_UNIT_HELPER | AB_FUSE_FORM | ABV_TRANSFORM_TRIM }, HOIST, true>(
-                            x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials, out_unit,
-                        )
+                        if ab_sparse_scale_enabled() && ab_kara_lanez_enabled() {
+                            bstatic_horner_window_unit_nt::<
+                                {
+                                    AB_UNIT_MAIN
+                                        | ABV_Z_OUT3
+                                        | AB_FUSE_FORM
+                                        | ABV_TRANSFORM_TRIM
+                                        | ABV_SPARSE_SCALE
+                                        | ABV_KARA_LANEZ
+                                        | ABV_Z_SPARSE_ALL
+                                },
+                                HOIST,
+                                true,
+                            >(
+                                x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials,
+                                out_unit,
+                            )
+                        } else {
+                            bstatic_horner_window_unit_per_chunk::<V, HOIST>(
+                                x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials,
+                                out_unit, true,
+                            )
+                        }
                     } else {
                         bstatic_horner_window_unit_nt::<{ AB_UNIT_HELPER | AB_FUSE_FORM }, HOIST, true>(
                             x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials, out_unit,
