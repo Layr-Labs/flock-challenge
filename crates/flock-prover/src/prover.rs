@@ -146,8 +146,8 @@ fn ranked_identity_prefix_omission_contract(
 ) -> Option<Round1PinnedOnePrefixStatement> {
     let witness = witness?;
     if !ranked_lincheck_c_reuse_enabled(r1cs)
-        || std::env::var_os(ENV_NO_ZC_AB_IDENTITY_PREFIX_OMIT).as_deref()
-            == Some(std::ffi::OsStr::new("1"))
+        || flock_core::env_once_sweep!(std::env::var_os(ENV_NO_ZC_AB_IDENTITY_PREFIX_OMIT).as_deref()
+            == Some(std::ffi::OsStr::new("1")))
         || !witness.matches(z, a, b)
         || z.len() != 1usize << (r1cs.m - 7)
     {
@@ -156,21 +156,43 @@ fn ranked_identity_prefix_omission_contract(
     // The gate above already holds `r1cs.c0_is_identity()`; the statement
     // checks reuse it instead of rescanning C (`FLOCK_NO_PINNED_STMT_CACHED_ID`).
     let cached = pinned_stmt_cached_identity_enabled();
-    if std::env::var_os(ENV_NO_ZC_AB_OUTPUT_WINDOW_OMIT).as_deref()
-        != Some(std::ffi::OsStr::new("1"))
+    // Ranked worker with a warm statement digest: the statement is a pure
+    // function of (digest, const_pin, switches), so the ~1.9k-row matrix walk
+    // runs once per process (`FLOCK_NO_STMT_CACHE=1` kills).
+    let cache_key = (flock_core::env_once_sweep!(std::env::var_os("FLOCK_NO_STMT_CACHE").is_none())
+        && cached
+        && crate::seed_pipe::is_ranked_worker())
+    .then(|| r1cs.digest_cache.get().map(|d| (*d, r1cs.const_pin)))
+    .flatten();
+    type StmtCache = std::sync::Mutex<Option<(([u8; 32], Option<usize>), Option<Round1PinnedOnePrefixStatement>)>>;
+    static STMT_CACHE: StmtCache = std::sync::Mutex::new(None);
+    if let Some(key) = cache_key
+        && let Ok(guard) = STMT_CACHE.lock()
+        && let Some((k, v)) = guard.as_ref()
+        && *k == key
+    {
+        return *v;
+    }
+    let result = if flock_core::env_once_sweep!(std::env::var_os(ENV_NO_ZC_AB_OUTPUT_WINDOW_OMIT).as_deref()
+        != Some(std::ffi::OsStr::new("1")))
         && let Some(statement) = if cached {
             r1cs.round1_pinned_one_prefix_and_output_statement_cached_identity()
         } else {
             r1cs.round1_pinned_one_prefix_and_output_statement()
         }
     {
-        return Some(statement);
-    }
-    if cached {
+        Some(statement)
+    } else if cached {
         r1cs.round1_pinned_one_prefix_statement_cached_identity()
     } else {
         r1cs.round1_pinned_one_prefix_statement()
+    };
+    if let Some(key) = cache_key
+        && let Ok(mut guard) = STMT_CACHE.lock()
+    {
+        *guard = Some((key, result));
     }
+    result
 }
 
 /// Kill switch for reusing the cached C-identity check in the ranked
@@ -3060,7 +3082,7 @@ fn commit_with_round1_ab_precompute(
     // The reserved workers join the spin from here (`FLOCK_NO_RESV_HOT`).
     flock_core::cpu_keepalive::pool_spin_commit_done();
     if run_ranked_exact_tune {
-        if std::env::var_os("FLOCK_NO_TUNE_REPLAY_BACKING").is_none() {
+        if flock_core::env_once_sweep!(std::env::var_os("FLOCK_NO_TUNE_REPLAY_BACKING").is_none()) {
             *replay_backing.lock().unwrap() = Some(
                 zerocheck::univariate_skip_optimized::ExactTuneBacking::zeroed(pcs_params.m),
             );
@@ -3266,10 +3288,13 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
             // 1..=4 override stays for controlled same-binary diagnostics
             // (E3 = the prior shipped behavior).
             const DEFER_STRIPE_EPOOL_THREADS_DEFAULT: usize = 4;
-            let epool_workers = std::env::var_os("FLOCK_DEFER_STRIPE_EPOOL_THREADS")
-                .and_then(|value| value.to_str()?.parse::<usize>().ok())
-                .filter(|workers| (1..=4).contains(workers))
-                .unwrap_or(DEFER_STRIPE_EPOOL_THREADS_DEFAULT);
+            static EPOOL_WORKERS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+                std::env::var_os("FLOCK_DEFER_STRIPE_EPOOL_THREADS")
+                    .and_then(|value| value.to_str()?.parse::<usize>().ok())
+                    .filter(|workers| (1..=4).contains(workers))
+                    .unwrap_or(DEFER_STRIPE_EPOOL_THREADS_DEFAULT)
+            });
+            let epool_workers = *EPOOL_WORKERS;
             // Commit-tail fill (`FLOCK_NO_COMMIT_TAIL_FILL=1` kills): the
             // hook stages only after acquiring `stripe_ready`, whose paired
             // release follows the last stripe write by any thread (see
@@ -3328,7 +3353,7 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
             let stripe_in_ab = root_rows.is_some()
                 && ab_producer.is_some()
                 && zerocheck::univariate_skip_optimized::zc_ab_producer_fused_active()
-                && std::env::var_os("FLOCK_NO_STRIPE_IN_AB").is_none();
+                && flock_core::env_once_sweep!(std::env::var_os("FLOCK_NO_STRIPE_IN_AB").is_none());
             let pre = if stripe_in_ab {
                 let base = ab_producer.expect("checked above");
                 let emitter = AbStripeEmitter::new(
@@ -3478,7 +3503,7 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
     // short serial steps. Zerocheck's long bandwidth-bound kernels measured
     // neutral-to-worse with it, so it stays off there unless
     // `FLOCK_EPOOL_LINGER_ZC=1`.
-    if std::env::var("FLOCK_EPOOL_LINGER_ZC").is_ok_and(|v| v == "1") {
+    if flock_core::env_once_sweep!(std::env::var("FLOCK_EPOOL_LINGER_ZC").is_ok_and(|v| v == "1")) {
         flock_core::epool::set_linger_phase(true);
     }
     let cpu_zc0 = phase_timing.then(process_cpu_ms);

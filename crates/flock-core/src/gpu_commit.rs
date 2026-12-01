@@ -22544,12 +22544,12 @@ kernel void zc_eq_rows(
             ).unwrap();
             assert_eq!(
                 *events.lock().unwrap(),
-                [-1, 0, -1, 2, -1, 3, -1, 4, -1, 5, -1, 5, -1, 4, -1, 3, -1, 2, -1, 0]
+                [-1, 2, -1, 3, -1, 4, -1, 5, -1, 5, -1, 4, -1, 3, -1, 2]
             );
-            assert_eq!(samples.len(), 5);
-            assert_eq!(samples[0], [0.0, 0.0]);
-            assert_eq!(samples[3], [4.0, 4.0]);
-            assert_eq!(samples[4], [5.0, 5.0]);
+            assert_eq!(samples.len(), super::RANKED_EXACT_INITIAL_CANDIDATES);
+            assert_eq!(samples[0], [2.0, 2.0]);
+            assert_eq!(samples[2], [4.0, 4.0]);
+            assert_eq!(samples[3], [5.0, 5.0]);
         }
 
         #[test]
@@ -22578,11 +22578,12 @@ kernel void zc_eq_rows(
         #[test]
         fn extension_is_conditional_two_samples_each_and_bounded() {
             for (costs, extend, expected) in [
-                ([200., 150., 100., 110., 120., 90., 80.], true, vec![0,2,3,4,5,5,4,3,2,0]),
-                ([200., 150., 130., 120., 100., 110., 90.], true, vec![0,2,3,4,5,5,4,3,2,0,6,6]),
-                ([200., 150., 130., 120., 100., 90., 80.], true, vec![0,2,3,4,5,5,4,3,2,0,6,6,7,7]),
-                ([200., 150., 130., 120., 100., 90., 80.], false, vec![0,2,3,4,5,5,4,3,2,0]),
-                ([200., 150., 130., 100., 100., 90., 80.], true, vec![0,2,3,4,5,5,4,3,2,0]),
+                // Costs per candidate k = 2, 3, 4, 5, 6, 7.
+                ([150., 100., 110., 120., 90., 80.], true, vec![2,3,4,5,5,4,3,2]),
+                ([150., 130., 120., 100., 110., 90.], true, vec![2,3,4,5,5,4,3,2,6,6]),
+                ([150., 130., 120., 100., 90., 80.], true, vec![2,3,4,5,5,4,3,2,6,6,7,7]),
+                ([150., 130., 120., 100., 90., 80.], false, vec![2,3,4,5,5,4,3,2]),
+                ([150., 130., 100., 100., 90., 80.], true, vec![2,3,4,5,5,4,3,2]),
             ] {
                 let mut visited = Vec::new();
                 let samples = collect_ranked_exact_samples(extend, |k| {
@@ -22747,7 +22748,13 @@ kernel void zc_eq_rows(
                                 assert_eq!(k, DEFAULT_HYBRID_K, "{ms:?} tie={tie} keep");
                                 continue;
                             }
-                            // set[0] == 0 in every candidate set.
+                            // A set without k=0 (the ranked exact sweep) has no
+                            // pure-GPU gate: the smallest in-band share wins.
+                            if set[0] != 0 {
+                                let first = (0..set.len()).find(|&i| ms[i] <= limit).unwrap();
+                                assert_eq!(k, set[first], "{ms:?} tie={tie} -> {k}");
+                                continue;
+                            }
                             let zero_in_band = ms[0] <= limit;
                             let zero_passes = ms[0] <= ms[d] * (1.0 - 0.04);
                             if zero_in_band && zero_passes {
