@@ -5785,56 +5785,26 @@ kernel void zc_k_finish(
 #include <metal_stdlib>
 using namespace metal;
 
-// 16x16 carry-less product from 9 native 32-bit integer products: each
-// factor split by bit position mod 3, so a product of two masked parts has at
-// most 6 overlapping terms per result bit (16 bits / spacing 3) and its sums
-// stay below the next same-residue bit (no carry crosses into a kept bit).
-static inline uint zck_clmul16(uint a, uint b) {
-    // 16-bit masks: the ushort parts hold the same values, and
-    // uint(ushort) products can lower to native 16x16->32 multiplies.
-    const uint m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
-    ushort a0 = ushort(a & m0), a1 = ushort(a & m1), a2 = ushort(a & m2);
-    ushort b0 = ushort(b & m0), b1 = ushort(b & m1), b2 = ushort(b & m2);
+// 16x16 carry-less product from 9 native 16x16->32 integer products.
+static inline uint zck_leaf3(ushort a0, ushort a1, ushort a2, ushort b0, ushort b1, ushort b2) {
     uint r0 = (uint(a0) * uint(b0) ^ uint(a1) * uint(b2) ^ uint(a2) * uint(b1)) & 0x49249249u;
     uint r1 = (uint(a0) * uint(b1) ^ uint(a1) * uint(b0) ^ uint(a2) * uint(b2)) & 0x92492492u;
     uint r2 = (uint(a0) * uint(b2) ^ uint(a1) * uint(b1) ^ uint(a2) * uint(b0)) & 0x24924924u;
     return r0 | r1 | r2;
 }
 
-// 32x32 by one Karatsuba step over 16-bit halves (27 32-bit products instead
-// of the embedded kernel's 16 64-bit ones).
-static inline ulong zck_clmul32(uint a, uint b) {
-    uint al = a & 0xffffu, ah = a >> 16, bl = b & 0xffffu, bh = b >> 16;
-    uint lo = zck_clmul16(al, bl);
-    uint hi = zck_clmul16(ah, bh);
-    uint mid = zck_clmul16(al ^ ah, bl ^ bh) ^ lo ^ hi;
-    return ulong(lo) ^ (ulong(mid) << 16) ^ (ulong(hi) << 32);
-}
-
-struct ZckU128 { ulong lo; ulong hi; };
-
-static inline ZckU128 zck_clmul64(ulong a, ulong b) {
-    uint al = uint(a), ah = uint(a >> 32);
-    uint bl = uint(b), bh = uint(b >> 32);
-    ulong p_lo = zck_clmul32(al, bl);
-    ulong p_hi = zck_clmul32(ah, bh);
-    ulong p_mid = zck_clmul32(al ^ ah, bl ^ bh) ^ p_lo ^ p_hi;
-    ZckU128 r;
-    r.lo = p_lo ^ (p_mid << 32);
-    r.hi = p_hi ^ (p_mid >> 32);
-    return r;
-}
-
-// a * b mod x^128 + x^7 + x^2 + x + 1 (Karatsuba product, then reduction).
-// The Karatsuba levels on 32-bit lanes (a 64-bit v is uint2(v, v >> 32)):
-// lo ^ (mid << 16) ^ (hi << 32) is uint2(lo ^ (mid << 16), hi ^ (mid >> 16)),
-// and p_lo ^ (p_mid << 32), p_hi ^ (p_mid >> 32) are the uint4 words below,
-// so r0, r1, h0, h1 are the same limbs and the reduction is unchanged.
+// 32x32 Karatsuba with hoisted bitplane masks (12 masks instead of 18).
 static inline uint2 zck_clmul32_u(uint a, uint b) {
-    uint al = a & 0xffffu, ah = a >> 16, bl = b & 0xffffu, bh = b >> 16;
-    uint lo = zck_clmul16(al, bl);
-    uint hi = zck_clmul16(ah, bh);
-    uint mid = zck_clmul16(al ^ ah, bl ^ bh) ^ lo ^ hi;
+    const ushort m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
+    ushort al = ushort(a), ah = ushort(a >> 16);
+    ushort bl = ushort(b), bh = ushort(b >> 16);
+    ushort al0 = al & m0, al1 = al & m1, al2 = al & m2;
+    ushort ah0 = ah & m0, ah1 = ah & m1, ah2 = ah & m2;
+    ushort bl0 = bl & m0, bl1 = bl & m1, bl2 = bl & m2;
+    ushort bh0 = bh & m0, bh1 = bh & m1, bh2 = bh & m2;
+    uint lo = zck_leaf3(al0, al1, al2, bl0, bl1, bl2);
+    uint hi = zck_leaf3(ah0, ah1, ah2, bh0, bh1, bh2);
+    uint mid = zck_leaf3(al0 ^ ah0, al1 ^ ah1, al2 ^ ah2, bl0 ^ bh0, bl1 ^ bh1, bl2 ^ bh2) ^ lo ^ hi;
     return uint2(lo ^ (mid << 16), hi ^ (mid >> 16));
 }
 
@@ -5862,6 +5832,28 @@ static inline uint4 zck_mul(uint4 a, uint4 b) {
     return uint4(uint(l0), uint(l0 >> 32), uint(l1), uint(l1 >> 32));
 }
 
+// Multiply by x^16 mod (x^128 + x^7 + x^2 + x + 1).
+static inline uint4 zck_gf_shl16(uint4 a) {
+    uint h = a.w >> 16;
+    return uint4((a.x << 16) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h),
+                 (a.y << 16) | (a.x >> 16),
+                 (a.z << 16) | (a.y >> 16),
+                 (a.w << 16) | (a.z >> 16));
+}
+
+// Multiply by x^(2j) mod (x^128 + x^7 + x^2 + x + 1), for j in 0..7.
+static inline uint4 zck_mul_x2j(uint4 a, uint j) {
+    if (j == 0u) return a;
+    uint s = j << 1;
+    uint rs = 32u - s;
+    uint h = a.w >> rs;
+    uint red = (h << 7) ^ (h << 2) ^ (h << 1) ^ h;
+    return uint4((a.x << s) ^ red,
+                 (a.y << s) | (a.x >> rs),
+                 (a.z << s) | (a.y >> rs),
+                 (a.w << s) | (a.z >> rs));
+}
+
 // T(code) for one 8-byte delta code (lo = bytes 0..3, hi = bytes 4..7).
 static inline uint4 zck_fold8(uint lo, uint hi, threadgroup const uint4* nib) {
     uint4 acc = uint4(0u);
@@ -5876,18 +5868,22 @@ static inline uint4 zck_fold8(uint lo, uint hi, threadgroup const uint4* nib) {
     return acc;
 }
 
-// x * rho2 for the pass's fixed rho2: rho2 * x is F2-linear in x, so it is
-// the XOR over the 32 nibbles of x of the precomputed rho2 * (v << 4k)
-// (`rt[16k + v]`, built on the host per prove, 8 KiB in threadgroup memory).
-static inline uint4 zck_mulc(uint4 x, threadgroup const uint4* rt) {
-    uint4 acc = uint4(0u);
-    for (uint w = 0u; w < 4u; w++) {
-        uint v = x[w];
-        for (uint j = 0u; j < 8u; j++) {
-            acc ^= rt[(w * 8u + j) * 16u + ((v >> (4u * j)) & 15u)];
-        }
-    }
-    return acc;
+// x * rho2 via byte-16 Horner over two 256-entry byte tables (same 8 KiB
+// threadgroup memory as the nibble table, 16 SRAM loads instead of 32).
+static inline uint4 zck_mulc(uint4 x, threadgroup const uint4* tab) {
+    uchar4 b3 = as_type<uchar4>(x.w);
+    uint4 a = tab[b3.z] ^ tab[256u + b3.w];
+    a = zck_gf_shl16(a) ^ tab[b3.x] ^ tab[256u + b3.y];
+    uchar4 b2 = as_type<uchar4>(x.z);
+    a = zck_gf_shl16(a) ^ tab[b2.z] ^ tab[256u + b2.w];
+    a = zck_gf_shl16(a) ^ tab[b2.x] ^ tab[256u + b2.y];
+    uchar4 b1 = as_type<uchar4>(x.y);
+    a = zck_gf_shl16(a) ^ tab[b1.z] ^ tab[256u + b1.w];
+    a = zck_gf_shl16(a) ^ tab[b1.x] ^ tab[256u + b1.y];
+    uchar4 b0 = as_type<uchar4>(x.x);
+    a = zck_gf_shl16(a) ^ tab[b0.z] ^ tab[256u + b0.w];
+    a = zck_gf_shl16(a) ^ tab[b0.x] ^ tab[256u + b0.y];
+    return a;
 }
 
 struct ZcKParams {
@@ -5906,7 +5902,7 @@ struct ZcKParams {
     uint d_base;
     uint d_stride;
     uint d_shift;
-    uint pad0;
+    uint use_xb;
     uint pad1;
     uint pad2;
 };
@@ -5959,8 +5955,7 @@ kernel void zc_k_fold_v2(
             uint4 dd = deltas[db + ulong(i)];
             xa0 = anchors[ab + 2ul * ulong(i)] ^ zck_fold8(dd.x, dd.y, nib);
             xa1 = anchors[ab + 2ul * ulong(i) + 1ul] ^ zck_fold8(dd.z, dd.w, nib);
-            xb0 = consts[1];
-            xb1 = consts[1];
+            b = consts[1];
         } else {
             ab += 4ul * ulong(i) - ulong(p.a_shift);
             db += 2ul * ulong(i) - ulong(p.d_shift);
@@ -5972,9 +5967,9 @@ kernel void zc_k_fold_v2(
                 xa1 = anchors[ab + 2ul] ^ zck_fold8(d1.x, d1.y, nib);
                 xb1 = anchors[ab + 3ul] ^ zck_fold8(d1.z, d1.w, nib);
             }
+            b = xb0 ^ zck_mulc(xb0 ^ xb1, rtab);
         }
         a = xa0 ^ zck_mulc(xa0 ^ xa1, rtab);
-        b = xb0 ^ zck_mulc(xb0 ^ xb1, rtab);
         out_a[ulong(tg) * 244ul + ulong(i < 60u ? 60u * k + i : 240u + k)] = a;
         if (i < 4u || i == 59u) {
             if (any(b != uint4(1u, 0u, 0u, 0u))) {
@@ -5984,8 +5979,13 @@ kernel void zc_k_fold_v2(
             out_b[blk * 56ul + ulong(i == 60u ? 55u : i - 4u)] = b;
         }
     }
-    uint t = ((tg % p.sb_per_chunk) * 256u + lid) >> 2u;
-    uint4 aw = zck_mul(consts[2u + t], a);
+    uint4 aw;
+    if (p.use_xb != 0u) {
+        aw = (i <= 60u) ? zck_mul_x2j(a, uint(sl) >> 2u) : uint4(0u);
+    } else {
+        uint t = ((tg % p.sb_per_chunk) * 256u + lid) >> 2u;
+        aw = (i <= 60u) ? zck_mul(consts[2u + t], a) : uint4(0u);
+    }
     ushort qb = sl & ushort(0xFFFC);
     uint4 aw0 = simd_shuffle(aw, qb);
     uint4 aw1 = simd_shuffle(aw, ushort(qb + 1));
@@ -6019,6 +6019,15 @@ kernel void zc_k_fold_v2(
         sred[sg][2u * uint(sl) + 1u] = r1;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (p.use_xb != 0u) {
+        if (lid < 64u) {
+            uint s_idx = lid >> 3u;
+            uint slot = lid & 7u;
+            uint t_base = ((tg % p.sb_per_chunk) * 64u) + (s_idx << 3u);
+            sred[s_idx][slot] = zck_mul(consts[2u + t_base], sred[s_idx][slot]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     if (lid < 8u) {
         uint4 s = uint4(0u);
         for (uint j = 0u; j < 8u; j++) { s ^= sred[j][lid]; }
@@ -28065,6 +28074,120 @@ kernel void zc_ab_finish(
     }
     partials[chunk * 64u + lam] = gf_reduce(clmul128(eq_hi[chunk], gf_reduce(s)));
 }
+
+// Multiply by x mod (x^128 + x^7 + x^2 + x + 1).
+static inline uint4 zcab_gf_mul_x(uint4 a) {
+    uint red = (a.w >> 31) * 0x87u;
+    return uint4(
+        (a.x << 1) ^ red,
+        (a.y << 1) | (a.x >> 31),
+        (a.z << 1) | (a.y >> 31),
+        (a.w << 1) | (a.z >> 31)
+    );
+}
+
+struct ZcAbTbotParams {
+    uint tops_per_group;
+    uint groups_per_chunk;
+    uint chunk_shift;
+    uint chunks;
+    uint b_hi;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    uint bmask[16];
+};
+
+// Build 16 x 256 table T_bot[bot][v] = eq_bot[bot] * convert[0][v] (64 KiB total,
+// 256x smaller than the 16 MiB top' x b tables).
+kernel void zc_ab_tbot_build(
+    device const uint4* basis  [[buffer(0)]],
+    device const uint4* eq_bot [[buffer(1)]],
+    device uint4*       tbot   [[buffer(2)]],
+    uint bot [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint4 sc[8];
+    if (lid < 8u) {
+        sc[lid] = gf_reduce(clmul128(basis[lid], eq_bot[bot]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint4 acc = uint4(0u);
+    for (uint k = 0u; k < 8u; k++) {
+        if (((lid >> k) & 1u) != 0u) { acc ^= sc[k]; }
+    }
+    tbot[bot * 256u + lid] = acc;
+}
+
+// Zero-SRAM, zero-barrier single-pass fused gather + Horner-in-x + e_top product:
+// sum_t e_top[t] * sum_{b=b_hi..0} x^b * sum_bot T_bot[bot][ab[chunk, t, bot, b, lam]].
+// 64 threads = 64 lambda lanes (100% coalesced 64-byte cache-line reads),
+// 1 clmul128 per t, accumulated unreduced in U256k, reduced once per group.
+kernel void zc_ab_gather_tbot(
+    device const uchar* ab       [[buffer(0)]],
+    device const uint4* tbot     [[buffer(1)]],
+    device const uint4* e_top    [[buffer(2)]],
+    device uint4*       out_grp  [[buffer(3)]],
+    constant ZcAbTbotParams& p   [[buffer(4)]],
+    uint tg  [[threadgroup_position_in_grid]],
+    uint lam [[thread_index_in_threadgroup]])
+{
+    const uint chunk = tg / p.groups_per_chunk;
+    const uint g = tg - chunk * p.groups_per_chunk;
+    const uint t_start = g * p.tops_per_group;
+    const uint t_end = t_start + p.tops_per_group;
+
+    U256k s;
+    s.r0 = 0ul; s.r1 = 0ul; s.r2 = 0ul; s.r3 = 0ul;
+    for (uint t = t_start; t < t_end; t++) {
+        ulong rbase = (ulong(chunk) << p.chunk_shift) + (ulong(t) << 14) + ulong(lam);
+        uint4 h = uint4(0u);
+        for (int b = int(p.b_hi); b >= 0; b--) {
+            if (b < int(p.b_hi)) { h = zcab_gf_mul_x(h); }
+            uint m = p.bmask[b];
+            if (m == 0u) { continue; }
+            device const uchar* col = ab + (rbase + ulong(b) * 64ul);
+            if (m == 0xFFFFu) {
+                for (uint bot = 0u; bot < 16u; bot++) {
+                    h ^= tbot[bot * 256u + uint(col[bot * 1024u])];
+                }
+            } else if (m == 0x5555u) {
+                for (uint bot = 0u; bot < 16u; bot += 2u) {
+                    h ^= tbot[bot * 256u + uint(col[bot * 1024u])];
+                }
+            } else if (m == 0xAAAAu) {
+                for (uint bot = 1u; bot < 16u; bot += 2u) {
+                    h ^= tbot[bot * 256u + uint(col[bot * 1024u])];
+                }
+            } else {
+                for (uint bot = 0u; bot < 16u; bot++) {
+                    if (((m >> bot) & 1u) != 0u) {
+                        h ^= tbot[bot * 256u + uint(col[bot * 1024u])];
+                    }
+                }
+            }
+        }
+        U256k q = clmul128(h, e_top[t]);
+        s.r0 ^= q.r0; s.r1 ^= q.r1; s.r2 ^= q.r2; s.r3 ^= q.r3;
+    }
+    out_grp[ulong(tg) * 64ul + ulong(lam)] = gf_reduce(s);
+}
+
+// XOR the groups_per_chunk partial sums of each chunk and scale once by eq_hi[chunk].
+kernel void zc_ab_reduce_tbot(
+    device const uint4* out_grp  [[buffer(0)]],
+    device const uint4* eq_hi    [[buffer(1)]],
+    device uint4*       partials [[buffer(2)]],
+    constant ZcAbTbotParams& p   [[buffer(3)]],
+    uint chunk [[threadgroup_position_in_grid]],
+    uint lam   [[thread_index_in_threadgroup]])
+{
+    uint4 v = uint4(0u);
+    for (uint g = 0u; g < p.groups_per_chunk; g++) {
+        v ^= out_grp[(ulong(chunk) * ulong(p.groups_per_chunk) + ulong(g)) * 64ul + ulong(lam)];
+    }
+    partials[chunk * 64u + lam] = gf_reduce(clmul128(eq_hi[chunk], v));
+}
 "#;
 
     include!("gpu_commit/ab_mul9.rs");
@@ -28076,11 +28199,14 @@ kernel void zc_ab_finish(
     /// [`zc_ab_tops_per_group`] of them.
     const ZC_AB_TOPS: usize = 256;
     /// Smallest top' block per threadgroup.
+    #[cfg(test)]
     const ZC_AB_MIN_TOPS_PER_GROUP: usize = 8;
     /// Largest top' block per threadgroup (the k_bouter bench shape).
+    #[cfg(test)]
     const ZC_AB_MAX_TOPS_PER_GROUP: usize = 128;
     /// Partials slots (threadgroups of one launch; < 512 under
     /// [`zc_ab_tops_per_group`] for every share up to 128 chunks).
+    #[cfg(test)]
     const ZC_AB_MAX_GROUPS: usize = 512;
 
     /// top' block per threadgroup for a `chunks`-chunk prefix: the largest
@@ -28088,6 +28214,7 @@ kernel void zc_ab_finish(
     /// 256 / TB threadgroups, so every share from 8 chunks up launches
     /// ~256-511 threadgroups and the wall tracks the share instead of one
     /// threadgroup's serial 128 x 16 x 16 gather chain.
+    #[cfg(test)]
     fn zc_ab_tops_per_group(chunks: usize) -> usize {
         let pow2_floor = 1usize << (usize::BITS - 1 - chunks.max(1).leading_zeros());
         pow2_floor.clamp(ZC_AB_MIN_TOPS_PER_GROUP, ZC_AB_MAX_TOPS_PER_GROUP)
@@ -28131,6 +28258,10 @@ kernel void zc_ab_finish(
     /// Proves whose AB message folded GPU partials (diagnostic receipt).
     static ZC_AB_FIRED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+    /// Maximum partial groups across all chunks (up to 128 chunks x 16 groups
+    /// or 32 chunks x 32 groups = 2048 groups -> 2 MiB instead of 8 MiB).
+    const ZC_AB_TBOT_MAX_GROUPS: usize = ZC_AB_MAX_CHUNKS * 16;
+
     fn zc_ab_init(gpu: &'static Gpu, basis: &[F128; 128]) -> Result<ZcAb, String> {
         unsafe {
             let pool = gpu.pool_push();
@@ -28138,7 +28269,7 @@ kernel void zc_ab_finish(
                 let (library, owns) = zc_shared_library(&gpu.api, gpu.device).map_or_else(|| compile_library(&gpu.api, gpu.device, &ab_mul9::source(ZC_AB_MSL_SOURCE), "zc-ab").map(|l| (l, true)), |l| Ok((l, false)))?;
                 let mut psos: Vec<Id> = Vec::with_capacity(3);
                 let mut failed = None;
-                for name in ["zc_ab_tables", "zc_ab_gather", "zc_ab_finish"] {
+                for name in ["zc_ab_tbot_build", "zc_ab_gather_tbot", "zc_ab_reduce_tbot"] {
                     match build_pso(&gpu.api, gpu.device, library, name) { Ok(pso) => psos.push(pso), Err(e) => { failed = Some(e); break; } }
                 }
                 if owns { gpu.release(library); }
@@ -28160,7 +28291,7 @@ kernel void zc_ab_finish(
                     c"maxTotalThreadsPerThreadgroup"
                 )
             };
-            if max_threads(tables_pso) < 256 || max_threads(gather_pso) < 256 || max_threads(finish_pso) < 64 {
+            if max_threads(tables_pso) < 256 || max_threads(gather_pso) < 64 || max_threads(finish_pso) < 64 {
                 gpu.release(tables_pso);
                 gpu.release(gather_pso);
                 gpu.release(finish_pso);
@@ -28169,9 +28300,9 @@ kernel void zc_ab_finish(
             let buffers = (|| -> Result<(Id, Id, Id, Id), String> {
                 let mut made: Vec<Id> = Vec::with_capacity(4);
                 for len in [
-                    ZC_AB_TOPS * 16 * 256 * 16,
+                    16 * 256 * 16,
                     ZC_AB_CONSTS_LEN * 16,
-                    ZC_AB_MAX_GROUPS * 16 * 64 * 16,
+                    ZC_AB_TBOT_MAX_GROUPS * 64 * 16,
                     ZC_AB_MAX_CHUNKS * 64 * 16,
                 ] {
                     match gpu.new_buffer(len) {
@@ -28317,9 +28448,9 @@ kernel void zc_ab_finish(
         {
             return None;
         }
-        let tops_per_group = zc_ab_tops_per_group(chunks);
-        let groups_per_chunk = ZC_AB_TOPS / tops_per_group;
-        if chunks * groups_per_chunk > ZC_AB_MAX_GROUPS {
+        let groups_per_chunk = if chunks <= 32 { 32 } else { 16 };
+        let tops_per_group = ZC_AB_TOPS / groups_per_chunk;
+        if chunks * groups_per_chunk > ZC_AB_TBOT_MAX_GROUPS {
             return None;
         }
         let gpu = gpu().ok()?;
@@ -28373,12 +28504,15 @@ kernel void zc_ab_finish(
             std::ptr::copy_nonoverlapping(e_top.as_ptr(), consts.add(ZC_AB_ETOP_OFF), ZC_AB_TOPS);
             std::ptr::copy_nonoverlapping(eq_bot.as_ptr(), consts.add(ZC_AB_EQBOT_OFF), 16);
             std::ptr::copy_nonoverlapping(eq_hi.as_ptr(), consts.add(ZC_AB_EQHI_OFF), chunks);
+            let b_hi = (0..16usize).rev().find(|&b| bmask[b] != 0).unwrap_or(0) as u32;
             #[repr(C)]
             struct P {
                 tops_per_group: u32,
                 groups_per_chunk: u32,
                 chunk_shift: u32,
                 chunks: u32,
+                b_hi: u32,
+                pad: [u32; 3],
                 bmask: [u32; 16],
             }
             let params = P {
@@ -28386,35 +28520,37 @@ kernel void zc_ab_finish(
                 groups_per_chunk: groups_per_chunk as u32,
                 chunk_shift: ZC_AB_CHUNK_SHIFT,
                 chunks: chunks as u32,
+                b_hi,
+                pad: [0; 3],
                 bmask: *bmask,
             };
             let pb = std::slice::from_raw_parts((&raw const params).cast::<u8>(), core::mem::size_of::<P>());
             let pool = gpu.pool_push();
             let one_cb = super::gpu_zc_ab_one_cb_enabled();
             let submitted = (|| -> Result<(Id, Id, Option<DoneSig>), String> {
-                // Command buffer 1: the table build (own GPU wall in the
+                // Command buffer 1: build the 64 KiB T_bot[16][256] table (16 TGs).
                 let cb_tables = gpu.command_buffer()?;
                 let enc = gpu.compute_encoder(cb_tables)?;
                 gpu.set_pipeline(enc, state.tables_pso);
                 gpu.set_buffer(enc, state.consts_buf, ZC_AB_BASIS_OFF * 16, 0);
-                gpu.set_buffer(enc, state.consts_buf, ZC_AB_ETOP_OFF * 16, 1);
+                gpu.set_buffer(enc, state.consts_buf, ZC_AB_EQBOT_OFF * 16, 1);
                 gpu.set_buffer(enc, state.tables_buf, 0, 2);
-                gpu.dispatch(enc, ZC_AB_TOPS as u64, 256);
+                gpu.dispatch(enc, 16, 256);
                 gpu.end_encoding(enc);
                 let cb = if one_cb { cb_tables } else { gpu.command_buffer()? };
                 let enc = gpu.compute_encoder(cb)?;
                 gpu.set_pipeline(enc, state.gather_pso);
                 gpu.set_buffer(enc, ab_buf, 0, 0);
                 gpu.set_buffer(enc, state.tables_buf, 0, 1);
-                gpu.set_buffer(enc, state.banks_buf, 0, 2);
-                gpu.set_bytes(enc, pb, 3);
-                gpu.dispatch(enc, (chunks.div_ceil(4) * groups_per_chunk) as u64, 256);
+                gpu.set_buffer(enc, state.consts_buf, ZC_AB_ETOP_OFF * 16, 2);
+                gpu.set_buffer(enc, state.banks_buf, 0, 3);
+                gpu.set_bytes(enc, pb, 4);
+                gpu.dispatch(enc, (chunks * groups_per_chunk) as u64, 64);
                 gpu.set_pipeline(enc, state.finish_pso);
                 gpu.set_buffer(enc, state.banks_buf, 0, 0);
-                gpu.set_buffer(enc, state.consts_buf, ZC_AB_EQBOT_OFF * 16, 1);
-                gpu.set_buffer(enc, state.consts_buf, ZC_AB_EQHI_OFF * 16, 2);
-                gpu.set_buffer(enc, state.part_buf, 0, 3);
-                gpu.set_bytes(enc, pb, 4);
+                gpu.set_buffer(enc, state.consts_buf, ZC_AB_EQHI_OFF * 16, 1);
+                gpu.set_buffer(enc, state.part_buf, 0, 2);
+                gpu.set_bytes(enc, pb, 3);
                 gpu.dispatch(enc, chunks as u64, 64);
                 gpu.end_encoding(enc);
                 // Armed in the warm-up's oracle launch too, so the timed
@@ -29381,16 +29517,26 @@ kernel void zc_ab_finish(
                     *nib.add(j * 32 + 16 + n) = table[j * 256 + (n << 4)];
                 }
             }
-            if ZC_K_V2_ACTIVE.load(Ordering::Relaxed) {
-                // rho2 * (v << 4k) for the 32 nibbles k of the other factor.
-                for k in 0..32usize {
-                    for v in 0..16u64 {
-                        let x = if k < 16 {
-                            F128::new(v << (4 * k), 0)
-                        } else {
-                            F128::new(0, v << (4 * (k - 16)))
-                        };
-                        *nib.add(256 + 16 * k + v as usize) = rho2 * x;
+            let v2_active = ZC_K_V2_ACTIVE.load(Ordering::Relaxed);
+            if v2_active {
+                // Two 256-entry byte tables for byte-16 Horner `zck_mulc`:
+                // `rtab[b] = rho2 * b`, `rtab[256 + b] = rho2 * (b << 8)`.
+                let mut pw = [F128::ZERO; 16];
+                pw[0] = rho2;
+                for bit in 1..16 {
+                    pw[bit] = crate::field::mul_by_x(pw[bit - 1]);
+                }
+                let t0 = nib.add(256);
+                let t1 = nib.add(512);
+                *t0 = F128::ZERO;
+                *t1 = F128::ZERO;
+                for bit in 0..8usize {
+                    let step = 1usize << bit;
+                    let p0 = pw[bit];
+                    let p1 = pw[8 + bit];
+                    for i in 0..step {
+                        *t0.add(step + i) = *t0.add(i) + p0;
+                        *t1.add(step + i) = *t1.add(i) + p1;
                     }
                 }
             }
@@ -29402,6 +29548,14 @@ kernel void zc_ab_finish(
             }
             std::ptr::copy_nonoverlapping(eq_hi.as_ptr(), consts.add(2 + n_weights), chunks);
             *gpu.buffer_contents(state.flag_buf).cast::<u32>() = 0;
+            let use_xb = v2_active
+                && n_weights > 0
+                && n_weights.is_multiple_of(8)
+                && (0..n_weights).step_by(8).all(|first| {
+                    let lam = eq_lo[2 * first + 1];
+                    lam != F128::ZERO
+                        && (1..8).all(|j| eq_lo[2 * (first + j) + 1] == lam * F128::new(1u64 << (2 * j), 0))
+                });
             #[repr(C)]
             struct P {
                 sb_per_chunk: u32,
@@ -29413,7 +29567,9 @@ kernel void zc_ab_finish(
                 d_base: u32,
                 d_stride: u32,
                 d_shift: u32,
-                pad: [u32; 3],
+                use_xb: u32,
+                pad1: u32,
+                pad2: u32,
             }
             let params = P {
                 sb_per_chunk: sb_per_chunk as u32,
@@ -29425,7 +29581,9 @@ kernel void zc_ab_finish(
                 d_base: (layout.d_base / 16) as u32,
                 d_stride: (layout.d_stride / 16) as u32,
                 d_shift: (layout.d_shift / 16) as u32,
-                pad: [0; 3],
+                use_xb: u32::from(use_xb),
+                pad1: 0,
+                pad2: 0,
             };
             let pb = std::slice::from_raw_parts((&raw const params).cast::<u8>(), core::mem::size_of::<P>());
             let pool = gpu.pool_push();
