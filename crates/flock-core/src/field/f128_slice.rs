@@ -249,6 +249,18 @@ pub(crate) fn fold_banked_slots4_prep64_into<const ODD_LIVE: usize, const ODD_LO
     unsafe { aarch64::fold_banked_slots4_prep64_into::<ODD_LIVE, ODD_LO_TAIL>(prep, input, out) }
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+#[inline(always)]
+pub(crate) fn fold_pair64_prep64(
+    prep: &PreparedFoldWeight64,
+    a: &[F128],
+    b: &[F128],
+    shared_tail: bool,
+) -> [F128; 2] {
+    assert!(a.len() >= 64 && b.len() >= 64);
+    unsafe { aarch64::fold_pair64_prep64(prep, a, b, shared_tail) }
+}
+
 
 /// Fold the ranked zerocheck AB bank matrix, laid out bank-major, into its
 /// 64 lane sums. Two adjacent lanes share each of the 128 weight loads, and
