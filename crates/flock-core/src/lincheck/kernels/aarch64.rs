@@ -906,7 +906,6 @@ fn block16_tile_rows_match_per_block_kernel() {
             }
         }
         let mut per_block = initial.clone();
-        let mut tile = initial.clone();
         unsafe {
             for b in 0..n_blocks {
                 process_block16_neon_single_sha3_unscaled(
@@ -917,17 +916,24 @@ fn block16_tile_rows_match_per_block_kernel() {
                     per_block.as_mut_ptr().add(16 * b),
                 );
             }
-            process_tile_block16_neon_sha3_unscaled(
-                rows.as_ptr(),
-                stride,
-                tables.as_ptr().cast(),
-                tile.as_mut_ptr(),
-                n_blocks,
-            );
         }
         assert_eq!(per_block, expected, "per-block kernel, n_blocks {n_blocks}");
-        assert_eq!(tile, expected, "tile-rows kernel, n_blocks {n_blocks}");
-        assert_eq!(tile[16 * n_blocks..], initial[16 * n_blocks..], "past the tile");
+        // Both scan directions (the production snake scan alternates them).
+        for reverse in [false, true] {
+            let mut tile = initial.clone();
+            unsafe {
+                process_tile_block16_neon_sha3_unscaled(
+                    rows.as_ptr(),
+                    stride,
+                    tables.as_ptr().cast(),
+                    tile.as_mut_ptr(),
+                    n_blocks,
+                    reverse,
+                );
+            }
+            assert_eq!(tile, expected, "tile-rows kernel, n_blocks {n_blocks}, reverse {reverse}");
+            assert_eq!(tile[16 * n_blocks..], initial[16 * n_blocks..], "past the tile, reverse {reverse}");
+        }
     }
 }
 
