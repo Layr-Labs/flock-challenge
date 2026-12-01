@@ -4084,14 +4084,40 @@ fn fold2_compact_and_round45_into_packed_b(
     };
     crate::epool::run_hetero_chunks(hi_size - cpu_base, |i| chunk_body(cpu_base + i));
 
-    // Join the GPU prefix (it was submitted first and is normally done).
+    // Join the GPU prefix (stealing downward in 4-chunk groups if the GPU is
+    // still running after the CPU finishes its suffix).
     #[allow(unused_mut)]
     let mut gpu_prefix: Option<KGpuPrefix> = None;
     #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3"))]
     if let Some(job) = gpu_job {
         let calibration = job.calibration();
         let chunks = job.chunks();
-        match crate::gpu_commit::zc_k_wait(job, hi_size) {
+        let mut kept = chunks;
+        if job.can_steal() && !job.done() {
+            let claims = std::sync::Mutex::new((chunks, false));
+            let max_groups = chunks / 4;
+            crate::epool::run_hetero_chunks(max_groups, |_| {
+                let group_lo = {
+                    let mut g = crate::lock_spin(&claims).unwrap_or_else(|e| e.into_inner());
+                    if g.1 || g.0 < 4 {
+                        return;
+                    }
+                    if job.done() {
+                        g.1 = true;
+                        return;
+                    }
+                    g.0 -= 4;
+                    job.set_cut(g.0);
+                    g.0
+                };
+                for c in group_lo..group_lo + 4 {
+                    chunk_body(c);
+                }
+            });
+            let (lo, _) = claims.into_inner().unwrap_or_else(|e| e.into_inner());
+            kept = lo;
+        }
+        match crate::gpu_commit::zc_k_wait(job, hi_size, kept) {
             crate::gpu_commit::ZcKResult::Prefix { parts, a, b, len_a, len_b, b_ones } => {
                 if !b_ones {
                     // A b output of the GPU's chunks that the pack skips is
@@ -4121,14 +4147,16 @@ fn fold2_compact_and_round45_into_packed_b(
                         }
                     }
                 } else {
-                    partials[..chunks].copy_from_slice(&parts);
-                    gpu_prefix = Some(KGpuPrefix { a, b, len_a, len_b });
+                    partials[..kept].copy_from_slice(&parts);
+                    if kept > 0 {
+                        gpu_prefix = Some(KGpuPrefix { a, b, len_a, len_b });
+                    }
                 }
             }
             crate::gpu_commit::ZcKResult::Failed => {
-                // The GPU failed after admission: the CPU folds the prefix
-                // chunks with the same kernel (the arm is now disabled).
-                crate::epool::run_hetero_chunks(cpu_base, &chunk_body);
+                // The GPU failed after admission: the CPU folds the remaining
+                // prefix chunks with the same kernel (the arm is now disabled).
+                crate::epool::run_hetero_chunks(kept, &chunk_body);
             }
         }
     }

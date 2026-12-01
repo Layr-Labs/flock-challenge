@@ -4805,6 +4805,269 @@ pub(crate) fn ab_bstatic_z_low_forms<const NB: u32>(
     out
 }
 
+/// Row-body variant bit (with [`ABV_Z`], [`ABV_Z_REC`], [`ABV_TRANSFORM_TRIM`]):
+/// every static-B word (`NB = 1..=6`, low or high end) uses the truncated
+/// z-basis apply [`apply_word_z_sparse`] with `^ 1` folded in.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const ABV_Z_SPARSE_ALL: u32 = 1 << 22;
+
+/// `T(b) = [1; 64] ^ T(!b)` for a guarded static-B word `b` under
+/// [`ABV_TRANSFORM_TRIM`] whose varying bytes are `0..NB` (`HIGH = false`) or
+/// `8 - NB..8` (`HIGH = true`), `1 <= NB <= 6`. `nb = !b` must be zero at
+/// every static byte. Drops all zero-index z-basis lookups (4, 6, 8, 10, 12,
+/// or 13 loads for `NB = 1..=6`) and folds the constant `1` into the combine.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn apply_word_z_sparse<const NB: u32, const HIGH: bool>(
+    t0: *const u8,
+    kara: *const u8,
+    nb: u64,
+) -> (
+    core::arch::aarch64::uint8x16_t,
+    core::arch::aarch64::uint8x16_t,
+    core::arch::aarch64::uint8x16_t,
+    core::arch::aarch64::uint8x16_t,
+) {
+    use core::arch::aarch64::*;
+    const { assert!(NB >= 1 && NB <= 6) };
+    unsafe {
+        let w = if HIGH { nb.swap_bytes() } else { nb };
+        let one = vdupq_n_u8(1);
+        let sw = |x: uint8x16_t| vextq_u8::<8>(x, x);
+        let ld = |base: *const u8, off: usize| vld1q_u8(base.add(off));
+        if NB == 1 {
+            let r0 = t0.add(ab_z_idx::<0, 6>(w));
+            let (l0, l1, l2, l3) = (ld(r0, 0), ld(r0, 16), ld(r0, 32), ld(r0, 48));
+            return if HIGH {
+                (
+                    veorq_u8(one, sw(l3)),
+                    veorq_u8(one, sw(l2)),
+                    veorq_u8(one, sw(l1)),
+                    veorq_u8(one, sw(l0)),
+                )
+            } else {
+                (veorq_u8(one, l0), veorq_u8(one, l1), veorq_u8(one, l2), veorq_u8(one, l3))
+            };
+        }
+        let z = kara.add(2 * AB_KARA_IMAGE_BYTES);
+        let rec = |i: usize| -> *const u8 {
+            let a: usize;
+            core::arch::asm!(
+                "add {a}, {b}, {i}",
+                a = lateout(reg) a,
+                b = in(reg) z.add(AB_Z_REC),
+                i = in(reg) i,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+            a as *const u8
+        };
+        if NB == 2 {
+            let y0 = w ^ (w >> 8);
+            let r0 = t0.add(ab_z_idx::<0, 6>(y0));
+            let (l0, l1, l2, l3) = (ld(r0, 0), ld(r0, 16), ld(r0, 32), ld(r0, 48));
+            let a = rec(ab_z_idx::<1, 7>(w));
+            let p = vreinterpretq_u64_u8(ld(a, 64));
+            let q = vreinterpretq_u64_u8(ld(a, 80));
+            let b0 = vreinterpretq_u8_u64(vzip1q_u64(p, p));
+            let b1 = vreinterpretq_u8_u64(vzip2q_u64(p, p));
+            let b2 = vreinterpretq_u8_u64(vzip1q_u64(q, q));
+            let b3 = vreinterpretq_u8_u64(vzip2q_u64(q, q));
+            return if HIGH {
+                (
+                    xor3_u8(one, sw(l3), b3),
+                    xor3_u8(one, sw(l2), b2),
+                    xor3_u8(one, sw(l1), b1),
+                    xor3_u8(one, sw(l0), b0),
+                )
+            } else {
+                (
+                    xor3_u8(one, l0, b0),
+                    xor3_u8(one, l1, b1),
+                    xor3_u8(one, l2, b2),
+                    xor3_u8(one, l3, b3),
+                )
+            };
+        }
+        let ys = w ^ (w >> 8);
+        if NB == 3 {
+            let yall = ys ^ (ys >> 16);
+            let r0 = t0.add(ab_z_idx::<0, 6>(yall));
+            let (l0, l1, l2, l3) = (ld(r0, 0), ld(r0, 16), ld(r0, 32), ld(r0, 48));
+            let a = rec(ab_z_idx::<2, 7>(w));
+            let (m0, m2) = (ld(a, 0), ld(a, 16));
+            let a = rec(ab_z_idx::<1, 7>(w));
+            let (d01, d23) = (ld(a, 64), ld(a, 80));
+            return if HIGH {
+                let p = vreinterpretq_u64_u8(d01);
+                let q = vreinterpretq_u64_u8(d23);
+                let b0 = vreinterpretq_u8_u64(vzip1q_u64(p, p));
+                let b1 = vreinterpretq_u8_u64(vzip2q_u64(p, p));
+                let b2 = vreinterpretq_u8_u64(vzip1q_u64(q, q));
+                let b3 = vreinterpretq_u8_u64(vzip2q_u64(q, q));
+                (
+                    xor3_u8(one, sw(veorq_u8(l3, m2)), b3),
+                    xor3_u8(one, sw(veorq_u8(l2, m2)), b2),
+                    xor3_u8(one, sw(veorq_u8(l1, m0)), b1),
+                    xor3_u8(one, sw(veorq_u8(l0, m0)), b0),
+                )
+            } else {
+                let p = vreinterpretq_u64_u8(veorq_u8(one, d01));
+                let q = vreinterpretq_u64_u8(veorq_u8(one, d23));
+                let b0 = vreinterpretq_u8_u64(vzip1q_u64(p, p));
+                let b1 = vreinterpretq_u8_u64(vzip2q_u64(p, p));
+                let b2 = vreinterpretq_u8_u64(vzip1q_u64(q, q));
+                let b3 = vreinterpretq_u8_u64(vzip2q_u64(q, q));
+                (
+                    xor3_u8(l0, m0, b0),
+                    xor3_u8(l1, m0, b1),
+                    xor3_u8(l2, m2, b2),
+                    xor3_u8(l3, m2, b3),
+                )
+            };
+        }
+        let yl1 = w ^ (w >> 16);
+        let ysl1 = ys ^ (ys >> 16);
+        if NB == 4 {
+            let r0 = t0.add(ab_z_idx::<0, 6>(ysl1));
+            let (l0, l1, l2, l3) = (ld(r0, 0), ld(r0, 16), ld(r0, 32), ld(r0, 48));
+            let a = rec(ab_z_idx::<2, 7>(ys));
+            let (m0, m2) = (ld(a, 0), ld(a, 16));
+            let a = rec(ab_z_idx::<1, 7>(yl1));
+            let (d01, d23) = (ld(a, 64), ld(a, 80));
+            let a = rec(ab_z_idx::<3, 7>(w));
+            let (e0, e2) = (ld(a, 96), ld(a, 112));
+            let p = vreinterpretq_u64_u8(xor3_u8(one, d01, e0));
+            let q = vreinterpretq_u64_u8(xor3_u8(one, d23, e2));
+            let b0 = vreinterpretq_u8_u64(vzip1q_u64(p, p));
+            let b1 = vreinterpretq_u8_u64(vzip2q_u64(p, p));
+            let b2 = vreinterpretq_u8_u64(vzip1q_u64(q, q));
+            let b3 = vreinterpretq_u8_u64(vzip2q_u64(q, q));
+            return if HIGH {
+                (
+                    veorq_u8(sw(veorq_u8(l3, m2)), b3),
+                    veorq_u8(sw(veorq_u8(l2, m2)), b2),
+                    veorq_u8(sw(veorq_u8(l1, m0)), b1),
+                    veorq_u8(sw(veorq_u8(l0, m0)), b0),
+                )
+            } else {
+                (
+                    xor3_u8(l0, m0, b0),
+                    xor3_u8(l1, m0, b1),
+                    xor3_u8(l2, m2, b2),
+                    xor3_u8(l3, m2, b3),
+                )
+            };
+        }
+        let yall = if NB == 5 {
+            ysl1 ^ (w >> 32)
+        } else {
+            ysl1 ^ (ys >> 32)
+        };
+        let r0 = t0.add(ab_z_idx::<0, 6>(yall));
+        let (l0, l1, l2, l3) = (ld(r0, 0), ld(r0, 16), ld(r0, 32), ld(r0, 48));
+        let a = rec(ab_z_idx::<2, 7>(ys));
+        let (m0, m2) = (ld(a, 0), ld(a, 16));
+        let a = rec(ab_z_idx::<4, 7>(if NB == 5 { w } else { ys }));
+        let (n0, n1) = (ld(a, 32), ld(a, 48));
+        let a = rec(ab_z_idx::<1, 7>(if NB == 5 { yl1 } else { yl1 ^ (w >> 32) }));
+        let (d01, d23) = (ld(a, 64), ld(a, 80));
+        let a = rec(ab_z_idx::<3, 7>(w));
+        let (e0, e2) = (ld(a, 96), ld(a, 112));
+        let (p, q) = if NB == 5 {
+            (
+                vreinterpretq_u64_u8(xor3_u8(one, d01, e0)),
+                vreinterpretq_u64_u8(xor3_u8(one, d23, e2)),
+            )
+        } else {
+            let f = ld(z.add(AB_Z_SL2), ab_z_idx::<5, 4>(w));
+            let f1 = veorq_u8(f, one);
+            (
+                vreinterpretq_u64_u8(xor3_u8(d01, e0, f1)),
+                vreinterpretq_u64_u8(xor3_u8(d23, e2, f1)),
+            )
+        };
+        let b0 = vreinterpretq_u8_u64(vzip1q_u64(p, p));
+        let b1 = vreinterpretq_u8_u64(vzip2q_u64(p, p));
+        let b2 = vreinterpretq_u8_u64(vzip1q_u64(q, q));
+        let b3 = vreinterpretq_u8_u64(vzip2q_u64(q, q));
+        if HIGH {
+            (
+                veorq_u8(sw(xor3_u8(l3, m2, n1)), b3),
+                veorq_u8(sw(xor3_u8(l2, m2, n0)), b2),
+                veorq_u8(sw(xor3_u8(l1, m0, n1)), b1),
+                veorq_u8(sw(xor3_u8(l0, m0, n0)), b0),
+            )
+        } else {
+            (
+                veorq_u8(xor3_u8(l0, m0, n0), b0),
+                veorq_u8(xor3_u8(l1, m0, n1), b1),
+                veorq_u8(xor3_u8(l2, m2, n0), b2),
+                veorq_u8(xor3_u8(l3, m2, n1), b3),
+            )
+        }
+    }
+}
+
+/// Unit tests for [`apply_word_z_sparse`] (`NB = 1..=6`, low and high ends)
+/// against [`apply_word_into_4_regs`].
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn ab_z_sparse_all_matches_plain() {
+    use crate::ntt::AdditiveNttGf8;
+    use core::arch::aarch64::*;
+    let table =
+        InvNttTableByteSingleGf8::new(&AdditiveNttGf8::new(6, F8::ZERO), &AdditiveNttGf8::new(6, F8(1 << 6)));
+    let kara = ab_kara_tables(&table);
+    let bytes = |v: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t)| {
+        let mut out = [0u8; 64];
+        unsafe {
+            vst1q_u8(out.as_mut_ptr(), v.0);
+            vst1q_u8(out.as_mut_ptr().add(16), v.1);
+            vst1q_u8(out.as_mut_ptr().add(32), v.2);
+            vst1q_u8(out.as_mut_ptr().add(48), v.3);
+        }
+        out
+    };
+    let mut x = 0x5EED_25A4_5E00_0001u64;
+    macro_rules! case {
+        ($nb:literal, $high:literal) => {{
+            let vary: u64 = (1u64 << (8 * $nb)) - 1;
+            let vary = if $high { vary.swap_bytes() } else { vary };
+            for i in 0..(256 * $nb + 2000) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let v = if i < 256 * $nb {
+                    let pos = if $high { 7 - (i / 256) } else { i / 256 };
+                    ((i % 256) as u64) << (8 * pos)
+                } else {
+                    x & vary
+                };
+                let b = !v;
+                let (got, want) = unsafe {
+                    (
+                        bytes(apply_word_z_sparse::<$nb, $high>(table.data_ptr(), kara, !b)),
+                        bytes(apply_word_into_4_regs(table.data_ptr(), table.half_swapped_data_ptr(), b)),
+                    )
+                };
+                assert_eq!(got, want, "sparse nb={} high={} b={b:016x}", $nb, $high);
+            }
+        }};
+    }
+    case!(1, false);
+    case!(1, true);
+    case!(2, false);
+    case!(2, true);
+    case!(3, false);
+    case!(3, true);
+    case!(4, false);
+    case!(4, true);
+    case!(5, false);
+    case!(5, true);
+    case!(6, false);
+    case!(6, true);
+}
+
 /// Row-body variant bit (with [`ABV_Z`]): the `x^4` image uses it too.
 #[cfg(target_arch = "aarch64")]
 pub(crate) const ABV_Z_SCALED: u32 = 16;
@@ -6163,7 +6426,6 @@ pub(crate) fn ab_mixed_rows_residual_unit(
     nt_store: bool,
 ) {
     const MAIN: u32 = AB_MIXED_H2_VARIANT | ABV_FUSE | ABV_KARA_LANEZ | ABV_OMIT_MIXED_ONES;
-    const HELPER: u32 = ABV_HZ | ABV_OMIT_MIXED_ONES;
     const ROW_BYTES: usize = N_CHUNKS * 8;
     const OUTER_BYTES: usize = 16 * ROW_BYTES;
     if unit_chunks == 0 {
@@ -6176,29 +6438,20 @@ pub(crate) fn ab_mixed_rows_residual_unit(
         .expect("residual unit byte offset overflow");
     assert!(last_end <= a_packed.len().min(b_packed.len()));
     let out_ptr = out_unit.as_mut_ptr();
-    macro_rules! run_unit {
-        ($variant:ident) => {
-            let mut local = 0usize;
-            while local < unit_chunks {
-                let even_off = local * OUTER_BYTES + 2 * ROW_BYTES;
-                let odd_off = (local + 1) * OUTER_BYTES + 13 * ROW_BYTES;
-                // SAFETY: `local + 1 < unit_chunks`, both 64-byte rows lie inside `out_unit`.
-                let even_dst = unsafe { &mut *out_ptr.add(even_off).cast::<[u8; 64]>() };
-                let odd_dst = unsafe { &mut *out_ptr.add(odd_off).cast::<[u8; 64]>() };
-                shift_reduce_inner_mixed_const_b_h4::<0x03, false, 0, $variant>(
-                    a_packed, b_packed, inv_table, chunk_byte_base + even_off, None, even_dst, nt_store,
-                );
-                shift_reduce_inner_mixed_const_b_h4::<0xf0, false, 0, $variant>(
-                    a_packed, b_packed, inv_table, chunk_byte_base + odd_off, None, odd_dst, nt_store,
-                );
-                local += 2;
-            }
-        };
-    }
-    if ab_kara_enabled() {
-        run_unit!(MAIN);
-    } else {
-        run_unit!(HELPER);
+    let mut local = 0usize;
+    while local < unit_chunks {
+        let even_off = local * OUTER_BYTES + 2 * ROW_BYTES;
+        let odd_off = (local + 1) * OUTER_BYTES + 13 * ROW_BYTES;
+        // SAFETY: `local + 1 < unit_chunks`, both 64-byte rows lie inside `out_unit`.
+        let even_dst = unsafe { &mut *out_ptr.add(even_off).cast::<[u8; 64]>() };
+        let odd_dst = unsafe { &mut *out_ptr.add(odd_off).cast::<[u8; 64]>() };
+        shift_reduce_inner_mixed_const_b_h4::<0x03, false, 0, MAIN>(
+            a_packed, b_packed, inv_table, chunk_byte_base + even_off, None, even_dst, nt_store,
+        );
+        shift_reduce_inner_mixed_const_b_h4::<0xf0, false, 0, MAIN>(
+            a_packed, b_packed, inv_table, chunk_byte_base + odd_off, None, odd_dst, nt_store,
+        );
+        local += 2;
     }
 }
 
