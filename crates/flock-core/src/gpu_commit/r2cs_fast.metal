@@ -76,13 +76,30 @@ static inline void zc_r2_cs_horner_shift_u8(thread U256u& h) {
     h.lo.x = (h.lo.x << 1) ^ (c * 0x4015u);
 }
 
-static inline U256k zc_r2_cs_u8_to_k(U256u u) {
-    U256k r;
-    r.r0 = (ulong(u.lo.y) << 32) | u.lo.x;
-    r.r1 = (ulong(u.lo.w) << 32) | u.lo.z;
-    r.r2 = (ulong(u.hi.y) << 32) | u.hi.x;
-    r.r3 = (ulong(u.hi.w) << 32) | u.hi.z;
-    return r;
+// Pure 32-bit GF(2^128) reduction, SIMD parity XOR, and eq_hi weigh for r2cs_fast2.
+static inline uint4 zc_r2_cs_gf_reduce_u(U256u p) {
+    uint4 h = p.hi;
+    uint4 t = h ^ (h << 1u) ^ (h << 2u) ^ (h << 7u);
+    uint ov = (h.w >> 31u) ^ (h.w >> 30u) ^ (h.w >> 25u);
+    t.x ^= ov ^ (ov << 1u) ^ (ov << 2u) ^ (ov << 7u);
+    t.y ^= (h.x >> 31u) ^ (h.x >> 30u) ^ (h.x >> 25u);
+    t.z ^= (h.y >> 31u) ^ (h.y >> 30u) ^ (h.y >> 25u);
+    t.w ^= (h.z >> 31u) ^ (h.z >> 30u) ^ (h.z >> 25u);
+    return p.lo ^ t;
+}
+
+static inline U256u zc_r2_cs_simd_parity_xor_u(U256u m, ushort width) {
+    uint4 lo = m.lo;
+    uint4 hi = m.hi;
+    for (ushort o = width >> 1; o >= 2; o >>= 1) {
+        lo ^= simd_shuffle_xor(lo, o);
+        hi ^= simd_shuffle_xor(hi, o);
+    }
+    return { lo, hi };
+}
+
+static inline uint4 zc_r2_cs_weigh_u(uint4 e, U256u u) {
+    return zc_r2_cs_gf_reduce_u(zc_r2_cs_clmul128_u16(e, zc_r2_cs_gf_reduce_u(u)));
 }
 
 // 7 full byte tables (bytes 0..6: 7 * 256 = 1792 uint4s) + byte 7's 32 nibble
@@ -155,6 +172,10 @@ static inline U256k zc_r2_cs_clmul128p(uint4 a, uint4 b) {
     return r;
 }
 
+// The host always dispatches this entry with exactly 256 threads.  Telling
+// the Metal compiler that bound lets it allocate registers for the actual
+// eight-SIMD-group shape rather than the device maximum.
+[[max_total_threads_per_threadgroup(256)]]
 kernel void zc_r2_products_horner_cs(
     device const uint4* a_in  [[buffer(0)]],
     device const uint4* b_in  [[buffer(1)]],
