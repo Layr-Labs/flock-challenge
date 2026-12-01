@@ -366,3 +366,7 @@ static RECYCLE_ALLOC: recycle_alloc::RecycleAlloc = recycle_alloc::RecycleAlloc;
 // darthweenies-resample marker r59-108-1788755410
 // darthweenies-resample marker r60-109-1788756018
 // darthweenies-resample marker r61-110-1788756628
+
+/// Layout probe: a used static of fixed size.
+#[used]
+static MAIN_PROBE_1401_DAD: [u8; 1401] = [0u8; 1401];
