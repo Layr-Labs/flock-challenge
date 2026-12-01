@@ -3550,11 +3550,24 @@ pub(crate) mod witgen_simd {
                 nt1
             };
             // A null `dst`: the scratch only (the rows stay unpublished; see
-            // `DeferredAb::fill_quad_to`).
+            // `DeferredAb::fill_quad_to`). Outline the two fixed copy-out
+            // ranges so the direct-primed builder does not carry ~4 KiB of
+            // unrolled `ldp`/`stnp` inline asm in its hot L1I footprint.
             if !dst.is_null() {
-                copy_out_imm(scratch, dst, nt0, end);
+                if nt0 == 0 && end == RANKED_SPARSE_TAIL_CHUNK + 1 {
+                    copy_out_imm_fixed::<0, { RANKED_SPARSE_TAIL_CHUNK + 1 }>(scratch, dst);
+                } else if nt0 == ELIDE_B_PREFIX_CHUNKS && end == ELIDE_B_TAIL_CHUNK {
+                    copy_out_imm_fixed::<ELIDE_B_PREFIX_CHUNKS, ELIDE_B_TAIL_CHUNK>(scratch, dst);
+                } else {
+                    copy_out_imm(scratch, dst, nt0, end);
+                }
             }
         }
+    }
+
+    #[inline(never)]
+    unsafe fn copy_out_imm_fixed<const G0: usize, const G1: usize>(scratch: *const u32, dst: *mut u32) {
+        unsafe { copy_out_imm(scratch, dst, G0, G1) }
     }
 
     /// Every dump chunk index, ascending, as a literal.
@@ -3662,8 +3675,31 @@ pub(crate) mod witgen_simd {
             if ab_rebuild_enabled() {
                 build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, WZ, true, true, false, false, false>(inputs, z, a, b, sa, sb)
             } else {
-                build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, false, false, false, false, false, false>(inputs, z, a, b, sa, sb)
+                build_quad_split_neon_cold::<WZ, SCRATCH, PRIMED, COPY>(inputs, z, a, b, sa, sb)
             }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn build_quad_split_neon_cold<
+        const WZ: bool,
+        const SCRATCH: bool,
+        const PRIMED: bool,
+        const COPY: bool,
+    >(
+        inputs: QuadInput<'_>,
+        z: *mut u32,
+        a: *mut u32,
+        b: *mut u32,
+        sa: *mut u32,
+        sb: *mut u32,
+    ) {
+        unsafe {
+            build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, false, false, false, false, false, false>(
+                inputs, z, a, b, sa, sb,
+            )
         }
     }
 
@@ -3719,7 +3755,23 @@ pub(crate) mod witgen_simd {
                     sa,
                     sb,
                 )
-            } else if ab_rebuild_enabled() {
+            } else {
+                build_quad_split_neon_mem_cold::<PRIMED>(inputs, a, b, sa, sb)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn build_quad_split_neon_mem_cold<const PRIMED: bool>(
+        inputs: QuadInput<'_>,
+        a: *mut u32,
+        b: *mut u32,
+        sa: *mut u32,
+        sb: *mut u32,
+    ) {
+        unsafe {
+            if ab_rebuild_enabled() {
                 build_quad_split_neon_impl::<false, true, PRIMED, true, true, true, true, true, false, false>(
                     inputs,
                     core::ptr::null_mut(),
@@ -3824,6 +3876,29 @@ pub(crate) mod witgen_simd {
         }
     }
 
+    /// Stage stack buffers sized to the actual words touched by each
+    /// monomorphization: `DIRECT_SCRATCH && PRIMED` writes only words `0..36`
+    /// of `za` (576 B) and never touches `bs` (0 B); `WZ` never touches `bs`.
+    trait StageStorage {
+        type Za;
+        type Bs;
+    }
+    struct FullStage;
+    impl StageStorage for FullStage {
+        type Za = [V4; U32_PER_BLOCK];
+        type Bs = [V4; U32_PER_BLOCK];
+    }
+    struct ZOnlyStage;
+    impl StageStorage for ZOnlyStage {
+        type Za = [V4; U32_PER_BLOCK];
+        type Bs = [V4; 0];
+    }
+    struct DirectPrimedStage;
+    impl StageStorage for DirectPrimedStage {
+        type Za = [V4; 36];
+        type Bs = [V4; 0];
+    }
+
     /// Body of [`build_quad_split_neon`] (`MEM = false`, the code as it
     /// was) and [`build_quad_split_neon_mem`] (`MEM = true`).
     #[inline(always)]
@@ -3839,6 +3914,48 @@ pub(crate) mod witgen_simd {
         const DIRECT_SCRATCH: bool,
         const ZPLAIN: bool,
         const WIDE_STORES: bool,
+    >(
+        inputs: QuadInput<'_>,
+        z: *mut u32,
+        a: *mut u32,
+        b: *mut u32,
+        sa: *mut u32,
+        sb: *mut u32,
+    ) {
+        unsafe {
+            if DIRECT_SCRATCH && PRIMED {
+                build_quad_split_neon_core::<
+                    WZ, SCRATCH, PRIMED, COPY, MEM, ELIDE_B_STAGE_TAIL, PAIR_STAGE_STORES,
+                    DIRECT_SCRATCH, ZPLAIN, WIDE_STORES, DirectPrimedStage,
+                >(inputs, z, a, b, sa, sb)
+            } else if WZ {
+                build_quad_split_neon_core::<
+                    WZ, SCRATCH, PRIMED, COPY, MEM, ELIDE_B_STAGE_TAIL, PAIR_STAGE_STORES,
+                    DIRECT_SCRATCH, ZPLAIN, WIDE_STORES, ZOnlyStage,
+                >(inputs, z, a, b, sa, sb)
+            } else {
+                build_quad_split_neon_core::<
+                    WZ, SCRATCH, PRIMED, COPY, MEM, ELIDE_B_STAGE_TAIL, PAIR_STAGE_STORES,
+                    DIRECT_SCRATCH, ZPLAIN, WIDE_STORES, FullStage,
+                >(inputs, z, a, b, sa, sb)
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn build_quad_split_neon_core<
+        const WZ: bool,
+        const SCRATCH: bool,
+        const PRIMED: bool,
+        const COPY: bool,
+        const MEM: bool,
+        const ELIDE_B_STAGE_TAIL: bool,
+        const PAIR_STAGE_STORES: bool,
+        const DIRECT_SCRATCH: bool,
+        const ZPLAIN: bool,
+        const WIDE_STORES: bool,
+        S: StageStorage,
     >(
         inputs: QuadInput<'_>,
         z: *mut u32,
@@ -4003,8 +4120,8 @@ pub(crate) mod witgen_simd {
             let zero = vdupq_n_u32(0);
             let maxv = vdupq_n_u32(u32::MAX);
             let one = vdupq_n_u32(1);
-            let mut za = core::mem::MaybeUninit::<[V4; U32_PER_BLOCK]>::uninit();
-            let mut bs = core::mem::MaybeUninit::<[V4; U32_PER_BLOCK]>::uninit();
+            let mut za = core::mem::MaybeUninit::<S::Za>::uninit();
+            let mut bs = core::mem::MaybeUninit::<S::Bs>::uninit();
             let za = za.as_mut_ptr().cast::<V4>();
             let bs = bs.as_mut_ptr().cast::<V4>();
 
