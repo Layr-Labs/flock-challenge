@@ -57,7 +57,7 @@ fn bstatic_horner_blk<const BLK: usize, const V: u32>(
 ) {
     #[cfg(any(test, flock_bstatic_full_arms))]
     bstatic_horner_blk_body::<BLK, V, false>(
-        a_packed, b_packed, inv_table, chunk_byte_base, partials, kara, out, nt_store,
+        a_packed, b_packed, inv_table, chunk_byte_base, partials, kara, core::ptr::null(), out, nt_store,
     );
     #[cfg(not(any(test, flock_bstatic_full_arms)))]
     {
@@ -100,6 +100,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
     chunk_byte_base: usize,
     partials: &'static [[u8; 64]; 248],
     kara: *const u8,
+    a_images: *const u8,
     out: &mut [u8; 64],
     nt_store: bool,
 ) {
@@ -283,8 +284,13 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
         // Raw 15-bit products of one K row, in the h4 order (a then b).
         macro_rules! prods {
             ($at:expr, $at_sw:expr, $kara:expr, $k:literal, $bimg:expr) => {{
-                let aw = u64::from_le(core::ptr::read_unaligned(a_base.add($k * N_CHUNKS).cast::<u64>()));
-                let (da0, da1, da2, da3) = apply_word_into_4_regs_v::<V, { $k >= 4 }>($at, $at_sw, $kara, aw);
+                let (da0, da1, da2, da3) = if V & ABV_K6_NIBBLE_A != 0 {
+                    let p = a_images.add((b_med * 8 + $k) * 64);
+                    (vld1q_u8(p), vld1q_u8(p.add(16)), vld1q_u8(p.add(32)), vld1q_u8(p.add(48)))
+                } else {
+                    let aw = u64::from_le(core::ptr::read_unaligned(a_base.add($k * N_CHUNKS).cast::<u64>()));
+                    apply_word_into_4_regs_v::<V, { $k >= 4 }>($at, $at_sw, $kara, aw)
+                };
                 let (db0, db1, db2, db3) = $bimg;
                 [
                     pmull_lo_u16(da0, db0),
@@ -302,8 +308,13 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
         // for the `ABV_FUSE` accumulation: the same applies as `prods!`.
         macro_rules! opnds {
             ($at:expr, $at_sw:expr, $kara:expr, $k:literal, $bimg:expr) => {{
-                let aw = u64::from_le(core::ptr::read_unaligned(a_base.add($k * N_CHUNKS).cast::<u64>()));
-                let (da0, da1, da2, da3) = apply_word_into_4_regs_v::<V, { $k >= 4 }>($at, $at_sw, $kara, aw);
+                let (da0, da1, da2, da3) = if V & ABV_K6_NIBBLE_A != 0 {
+                    let p = a_images.add((b_med * 8 + $k) * 64);
+                    (vld1q_u8(p), vld1q_u8(p.add(16)), vld1q_u8(p.add(32)), vld1q_u8(p.add(48)))
+                } else {
+                    let aw = u64::from_le(core::ptr::read_unaligned(a_base.add($k * N_CHUNKS).cast::<u64>()));
+                    apply_word_into_4_regs_v::<V, { $k >= 4 }>($at, $at_sw, $kara, aw)
+                };
                 let (db0, db1, db2, db3) = $bimg;
                 ([da0, da1, da2, da3], [db0, db1, db2, db3])
             }};
@@ -1522,7 +1533,7 @@ pub(crate) fn bstatic_horner_window_rows_impl<const V: u32, const HOIST: bool>(
                 let dst = unsafe { &mut *out.add(($blk % 16) * 64).cast::<[u8; 64]>() };
                 if V & ABV_INLINE_WINDOW != 0 {
                     bstatic_horner_blk_body::<$blk, V, HOIST>(
-                        a_packed, b_packed, inv_table, chunk_byte_base, partials, kara, dst, nt_store,
+                        a_packed, b_packed, inv_table, chunk_byte_base, partials, kara, core::ptr::null(), dst, nt_store,
                     );
                 } else {
                     bstatic_horner_blk::<$blk, V>(a_packed, b_packed, inv_table, chunk_byte_base, partials, kara, dst, nt_store);
@@ -1729,6 +1740,109 @@ const AB_UNIT_MAIN: u32 =
 #[cfg(target_arch = "aarch64")]
 const AB_UNIT_HELPER: u32 = AB_HZ_VARIANT | ABV_HORNER2;
 
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn bstatic_horner_window_unit_nibble<const CERTIFIED: bool>(
+    x_outer: usize,
+    window_mask: usize,
+    a_packed: &[u8],
+    b_packed: &[u8],
+    inv_table: &InvNttTableByteSingleGf8,
+    chunk_byte_base: usize,
+    partials: [&'static [[u8; 64]; 248]; 2],
+    out_unit: &mut [u8],
+    nt_store: bool,
+) {
+    const BASE: u32 = AB_UNIT_MAIN | ABV_Z_OUT3 | ABV_FUSE | ABV_TRANSFORM_TRIM
+        | ABV_SPARSE_SCALE | ABV_KARA_LANEZ | ABV_BSTATIC_Z_SPARSE | ABV_K6_NIBBLE_A;
+    if CERTIFIED {
+        bstatic_horner_window_unit_nibble_v::<{ BASE | ABV_BSTATIC_CERTIFIED }>(
+            x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials, out_unit, nt_store,
+        );
+    } else {
+        bstatic_horner_window_unit_nibble_v::<BASE>(
+            x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials, out_unit, nt_store,
+        );
+    }
+}
+
+/// One-chunk form of [`bstatic_horner_window_unit_nibble`]. This keeps the
+/// batched 13-row transform as the default when the caller has complete A/B
+/// buffers rather than a deferred producer unit.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bstatic_horner_window_rows_nibble<const CERTIFIED: bool>(
+    within_hash_outer: usize,
+    a_packed: &[u8],
+    b_packed: &[u8],
+    inv_table: &InvNttTableByteSingleGf8,
+    chunk_byte_base: usize,
+    partials: &'static [[u8; 64]; 248],
+    out_outer: &mut [u8],
+    nt_store: bool,
+) {
+    debug_assert!(within_hash_outer <= 1);
+    debug_assert_eq!(out_outer.len(), 16 * 64);
+    bstatic_horner_window_unit_nibble::<CERTIFIED>(
+        within_hash_outer,
+        1,
+        a_packed,
+        b_packed,
+        inv_table,
+        chunk_byte_base,
+        [partials, partials],
+        out_outer,
+        nt_store,
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn bstatic_horner_window_unit_nibble_v<const V: u32>(
+    x_outer: usize,
+    window_mask: usize,
+    a_packed: &[u8],
+    b_packed: &[u8],
+    inv_table: &InvNttTableByteSingleGf8,
+    chunk_byte_base: usize,
+    partials: [&'static [[u8; 64]; 248]; 2],
+    out_unit: &mut [u8],
+    nt_store: bool,
+) {
+    const { assert!(V & ABV_K6_NIBBLE_A != 0) };
+    let kara = ab_kara_tables(inv_table);
+    let mut a_images = [0u8; 16 * 8 * 64];
+    for (i, out_outer) in out_unit.chunks_exact_mut(16 * 64).enumerate() {
+        let w = (x_outer + i) & window_mask;
+        assert!(w <= 1);
+        let chunk_byte_base = chunk_byte_base + i * 16 * 64;
+        let (first, end) = BSTATIC_HORNER_WINDOW_ROWS[w];
+        assert!(chunk_byte_base + end * N_CHUNKS * 8 <= a_packed.len());
+        assert!(chunk_byte_base + end * N_CHUNKS * 8 <= b_packed.len());
+        unsafe { ab_k6_nibble_transform_rows(a_packed, inv_table, chunk_byte_base, first, end - first, &mut a_images) };
+        let p = partials[w];
+        let out = out_outer.as_mut_ptr();
+        macro_rules! rows {
+            ($($blk:literal),*) => {{
+                $(
+                    let dst = unsafe { &mut *out.add(($blk % 16) * 64).cast::<[u8; 64]>() };
+                    bstatic_horner_blk_body::<$blk, V, true>(
+                        a_packed, b_packed, inv_table, chunk_byte_base, p, kara,
+                        a_images.as_ptr(), dst, nt_store,
+                    );
+                )*
+            }};
+        }
+        if w == 0 {
+            rows!(3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        } else {
+            rows!(16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28);
+        }
+    }
+}
+
 /// The fused-product form the unit rows take ([`ABV_FUSE`]).
 #[cfg(target_arch = "aarch64")]
 const AB_FUSE_FORM: u32 = ABV_FUSE;
@@ -1796,7 +1910,7 @@ fn bstatic_horner_window_unit_flag<const V: u32, const HOIST: bool>(
                     let dst = unsafe { &mut *out.add(($blk % 16) * 64).cast::<[u8; 64]>() };
                     if V & ABV_INLINE_WINDOW != 0 {
                         bstatic_horner_blk_body::<$blk, V, HOIST>(
-                            a_packed, b_packed, inv_table, chunk_byte_base, partials, kara, dst, nt_store,
+                            a_packed, b_packed, inv_table, chunk_byte_base, partials, kara, core::ptr::null(), dst, nt_store,
                         );
                     } else {
                         bstatic_horner_blk::<$blk, V>(a_packed, b_packed, inv_table, chunk_byte_base, partials, kara, dst, nt_store);
@@ -1853,7 +1967,7 @@ fn bstatic_horner_window_unit_nt<const V: u32, const HOIST: bool, const NT: bool
                     let dst = unsafe { &mut *out.add(($blk % 16) * 64).cast::<[u8; 64]>() };
                     if V & ABV_INLINE_WINDOW != 0 {
                         bstatic_horner_blk_body::<$blk, V, HOIST>(
-                            a_packed, b_packed, inv_table, chunk_byte_base, partials, kara, dst, NT,
+                            a_packed, b_packed, inv_table, chunk_byte_base, partials, kara, core::ptr::null(), dst, NT,
                         );
                     } else {
                         bstatic_horner_blk::<$blk, V>(a_packed, b_packed, inv_table, chunk_byte_base, partials, kara, dst, NT);

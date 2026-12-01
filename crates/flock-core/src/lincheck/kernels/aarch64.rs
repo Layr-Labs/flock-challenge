@@ -923,6 +923,7 @@ fn block16_tile_rows_match_per_block_kernel() {
                 tables.as_ptr().cast(),
                 tile.as_mut_ptr(),
                 n_blocks,
+                false,
             );
         }
         assert_eq!(per_block, expected, "per-block kernel, n_blocks {n_blocks}");

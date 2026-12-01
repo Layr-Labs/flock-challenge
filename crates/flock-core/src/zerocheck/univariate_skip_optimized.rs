@@ -2180,7 +2180,11 @@ fn ab_window_rows_plan_with_trim(trim: bool) -> AbWindowRows {
             && !k::ab_z_mt_enabled()
             && k::ab_horner2_enabled()
         {
-            rows::<MAIN, true>
+            if k::ab_k6_nibble_enabled() {
+                k::bstatic_horner_window_rows_nibble::<false>
+            } else {
+                rows::<MAIN, true>
+            }
         } else {
             rows::<0, false>
         }
@@ -2189,7 +2193,11 @@ fn ab_window_rows_plan_with_trim(trim: bool) -> AbWindowRows {
         // take the plain instance, which writes the same rows, as every other
         // AB kill switch does.
         if trim && k::ab_row_setup_hoist_enabled() && k::ab_hz_hoist_enabled() {
-            rows::<HELPER, true>
+            if k::ab_k6_nibble_enabled() {
+                k::bstatic_horner_window_rows_nibble::<false>
+            } else {
+                rows::<HELPER, true>
+            }
         } else {
             rows::<0, false>
         }
@@ -2285,13 +2293,24 @@ fn ab_window_unit_plan(rows: AbWindowRows, certified: bool) -> Option<AbWindowUn
         | k::ABV_HORNER2;
     const HELPER: u32 = k::AB_HZ_VARIANT | k::ABV_HORNER2;
     let cert = certified && k::ab_certified_enabled();
-    if core::ptr::fn_addr_eq(rows, per_chunk::<{ MAIN | k::ABV_TRANSFORM_TRIM }, true> as AbWindowRows) {
+    let main = core::ptr::fn_addr_eq(rows, per_chunk::<{ MAIN | k::ABV_TRANSFORM_TRIM }, true> as AbWindowRows);
+    let helper = core::ptr::fn_addr_eq(rows, per_chunk::<{ HELPER | k::ABV_TRANSFORM_TRIM }, true> as AbWindowRows);
+    let nibble = core::ptr::fn_addr_eq(rows, k::bstatic_horner_window_rows_nibble::<false> as AbWindowRows)
+        || core::ptr::fn_addr_eq(rows, k::bstatic_horner_window_rows_nibble::<true> as AbWindowRows);
+    if (main || helper || nibble) && k::ab_k6_nibble_enabled() {
+        return if cert {
+            Some(k::bstatic_horner_window_unit_nibble::<true>)
+        } else {
+            Some(k::bstatic_horner_window_unit_nibble::<false>)
+        };
+    }
+    if main {
         if cert {
             Some(unit::<{ MAIN | k::ABV_TRANSFORM_TRIM | k::ABV_BSTATIC_CERTIFIED }, true>)
         } else {
             Some(unit::<{ MAIN | k::ABV_TRANSFORM_TRIM }, true>)
         }
-    } else if core::ptr::fn_addr_eq(rows, per_chunk::<{ HELPER | k::ABV_TRANSFORM_TRIM }, true> as AbWindowRows) {
+    } else if helper {
         if cert {
             Some(unit::<{ HELPER | k::ABV_TRANSFORM_TRIM | k::ABV_BSTATIC_CERTIFIED }, true>)
         } else {
@@ -7649,7 +7668,7 @@ mod tests {
         WINDOW_UNIT_CALLS.with(|calls| {
             calls.borrow_mut().push((x_outer, window_mask, chunk_byte_base, chunks, nt_store))
         });
-        let unit = ab_window_unit_plan(ab_window_rows_plan()).expect("a unit form");
+        let unit = ab_window_unit_plan(ab_window_rows_plan(), false).expect("a unit form");
         unit(x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials, out_unit, nt_store);
     }
 
@@ -7670,7 +7689,7 @@ mod tests {
     #[test]
     fn ab_window_unit_call_matches_chunks() {
         use kernels::aarch64::{
-            self as k, bstatic_horner_window_rows_impl as rows, bstatic_horner_window_unit_impl as unit,
+            self as k, bstatic_horner_window_rows_impl as rows,
         };
         const OUTER_BYTES: usize = (1 << N_MEDIUM) * 64;
         let _serial = AB_KARA_FORCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -7680,19 +7699,20 @@ mod tests {
         const MAIN: u32 = V0 | k::ABV_KARA_SLOT | k::ABV_HORNER2 | TRIM;
         const HELPER: u32 = k::AB_HZ_VARIANT | k::ABV_HORNER2 | TRIM;
         let maps = |r: AbWindowRows, u: AbWindowUnit| {
-            ab_window_unit_plan(r).is_some_and(|got| core::ptr::fn_addr_eq(got, u))
+            ab_window_unit_plan(r, false).is_some_and(|got| core::ptr::fn_addr_eq(got, u))
         };
-        assert!(maps(rows::<MAIN, true>, unit::<MAIN, true>));
-        assert!(maps(rows::<HELPER, true>, unit::<HELPER, true>));
+        let nibble = k::bstatic_horner_window_unit_nibble::<false> as AbWindowUnit;
+        assert!(maps(rows::<MAIN, true>, nibble));
+        assert!(maps(rows::<HELPER, true>, nibble));
         // Lean: the unhoisted helper instance has no unit form (its kill
         // switches take the plain rows instead), nor have the forms without
         // the complemented basis (`FLOCK_NO_TRANSFORM_TRIM` takes the plain
         // rows too).
-        assert!(ab_window_unit_plan(rows::<HELPER, false>).is_none());
-        assert!(ab_window_unit_plan(rows::<{ MAIN & !TRIM }, true>).is_none());
-        assert!(ab_window_unit_plan(rows::<{ HELPER & !TRIM }, true>).is_none());
-        assert!(ab_window_unit_plan(rows::<V0, true>).is_none());
-        assert!(ab_window_unit_plan(rows::<{ k::AB_ROWS_VARIANT }, false>).is_none());
+        assert!(ab_window_unit_plan(rows::<HELPER, false>, false).is_none());
+        assert!(ab_window_unit_plan(rows::<{ MAIN & !TRIM }, true>, false).is_none());
+        assert!(ab_window_unit_plan(rows::<{ HELPER & !TRIM }, true>, false).is_none());
+        assert!(ab_window_unit_plan(rows::<V0, true>, false).is_none());
+        assert!(ab_window_unit_plan(rows::<{ k::AB_ROWS_VARIANT }, false>, false).is_none());
         let switches = [
             "FLOCK_NO_TRANSFORM_TRIM",
             "FLOCK_NO_ZC_AB_KARA",
@@ -7711,11 +7731,11 @@ mod tests {
         if switches.iter().all(|s| std::env::var_os(s).is_none()) {
             k::ab_kara_force(true);
             k::ab_kara_note_worker();
-            assert!(ab_window_unit_plan(ab_window_rows_plan()).is_some());
+            assert!(ab_window_unit_plan(ab_window_rows_plan(), false).is_some());
         }
-        let worker = ab_window_unit_worker_plan(Some(rows::<MAIN, true>));
+        let worker = ab_window_unit_worker_plan(Some(rows::<MAIN, true>), false);
         assert_eq!(worker.is_some(), std::env::var_os(ENV_NO_ZC_AB_WINDOW_UNIT_CALL).is_none());
-        assert!(ab_window_unit_worker_plan(None).is_none());
+        assert!(ab_window_unit_worker_plan(None, false).is_none());
 
         let table = make_inv_table();
         let padding = PaddingSpec {
@@ -7761,7 +7781,7 @@ mod tests {
                 }
                 for kara in [true, false] {
                     k::ab_kara_force(kara);
-                    let mapped = ab_window_unit_plan(ab_window_rows_plan()).is_some();
+                    let mapped = ab_window_unit_plan(ab_window_rows_plan(), false).is_some();
                     // This thread's mixed-row plan in this state.
                     let mixed_worker = ab_mixed_row_worker_plan();
                     for representation in [

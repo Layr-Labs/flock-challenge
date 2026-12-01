@@ -5959,6 +5959,143 @@ unsafe fn apply_word_into_4_regs_v<const V: u32, const SCALED: bool>(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Batched k=6 A transform, nibble-table form. Four k terms share each image;
+// adjacent b_med rows are consecutive in the batch.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) const ABV_K6_NIBBLE_A: u32 = 1 << 25;
+#[cfg(target_arch = "aarch64")]
+pub(crate) const ENV_NO_AB_K6_NIBBLE: &str = "FLOCK_NO_AB_K6_NIBBLE";
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn ab_k6_nibble_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(ENV_NO_AB_K6_NIBBLE).is_none())
+}
+
+#[cfg(target_arch = "aarch64")]
+const AB_K6_NIBBLE_BYTES: usize = 2 * 8 * 4 * 4 * 2 * 16 * 4;
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+const fn ab_k6_nibble_offset(image: usize, source: usize, slice: usize, group: usize, high: usize) -> usize {
+    ((((image * 8 + source) * 4 + slice) * 4 + group) * 2 + high) * 16 * 4
+}
+
+/// Transposed low/high-nibble images of all four incumbent table images
+/// (plain/half-swapped and scaled/half-swapped).
+#[cfg(target_arch = "aarch64")]
+fn ab_k6_nibble_tables(inv_table: &InvNttTableByteSingleGf8) -> &'static [u8; AB_K6_NIBBLE_BYTES] {
+    static TABLES: std::sync::OnceLock<Box<[u8; AB_K6_NIBBLE_BYTES]>> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut out = Box::new([0u8; AB_K6_NIBBLE_BYTES]);
+        let images = [
+            (inv_table.data_ptr(), inv_table.half_swapped_data_ptr()),
+            (inv_table.scaled_x4_data_ptr(), inv_table.scaled_x4_half_swapped_data_ptr()),
+        ];
+        for (image, (plain, swapped)) in images.into_iter().enumerate() {
+            for source in 0..8usize {
+                let src = if source & 1 == 0 { plain } else { swapped };
+                for slice in 0..4usize {
+                    let source_slice = slice ^ (source / 2);
+                    for group in 0..4usize {
+                        for high in 0..2usize {
+                            let dst = ab_k6_nibble_offset(image, source, slice, group, high);
+                            for nibble in 0..16usize {
+                                let x = if high == 0 { nibble } else { nibble << 4 };
+                                for byte in 0..4usize {
+                                    // SAFETY: each source image is 256 rows of 64 bytes.
+                                    out[dst + nibble * 4 + byte] = unsafe {
+                                        *src.add(x * 64 + source_slice * 16 + group * 4 + byte)
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+/// Transform adjacent packed A rows into row-major `[row][k][64]` images.
+/// Batch tails are padded only in registers and are not written.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+unsafe fn ab_k6_nibble_transform_rows(
+    a_packed: &[u8],
+    inv_table: &InvNttTableByteSingleGf8,
+    chunk_byte_base: usize,
+    first_b_med: usize,
+    n_rows: usize,
+    out: &mut [u8; 16 * 8 * 64],
+) {
+    use core::arch::aarch64::*;
+    unsafe {
+        assert!(n_rows > 0 && first_b_med + n_rows <= 16);
+        assert!(chunk_byte_base + (first_b_med + n_rows) * 64 <= a_packed.len());
+        let tables = ab_k6_nibble_tables(inv_table);
+        let entries = 4 * n_rows;
+        let batches = entries.div_ceil(4);
+        let repeat = vld1q_u8([0u8, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3].as_ptr());
+        let add = vld1q_u8([0u8, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3].as_ptr());
+        let mask = vdupq_n_u8(15);
+
+        for image in 0..2usize {
+            let mut source_bytes = [[0u8; 64]; 8];
+            for source in 0..8usize {
+                for k_image in 0..4usize {
+                    let k = image * 4 + k_image;
+                    for row in 0..n_rows {
+                        source_bytes[source][k_image * n_rows + row] =
+                            a_packed[chunk_byte_base + (first_b_med + row) * 64 + k * 8 + source];
+                    }
+                }
+            }
+            for slice in 0..4usize {
+                for group in 0..4usize {
+                    let mut acc = [vdupq_n_u8(0); 16];
+                    for source in 0..8usize {
+                        let lo = tables.as_ptr().add(ab_k6_nibble_offset(image, source, slice, group, 0));
+                        let hi = tables.as_ptr().add(ab_k6_nibble_offset(image, source, slice, group, 1));
+                        let tlo = uint8x16x4_t(vld1q_u8(lo), vld1q_u8(lo.add(16)), vld1q_u8(lo.add(32)), vld1q_u8(lo.add(48)));
+                        let thi = uint8x16x4_t(vld1q_u8(hi), vld1q_u8(hi.add(16)), vld1q_u8(hi.add(32)), vld1q_u8(hi.add(48)));
+                        for batch in 0..batches {
+                            let mut word = [0u8; 4];
+                            let at = batch * 4;
+                            let take = (entries - at).min(4);
+                            word[..take].copy_from_slice(&source_bytes[source][at..at + take]);
+                            let x = vreinterpretq_u8_u32(vdupq_n_u32(u32::from_le_bytes(word)));
+                            let x = vqtbl1q_u8(x, repeat);
+                            let ilo = vaddq_u8(vshlq_n_u8::<2>(vandq_u8(x, mask)), add);
+                            let ihi = vaddq_u8(vshrq_n_u8::<2>(vandq_u8(x, vdupq_n_u8(0xf0))), add);
+                            acc[batch] = xor3_u8(acc[batch], vqtbl4q_u8(tlo, ilo), vqtbl4q_u8(thi, ihi));
+                        }
+                    }
+                    for (batch, values) in acc.iter().copied().enumerate().take(batches) {
+                        let values = vreinterpretq_u32_u8(values);
+                        let entry = batch * 4;
+                        macro_rules! store_entry {
+                            ($lane:literal) => {
+                                if entry + $lane < entries {
+                                    let k_image = (entry + $lane) / n_rows;
+                                    let row = (entry + $lane) % n_rows;
+                                    let k = image * 4 + k_image;
+                                    vst1q_lane_u32::<$lane>(out.as_mut_ptr().add(((first_b_med + row) * 8 + k) * 64 + slice * 16 + group * 4).cast::<u32>(), values);
+                                }
+                            };
+                        }
+                        store_entry!(0); store_entry!(1); store_entry!(2); store_entry!(3);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Test access: one word through the plain apply and through the Karatsuba
 /// apply of the plain (`scaled = false`) or `x^4`-scaled image.
 #[cfg(all(test, target_arch = "aarch64"))]
@@ -6033,6 +6170,171 @@ pub(crate) enum StaticBContext {
 include!("aarch64_bstatic_gen.rs");
 include!("aarch64_transform_trim.rs");
 include!("aarch64_bstatic_horner_gen.rs");
+
+/// 2 images x 8 sources x 4 slices x 4 groups x 256 inputs x 4 bytes.
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn ab_k6_nibble_tables_exhaustive_equivalence() {
+    use crate::ntt::AdditiveNttGf8;
+    let table = InvNttTableByteSingleGf8::new(&AdditiveNttGf8::new(6, F8::ZERO), &AdditiveNttGf8::new(6, F8(1 << 6)));
+    let nib = ab_k6_nibble_tables(&table);
+    let images = [(table.data_ptr(), table.half_swapped_data_ptr()), (table.scaled_x4_data_ptr(), table.scaled_x4_half_swapped_data_ptr())];
+    let mut checked = 0usize;
+    for (image, (plain, swapped)) in images.into_iter().enumerate() {
+        for source in 0..8usize {
+            let src = if source & 1 == 0 { plain } else { swapped };
+            for slice in 0..4usize {
+                let source_slice = slice ^ source / 2;
+                for group in 0..4usize {
+                    let lo = ab_k6_nibble_offset(image, source, slice, group, 0);
+                    let hi = ab_k6_nibble_offset(image, source, slice, group, 1);
+                    for x in 0..256usize {
+                        for byte in 0..4usize {
+                            let got = nib[lo + (x & 15) * 4 + byte] ^ nib[hi + (x >> 4) * 4 + byte];
+                            let want = unsafe { *src.add(x * 64 + source_slice * 16 + group * 4 + byte) };
+                            assert_eq!(got, want);
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 262_144);
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+fn ab_k6_incumbent_image(table: &InvNttTableByteSingleGf8, scaled: bool, word: u64) -> [u8; 64] {
+    use core::arch::aarch64::*;
+    let (plain, swapped) = if scaled { (table.scaled_x4_data_ptr(), table.scaled_x4_half_swapped_data_ptr()) } else { (table.data_ptr(), table.half_swapped_data_ptr()) };
+    let mut out = [0u8; 64];
+    unsafe {
+        let (a, b, c, d) = apply_word_into_4_regs(plain, swapped, word);
+        vst1q_u8(out.as_mut_ptr(), a); vst1q_u8(out.as_mut_ptr().add(16), b);
+        vst1q_u8(out.as_mut_ptr().add(32), c); vst1q_u8(out.as_mut_ptr().add(48), d);
+    }
+    out
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn ab_k6_nibble_transform_matches_incumbent_values_and_tails() {
+    use crate::ntt::AdditiveNttGf8;
+    let table = InvNttTableByteSingleGf8::new(&AdditiveNttGf8::new(6, F8::ZERO), &AdditiveNttGf8::new(6, F8(1 << 6)));
+    let mut a = [0u8; 16 * 64];
+    let mut got = [0u8; 16 * 8 * 64];
+    let mut checked = 0usize;
+    // Four calls cover all 256 values in the 4 k terms of each image.
+    for source in 0..8usize {
+        for quarter in 0..4usize {
+            a.fill(0);
+            for ki in 0..4usize { for row in 0..16usize {
+                let x = (quarter * 64 + ki * 16 + row) as u8;
+                a[row * 64 + ki * 8 + source] = x;
+                a[row * 64 + (ki + 4) * 8 + source] = x;
+            }}
+            unsafe { ab_k6_nibble_transform_rows(&a, &table, 0, 0, 16, &mut got) };
+            for k in 0..8usize { for row in 0..16usize {
+                let x = (quarter * 64 + (k & 3) * 16 + row) as u64;
+                let want = ab_k6_incumbent_image(&table, k >= 4, x << (8 * source));
+                assert_eq!(&got[(row * 8 + k) * 64..(row * 8 + k + 1) * 64], &want);
+                checked += 1;
+            }}
+        }
+    }
+    assert_eq!(checked, 4096);
+
+    let mut state = 0x4B36_4E49_4242_4C45u64;
+    let mut next = || { state ^= state << 13; state ^= state >> 7; state ^= state << 17; state };
+    for (first, n) in [(0usize, 1usize), (3, 2), (1, 3), (5, 5), (0, 7), (3, 13), (1, 15), (0, 16)] {
+        for x in &mut a { *x = next() as u8; }
+        got.fill(0xa5);
+        unsafe { ab_k6_nibble_transform_rows(&a, &table, 0, first, n, &mut got) };
+        for row in first..first + n { for k in 0..8usize {
+            let word = u64::from_le_bytes(a[row * 64 + k * 8..row * 64 + (k + 1) * 8].try_into().unwrap());
+            let want = ab_k6_incumbent_image(&table, k >= 4, word);
+            assert_eq!(&got[(row * 8 + k) * 64..(row * 8 + k + 1) * 64], &want, "first={first} n={n} row={row} k={k}");
+        }}
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+fn ab_k6_nibble_fixture(n_chunks: usize) -> (Vec<u8>, Vec<u8>, InvNttTableByteSingleGf8) {
+    use crate::ntt::AdditiveNttGf8;
+    const OUTER: usize = 16 * 64;
+    let table = InvNttTableByteSingleGf8::new(&AdditiveNttGf8::new(6, F8::ZERO), &AdditiveNttGf8::new(6, F8(1 << 6)));
+    let mut state = 0xA6B6_4E49_4242_1E5Au64;
+    let mut next = || { state = state.wrapping_add(0x9E37_79B9_7F4A_7C15); let mut z = state; z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9); z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB); z ^ (z >> 31) };
+    let a: Vec<u8> = (0..n_chunks * OUTER).map(|_| next() as u8).collect();
+    let mut b: Vec<u8> = (0..n_chunks * OUTER).map(|_| next() as u8).collect();
+    for chunk in 0..n_chunks {
+        let w = chunk & 1;
+        let (lo, hi) = BSTATIC_HORNER_WINDOW_ROWS[w];
+        for b_med in lo..hi { for k in 0..8usize {
+            let off = chunk * OUTER + b_med * 64 + k * 8;
+            let (mask, expected) = BSTATIC_MASKS[w * 16 + b_med][k];
+            let word = u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
+            b[off..off + 8].copy_from_slice(&((word & !mask) | expected).to_le_bytes());
+        }}
+    }
+    (a, b, table)
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn ab_k6_nibble_unit_matches_incumbent_random_chunks() {
+    const OUTER: usize = 16 * 64;
+    const OLD: u32 = AB_UNIT_MAIN | ABV_Z_OUT3 | ABV_FUSE | ABV_TRANSFORM_TRIM | ABV_SPARSE_SCALE | ABV_KARA_LANEZ | ABV_BSTATIC_Z_SPARSE;
+    for n in [1usize, 3, 5, 8] {
+        let (a, b, table) = ab_k6_nibble_fixture(n);
+        let partials = bstatic_partials(&table);
+        for nt in [false, true] {
+            let mut want = vec![0x5au8; n * OUTER]; let mut got = want.clone();
+            if nt { bstatic_horner_window_unit_nt::<OLD, true, true>(0, 1, &a, &b, &table, 0, [partials, partials], &mut want); }
+            else { bstatic_horner_window_unit_nt::<OLD, true, false>(0, 1, &a, &b, &table, 0, [partials, partials], &mut want); }
+            bstatic_horner_window_unit_nibble::<false>(0, 1, &a, &b, &table, 0, [partials, partials], &mut got, nt);
+            assert_eq!(got, want, "n={n} nt={nt}");
+        }
+    }
+}
+
+/// Explicit-only, cache-hot transform screen at the ranked 2^19-chunk count.
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+#[ignore = "explicit Apple k=6 transform microbenchmark"]
+fn bench_ab_k6_nibble_ranked_shape() {
+    use std::time::Instant;
+    const OUTER: usize = 16 * 64;
+    const CHUNKS: usize = 1 << 19;
+    const ROWS: usize = CHUNKS * 13;
+    const OLD: u32 = AB_UNIT_MAIN | ABV_Z_OUT3 | ABV_FUSE | ABV_TRANSFORM_TRIM | ABV_SPARSE_SCALE | ABV_KARA_LANEZ | ABV_BSTATIC_Z_SPARSE;
+    let (a, b, table) = ab_k6_nibble_fixture(2);
+    let partials = bstatic_partials(&table);
+    let run = |n: usize, new: bool| {
+        let mut out = vec![0u8; 2 * OUTER];
+        let t = Instant::now();
+        for _ in 0..n.div_ceil(2) {
+            if new { bstatic_horner_window_unit_nibble::<false>(0, 1, &a, &b, &table, 0, [partials, partials], &mut out, true); }
+            else { bstatic_horner_window_unit_nt::<OLD, true, true>(0, 1, &a, &b, &table, 0, [partials, partials], &mut out); }
+            core::hint::black_box(&out);
+        }
+        t.elapsed()
+    };
+    let mut old_bytes = vec![0u8; 2 * OUTER]; let mut new_bytes = old_bytes.clone();
+    bstatic_horner_window_unit_nt::<OLD, true, true>(0, 1, &a, &b, &table, 0, [partials, partials], &mut old_bytes);
+    bstatic_horner_window_unit_nibble::<false>(0, 1, &a, &b, &table, 0, [partials, partials], &mut new_bytes, true);
+    let equal = old_bytes == new_bytes; assert!(equal);
+    let _ = run(32, false); let _ = run(32, true);
+    let old1 = run(CHUNKS, false); let new1 = run(CHUNKS, true);
+    let pcores = std::env::var("FLOCK_K6_BENCH_PCORES").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0)
+        .or_else(|| std::process::Command::new("sysctl").args(["-n", "hw.perflevel0.physicalcpu"]).output().ok()
+            .filter(|o| o.status.success()).and_then(|o| String::from_utf8(o.stdout).ok()).and_then(|s| s.trim().parse().ok()))
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get));
+    let run_all = |new| { let t = Instant::now(); std::thread::scope(|s| { for i in 0..pcores { let n = CHUNKS * (i + 1) / pcores - CHUNKS * i / pcores; let r = &run; s.spawn(move || { core::hint::black_box(r(n, new)); }); }}); t.elapsed() };
+    let oldp = run_all(false); let newp = run_all(true);
+    let ns = |d: std::time::Duration| d.as_nanos() as f64 / ROWS as f64;
+    println!("AB_K6 ranked_chunks={CHUNKS} rows={ROWS} pcores={pcores} equality={equal} single incumbent_ns_row={:.3} nibble_ns_row={:.3} speedup={:.3}x all_p incumbent_ns_row={:.3} nibble_ns_row={:.3} speedup={:.3}x", ns(old1), ns(new1), old1.as_secs_f64()/new1.as_secs_f64(), ns(oldp), ns(newp), oldp.as_secs_f64()/newp.as_secs_f64());
+}
 
 fn bstatic_legacy_enabled() -> bool {
     use std::sync::OnceLock;
