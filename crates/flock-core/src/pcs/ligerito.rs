@@ -8353,8 +8353,8 @@ fn direct_fold8_rest_claims_round0(
     {
         for (claim, table) in init_claims.iter().zip(init_tables.iter()) {
             super::ring_switch::compose_fold_byte_table_into(claim.eq_hi[block], table, scratch);
-            for (slot, out) in b_out.iter_mut().enumerate() {
-                *out += super::ring_switch::fold_one_slot(claim.eq_lo[slot], scratch);
+            for (out, &eq_lo) in b_out.iter_mut().zip(claim.eq_lo.iter()) {
+                *out += super::ring_switch::fold_one_slot(eq_lo, scratch);
             }
         }
         super::ring_switch::compose_fold_byte_table_into(
@@ -8373,8 +8373,8 @@ fn direct_fold8_rest_claims_round0(
     }
     for (claim, table) in rest_claims.iter().zip(rest_tables.iter()) {
         super::ring_switch::compose_fold_byte_table_into(claim.eq_hi[block], table, scratch);
-        for (slot, out) in b_out.iter_mut().enumerate() {
-            *out += super::ring_switch::fold_one_slot(claim.eq_lo[slot], scratch);
+        for (out, &eq_lo) in b_out.iter_mut().zip(claim.eq_lo.iter()) {
+            *out += super::ring_switch::fold_one_slot(eq_lo, scratch);
         }
     }
     super::round0_deferred(f_out, b_out)

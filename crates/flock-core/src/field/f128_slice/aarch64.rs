@@ -449,14 +449,14 @@ pub(super) unsafe fn round0_and_round1_lookahead(
         debug_assert_eq!(witness.len(), basis.len());
         debug_assert!(witness.len().is_multiple_of(4));
 
-        let mut a_c0 = TriNeon::zero();
-        let mut a_c1_endpoint = TriNeon::zero();
-        let mut a_c2 = TriNeon::zero();
-        let mut a_u0_second = TriNeon::zero();
-        let mut a_u2_second = TriNeon::zero();
-        let mut a_c3 = TriNeon::zero();
-        let mut a_c4_endpoint = TriNeon::zero();
-        let mut a_c5 = TriNeon::zero();
+        let mut a_c0 = KaraNeon::zero();
+        let mut a_c1_endpoint = KaraNeon::zero();
+        let mut a_c2 = KaraNeon::zero();
+        let mut a_u0_second = KaraNeon::zero();
+        let mut a_u2_second = KaraNeon::zero();
+        let mut a_c3 = KaraNeon::zero();
+        let mut a_c4_endpoint = KaraNeon::zero();
+        let mut a_c5 = KaraNeon::zero();
 
         let mut i = 0usize;
         while i < witness.len() {
@@ -473,33 +473,24 @@ pub(super) unsafe fn round0_and_round1_lookahead(
             let sb0 = veorq_u64(b0, b1);
             let sa1 = veorq_u64(a2, a3);
             let sb1 = veorq_u64(b2, b3);
-            tri_acc_q(&mut a_c0, a0, b0);
-            tri_acc_q(&mut a_c1_endpoint, a1, b1);
-            tri_acc_q(&mut a_c2, sa0, sb0);
-            tri_acc_q(&mut a_u0_second, a2, b2);
-            tri_acc_q(&mut a_u2_second, sa1, sb1);
-
-            let even_a = veorq_u64(a0, a2);
-            let even_b = veorq_u64(b0, b2);
+            kara_acc_pair(&mut a_c0, &mut a_c1_endpoint, a0, b0, a1, b1);
+            kara_acc_pair(&mut a_c2, &mut a_u2_second, sa0, sb0, sa1, sb1);
+            kara_acc_pair(&mut a_u0_second, &mut a_c3, a2, b2, veorq_u64(a0, a2), veorq_u64(b0, b2));
             let odd_a = veorq_u64(a1, a3);
             let odd_b = veorq_u64(b1, b3);
-            let sum_a = veorq_u64(even_a, odd_a);
-            let sum_b = veorq_u64(even_b, odd_b);
-            tri_acc_q(&mut a_c3, even_a, even_b);
-            tri_acc_q(&mut a_c4_endpoint, odd_a, odd_b);
-            tri_acc_q(&mut a_c5, sum_a, sum_b);
+            kara_acc_pair(&mut a_c4_endpoint, &mut a_c5, odd_a, odd_b, veorq_u64(veorq_u64(a0, a2), odd_a), veorq_u64(veorq_u64(b0, b2), odd_b));
             i += 4;
         }
 
         let red = |value: WideNeon| transmute::<uint64x2_t, F128>(reduce_wide(value));
-        let c0 = red(tri_to_wide(a_c0));
-        let c2 = red(tri_to_wide(a_c2));
-        let c3 = red(tri_to_wide(a_c3));
-        let c5 = red(tri_to_wide(a_c5));
-        let c1 = red(tri_to_wide(a_c1_endpoint)) + c0 + c2;
-        let c4 = red(tri_to_wide(a_c4_endpoint)) + c3 + c5;
-        let u0 = c0 + red(tri_to_wide(a_u0_second));
-        let u2 = c2 + red(tri_to_wide(a_u2_second));
+        let c0 = red(kara_to_wide(a_c0));
+        let c2 = red(kara_to_wide(a_c2));
+        let c3 = red(kara_to_wide(a_c3));
+        let c5 = red(kara_to_wide(a_c5));
+        let c1 = red(kara_to_wide(a_c1_endpoint)) + c0 + c2;
+        let c4 = red(kara_to_wide(a_c4_endpoint)) + c3 + c5;
+        let u0 = c0 + red(kara_to_wide(a_u0_second));
+        let u2 = c2 + red(kara_to_wide(a_u2_second));
         ((u0, u2), [c0, c1, c2, c3, c4, c5])
     }
 }
