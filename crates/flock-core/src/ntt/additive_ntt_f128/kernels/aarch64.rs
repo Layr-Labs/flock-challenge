@@ -1173,10 +1173,26 @@ pub(super) unsafe fn butterfly_fused_3layer_rows(
             core::array::from_fn(|i| vld1q_u64((&raw const twiddles[i]).cast::<u64>()));
         if use_three_const_fold() {
             let prepared = core::array::from_fn(|i| three_coeffs(t[i]));
-            for r in row_start..row_end {
-                butterfly_fused_3layer_row_with_const_q::<false>(
-                    ptr, eighth, num_ntts, num_ntts, r, &prepared,
-                );
+            if row_start < row_end
+                && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_NTT_FLAT_ROWS").is_none())
+            {
+                let lanes = (row_end - row_start) * num_ntts;
+                let base = ptr.add(row_start * num_ntts);
+                if use_ntt_absorb() {
+                    butterfly_fused_3layer_row_with_const_q::<true>(
+                        base, eighth, num_ntts, lanes, 0, &prepared,
+                    );
+                } else {
+                    butterfly_fused_3layer_row_with_const_q::<false>(
+                        base, eighth, num_ntts, lanes, 0, &prepared,
+                    );
+                }
+            } else {
+                for r in row_start..row_end {
+                    butterfly_fused_3layer_row_with_const_q::<false>(
+                        ptr, eighth, num_ntts, num_ntts, r, &prepared,
+                    );
+                }
             }
         } else {
             for r in row_start..row_end {
@@ -1328,10 +1344,23 @@ pub(super) unsafe fn butterfly_fused_3layer_lead_rows(
                     three_coeffs(t[5]),
                     three_coeffs(t[6]),
                 ];
-                for r in 0..eighth {
-                    butterfly_fused_3layer_row_with_const_q::<false>(
-                        ptr, eighth, num_ntts, num_ntts, r, &prepared,
-                    );
+                if crate::env_once_sweep!(std::env::var_os("FLOCK_NO_NTT_FLAT_ROWS").is_none()) {
+                    let total_lanes = eighth * num_ntts;
+                    if use_ntt_absorb() {
+                        butterfly_fused_3layer_row_with_const_q::<true>(
+                            ptr, eighth, num_ntts, total_lanes, 0, &prepared,
+                        );
+                    } else {
+                        butterfly_fused_3layer_row_with_const_q::<false>(
+                            ptr, eighth, num_ntts, total_lanes, 0, &prepared,
+                        );
+                    }
+                } else {
+                    for r in 0..eighth {
+                        butterfly_fused_3layer_row_with_const_q::<false>(
+                            ptr, eighth, num_ntts, num_ntts, r, &prepared,
+                        );
+                    }
                 }
             } else {
                 for r in 0..eighth {
@@ -2550,6 +2579,21 @@ unsafe fn butterfly_fused_2layer_rows_impl<const PREPARED: bool>(
         let (top_half, bot_half) = block.split_at_mut(2 * stride);
         let (q1, q2) = top_half.split_at_mut(stride);
         let (q3, q4) = bot_half.split_at_mut(stride);
+
+        if odd_tail == 0
+            && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_NTT_FLAT_ROWS").is_none())
+        {
+            if let Some((to, ta, tb)) = prepared {
+                if absorb {
+                    butterfly_fused_2layer_row_with_const_q::<true>(q1, q2, q3, q4, to, ta, tb);
+                } else {
+                    butterfly_fused_2layer_row_with_const_q::<false>(q1, q2, q3, q4, to, ta, tb);
+                }
+            } else {
+                butterfly_fused_2layer_row_with_q(q1, q2, q3, q4, to, ta, tb);
+            }
+            return;
+        }
 
         for (r, (((row_a, row_b), row_c), row_d)) in q1
             .chunks_exact_mut(num_ntts)

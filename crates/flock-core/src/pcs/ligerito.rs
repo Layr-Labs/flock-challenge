@@ -3496,6 +3496,146 @@ fn transpose_forward_ntt_factored_final_3layer_low_half_with_round_msg(
     };
 
     let data_ptr = data.as_mut_ptr() as usize;
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if crate::env_once_sweep!(std::env::var_os("FLOCK_NO_INDUCE_L0_NEON").is_none()) {
+        use core::arch::aarch64::*;
+        use crate::field::gf2_128::aarch64::{ConstPrep, const_prep, mul_const_prep_xor};
+        #[inline(always)]
+        unsafe fn kara_acc(
+            ll: &mut uint64x2_t,
+            hh: &mut uint64x2_t,
+            mm: &mut uint64x2_t,
+            a: uint64x2_t,
+            b: uint64x2_t,
+        ) {
+            unsafe {
+                let am = veorq_u64(a, vextq_u64::<1>(a, a));
+                let bm = veorq_u64(b, vextq_u64::<1>(b, b));
+                let (mut l, mut h, mut m) = (*ll, *hh, *mm);
+                core::arch::asm!(
+                    "pmull {p:v}.1q, {a:v}.1d, {b:v}.1d",
+                    "eor {l:v}.16b, {l:v}.16b, {p:v}.16b",
+                    "pmull2 {p:v}.1q, {a:v}.2d, {b:v}.2d",
+                    "eor {h:v}.16b, {h:v}.16b, {p:v}.16b",
+                    "pmull {p:v}.1q, {am:v}.1d, {bm:v}.1d",
+                    "eor {m:v}.16b, {m:v}.16b, {p:v}.16b",
+                    a = in(vreg) a, b = in(vreg) b, am = in(vreg) am, bm = in(vreg) bm,
+                    l = inout(vreg) l, h = inout(vreg) h, m = inout(vreg) m,
+                    p = out(vreg) _,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+                *ll = l; *hh = h; *mm = m;
+            }
+        }
+        #[inline(always)]
+        unsafe fn kara_reduce(ll: uint64x2_t, hh: uint64x2_t, mm: uint64x2_t) -> F128 {
+            unsafe {
+                let z = vdupq_n_u64(0);
+                let cross = veorq_u64(veorq_u64(mm, ll), hh);
+                let lo = veorq_u64(ll, vextq_u64::<1>(z, cross));
+                let hi = veorq_u64(hh, vextq_u64::<1>(cross, z));
+                crate::field::F256Unreduced {
+                    r0: vgetq_lane_u64::<0>(lo),
+                    r1: vgetq_lane_u64::<1>(lo),
+                    r2: vgetq_lane_u64::<0>(hi),
+                    r3: vgetq_lane_u64::<1>(hi),
+                }
+                .reduce()
+            }
+        }
+        #[inline(always)]
+        unsafe fn retained_q(
+            x: [uint64x2_t; 8],
+            pa: ConstPrep,
+            pad: ConstPrep,
+            pd: ConstPrep,
+            pb: ConstPrep,
+        ) -> [uint64x2_t; 4] {
+            unsafe {
+                let p0 = veorq_u64(x[0], x[1]);
+                let p1 = veorq_u64(x[2], x[3]);
+                let p2 = veorq_u64(x[4], x[5]);
+                let p3 = veorq_u64(x[6], x[7]);
+                let q3 = mul_const_prep_xor(pa, p1, x[3]);
+                let q5 = mul_const_prep_xor(pd, p2, x[5]);
+                let q7 = mul_const_prep_xor(pad, p3, x[7]);
+                let t0 = veorq_u64(p0, p1);
+                let t1 = veorq_u64(x[1], q3);
+                let t2 = veorq_u64(p2, p3);
+                let t3 = veorq_u64(q5, q7);
+                [
+                    veorq_u64(t0, t2),
+                    veorq_u64(t1, t3),
+                    mul_const_prep_xor(pb, t2, veorq_u64(p1, p3)),
+                    mul_const_prep_xor(pb, t3, veorq_u64(q3, q7)),
+                ]
+            }
+        }
+        #[target_feature(enable = "aes")]
+        unsafe fn run_chunk(
+            ptr: *mut F128,
+            f_ptr: *const F128,
+            eighth: usize,
+            pair_start: usize,
+            pair_end: usize,
+            pa: ConstPrep,
+            pad: ConstPrep,
+            pd: ConstPrep,
+            pb: ConstPrep,
+        ) -> (F128, F128) {
+            unsafe {
+                let z = vdupq_n_u64(0);
+                let (mut l0, mut h0, mut m0) = (z, z, z);
+                let (mut l2, mut h2, mut m2) = (z, z, z);
+                for row_pair in pair_start..pair_end {
+                    let er = 2 * row_pair;
+                    let mut ex = [z; 8];
+                    let mut ox = [z; 8];
+                    for i in 0..8 {
+                        let p = ptr.add(er + i * eighth).cast::<u64>();
+                        ex[i] = vld1q_u64(p);
+                        ox[i] = vld1q_u64(p.add(2));
+                    }
+                    let ev = retained_q(ex, pa, pad, pd, pb);
+                    let od = retained_q(ox, pa, pad, pd, pb);
+                    for s in 0..4 {
+                        let idx = s * eighth + er;
+                        let dp = ptr.add(idx).cast::<u64>();
+                        vst1q_u64(dp, ev[s]);
+                        vst1q_u64(dp.add(2), od[s]);
+                        let fp = f_ptr.add(idx).cast::<u64>();
+                        let f0 = vld1q_u64(fp);
+                        let f1 = vld1q_u64(fp.add(2));
+                        kara_acc(&mut l0, &mut h0, &mut m0, f0, ev[s]);
+                        kara_acc(&mut l2, &mut h2, &mut m2, veorq_u64(f0, f1), veorq_u64(ev[s], od[s]));
+                    }
+                }
+                (kara_reduce(l0, h0, m0), kara_reduce(l2, h2, m2))
+            }
+        }
+        let (pa, pad, pd, pb) = unsafe {
+            (
+                const_prep(core::mem::transmute::<F128, uint64x2_t>(constants.a)),
+                const_prep(core::mem::transmute::<F128, uint64x2_t>(constants.a_plus_d)),
+                const_prep(core::mem::transmute::<F128, uint64x2_t>(constants.d)),
+                const_prep(core::mem::transmute::<F128, uint64x2_t>(constants.b)),
+            )
+        };
+        let total_pairs = eighth / 2;
+        const CHUNK: usize = 256;
+        let f_ptr = f.as_ptr() as usize;
+        let (u_0, u_2) = (0..total_pairs.div_ceil(CHUNK))
+            .into_par_iter()
+            .map(|c| {
+                let ps = c * CHUNK;
+                let pe = (ps + CHUNK).min(total_pairs);
+                unsafe {
+                    run_chunk(data_ptr as *mut F128, f_ptr as *const F128, eighth, ps, pe, pa, pad, pd, pb)
+                }
+            })
+            .reduce(|| (F128::ZERO, F128::ZERO), |(a0, a2), (b0, b2)| (a0 + b0, a2 + b2));
+        return SumcheckMessage { u_0, u_2 };
+    }
     let (u_0, u_2) = (0..eighth / 2)
         .into_par_iter()
         .with_min_len(small_ntt_min_jobs(16))
@@ -4373,6 +4513,10 @@ fn densify_active_windows_fused_first_3layer(
     log_d: usize,
     prefix_k: usize,
 ) -> Vec<F128> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if crate::env_once_sweep!(std::env::var_os("FLOCK_NO_DENSIFY_PREP").is_none()) {
+        return densify_c2_windows_prepared_first_3layer(ntt, arena, groups, log_d, prefix_k);
+    }
     // Off AES aarch64 the kept prepared rows are these plain rows.
     #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
     let kept = log_d
