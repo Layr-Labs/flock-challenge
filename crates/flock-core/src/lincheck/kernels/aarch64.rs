@@ -1175,6 +1175,7 @@ pub fn partial_fold_packed_z_neon_oblock16_padded(
         0,
         usize::MAX,
         true,
+        16,
     )
 }
 
@@ -1252,6 +1253,45 @@ pub(crate) fn oblock_padded_tiled<const TILE_T: usize>(
     claim_lo: usize,
     claim_hi: usize,
 ) -> Vec<F128> {
+    oblock_padded_tiled_sub::<TILE_T>(z_packed, m, k_log, useful_bits, eq_outer, claim_lo, claim_hi, 16)
+}
+
+/// The lincheck window's stripe-suffix fold: claims `[claim_lo, n_claims)`
+/// like [`partial_fold_packed_z_neon_oblock_padded_suffix`], drained in
+/// four-tile sub-claims (`FLOCK_NO_LC_FINE_SUB=1`, exact '1', restores
+/// sixteen). A sixteen-tile sub-claim is about a quarter millisecond on a
+/// performance core and three times that on an efficiency core, against a
+/// suffix of under two milliseconds, so about half of the performance
+/// workers ran out of sub-claims that long before the drain's last one ended
+/// and an efficiency core fitted one or two. Tables are built per tile and
+/// the snake scan follows the global tile index, so every tile's work and
+/// the XOR-sum of the partials are the same. The round-one C fold keeps
+/// sixteen.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn partial_fold_packed_z_neon_oblock_padded_suffix_fine(
+    z_packed: &[u8],
+    m: usize,
+    k_log: usize,
+    useful_bits: usize,
+    eq_outer: &[F128],
+    claim_lo: usize,
+) -> Vec<F128> {
+    let sub = if lincheck_fine_sub_enabled() { 4 } else { 16 };
+    oblock_padded_tiled_sub::<NEON_TILE_T>(z_packed, m, k_log, useful_bits, eq_outer, claim_lo, usize::MAX, sub)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+fn oblock_padded_tiled_sub<const TILE_T: usize>(
+    z_packed: &[u8],
+    m: usize,
+    k_log: usize,
+    useful_bits: usize,
+    eq_outer: &[F128],
+    claim_lo: usize,
+    claim_hi: usize,
+    sub_claim_tiles: usize,
+) -> Vec<F128> {
     let block16 = TILE_T == 8
         && m == 32
         && k_log == 14
@@ -1269,6 +1309,7 @@ pub(crate) fn oblock_padded_tiled<const TILE_T: usize>(
         claim_lo,
         claim_hi,
         block16,
+        sub_claim_tiles,
     )
 }
 
@@ -1282,6 +1323,7 @@ fn oblock_padded_tiled_impl<const TILE_T: usize>(
     claim_lo: usize,
     claim_hi: usize,
     block16: bool,
+    sub_claim_tiles: usize,
 ) -> Vec<F128> {
     use rayon::prelude::*;
 
@@ -1441,10 +1483,11 @@ fn oblock_padded_tiled_impl<const TILE_T: usize>(
         // the tile -> worker assignment or the summation order; it equals
         // the per-claim schedule bit for bit. `FLOCK_NO_LINCHECK_WORKER_PARTIALS=1`
         // (exact '1') restores the per-claim schedule.
-        const SUB_CLAIM_TILES: usize = 16;
+        //
+        // The caller picks the sub-claim size (`sub_claim_tiles`).
         let tile_lo_all = claim_lo * TILES_PER_CLAIM;
         let tile_hi_all = (claim_hi * TILES_PER_CLAIM).min(n_tiles);
-        let n_sub = (tile_hi_all - tile_lo_all).div_ceil(SUB_CLAIM_TILES);
+        let n_sub = (tile_hi_all - tile_lo_all).div_ceil(sub_claim_tiles);
         let max_slots = rayon::current_num_threads()
             + crate::epool::helper_pool().map_or(0, |pool| pool.current_num_threads());
         let mut partials = crate::scratch::take_f128(max_slots * k);
@@ -1477,8 +1520,8 @@ fn oblock_padded_tiled_impl<const TILE_T: usize>(
                         crate::epool::SyncPtr(ptr)
                     })
                     .ptr();
-                let tile_lo = tile_lo_all + sub * SUB_CLAIM_TILES;
-                let tile_hi = (tile_lo + SUB_CLAIM_TILES).min(tile_hi_all);
+                let tile_lo = tile_lo_all + sub * sub_claim_tiles;
+                let tile_hi = (tile_lo + sub_claim_tiles).min(tile_hi_all);
                 fold_tiles(partial, tile_lo, tile_hi);
             },
         );
@@ -1518,6 +1561,13 @@ fn oblock_padded_tiled_impl<const TILE_T: usize>(
     drop(parts);
     crate::scratch::give_f128(partials);
     out
+}
+
+/// Four-tile sub-claims in the worker-partials oblock fold (default on;
+/// `FLOCK_NO_LC_FINE_SUB=1`, exact `"1"`, restores sixteen). Read once.
+fn lincheck_fine_sub_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FLOCK_NO_LC_FINE_SUB").ok().as_deref() != Some("1"))
 }
 
 /// Worker-owned partials over quarter-claims in the oblock fold (default on;
