@@ -41,6 +41,56 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+#[repr(align(128))]
+struct LinedAtomicUsize(AtomicUsize);
+
+impl LinedAtomicUsize {
+    #[inline]
+    const fn new(v: usize) -> Self {
+        Self(AtomicUsize::new(v))
+    }
+
+    #[inline]
+    fn load(&self, order: Ordering) -> usize {
+        self.0.load(order)
+    }
+
+    #[inline]
+    fn swap(&self, v: usize, order: Ordering) -> usize {
+        self.0.swap(v, order)
+    }
+
+    #[inline]
+    fn fetch_add(&self, v: usize, order: Ordering) -> usize {
+        self.0.fetch_add(v, order)
+    }
+
+    #[inline]
+    fn fetch_sub(&self, v: usize, order: Ordering) -> usize {
+        self.0.fetch_sub(v, order)
+    }
+}
+
+#[repr(align(128))]
+struct LinedAtomicU64(AtomicU64);
+
+impl LinedAtomicU64 {
+    #[inline]
+    const fn new(v: u64) -> Self {
+        Self(AtomicU64::new(v))
+    }
+
+    #[inline]
+    fn load(&self, order: Ordering) -> u64 {
+        self.0.load(order)
+    }
+
+    #[inline]
+    fn fetch_add(&self, v: u64, order: Ordering) -> u64 {
+        self.0.fetch_add(v, order)
+    }
+}
+
 
 use rayon::prelude::*;
 
@@ -841,8 +891,8 @@ pub(crate) fn drain_hetero(
 struct TailGuard {
     on: bool,
     main_threads: u64,
-    main_ns: AtomicU64,
-    main_cnt: AtomicU64,
+    main_ns: LinedAtomicU64,
+    main_cnt: LinedAtomicU64,
 }
 
 fn tail_guard_enabled() -> bool {
@@ -857,8 +907,8 @@ impl TailGuard {
         Self {
             on: has_helper && tail_guard_enabled(),
             main_threads: main_threads as u64,
-            main_ns: AtomicU64::new(0),
-            main_cnt: AtomicU64::new(0),
+            main_ns: LinedAtomicU64::new(0),
+            main_cnt: LinedAtomicU64::new(0),
         }
     }
 
@@ -939,8 +989,8 @@ where
         return;
     }
     struct Drain {
-        next: AtomicUsize,
-        done: AtomicUsize,
+        next: LinedAtomicUsize,
+        done: LinedAtomicUsize,
         n: usize,
         f: *const (dyn Fn(usize) + Sync + 'static),
     }
@@ -971,8 +1021,8 @@ where
         )
     };
     let drain = Arc::new(Drain {
-        next: AtomicUsize::new(0),
-        done: AtomicUsize::new(0),
+        next: LinedAtomicUsize::new(0),
+        done: LinedAtomicUsize::new(0),
         n: n_chunks,
         f: f_static as *const (dyn Fn(usize) + Sync + 'static),
     });
@@ -1130,12 +1180,12 @@ where
 /// sees `done == n_chunks` therefore happens after every chunk's writes.
 ///
 pub struct HelpQueue<'a> {
-    next: AtomicUsize,
-    done: AtomicUsize,
-    main_claims: AtomicUsize,
-    main_active: AtomicUsize,
-    main_ns: AtomicU64,
-    main_cnt: AtomicU64,
+    next: LinedAtomicUsize,
+    done: LinedAtomicUsize,
+    main_claims: LinedAtomicUsize,
+    main_active: LinedAtomicUsize,
+    main_ns: LinedAtomicU64,
+    main_cnt: LinedAtomicU64,
     guard_on: bool,
     main_width: u64,
     n_chunks: usize,
@@ -1145,12 +1195,12 @@ pub struct HelpQueue<'a> {
 impl<'a> HelpQueue<'a> {
     pub fn new(n_chunks: usize, f: &'a (dyn Fn(usize) + Sync)) -> Self {
         Self {
-            next: AtomicUsize::new(0),
-            done: AtomicUsize::new(0),
-            main_claims: AtomicUsize::new(0),
-            main_active: AtomicUsize::new(0),
-            main_ns: AtomicU64::new(0),
-            main_cnt: AtomicU64::new(0),
+            next: LinedAtomicUsize::new(0),
+            done: LinedAtomicUsize::new(0),
+            main_claims: LinedAtomicUsize::new(0),
+            main_active: LinedAtomicUsize::new(0),
+            main_ns: LinedAtomicU64::new(0),
+            main_cnt: LinedAtomicU64::new(0),
             guard_on: tail_guard_enabled(),
             main_width: rayon::current_num_threads() as u64,
             n_chunks,
