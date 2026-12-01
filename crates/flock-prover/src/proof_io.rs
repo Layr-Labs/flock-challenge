@@ -660,9 +660,17 @@ fn put_rows<W: std::io::Write>(out: &mut W, rows: &[Vec<F128>]) {
     }
 }
 
+fn parallel_row_copy_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("FLOCK_NO_PARALLEL_ROW_COPY").map_or(true, |v| v != "1")
+    });
+    *ON
+}
+
 /// Append one bincode-fixint `Vec<Vec<F128>>` directly into a `Vec<u8>`.
 /// The wire format is unchanged:
 /// `u64(nrows) || (u64(row_len) || raw F128 bytes)*`.
+///
 fn put_rows_bulk_vec(out: &mut Vec<u8>, rows: &[Vec<F128>]) {
     const LEN_BYTES: usize = std::mem::size_of::<u64>();
     let encoded_len = rows
@@ -688,28 +696,89 @@ fn put_rows_bulk_vec(out: &mut Vec<u8>, rows: &[Vec<F128>]) {
     // packed F128 slice is its bincode-fixint byte representation.
     unsafe {
         let dst = out.as_mut_ptr().add(old_len);
-        let mut written = 0usize;
 
         let nrows = (rows.len() as u64).to_le_bytes();
-        std::ptr::copy_nonoverlapping(nrows.as_ptr(), dst.add(written), LEN_BYTES);
-        written += LEN_BYTES;
+        std::ptr::copy_nonoverlapping(nrows.as_ptr(), dst, LEN_BYTES);
 
-        for row in rows {
-            let row_len = (row.len() as u64).to_le_bytes();
-            std::ptr::copy_nonoverlapping(row_len.as_ptr(), dst.add(written), LEN_BYTES);
-            written += LEN_BYTES;
+        let row_bytes_total = encoded_len - LEN_BYTES;
+        let threads = rayon::current_num_threads();
+        let parallel = parallel_row_copy_enabled()
+            && threads > 1
+            && rows.len() >= 8
+            && row_bytes_total >= 64 * 1024;
+        if parallel {
+            use rayon::prelude::*;
 
-            let row_bytes = std::mem::size_of_val(row.as_slice());
-            if row_bytes != 0 {
-                std::ptr::copy_nonoverlapping(
-                    row.as_ptr().cast::<u8>(),
-                    dst.add(written),
-                    row_bytes,
-                );
-                written += row_bytes;
+            let mut row_offsets = Vec::with_capacity(rows.len() + 1);
+            let mut written = LEN_BYTES;
+            for row in rows {
+                row_offsets.push(written);
+                written += LEN_BYTES + std::mem::size_of_val(row.as_slice());
             }
+            row_offsets.push(written);
+            debug_assert_eq!(written, encoded_len);
+
+            let target_groups = (2 * threads).max(1);
+            let target_bytes = row_bytes_total.div_ceil(target_groups).max(1);
+            let mut groups: Vec<(usize, usize)> = Vec::with_capacity(target_groups + 1);
+            let mut start = 0usize;
+            while start < rows.len() {
+                let mut end = start;
+                let mut bytes = 0usize;
+                while end < rows.len() {
+                    let row_len = LEN_BYTES + std::mem::size_of_val(rows[end].as_slice());
+                    if end > start && bytes + row_len > target_bytes {
+                        break;
+                    }
+                    bytes += row_len;
+                    end += 1;
+                }
+                groups.push((start, end));
+                start = end;
+            }
+
+            let dst_base = dst as usize;
+            let row_offsets = &row_offsets;
+            groups.par_iter().for_each(|&(first, last)| {
+                for row_index in first..last {
+                    let row = &rows[row_index];
+                    let row_off = row_offsets[row_index];
+                    let next_off = row_offsets[row_index + 1];
+                    unsafe {
+                        let row_dst = (dst_base as *mut u8).add(row_off);
+                        let row_len = (row.len() as u64).to_le_bytes();
+                        std::ptr::copy_nonoverlapping(row_len.as_ptr(), row_dst, LEN_BYTES);
+                        let row_bytes = std::mem::size_of_val(row.as_slice());
+                        debug_assert_eq!(row_off + LEN_BYTES + row_bytes, next_off);
+                        if row_bytes != 0 {
+                            std::ptr::copy_nonoverlapping(
+                                row.as_ptr().cast::<u8>(),
+                                row_dst.add(LEN_BYTES),
+                                row_bytes,
+                            );
+                        }
+                    }
+                }
+            });
+        } else {
+            let mut written = LEN_BYTES;
+            for row in rows {
+                let row_len = (row.len() as u64).to_le_bytes();
+                std::ptr::copy_nonoverlapping(row_len.as_ptr(), dst.add(written), LEN_BYTES);
+                written += LEN_BYTES;
+
+                let row_bytes = std::mem::size_of_val(row.as_slice());
+                if row_bytes != 0 {
+                    std::ptr::copy_nonoverlapping(
+                        row.as_ptr().cast::<u8>(),
+                        dst.add(written),
+                        row_bytes,
+                    );
+                    written += row_bytes;
+                }
+            }
+            debug_assert_eq!(written, encoded_len);
         }
-        debug_assert_eq!(written, encoded_len);
         out.set_len(new_len);
     }
 }
@@ -816,15 +885,73 @@ impl<'a> GatherBundle<'a> {
     /// appended to `tail`. [`Self::len`] must be at least `head.len()`. The
     /// userspace counterpart of [`Self::write_all_to`] for a destination whose
     /// front is already memory (a mapped publish file).
+    ///
     pub(crate) fn copy_split(&self, head: &mut [u8], tail: &mut Vec<u8>) {
-        let mut at = 0;
+        let threads = rayon::current_num_threads();
+        if !parallel_row_copy_enabled() || threads <= 1 || head.len() < 64 * 1024 {
+            let mut at = 0;
+            for part in self.parts() {
+                let n = part.len().min(head.len() - at);
+                head[at..at + n].copy_from_slice(&part[..n]);
+                at += n;
+                tail.extend_from_slice(&part[n..]);
+            }
+            assert_eq!(at, head.len(), "gather shorter than its head");
+            return;
+        }
+
+        let mut jobs: Vec<(usize, usize, usize)> = Vec::with_capacity(self.segs.len() + 1);
+        let mut tail_parts: Vec<(usize, usize)> = Vec::new();
+        let mut at = 0usize;
         for part in self.parts() {
             let n = part.len().min(head.len() - at);
-            head[at..at + n].copy_from_slice(&part[..n]);
+            if n != 0 {
+                jobs.push((at, part.as_ptr() as usize, n));
+            }
             at += n;
-            tail.extend_from_slice(&part[n..]);
+            if part.len() > n {
+                tail_parts.push((part.as_ptr() as usize + n, part.len() - n));
+            }
         }
         assert_eq!(at, head.len(), "gather shorter than its head");
+
+        let target_bytes = head.len().div_ceil(2 * threads).max(1);
+        let mut groups: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0usize;
+        while start < jobs.len() {
+            let mut end = start;
+            let mut bytes = 0usize;
+            while end < jobs.len() {
+                let (_, _, len) = jobs[end];
+                if end > start && bytes + len > target_bytes {
+                    break;
+                }
+                bytes += len;
+                end += 1;
+            }
+            groups.push((start, end));
+            start = end;
+        }
+        {
+            use rayon::prelude::*;
+            let dst_base = head.as_mut_ptr() as usize;
+            let jobs = &jobs;
+            groups.par_iter().for_each(|&(first, last)| {
+                for &(out_off, src_addr, len) in &jobs[first..last] {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src_addr as *const u8,
+                            (dst_base as *mut u8).add(out_off),
+                            len,
+                        );
+                    }
+                }
+            });
+        }
+        for &(src_addr, len) in &tail_parts {
+            let bytes = unsafe { std::slice::from_raw_parts(src_addr as *const u8, len) };
+            tail.extend_from_slice(bytes);
+        }
     }
 
     /// Write every byte to `w` with vectored writes (at most 1024 slices per
