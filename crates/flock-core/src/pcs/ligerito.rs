@@ -8364,8 +8364,11 @@ fn direct_fold8_rest_claims_round0(
         );
         let tables: &[F128] = scratch;
         let eq_lo: &[F128] = &last_claim.eq_lo;
+        // SAFETY: `last_claim.eq_lo.len() == b_out.len()` is checked above and
+        // `round0_add_basis` invokes the closure only for `slot < b_out.len()`.
         return crate::field::f128_slice::round0_add_basis(f_out, b_out, |slot| {
-            super::ring_switch::fold_one_slot(eq_lo[slot], tables)
+            let elem = unsafe { *eq_lo.get_unchecked(slot) };
+            super::ring_switch::fold_one_slot(elem, tables)
         });
     }
     for (claim, table) in rest_claims.iter().zip(rest_tables.iter()) {
@@ -8512,12 +8515,77 @@ fn materialize_direct_fold8(
 
         let (first_claim, rest_claims) = claims.split_first().unwrap();
         let (first_table, rest_tables) = direct_tables.split_first().unwrap();
+        let mut slot = 0usize;
+        if quad_fold64 && !has_ordinary {
+            // Decouple witness folding (`f_in` streaming) from the 64 KiB
+            // composed byte-table lookups (`b_out`) so streaming `f_in` never
+            // evicts `scratch` from L1D (especially on 64 KiB E-cores).
+            while slot + 3 < block_len {
+                let base = 64 * slot;
+                if $whole {
+                    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+                    if let Some(ref pw) = prep_weight {
+                        if $odd_live == 57 && odd_slot_lo_tail {
+                            crate::field::f128_slice::fold_banked_slots4_prep64_into::<57, true>(
+                                pw,
+                                &f_in[base..base + 256],
+                                &mut f_out[slot..slot + 4],
+                            );
+                        } else {
+                            crate::field::f128_slice::fold_banked_slots4_prep64_into::<$odd_live, false>(
+                                pw,
+                                &f_in[base..base + 256],
+                                &mut f_out[slot..slot + 4],
+                            );
+                        }
+                    } else {
+                        crate::field::f128_slice::fold_banked_slots4_whole_into::<64>(
+                            &fold_weight,
+                            &f_in[base..base + 256],
+                            &mut f_out[slot..slot + 4],
+                            $odd_live,
+                            $odd_live == 57 && odd_slot_lo_tail,
+                        );
+                    }
+                    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+                    crate::field::f128_slice::fold_banked_slots4_whole_into::<64>(
+                        &fold_weight,
+                        &f_in[base..base + 256],
+                        &mut f_out[slot..slot + 4],
+                        $odd_live,
+                        $odd_live == 57 && odd_slot_lo_tail,
+                    );
+                } else {
+                    let folded_f = crate::field::f128_slice::fold_banked_slots4::<64>(
+                        &fold_weight,
+                        &f_in[base..base + 256],
+                    );
+                    f_out[slot] = folded_f[0];
+                    f_out[slot + 1] = folded_f[1];
+                    f_out[slot + 2] = folded_f[2];
+                    f_out[slot + 3] = folded_f[3];
+                }
+                slot += 4;
+            }
+            while slot < block_len {
+                f_out[slot] = fold64(f_in, slot);
+                slot += 1;
+            }
+            super::ring_switch::compose_fold_byte_table_into(
+                first_claim.eq_hi[block],
+                first_table,
+                scratch,
+            );
+            for (out, &eq_lo) in b_out.iter_mut().zip(first_claim.eq_lo.iter()) {
+                *out = super::ring_switch::fold_one_slot(eq_lo, scratch);
+            }
+            return direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out);
+        }
         super::ring_switch::compose_fold_byte_table_into(
             first_claim.eq_hi[block],
             first_table,
             scratch,
         );
-        let mut slot = 0usize;
         if quad_fold64 {
             while slot + 3 < block_len {
                 let base = 64 * slot;
@@ -8677,11 +8745,6 @@ fn materialize_direct_fold8(
         debug_assert!(!has_ordinary && whole_fold64 && zs.len() >= 512);
         let (first_claim, rest_claims) = claims.split_first().unwrap();
         let (first_table, rest_tables) = direct_tables.split_first().unwrap();
-        super::ring_switch::compose_fold_byte_table_into(
-            first_claim.eq_hi[block],
-            first_table,
-            scratch,
-        );
         let q0 = block * block_len / 8;
         let mut slot = 0usize;
         while slot < block_len {
@@ -8728,19 +8791,16 @@ fn materialize_direct_fold8(
                     odd_slot_live,
                     odd_slot_lo_tail,
                 );
-                let direct0 = super::ring_switch::fold_one_slot(first_claim.eq_lo[slot], scratch);
-                let direct1 =
-                    super::ring_switch::fold_one_slot(first_claim.eq_lo[slot + 1], scratch);
-                let direct2 =
-                    super::ring_switch::fold_one_slot(first_claim.eq_lo[slot + 2], scratch);
-                let direct3 =
-                    super::ring_switch::fold_one_slot(first_claim.eq_lo[slot + 3], scratch);
-                b_out[slot] = direct0;
-                b_out[slot + 1] = direct1;
-                b_out[slot + 2] = direct2;
-                b_out[slot + 3] = direct3;
                 slot += 4;
             }
+        }
+        super::ring_switch::compose_fold_byte_table_into(
+            first_claim.eq_hi[block],
+            first_table,
+            scratch,
+        );
+        for (out, &eq_lo) in b_out.iter_mut().zip(first_claim.eq_lo.iter()) {
+            *out = super::ring_switch::fold_one_slot(eq_lo, scratch);
         }
         direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out)
     };
@@ -8785,8 +8845,8 @@ fn materialize_direct_fold8(
             first_table,
             scratch,
         );
-        for (slot, out) in b_out.iter_mut().enumerate() {
-            *out = super::ring_switch::fold_one_slot(first_claim.eq_lo[slot], scratch);
+        for (out, &eq_lo) in b_out.iter_mut().zip(first_claim.eq_lo.iter()) {
+            *out = super::ring_switch::fold_one_slot(eq_lo, scratch);
         }
         direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out)
     };

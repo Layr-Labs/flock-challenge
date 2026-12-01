@@ -23200,19 +23200,15 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
                 gpu.set_buffer(enc, tree_buf, 0, 1);
                 let tpg = 256u64.min(num_leaves as u64);
                 gpu.dispatch(enc, num_leaves as u64 / tpg, tpg);
-                gpu.set_pipeline(enc, state.pso_parent);
-                let mut read_start = 0usize;
-                let mut read_len = num_leaves;
-                while read_len > 1 {
-                    let write_start = read_start + read_len;
-                    let n_out = read_len / 2;
-                    gpu.set_buffer(enc, tree_buf, read_start * 32, 0);
-                    gpu.set_buffer(enc, tree_buf, write_start * 32, 1);
-                    let tpg = 256u64.min(n_out as u64);
-                    gpu.dispatch(enc, n_out as u64 / tpg, tpg);
-                    read_start = write_start;
-                    read_len = n_out;
-                }
+                encode_l1_parent_chain(
+                    gpu,
+                    enc,
+                    tree_buf,
+                    state.pso_parent,
+                    0,
+                    num_leaves,
+                    l1_tail_enabled(),
+                );
                 gpu.end_encoding(enc);
                 // This dispatch sits on the opening's FS-serial spine with
                 // every CPU thread otherwise idle, the exact shape
@@ -23407,6 +23403,16 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
                     read_start = l3;
                     read_len /= 8;
                 }
+            }
+            if fused && (2..=128).contains(&read_len) {
+                encode_merkle_tops(
+                    gpu,
+                    enc,
+                    tree_buf,
+                    pso_parent,
+                    &[(read_start, read_len, 0, read_len)],
+                );
+                return;
             }
             gpu.set_pipeline(enc, pso_parent);
             while read_len > 1 {
@@ -23794,19 +23800,15 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
                     let run = (|| -> Result<(), String> {
                         let cb = self.gpu.command_buffer()?;
                         let enc = self.gpu.compute_encoder(cb)?;
-                        self.gpu.set_pipeline(enc, self.pso_parent);
-                        let mut read_start = 0usize;
-                        let mut read_len = self.num_leaves;
-                        while read_len > 1 {
-                            let write_start = read_start + read_len;
-                            let n_out = read_len / 2;
-                            self.gpu.set_buffer(enc, self.tree_buf, read_start * 32, 0);
-                            self.gpu.set_buffer(enc, self.tree_buf, write_start * 32, 1);
-                            let tpg = 256u64.min(n_out as u64);
-                            self.gpu.dispatch(enc, n_out as u64 / tpg, tpg);
-                            read_start = write_start;
-                            read_len = n_out;
-                        }
+                        encode_l1_parent_chain(
+                            self.gpu,
+                            enc,
+                            self.tree_buf,
+                            self.pso_parent,
+                            0,
+                            self.num_leaves,
+                            l1_tail_enabled(),
+                        );
                         self.gpu.end_encoding(enc);
                         if rec_merkle_spin_enabled() {
                             self.gpu.commit_and_spin(cb, 4.0)
