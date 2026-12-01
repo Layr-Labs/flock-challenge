@@ -68,14 +68,22 @@ fn zc_tri_reuse_fold2_enabled() -> bool {
         std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_ZC_TRI_REUSE_FOLD2).is_none());
     *ON
 }
-
 #[inline]
 fn lookahead_off() -> bool {
     #[cfg(test)]
     if ZC_LOOKAHEAD_FORCED_OFF.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    std::env::var_os("FLOCK_NO_ZC_LOOKAHEAD").is_some()
+    #[cfg(test)]
+    {
+        std::env::var_os("FLOCK_NO_ZC_LOOKAHEAD").is_some()
+    }
+    #[cfg(not(test))]
+    {
+        static OFF: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_LOOKAHEAD").is_some());
+        *OFF
+    }
 }
 
 /// Test-only forced-off latch for the second-level cascade (rounds 5+6),
@@ -96,7 +104,16 @@ fn cascade2_off() -> bool {
     if ZC_CASCADE2_FORCED_OFF.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    std::env::var_os("FLOCK_NO_ZC_CASCADE2").is_some_and(|v| v == *"1")
+    #[cfg(test)]
+    {
+        std::env::var_os("FLOCK_NO_ZC_CASCADE2").is_some_and(|v| v == *"1")
+    }
+    #[cfg(not(test))]
+    {
+        static OFF: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_CASCADE2").is_some_and(|v| v == *"1"));
+        *OFF
+    }
 }
 
 /// Test-only forced-off latch for the third-level cascade (rounds 7+8),

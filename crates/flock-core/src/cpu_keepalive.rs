@@ -111,13 +111,6 @@ pub fn pool_spin_witness_done() {
 /// zerocheck, lincheck and the opening otherwise has to wake the reserved
 /// workers out of Rayon's sleep before they can take a share of it. Spinning,
 /// they find each region's jobs through `rayon::yield_now` at once, and an
-/// idle round ends in a kernel yield, so a runnable thread outside the pool
-/// still gets a core within one round. Scheduling only: the same jobs, run by
-/// the same pool. Released with the rest of the spin at proof done.
-/// `FLOCK_NO_RESV_HOT=1` keeps the reserved workers parking as before. By
-/// default the reserved workers now park (the reserved-worker spin does not
-/// start); `FLOCK_NO_RESV_PARK=1` restores the spin. Both are read once, in
-/// the untimed pool spin start.
 pub fn pool_spin_commit_done() {
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     imp::pool_spin_commit_done();
@@ -247,10 +240,7 @@ mod imp {
         HOT_PROVE.store(false, Ordering::Relaxed);
         HOT_PROVE_OFF.store(std::env::var_os("FLOCK_NO_HOT_PROVE").is_some(), Ordering::Relaxed);
         crate::epool::hot_spin_arm();
-        // Reserved workers park again from the commitment's join on, as before
-        // the reserved-worker spin (`FLOCK_NO_RESV_PARK=1`, exact `1`, keeps
-        // the record's spin). Scheduling only: the same jobs, the same pool.
-        let resv_park = !std::env::var("FLOCK_NO_RESV_PARK").is_ok_and(|v| v == "1");
+        let resv_park = std::env::var("FLOCK_RESV_PARK").is_ok_and(|v| v == "1");
         RESV_HOT_OFF.store(resv_park || std::env::var_os("FLOCK_NO_RESV_HOT").is_some(), Ordering::Relaxed);
         crate::lock_spin_arm();
         let deadline = Instant::now() + MAX_KEEPALIVE;
@@ -362,13 +352,22 @@ mod imp {
     }
 
     fn resv_hot_body(deadline: Instant) {
+        let mut idle: u32 = 0;
         while RESV_HOT.load(Ordering::Relaxed) && POOL_SPIN.load(Ordering::Relaxed) {
             if let Some(rayon::Yield::Executed) = rayon::yield_now() {
+                idle = 0;
                 continue;
             }
-            std::thread::yield_now();
-            if Instant::now() >= deadline {
-                break;
+            idle = idle.wrapping_add(1);
+            if idle % HOT_PROVE_YIELD_EVERY == 0 {
+                std::thread::yield_now();
+                if Instant::now() >= deadline {
+                    break;
+                }
+            } else {
+                for _ in 0..16 {
+                    std::hint::spin_loop();
+                }
             }
         }
     }

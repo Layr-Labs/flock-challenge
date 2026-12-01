@@ -164,17 +164,33 @@ use kernels::x86_64::{fold_and_message_x86_avx512, fold_round2_pair_x86_unchecke
 /// round-3 kernels: `FLOCK_NO_R2_DEGEN=1` restores the plain gather path
 /// (bit-identical output either way — the degeneration only skips
 /// value-forced work). Read once per phase call, off the hot path.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(test, target_arch = "aarch64"))]
 fn r2_degen_enabled() -> bool {
     std::env::var_os("FLOCK_NO_R2_DEGEN").is_none_or(|v| v != *"1")
+}
+
+#[cfg(all(not(test), target_arch = "aarch64"))]
+fn r2_degen_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("FLOCK_NO_R2_DEGEN").is_none_or(|v| v != *"1")
+    });
+    *ON
 }
 
 /// Kill switch for the peeled first group of the round-two Horner kernel:
 /// `FLOCK_NO_R2_FIRST_SHIFT_SKIP=1` restores the uniform loop that shifts the
 /// zero accumulators in front of every window's first group. Same outputs.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(test, target_arch = "aarch64"))]
 fn r2_first_shift_skip_enabled() -> bool {
     std::env::var_os("FLOCK_OFF_R2_FIRST_SHIFT_SKIP").is_none_or(|v| v != *"1")
+}
+
+#[cfg(all(not(test), target_arch = "aarch64"))]
+fn r2_first_shift_skip_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("FLOCK_OFF_R2_FIRST_SHIFT_SKIP").is_none_or(|v| v != *"1")
+    });
+    *ON
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
@@ -186,9 +202,17 @@ fn r2_prescale_enabled() -> bool {
 /// Kill switch for the fused cascade K kernel
 /// (`fold2_compact_and_round45_chunk_neon_8_fused`): `FLOCK_NO_ZC_K_FUSED=1`
 /// restores the one-body compact kernel. Same stores and slots either way.
-#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[cfg(all(test, target_arch = "aarch64", target_feature = "sha3"))]
 fn cascade_k_fused_enabled() -> bool {
     std::env::var_os("FLOCK_OFF_ZC_K_FUSED").is_none_or(|v| v != *"1")
+}
+
+#[cfg(all(not(test), target_arch = "aarch64", target_feature = "sha3"))]
+fn cascade_k_fused_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("FLOCK_OFF_ZC_K_FUSED").is_none_or(|v| v != *"1")
+    });
+    *ON
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
@@ -201,18 +225,34 @@ fn zc_k_one_table_enabled() -> bool {
 /// `FLOCK_NO_ZC_R2_PERIODIC=1` restores the generic per-group mask checks.
 /// The specialized kernel only changes loop control; every useful, boundary,
 /// and padded group executes the same arithmetic and stores as the oracle.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(test, target_arch = "aarch64"))]
 fn r2_periodic_padding_enabled() -> bool {
     std::env::var_os("FLOCK_NO_ZC_R2_PERIODIC").is_none_or(|v| v != *"1")
+}
+
+#[cfg(all(not(test), target_arch = "aarch64"))]
+fn r2_periodic_padding_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("FLOCK_NO_ZC_R2_PERIODIC").is_none_or(|v| v != *"1")
+    });
+    *ON
 }
 
 /// Kill switch for the round-two dead-pair skip: `FLOCK_NO_R2_DEADPAIR_SKIP=1`
 /// restores the zero-filled padding slots and the cascade K pass's blind
 /// read of them. Bit-identical either way: the skipped slots hold structural
 /// zeros the K pass substitutes exactly. Read once per phase call.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(test, target_arch = "aarch64"))]
 fn r2_dead_pair_skip_enabled() -> bool {
     std::env::var_os("FLOCK_NO_R2_DEADPAIR_SKIP").is_none_or(|v| v != *"1")
+}
+
+#[cfg(all(not(test), target_arch = "aarch64"))]
+fn r2_dead_pair_skip_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("FLOCK_NO_R2_DEADPAIR_SKIP").is_none_or(|v| v != *"1")
+    });
+    *ON
 }
 
 /// Kill switch for the tail-compacted round-two compact state
