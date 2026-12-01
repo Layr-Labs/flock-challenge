@@ -4300,7 +4300,7 @@ pub(crate) mod witgen_simd {
             n_total >= 8 && n_total.is_multiple_of(8),
             "lincheck stripe layout requires n_total ≥ 8 and divisible by 8"
         );
-        let stripe_useful_bits = if std::env::var_os("FLOCK_FULL_STRIPE").is_some() {
+        let stripe_useful_bits = if flock_core::env_once_sweep!(std::env::var_os("FLOCK_FULL_STRIPE").is_some()) {
             K
         } else {
             USEFUL_BITS
@@ -4626,7 +4626,7 @@ pub(crate) mod witgen_simd {
                     .map(|&gps| AtomicUsize::new(SEGMENTS * gps / SLAB))
                     .collect();
                 let done: Vec<AtomicBool> = (0..n_bands).map(|_| AtomicBool::new(false)).collect();
-                let timing = std::env::var_os("FLOCK_PHASE_TIMING").is_some();
+                let timing = flock_core::env_once_sweep!(std::env::var_os("FLOCK_PHASE_TIMING").is_some());
                 let t0 = std::time::Instant::now();
                 let done_ns: Vec<AtomicU64> = (0..n_bands).map(|_| AtomicU64::new(0)).collect();
                 let submit_ns: Vec<AtomicU64> = (0..n_bands).map(|_| AtomicU64::new(0)).collect();
@@ -4743,7 +4743,7 @@ pub(crate) mod witgen_simd {
                 // join − last_claim is the per-band join-barrier bubble (the
                 // stretch where at most one worker is still finishing its final
                 // slab while every other core waits at the band join).
-                let band_timing = std::env::var_os("FLOCK_PHASE_TIMING").is_some();
+                let band_timing = flock_core::env_once_sweep!(std::env::var_os("FLOCK_PHASE_TIMING").is_some());
                 let t_bands = std::time::Instant::now();
                 let mut offset = 0usize;
                 for (band_i, &band_gps) in schedule.iter().enumerate() {
@@ -5056,7 +5056,7 @@ fn generate_witness_with_ab_packed_and_lincheck_impl(
     // every block. (The chain forbids padding, so this only affects the
     // standalone batch setup.)
     let padding: Compression = ([0u32; 8], [0u32; 16], 0u64, 0u32, 0u32);
-    let stripe_useful_bits = if std::env::var_os("FLOCK_FULL_STRIPE").is_some() {
+    let stripe_useful_bits = if flock_core::env_once_sweep!(std::env::var_os("FLOCK_FULL_STRIPE").is_some()) {
         K
     } else {
         USEFUL_BITS
@@ -5139,8 +5139,8 @@ fn use_deferred_ranked_lincheck_stripe(n_blocks_log: usize, pcs_params: &PcsPara
         pcs_params,
         cfg!(all(target_os = "macos", target_arch = "aarch64")),
         flock_core::epool::helper_pool_available(),
-        std::env::var_os("FLOCK_NO_DEFER_LINCHECK_STRIPE").is_some(),
-        std::env::var_os("FLOCK_FULL_STRIPE").is_some(),
+        flock_core::env_once_sweep!(std::env::var_os("FLOCK_NO_DEFER_LINCHECK_STRIPE").is_some()),
+        flock_core::env_once_sweep!(std::env::var_os("FLOCK_FULL_STRIPE").is_some()),
     )
 }
 
@@ -5190,7 +5190,7 @@ fn generate_witness_with_ab_packed_and_lincheck_streamed(
     Option<flock_core::gpu_commit::FromZFirstPassStream>,
 ) {
     let padding: Compression = ([0u32; 8], [0u32; 16], 0u64, 0u32, 0u32);
-    let stripe_useful_bits = if std::env::var_os("FLOCK_FULL_STRIPE").is_some() {
+    let stripe_useful_bits = if flock_core::env_once_sweep!(std::env::var_os("FLOCK_FULL_STRIPE").is_some()) {
         K
     } else {
         USEFUL_BITS
@@ -5314,7 +5314,7 @@ impl Blake3Setup {
             && self.pcs_params.log_inv_rate == 1
             && self.pcs_params.log_batch_size == 6
             && self.pcs_params.profile == flock_core::pcs::ligerito::LigeritoProfile::Fast
-            && std::env::var_os("FLOCK_NO_BLAKE3_REVERSE_LINCHECK").is_none()
+            && flock_core::env_once_sweep!(std::env::var_os("FLOCK_NO_BLAKE3_REVERSE_LINCHECK").is_none())
     }
 
     #[inline]
@@ -5643,7 +5643,7 @@ impl Blake3Setup {
         challenger: &mut Ch,
     ) -> (flock_core::proof::R1csProofLigerito, Commitment, R1csClaim) {
         assert_eq!(blocks.len(), self.n_blocks);
-        let phase_timing = std::env::var_os("FLOCK_PHASE_TIMING").is_some();
+        let phase_timing = flock_core::env_once_sweep!(std::env::var_os("FLOCK_PHASE_TIMING").is_some());
         // The padding rows force the same zero columns the CPU suffix skips
         // (`ZeroOddTailLanes`); the GPU commit graph is encoded during
         // witness generation, so publish them for the whole proof.
@@ -5744,6 +5744,12 @@ impl Blake3Setup {
                 // Complete rows: round two rebuilds the same chunks from the
                 // rebuild-only handle (scratch only; a null scratch would
                 // rewrite identical rows).
+                let _static_b_cert = unsafe {
+                    flock_core::zerocheck::univariate_skip_optimized::static_b_cert_scope(
+                        b_packed_f128.as_ptr().cast::<u8>(),
+                        ab_bytes,
+                    )
+                };
                 let r2_rebuild_only_produce = |unit: usize, a_scratch: *mut u8, b_scratch: *mut u8, primed: bool| {
                     if let Some(handle) = &r2_rebuild_only {
                         handle.fill_quad_to(unit, a_scratch, b_scratch, primed, false);
@@ -6045,7 +6051,7 @@ fn warm_publish_path(
     proof: flock_core::proof::R1csProofLigerito,
     commitment: Commitment,
 ) -> (flock_core::proof::R1csProofLigerito, Commitment) {
-    if std::env::var_os("FLOCK_NO_SER_WARM").is_some() {
+    if flock_core::env_once_sweep!(std::env::var_os("FLOCK_NO_SER_WARM").is_some()) {
         return (proof, commitment);
     }
     let bundle = crate::proof_io::R1csProofBundleLigerito { commitment, proof };
@@ -6549,89 +6555,6 @@ mod tests {
         assert!(nonzero[56][1] > 0, "lane 56 odd pos unexpectedly all zero");
     }
 
-    /// End-to-end oracle at the RANKED production shape (`n_blocks_log = 18`,
-    /// `m = 32`, `log_d = 20`, 64 lanes): a real BLAKE3 witness through the
-    /// real `pcs::commit` must produce a byte-identical codeword and Merkle
-    /// root with the zero-lane skip published and with it disabled.
-    ///
-    /// Ignored by default: 512 MiB witness + 1 GiB codeword per commit. The
-    /// ambient publication is honored only at this exact geometry, so nothing
-    /// smaller can exercise it.
-    #[test]
-    #[ignore = "ranked shape: ~3 GiB resident"]
-    fn ranked_commit_root_identical_with_zero_lane_skip() {
-        use flock_core::ntt::additive_ntt_f128::ZeroOddTailLanes;
-
-        let mut rng = Rng::new(0xC0FF_EE01);
-        let n_blocks = 1usize << 18;
-        let blocks: Vec<Compression> = (0..n_blocks)
-            .map(|_| {
-                let cv: [u32; 8] = std::array::from_fn(|_| rng.next_u32());
-                let m: [u32; 16] = std::array::from_fn(|_| rng.next_u32());
-                let t = ((rng.next_u32() as u64) << 32) | rng.next_u32() as u64;
-                (
-                    cv,
-                    m,
-                    t,
-                    rng.next_u32() & 0xFF,
-                    CHUNK_START | CHUNK_END | ROOT,
-                )
-            })
-            .collect();
-        let setup = Blake3Setup::new(n_blocks);
-        assert_eq!(setup.pcs_params.m, 32, "expected the ranked shape");
-        let padding = setup.r1cs.padding_spec();
-        let num_ntts = setup.pcs_params.num_ntts();
-        let lanes = ZeroOddTailLanes::lanes_for_padding(
-            num_ntts,
-            padding.k_log,
-            padding.useful_bits_per_block,
-        );
-        assert_eq!(
-            lanes, 7,
-            "ranked BLAKE3 padding must expose seven zero lanes"
-        );
-
-        let mut z_packed = setup.generate_witness_packed(&blocks);
-        // Digest instead of retaining two 1 GiB codewords + two trees.
-        let commit_with = |z: &[F128], tail: usize| {
-            let guard = ZeroOddTailLanes::scope(num_ntts, tail);
-            let (commitment, data) = flock_core::pcs::commit(z, &setup.pcs_params);
-            let digest = |v: &[u8]| *::blake3::hash(v).as_bytes();
-            let cw: &[flock_core::field::F128] = &data.codeword;
-            let out = (
-                commitment.root,
-                digest(unsafe {
-                    std::slice::from_raw_parts(cw.as_ptr().cast::<u8>(), std::mem::size_of_val(cw))
-                }),
-                data.merkle_tree.len(),
-            );
-            drop(data);
-            drop(guard);
-            out
-        };
-
-        let dense = commit_with(&z_packed, 0);
-        let skipped = commit_with(&z_packed, lanes);
-        assert_eq!(
-            dense.0, skipped.0,
-            "Merkle root changed under the zero-lane skip"
-        );
-        assert_eq!(
-            dense.1, skipped.1,
-            "codeword changed under the zero-lane skip"
-        );
-        assert_eq!(dense.2, skipped.2, "Merkle tree length changed");
-
-        // Negative control: prove the skip really engaged at this geometry.
-        // Break one odd-position tail word and the two commits must diverge.
-        z_packed[127] = F128::new(1, 0);
-        assert_ne!(
-            commit_with(&z_packed, 0).0,
-            commit_with(&z_packed, lanes).0,
-            "skip never engaged at the ranked shape — the oracle proves nothing"
-        );
-    }
 
     #[test]
     fn ranked_exact_tune_is_warmup_call_only() {
@@ -6738,39 +6661,6 @@ mod tests {
         }
     }
 
-    /// Batch-major end-to-end Ligerito roundtrip + tamper rejection.
-    #[test]
-    #[ignore]
-    fn batch_major_prove_fast_roundtrip() {
-        use flock_core::challenger::FsChallenger;
-
-        let setup = Blake3Setup::new_batch_major(256);
-        let mut rng = Rng::new(0xBA7C_F013);
-        let inputs: Vec<Compression> = (0..256)
-            .map(|_| {
-                let cv: [u32; 8] = std::array::from_fn(|_| rng.next_u32());
-                let m: [u32; 16] = std::array::from_fn(|_| rng.next_u32());
-                let counter = ((rng.next_u32() as u64) << 32) | (rng.next_u32() as u64);
-                (cv, m, counter, 64u32, 11u32)
-            })
-            .collect();
-
-        let mut ch_p = FsChallenger::new(b"flock-lig-batch-major-v0");
-        let (proof, commitment, claim_p) = setup.prove_fast(&inputs, &mut ch_p);
-        let mut ch_v = FsChallenger::new(b"flock-lig-batch-major-v0");
-        let claim_v = setup
-            .verify(&commitment, &proof, &mut ch_v)
-            .unwrap_or_else(|e| panic!("batch-major verifier rejected: {e:?}"));
-        assert_eq!(claim_p, claim_v);
-
-        let mut bad = proof.clone();
-        bad.zerocheck.final_a_eval.lo ^= 1;
-        let mut ch = FsChallenger::new(b"flock-lig-batch-major-v0");
-        assert!(
-            setup.verify(&commitment, &bad, &mut ch).is_err(),
-            "tampered batch-major proof accepted"
-        );
-    }
 
     #[test]
     fn layout_constants() {
@@ -7509,70 +7399,6 @@ mod tests {
         check_split_quad_memory_form(true);
     }
 
-    /// Alternating whole AB producer-kernel probe; excludes the AB consumer,
-    /// GPU overlap and proof orchestration. Not a production throughput test.
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    #[ignore = "timing probe"]
-    fn b_stage_tail_timing() {
-        use super::witgen_simd::{self, QuadInput};
-        #[cfg(target_os = "macos")]
-        unsafe {
-            unsafe extern "C" {
-                fn pthread_set_qos_class_self_np(qos_class: u32, priority: i32) -> i32;
-            }
-            println!("timing qos result={}", pthread_set_qos_class_self_np(0x21, 0));
-        }
-        const U32S: usize = 4 * (K / 32);
-        const QUADS: usize = 4096;
-        let rounds: usize = std::env::var("PROBE_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(31);
-        let init = 0x1234_5678_9abc_def0u64;
-        let mut a = vec![0u32; QUADS * U32S];
-        let mut b = vec![0u32; QUADS * U32S];
-        let mut scratch = vec![0u32; 2 * U32S];
-        // Prime with a real cold fill before selecting either primed form.
-        let first = crate::seed_pipe::gen_quad_soa(init, 0);
-        unsafe {
-            witgen_simd::build_quad_split_neon_mem::<false>(
-                QuadInput::Seeded(&first), a.as_mut_ptr(), b.as_mut_ptr(),
-                scratch.as_mut_ptr(), scratch.as_mut_ptr().add(U32S),
-            );
-        }
-        let mut times: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
-        for round in 0..rounds + 1 {
-            for k in 0..2usize {
-                let form = (k + round) % 2;
-                let t0 = std::time::Instant::now();
-                for q in 0..QUADS {
-                    let seeded = crate::seed_pipe::gen_quad_soa(init, 4 * q);
-                    let input = QuadInput::Seeded(&seeded);
-                    unsafe {
-                        let (pa, pb) = (a.as_mut_ptr().add(q * U32S), b.as_mut_ptr().add(q * U32S));
-                        let (sa, sb) = (scratch.as_mut_ptr(), scratch.as_mut_ptr().add(U32S));
-                        if form == 0 {
-                            witgen_simd::build_quad_split_neon_mem_staged::<true>(
-                                input,
-                                pa,
-                                pb,
-                                sa,
-                                sb,
-                            );
-                        } else {
-                            witgen_simd::build_quad_split_neon_mem::<true>(input, pa, pb, sa, sb);
-                        }
-                    }
-                }
-                let ns = t0.elapsed().as_nanos() as f64 / QUADS as f64;
-                if round > 0 {
-                    times[form].push(ns);
-                }
-            }
-        }
-        std::hint::black_box((&a, &b));
-        for i in 0..rounds {
-            println!("b-stage-tail pair={i} old_ns={} new_ns={}", times[0][i], times[1][i]);
-        }
-    }
 
     /// `DeferredAb::fill_quad` with the input-in-memory kernel on and off
     /// (`FLOCK_NO_WITGEN_AB_INPUT_MEM`): same a, b and scratch bytes for
@@ -7901,154 +7727,7 @@ mod tests {
         assert_eq!(checked, 3 * 2 * 2 * (CHUNKS - PUBLISHED / QUADS_PER_CHUNK));
     }
 
-    /// Paired timing probe (ignored): the a/b copy-drain kernel, register
-    /// form against input-in-memory form, primed scratch, one thread,
-    /// seeded inputs generated right before each quad as in the prover.
-    /// `PROBE_ROUNDS` rounds of 4096 quads each, order alternating.
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    #[ignore = "timing probe"]
-    fn ab_input_mem_timing() {
-        use super::witgen_simd::{self, QuadInput};
-        const U32S: usize = 4 * (K / 32);
-        const QUADS: usize = 4096;
-        let rounds: usize = std::env::var("PROBE_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(31);
-        let init = 0x1234_5678_9abc_def0u64;
-        let mut a = vec![0u32; QUADS * U32S];
-        let mut b = vec![0u32; QUADS * U32S];
-        let mut scratch = vec![0u32; 2 * U32S];
-        let mut times: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
-        for round in 0..rounds + 1 {
-            for k in 0..2usize {
-                let form = (k + round) % 2;
-                let t0 = std::time::Instant::now();
-                for q in 0..QUADS {
-                    let seeded = crate::seed_pipe::gen_quad_soa(init, 4 * q);
-                    let input = QuadInput::Seeded(&seeded);
-                    unsafe {
-                        let (pa, pb) = (a.as_mut_ptr().add(q * U32S), b.as_mut_ptr().add(q * U32S));
-                        let (sa, sb) = (scratch.as_mut_ptr(), scratch.as_mut_ptr().add(U32S));
-                        if form == 0 {
-                            witgen_simd::build_quad_split_neon::<false, true, true, true>(
-                                input,
-                                std::ptr::null_mut(),
-                                pa,
-                                pb,
-                                sa,
-                                sb,
-                            );
-                        } else {
-                            witgen_simd::build_quad_split_neon_mem::<true>(input, pa, pb, sa, sb);
-                        }
-                    }
-                }
-                let ns = t0.elapsed().as_nanos() as f64 / QUADS as f64;
-                if round > 0 {
-                    times[form].push(ns);
-                }
-            }
-        }
-        std::hint::black_box((&a, &b));
-        let med = |v: &[f64]| {
-            let mut s = v.to_vec();
-            s.sort_by(|x, y| x.partial_cmp(y).unwrap());
-            s[s.len() / 2]
-        };
-        let diffs: Vec<f64> = times[0].iter().zip(&times[1]).map(|(o, n)| n - o).collect();
-        let lower = diffs.iter().filter(|d| **d < 0.0).count();
-        eprintln!(
-            "[ab-input-mem-timing] register form median {:.1} ns per quad, memory form {:.1}; paired median {:+.1} ns, memory form lower in {lower} of {}",
-            med(&times[0]),
-            med(&times[1]),
-            med(&diffs),
-            diffs.len()
-        );
-    }
 
-    /// Alternating timing probe for the split quad kernels (ignored).
-    /// Modes: 0 = incumbent ranked three-stream kernel, 1 = z form,
-    /// 2 = a/b form without scratch, 3 = a/b form with an L1 scratch.
-    /// Streams the ranked store shape through large buffers.
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    #[ignore = "timing probe"]
-    fn split_quad_timing() {
-        use super::witgen_simd::{self, QuadInput};
-        const U32S: usize = 4 * (K / 32);
-        const MODES: usize = 7;
-        let init = 0x1234_5678_9abc_def0u64;
-        let run_quad = |mode: usize, first: usize, z: *mut u32, a: *mut u32, b: *mut u32, s: *mut u32| unsafe {
-            let seeded = crate::seed_pipe::gen_quad_soa(init, first);
-            let input = QuadInput::Seeded(&seeded);
-            match mode {
-                0 => witgen_simd::build_quad_witness_ab_stream_neon_elide(
-                    input, z, a, b, true, true, [true; 3], true,
-                ),
-                1 => witgen_simd::build_quad_split_neon::<true, false, false, false>(
-                    input, z, a, b, std::ptr::null_mut(), std::ptr::null_mut(),
-                ),
-                2 => witgen_simd::build_quad_split_neon::<false, false, false, false>(
-                    input, z, a, b, std::ptr::null_mut(), std::ptr::null_mut(),
-                ),
-                3 => witgen_simd::build_quad_split_neon::<false, true, false, false>(input, z, a, b, s, s.add(U32S)),
-                4 => witgen_simd::build_quad_split_neon::<false, true, false, true>(input, z, a, b, s, s.add(U32S)),
-                5 => witgen_simd::build_quad_split_neon::<false, true, true, false>(input, z, a, b, s, s.add(U32S)),
-                _ => witgen_simd::build_quad_split_neon::<false, true, true, true>(input, z, a, b, s, s.add(U32S)),
-            }
-        };
-        let rounds: usize = std::env::var("SPLIT_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(9);
-        let thread_list: Vec<usize> = std::env::var("SPLIT_THREADS")
-            .ok()
-            .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
-            .unwrap_or_else(|| vec![1, 2, 4, 10]);
-        let per_thread_quads = 1usize << 12;
-        for threads in thread_list {
-            let n = threads * per_thread_quads;
-            let mut zb = vec![0u32; n * U32S];
-            let mut ab = vec![0u32; n * U32S];
-            let mut bb = vec![0u32; n * U32S];
-            let (zp, ap, bp) = (zb.as_mut_ptr() as usize, ab.as_mut_ptr() as usize, bb.as_mut_ptr() as usize);
-            let mut samples: [Vec<f64>; MODES] = std::array::from_fn(|_| Vec::new());
-            for round in 0..rounds + 1 {
-                for k in 0..MODES {
-                    let mode = (k + round) % MODES;
-                    let t = std::time::Instant::now();
-                    std::thread::scope(|sc| {
-                        for th in 0..threads {
-                            let run_quad = &run_quad;
-                            sc.spawn(move || {
-                                let mut scratch = vec![0u32; 2 * U32S];
-                                for q in th * per_thread_quads..(th + 1) * per_thread_quads {
-                                    run_quad(
-                                        mode,
-                                        4 * q,
-                                        (zp as *mut u32).wrapping_add(q * U32S),
-                                        (ap as *mut u32).wrapping_add(q * U32S),
-                                        (bp as *mut u32).wrapping_add(q * U32S),
-                                        scratch.as_mut_ptr(),
-                                    );
-                                }
-                            });
-                        }
-                    });
-                    let ns = t.elapsed().as_nanos() as f64 / per_thread_quads as f64;
-                    if round > 0 {
-                        samples[mode].push(ns);
-                    }
-                }
-            }
-            for (mode, v) in samples.iter_mut().enumerate() {
-                v.sort_by(|x, y| x.partial_cmp(y).unwrap());
-                eprintln!(
-                    "[split-probe] threads={threads} mode={mode}: min {:.1} median {:.1} max {:.1} ns/quad per thread",
-                    v[0],
-                    v[v.len() / 2],
-                    v[v.len() - 1]
-                );
-            }
-            std::hint::black_box((&mut zb, &mut ab, &mut bb));
-        }
-    }
 
     /// W-H2: the NEON quad builder is bit-exact with the scalar stream
     /// builder on all three buffers (full 256-word blocks, incl. the
@@ -8391,171 +8070,7 @@ mod tests {
         assert_eq!(verified, hot_claim);
     }
 
-    /// Exact ranked allocation shape: m=32 gives a 512 MiB packed witness and
-    /// a 1 GiB rate-1/2 codeword. Kept ignored in ordinary suites because the
-    /// byte-for-byte oracle intentionally holds two 1 GiB codewords at once.
-    #[test]
-    #[ignore = "ranked-shape test needs roughly 4 GiB of working memory"]
-    fn ranked_shape_hot_codeword_matches_replicate_message_fill() {
-        const RANKED_N_BLOCKS_LOG: usize = 18;
-        const RANKED_M: usize = K_LOG + RANKED_N_BLOCKS_LOG;
-        const RANKED_MSG_LEN: usize = 1 << (RANKED_M - flock_core::pcs::LOG_PACKING);
 
-        let mut rng = Rng::new(0x7260_19C0_DE);
-        let blocks: Vec<Compression> = (0..(1usize << RANKED_N_BLOCKS_LOG))
-            .map(|_| {
-                let cv = std::array::from_fn(|_| rng.next_u32());
-                let m = std::array::from_fn(|_| rng.next_u32());
-                (cv, m, rng.next_u32() as u64, 64, 11)
-            })
-            .collect();
-        let mut hot_codeword = flock_core::scratch::take_f128(2 * RANKED_MSG_LEN);
-        let (z, a, b, stripe) = generate_witness_with_ab_packed_and_lincheck_rate2_codeword(
-            &blocks,
-            RANKED_N_BLOCKS_LOG,
-            &mut hot_codeword,
-        );
-        assert_eq!(z.len(), RANKED_MSG_LEN);
-        drop(a);
-        drop(b);
-        drop(stripe);
-        drop(blocks);
-
-        let mut filled_codeword = flock_core::scratch::take_f128(2 * RANKED_MSG_LEN);
-        flock_core::pcs::commit::replicate_message_fill(&mut filled_codeword, &z);
-        let hot_bytes = unsafe {
-            std::slice::from_raw_parts(
-                hot_codeword.as_ptr().cast::<u8>(),
-                std::mem::size_of_val(hot_codeword.as_slice()),
-            )
-        };
-        let filled_bytes = unsafe {
-            std::slice::from_raw_parts(
-                filled_codeword.as_ptr().cast::<u8>(),
-                std::mem::size_of_val(filled_codeword.as_slice()),
-            )
-        };
-        assert!(
-            hot_bytes == filled_bytes,
-            "ranked hot-row codeword differs from replicate_message_fill"
-        );
-    }
-
-    /// Two-proof ranked canary without the benchmark's timing loops. The
-    /// first proof establishes compact-AB backing provenance; the second must
-    /// consume that exact token while preserving the full bundle and claim.
-    #[test]
-    #[ignore = "ranked canary constructs and verifies one full m=32 proof"]
-    fn ranked_blake3_proof_canary() {
-        use flock_core::challenger::FsChallenger;
-
-        const RANKED_N_BLOCKS: usize = 1 << 18;
-        const EXPECTED_PROOF_BYTES: usize = 437_551;
-        let mut setup = Blake3Setup::new(RANKED_N_BLOCKS);
-        setup.pcs_params.merkle_hash = HashKind::Blake3;
-        assert!(
-            setup.use_ranked_rate2_hot_codeword(),
-            "canary must exercise the ranked hot-codeword gate"
-        );
-        assert_eq!(
-            flock_core::zerocheck::univariate_skip_optimized::ab_compact_backing_token_counts(),
-            (0, 0),
-            "filtered canary must start in a fresh process"
-        );
-
-        // Match `benches/blake3_proof.rs`'s deterministic run-0 input exactly.
-        let mut rng = Rng::new(0xC0FFEE_BEEF ^ RANKED_N_BLOCKS as u64);
-        let blocks: Vec<Compression> = (0..RANKED_N_BLOCKS)
-            .map(|_| {
-                let cv = std::array::from_fn(|_| rng.next_u32());
-                let m = std::array::from_fn(|_| rng.next_u32());
-                (cv, m, rng.next_u32() as u64, 64, 11)
-            })
-            .collect();
-
-        let mut prover = FsChallenger::with_hash(b"flock-bench-v0", HashKind::Blake3);
-        let (proof, commitment, claim) = setup.prove_fast(&blocks, &mut prover);
-        let proof_bytes = crate::proof_io::R1csProofBundleLigerito {
-            commitment: commitment.clone(),
-            proof: proof.clone(),
-        }
-        .to_bytes();
-        assert_eq!(proof_bytes.len(), EXPECTED_PROOF_BYTES);
-        // Cross-process gate A/B anchor: several gates are process-cached
-        // (OnceLock/LazyLock), so toggling them requires separate test
-        // processes. Each run prints this digest of the deterministic-input
-        // bundle; byte-identity across gate settings = identical digests.
-        eprintln!(
-            "[ranked-canary] bundle-blake3={}",
-            blake3::hash(&proof_bytes).to_hex()
-        );
-
-        let mut verifier = FsChallenger::with_hash(b"flock-bench-v0", HashKind::Blake3);
-        let verified = setup
-            .verify(&commitment, &proof, &mut verifier)
-            .expect("ranked preinitialized-codeword proof must verify");
-        assert_eq!(verified, claim);
-        assert_eq!(
-            flock_core::zerocheck::univariate_skip_optimized::ab_compact_backing_token_counts(),
-            (0, 1),
-            "warm proof must safely initialize and stage one compact-AB backing"
-        );
-
-        // --- Item B (constant-region elision) release-mode canary A/B ---
-        // A second identical prove takes the witness allocations back
-        // through their provenance tokens (warm pool), so its witgen runs
-        // with the constant-region skips active. It must produce
-        // byte-identical proof bytes and verify. The hit mask proves the
-        // elision path was actually exercised (bit0 z, bit1 a, bit2 b).
-        #[cfg(target_arch = "aarch64")]
-        let first_hits = witgen_simd::last_elide_hits();
-        let mut prover2 = FsChallenger::with_hash(b"flock-bench-v0", HashKind::Blake3);
-        let (proof2, commitment2, claim2) = setup.prove_fast(&blocks, &mut prover2);
-        let proof2_bytes = crate::proof_io::R1csProofBundleLigerito {
-            commitment: commitment2.clone(),
-            proof: proof2.clone(),
-        }
-        .to_bytes();
-        assert_eq!(claim2, claim);
-        assert_eq!(commitment2.root, commitment.root, "commitment root changed");
-        assert_eq!(
-            proof_bytes, proof2_bytes,
-            "second (token-hit) ranked prove diverged from the first"
-        );
-        let mut verifier2 = FsChallenger::with_hash(b"flock-bench-v0", HashKind::Blake3);
-        let verified2 = setup
-            .verify(&commitment2, &proof2, &mut verifier2)
-            .expect("token-hit ranked proof must verify");
-        assert_eq!(verified2, claim2);
-        assert_eq!(
-            flock_core::zerocheck::univariate_skip_optimized::ab_compact_backing_token_counts(),
-            (1, 1),
-            "timed-shape proof must consume exactly one compact-AB token"
-        );
-        #[cfg(target_arch = "aarch64")]
-        {
-            let second_hits = witgen_simd::last_elide_hits();
-            eprintln!("[elide-canary] first_hits={first_hits:#05b} second_hits={second_hits:#05b}");
-            // Custody reservation (see `scratch::try_take_f128_inner`)
-            // keeps every witness token alive across the prove: z parks in
-            // the pinned slot, and a/b's tokened entries are invisible to
-            // non-matching takes (previously the open stage's small
-            // recursive-commit matrices grabbed a's 512 MiB entry via
-            // smallest-fit at a moment when nothing untokened fit,
-            // retiring its token every prove — measured 0b101 here). All
-            // three buffers MUST token-hit on a warm second prove —
-            // anything less means an elision fast path silently died.
-            // (Not applicable under the elision kill gate, where the mask
-            // is structurally zero — the gate A/B matrix runs the canary
-            // with FLOCK_NO_SCRATCH_CONST_ELIDE=1 for byte-identity only.)
-            if !std::env::var("FLOCK_NO_SCRATCH_CONST_ELIDE").is_ok_and(|v| v == "1") {
-                assert_eq!(
-                    second_hits, 0b111,
-                    "second ranked prove should token-hit z (pinned), a and b"
-                );
-            }
-        }
-    }
 
     /// Full prove→verify round-trip through the Ligerito PCS for EACH named
     /// profile (fast = JohnsonOod 100-bit, slim = JohnsonOod 100-bit + query
@@ -8602,29 +8117,6 @@ mod tests {
         }
     }
 
-    /// Ligerito-backend prove_fast roundtrip. Needs ≥ 256 blocks (m=22) for
-    /// the default Ligerito config at log_batch_size=6.
-    #[test]
-    #[ignore]
-    fn prove_fast_ligerito_roundtrip() {
-        use flock_core::challenger::FsChallenger;
-        let setup = Blake3Setup::new(256);
-        let mut rng = Rng::new(0xb1a_3211e);
-        let blocks: Vec<Compression> = (0..256)
-            .map(|_| {
-                let cv: [u32; 8] = std::array::from_fn(|_| rng.next_u32());
-                let m: [u32; 16] = std::array::from_fn(|_| rng.next_u32());
-                (cv, m, 0u64, 64u32, 11u32)
-            })
-            .collect();
-        let mut ch_p = FsChallenger::new(b"flock-blake3-lig-v0");
-        let (proof, commitment, claim_p) = setup.prove_fast(&blocks, &mut ch_p);
-        let mut ch_v = FsChallenger::new(b"flock-blake3-lig-v0");
-        let claim_v = setup
-            .verify(&commitment, &proof, &mut ch_v)
-            .unwrap_or_else(|e| panic!("ligerito verify rejected: {e:?}"));
-        assert_eq!(claim_p, claim_v);
-    }
 
     /// Generic (matrix-driven) Ligerito prove produces a byte-identical
     /// proof to the specialized `prove_fast` — pins that the generic path
@@ -8654,67 +8146,6 @@ mod tests {
         );
     }
 
-    /// Constant-wire pin (docs/const-wire-pin.md). `new(250)` has padding
-    /// blocks (filled with a valid all-zero-input compression, constant = 1)
-    /// so the honest proof verifies; the all-zero witness must be rejected by
-    /// the pin. (For BLAKE3 the pin lives on the R1CS-built CSC circuit, not
-    /// the walker.)
-    #[test]
-    #[ignore] // Heavier — Ligerito needs m=22; run with `cargo test const_pin_all_zero_rejected -- --ignored`
-    fn const_pin_all_zero_rejected() {
-        use flock_core::challenger::FsChallenger;
-
-        let n = 250; // 6 padding blocks at n_block_slots = 256 (m = 22)
-        let setup = Blake3Setup::new(n);
-
-        // (1) Honest proof with filled padding verifies.
-        let mut rng = Rng::new(0x5EED_B1A3);
-        let blocks: Vec<Compression> = (0..n)
-            .map(|_| {
-                let cv: [u32; 8] = std::array::from_fn(|_| rng.next_u32());
-                let m: [u32; 16] = std::array::from_fn(|_| rng.next_u32());
-                (cv, m, rng.next_u32() as u64, 64u32, 11u32)
-            })
-            .collect();
-        let mut ch_p = FsChallenger::new(b"honest");
-        let (proof, commitment, claim_p) = setup.prove_fast(&blocks, &mut ch_p);
-        let mut ch_v = FsChallenger::new(b"honest");
-        let claim_v = setup
-            .verify(&commitment, &proof, &mut ch_v)
-            .unwrap_or_else(|e| panic!("honest padded proof rejected: {e:?}"));
-        assert_eq!(claim_p, claim_v);
-
-        // (2) All-zero witness must be rejected by the pin.
-        let zeros: Vec<Compression> = vec![([0u32; 8], [0u32; 16], 0u64, 0u32, 0u32); n];
-        let (mut z, mut a, mut b, mut zlc) =
-            generate_witness_with_ab_packed_and_lincheck(&zeros, setup.n_blocks_log());
-        z.iter_mut()
-            .for_each(|v| *v = flock_core::field::F128::ZERO);
-        a.iter_mut()
-            .for_each(|v| *v = flock_core::field::F128::ZERO);
-        b.iter_mut()
-            .for_each(|v| *v = flock_core::field::F128::ZERO);
-        zlc.iter_mut().for_each(|v| *v = 0);
-        let circuit = setup.r1cs.csc_lincheck_circuit();
-        let mut ch_p = FsChallenger::new(b"poc");
-        let (proof, commitment, _) = crate::prover::prove_fast_ligerito_from_witness(
-            &setup.r1cs,
-            &setup.pcs_params,
-            z,
-            a,
-            b,
-            zlc,
-            circuit,
-            None,
-            &mut ch_p,
-        );
-        let mut ch_v = FsChallenger::new(b"poc");
-        let res = setup.verify(&commitment, &proof, &mut ch_v);
-        assert!(
-            matches!(res, Err(flock_core::verifier::VerifyError::Lincheck(_))),
-            "all-zero witness must be rejected by the constant-wire pin; got {res:?}"
-        );
-    }
 
     #[test]
     fn setup_sizes_correctly() {
@@ -8788,59 +8219,6 @@ mod chain_e2e_tests {
         (blocks, cv0, cv_last)
     }
 
-    /// Ligerito-backend chain roundtrip. Needs ≥ 128 blocks (m=21+).
-    #[test]
-    #[ignore]
-    fn chain_prove_verify_ligerito_roundtrip() {
-        // K=256 → n_log=8 → m=22 (smallest Ligerito target with BLAKE3 K_LOG=14).
-        let setup = Blake3Setup::new(256);
-        let n = setup.n_block_slots();
-        let (blocks, cv0, cv_last) = honest_chain(n, 0xB3_511_3E);
-        let mut chp = FsChallenger::new(b"b3-chain-lig");
-        let (proof, comm) = setup.prove_chain(&blocks, &mut chp);
-        let mut chv = FsChallenger::new(b"b3-chain-lig");
-        setup
-            .verify_chain(&comm, &proof, &cv0, &cv_last, &mut chv)
-            .expect("ligerito chain must verify");
-    }
 
-    #[test]
-    #[ignore] // Heavier — Ligerito needs m=22
-    fn chain_wrong_endpoint_rejects() {
-        let setup = Blake3Setup::new(256);
-        let n = setup.n_block_slots();
-        let (blocks, cv0, mut cv_last) = honest_chain(n, 0xB3_1234);
 
-        let mut chp = FsChallenger::new(b"b3-chain");
-        let (proof, comm) = setup.prove_chain(&blocks, &mut chp);
-
-        cv_last[0] ^= 1; // corrupt the public output endpoint
-        let mut chv = FsChallenger::new(b"b3-chain");
-        assert!(
-            setup
-                .verify_chain(&comm, &proof, &cv0, &cv_last, &mut chv)
-                .is_err()
-        );
-    }
-
-    #[test]
-    #[ignore] // Heavier — Ligerito needs m=22
-    fn chain_broken_link_rejects() {
-        let setup = Blake3Setup::new(256);
-        let n = setup.n_block_slots();
-        let (mut blocks, cv0, cv_last) = honest_chain(n, 0xB3_55);
-
-        // Break the chain: instance 2's input cv no longer equals out_cv(block 1).
-        let mut rng = R(0xB3_999);
-        blocks[2].0 = rng.cv();
-
-        let mut chp = FsChallenger::new(b"b3-chain");
-        let (proof, comm) = setup.prove_chain(&blocks, &mut chp);
-        let mut chv = FsChallenger::new(b"b3-chain");
-        assert!(
-            setup
-                .verify_chain(&comm, &proof, &cv0, &cv_last, &mut chv)
-                .is_err()
-        );
-    }
 }

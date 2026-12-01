@@ -4579,6 +4579,263 @@ unsafe fn apply_word_z_low<const NB: u32>(
     }
 }
 
+/// Row-body variant bit (with [`ABV_TRANSFORM_TRIM`], [`ABV_Z`], and [`ABV_Z_REC`]):
+/// extends z-basis sparse static-B word apply to BOTH low (`0..NB`) and high
+/// (`8-NB..8`) consecutive varying-byte windows for `NB` in `2..=6`, folding the
+/// complemented `[1; 64]` seed into the spread terms `(p, q)`. Uses the existing
+/// `t0`, `AB_Z_REC`, and `AB_Z_SL2` tables (zero extra L1 working set).
+#[cfg(target_arch = "aarch64")]
+pub(crate) const ABV_BSTATIC_Z_SPARSE: u32 = 1 << 22;
+
+/// Row-body variant bit: producer-certified static-B guards. Only set when the
+/// live `b_packed` buffer matches an active [`StaticBCertScope`] issued by the
+/// BLAKE3 R1CS witness builder, where every static `0xff` byte in `BSTATIC_MASKS`
+/// holds unconditionally by construction. Eliminates all 26 per-row static-B
+/// guards and cold fallback frames inside the unrolled window loop.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const ABV_BSTATIC_CERTIFIED: u32 = 1 << 23;
+
+/// Kill switch for [`ABV_BSTATIC_CERTIFIED`]: `FLOCK_NO_AB_CERTIFIED=1` keeps
+/// the runtime per-BLK static-B guards and fallback checks active.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn ab_certified_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var_os("FLOCK_NO_AB_CERTIFIED").as_deref() != Some(std::ffi::OsStr::new("1"));
+            STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+static STATIC_B_CERT_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_arch = "aarch64")]
+static STATIC_B_CERT_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// RAII scope certifying that `(b_ptr, b_len)` was written exclusively by the
+/// BLAKE3 R1CS witness builder and satisfies all 26 `BSTATIC_MASKS`.
+#[cfg(target_arch = "aarch64")]
+pub struct StaticBCertScope {
+    prev_ptr: usize,
+    prev_len: usize,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Drop for StaticBCertScope {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        STATIC_B_CERT_LEN.store(self.prev_len, Ordering::Release);
+        STATIC_B_CERT_PTR.store(self.prev_ptr, Ordering::Release);
+    }
+}
+
+/// Certify `(b_ptr, b_len)` for the lifetime of the returned guard.
+///
+/// # Safety
+/// The caller must guarantee that every byte in `[b_ptr, b_ptr + b_len)` was
+/// produced by the BLAKE3 R1CS witness layout and satisfies `BSTATIC_MASKS`
+/// for the entire lifetime of the guard.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn static_b_cert_scope(b_ptr: *const u8, b_len: usize) -> StaticBCertScope {
+    use std::sync::atomic::Ordering;
+    let prev_ptr = STATIC_B_CERT_PTR.swap(b_ptr as usize, Ordering::AcqRel);
+    let prev_len = STATIC_B_CERT_LEN.swap(b_len, Ordering::AcqRel);
+    StaticBCertScope { prev_ptr, prev_len }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) fn is_static_b_certified(b_ptr: *const u8, b_len: usize) -> bool {
+    use std::sync::atomic::Ordering;
+    let ptr = STATIC_B_CERT_PTR.load(Ordering::Acquire);
+    ptr != 0 && ptr == b_ptr as usize && STATIC_B_CERT_LEN.load(Ordering::Acquire) == b_len
+}
+
+/// Kill switch for [`ABV_BSTATIC_Z_SPARSE`]: `FLOCK_NO_AB_SPARSE_Z=1` takes the
+/// per-chunk rows in the main-pool window unit (same output bytes).
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn ab_sparse_z_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var_os("FLOCK_NO_AB_SPARSE_Z").as_deref() != Some(std::ffi::OsStr::new("1"));
+            STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// Sparse z-basis apply of `nb` (`!b` under [`ABV_TRANSFORM_TRIM`]) whose only
+/// non-zero bytes are `0..NB` (`HIGH = false`) or `8-NB..8` (`HIGH = true`),
+/// for `2 <= NB <= 6`. When `XOR_ONE = true`, XORs `[1; 64]` (i.e. `T(all-ones)`)
+/// directly into the spread vectors `(p, q)` so the result equals `T(b)`.
+///
+/// Load counts vs full 15-load `apply_word_z` / `4*NB`-load `bimg_s!`:
+/// `NB=2`: 6, `NB=3`: 8, `NB=4`: 10, `NB=5`: 12, `NB=6`: 13.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn apply_word_z_sparse<const NB: u32, const HIGH: bool, const XOR_ONE: bool>(
+    t0: *const u8,
+    kara: *const u8,
+    nb: u64,
+) -> (
+    core::arch::aarch64::uint8x16_t,
+    core::arch::aarch64::uint8x16_t,
+    core::arch::aarch64::uint8x16_t,
+    core::arch::aarch64::uint8x16_t,
+) {
+    use core::arch::aarch64::*;
+    const { assert!(NB >= 2 && NB <= 6) };
+    unsafe {
+        let v = if HIGH { nb.swap_bytes() } else { nb };
+        debug_assert_eq!(v >> (8 * NB), 0);
+        let z = kara.add(2 * AB_KARA_IMAGE_BYTES);
+        let ys = v ^ (v >> 8);
+        let yall = if NB == 2 {
+            ys
+        } else if NB <= 4 {
+            ys ^ (ys >> 16)
+        } else {
+            let ysl1 = ys ^ (ys >> 16);
+            ysl1 ^ (ysl1 >> 32)
+        };
+        let ld = |base: *const u8, off: usize| vld1q_u8(base.add(off));
+        let r0 = t0.add(ab_z_idx::<0, 6>(yall));
+        let (l0, l1, l2, l3) = (ld(r0, 0), ld(r0, 16), ld(r0, 32), ld(r0, 48));
+        let rec = |i: usize| -> *const u8 {
+            let a: usize;
+            core::arch::asm!("add {a}, {b}, {i}", a = lateout(reg) a, b = in(reg) z.add(AB_Z_REC), i = in(reg) i,
+                options(pure, nomem, nostack, preserves_flags));
+            a as *const u8
+        };
+        // {1,3,5,7}: b1 ^ b3 ^ b5 (b7 == 0 for NB <= 6).
+        let d_idx = if NB <= 3 {
+            ab_z_idx::<1, 7>(v)
+        } else if NB <= 5 {
+            ab_z_idx::<1, 7>(v ^ (v >> 16))
+        } else {
+            let yl1 = v ^ (v >> 16);
+            ab_z_idx::<1, 7>(yl1 ^ (yl1 >> 32))
+        };
+        let a = rec(d_idx);
+        let (d01, d23) = (ld(a, 64), ld(a, 80));
+        let one = vdupq_n_u8(1);
+        let (p, q) = if NB <= 3 {
+            if XOR_ONE {
+                (veorq_u8(d01, one), veorq_u8(d23, one))
+            } else {
+                (d01, d23)
+            }
+        } else if NB <= 5 {
+            // {3,7}: b3 (b7 == 0).
+            let a = rec(ab_z_idx::<3, 7>(v));
+            let (e0, e2) = (ld(a, 96), ld(a, 112));
+            if XOR_ONE {
+                (xor3_u8(d01, e0, one), xor3_u8(d23, e2, one))
+            } else {
+                (veorq_u8(d01, e0), veorq_u8(d23, e2))
+            }
+        } else {
+            // NB == 6: {3,7} = b3 and {5,7} = b5 (b7 == 0).
+            let a = rec(ab_z_idx::<3, 7>(v));
+            let (e0, e2) = (ld(a, 96), ld(a, 112));
+            let f = ld(z.add(AB_Z_SL2), ab_z_idx::<5, 4>(v));
+            let f1 = if XOR_ONE { veorq_u8(f, one) } else { f };
+            (xor3_u8(d01, e0, f1), xor3_u8(d23, e2, f1))
+        };
+        let p = vreinterpretq_u64_u8(p);
+        let q = vreinterpretq_u64_u8(q);
+        let b0 = vreinterpretq_u8_u64(vzip1q_u64(p, p));
+        let b1 = vreinterpretq_u8_u64(vzip2q_u64(p, p));
+        let b2 = vreinterpretq_u8_u64(vzip1q_u64(q, q));
+        let b3 = vreinterpretq_u8_u64(vzip2q_u64(q, q));
+        let (o0, o1, o2, o3) = if NB == 2 {
+            (veorq_u8(l0, b0), veorq_u8(l1, b1), veorq_u8(l2, b2), veorq_u8(l3, b3))
+        } else if NB <= 4 {
+            // {2,3,6,7}: b2 for NB==3, b2 ^ b3 for NB==4 (b6=b7=0).
+            let m_idx = if NB == 3 { ab_z_idx::<2, 7>(v) } else { ab_z_idx::<2, 7>(ys) };
+            let a = rec(m_idx);
+            let (m0, m2) = (ld(a, 0), ld(a, 16));
+            (xor3_u8(l0, m0, b0), xor3_u8(l1, m0, b1), xor3_u8(l2, m2, b2), xor3_u8(l3, m2, b3))
+        } else {
+            // NB == 5 or 6: {2,3,6,7} = b2^b3, {4,5,6,7} = b4 (NB==5) or b4^b5 (NB==6).
+            let a = rec(ab_z_idx::<2, 7>(ys));
+            let (m0, m2) = (ld(a, 0), ld(a, 16));
+            let n_idx = if NB == 5 { ab_z_idx::<4, 7>(v) } else { ab_z_idx::<4, 7>(ys) };
+            let a = rec(n_idx);
+            let (n0, n1) = (ld(a, 32), ld(a, 48));
+            (
+                xor3_u8(veorq_u8(m0, n0), l0, b0),
+                xor3_u8(veorq_u8(m0, n1), l1, b1),
+                xor3_u8(veorq_u8(m2, n0), l2, b2),
+                xor3_u8(veorq_u8(m2, n1), l3, b3),
+            )
+        };
+        if HIGH {
+            (
+                vextq_u8::<8>(o3, o3),
+                vextq_u8::<8>(o2, o2),
+                vextq_u8::<8>(o1, o1),
+                vextq_u8::<8>(o0, o0),
+            )
+        } else {
+            (o0, o1, o2, o3)
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn ab_z_sparse_matches_plain_apply() {
+    use crate::ntt::AdditiveNttGf8;
+    use core::arch::aarch64::*;
+    let table =
+        InvNttTableByteSingleGf8::new(&AdditiveNttGf8::new(6, F8::ZERO), &AdditiveNttGf8::new(6, F8(1 << 6)));
+    let kara = ab_kara_tables(&table);
+    let plain = table.data_ptr();
+    let plain_sw = table.half_swapped_data_ptr();
+    let bytes = |v: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t)| {
+        let mut out = [0u8; 64];
+        unsafe {
+            vst1q_u8(out.as_mut_ptr(), v.0);
+            vst1q_u8(out.as_mut_ptr().add(16), v.1);
+            vst1q_u8(out.as_mut_ptr().add(32), v.2);
+            vst1q_u8(out.as_mut_ptr().add(48), v.3);
+        }
+        out
+    };
+    let mut x = 0x5EED_5A00_B57A_0001u64;
+    macro_rules! check {
+        ($nb:literal, $high:literal) => {{
+            let vary: u64 = (1u64 << (8 * $nb)) - 1;
+            let vary = if $high { vary.swap_bytes() } else { vary };
+            for i in 0..512u64 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let nb = (if i < 256 { (i * 0x0101_0101_0101_0101) ^ x } else { x }) & vary;
+                let b = !nb;
+                let want = unsafe { bytes(apply_word_into_4_regs(plain, plain_sw, b)) };
+                let got = unsafe { bytes(apply_word_z_sparse::<$nb, $high, true>(plain, kara, nb)) };
+                assert_eq!(got, want, "nb={} high={} b={:#018x}", $nb, $high, b);
+            }
+        }};
+    }
+    check!(2, false); check!(2, true);
+    check!(3, false); check!(3, true);
+    check!(4, false); check!(4, true);
+    check!(5, false); check!(5, true);
+    check!(6, false); check!(6, true);
+}
+
 /// Row-body variant bit (with [`ABV_TRANSFORM_TRIM`], [`ABV_FUSE`] and the
 /// z-basis plain apply): in each static-B Horner row the one `x^4` word
 /// (`k >= 4`) whose B varies only in `NB <= 4` consecutive bytes at the low
@@ -5555,7 +5812,7 @@ pub(crate) fn prepare_static_b_context(
     inv_table: &InvNttTableByteSingleGf8,
     blake3_static_layout: bool,
 ) -> Option<StaticBContext> {
-    if std::env::var_os("FLOCK_ZC_BSTATIC_CONTEXT_LEGACY").is_some() {
+    if crate::env_once_sweep!(std::env::var_os("FLOCK_ZC_BSTATIC_CONTEXT_LEGACY").is_some()) {
         return blake3_static_layout.then_some(StaticBContext::LegacyPerCall);
     }
     prepare_static_b_context_with_policy(

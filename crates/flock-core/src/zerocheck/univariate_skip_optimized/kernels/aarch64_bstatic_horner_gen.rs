@@ -33,9 +33,18 @@ fn bstatic_horner_fallback(
 }
 
 /// One static-B arm `BLK = w * 16 + b_med` (3..=28) in the h4 Horner layout.
+///
+/// Build time: the out-of-line arms (the per-row entry's 26 instances, `V = 0`)
+/// never run on the ranked path; its window rows take the window kernels,
+/// which inline `bstatic_horner_blk_body` themselves. Unless the build sets
+/// `--cfg flock_bstatic_full_arms` (or builds the tests), each arm's body is
+/// the generic h4 kernel for the arm's `b_med`, which is what the full body
+/// runs whenever a row's static bytes do not match, so every arm writes the
+/// same bytes for any witness. The symbol, the signature and every call site
+/// stay as they are; only the bodies the optimiser has to work through shrink.
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, unexpected_cfgs)]
 fn bstatic_horner_blk<const BLK: usize, const V: u32>(
     a_packed: &[u8],
     b_packed: &[u8],
@@ -46,9 +55,32 @@ fn bstatic_horner_blk<const BLK: usize, const V: u32>(
     out: &mut [u8; 64],
     nt_store: bool,
 ) {
+    #[cfg(any(test, flock_bstatic_full_arms))]
     bstatic_horner_blk_body::<BLK, V, false>(
         a_packed, b_packed, inv_table, chunk_byte_base, partials, kara, out, nt_store,
     );
+    #[cfg(not(any(test, flock_bstatic_full_arms)))]
+    {
+        // The parameters the full body reads stay live (`partials` and the two
+        // slice lengths, which the h4 kernel does not read; `kara` the full
+        // body never reads at `V = 0`), so the optimiser keeps every caller's
+        // call sequence as it was; the move of `BLK` keeps the 26 arms distinct
+        // functions, so none is folded into another and every call keeps its
+        // target. The asm touches no memory and runs only in a hollow arm.
+        let _ = kara;
+        unsafe {
+            core::arch::asm!(
+                "mov {t}, #{blk} // {p} {al} {bl}",
+                t = out(reg) _,
+                blk = const BLK,
+                p = in(reg) partials.as_ptr(),
+                al = in(reg) a_packed.len(),
+                bl = in(reg) b_packed.len(),
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        shift_reduce_inner_ab_fused_neon_h4::<0>(a_packed, b_packed, inv_table, chunk_byte_base, BLK % 16, out, nt_store);
+    }
 }
 
 /// Body of [`bstatic_horner_blk`]. `kara` is [`ab_kara_tables`] when `V`
@@ -78,6 +110,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
     // The sparse scale reads the complemented static-B words (the trim) and
     // is written for the fused accumulation only.
     const { assert!(V & ABV_SPARSE_SCALE == 0 || (V & ABV_TRANSFORM_TRIM != 0 && V & ABV_FUSE != 0 && V & ABV_KARA != 0)) };
+    const { assert!(V & ABV_BSTATIC_Z_SPARSE == 0 || (V & ABV_TRANSFORM_TRIM != 0 && V & ABV_Z != 0 && V & ABV_Z_REC != 0)) };
     let b_med = BLK % 16;
     let byte_base_b = chunk_byte_base + b_med * N_CHUNKS * 8;
     if HOIST {
@@ -108,7 +141,21 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
             };
         }
         macro_rules! bimg_s {
-            ($blk:literal, $k:literal, [$(($j0:literal, $j1:literal)),*], [$($js:literal),*]) => {{
+            ($blk:literal, $k:literal, [(6, 7)], []) => {{
+                if V & ABV_BSTATIC_Z_SPARSE != 0 {
+                    apply_word_z_sparse::<2, true, true>(plain, kplain, !bw!($k))
+                } else {
+                    bimg_s!(@base $blk, $k, [(6, 7)], [])
+                }
+            }};
+            ($blk:literal, $k:literal, [(5, 6)], [7]) => {{
+                if V & ABV_BSTATIC_Z_SPARSE != 0 {
+                    apply_word_z_sparse::<3, true, true>(plain, kplain, !bw!($k))
+                } else {
+                    bimg_s!(@base $blk, $k, [(5, 6)], [7])
+                }
+            }};
+            (@base $blk:literal, $k:literal, [$(($j0:literal, $j1:literal)),*], [$($js:literal),*]) => {{
                 let pp = pbase.add(($blk * 8 + $k) * 64);
                 #[allow(unused_mut)]
                 let (mut db0, mut db1, mut db2, mut db3) = transform_partial_seed::<V>(pp);
@@ -123,26 +170,72 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
                 (db0, db1, db2, db3)
             }};
+            ($blk:literal, $k:literal, [$(($j0:literal, $j1:literal)),*], [$($js:literal),*]) => {{
+                bimg_s!(@base $blk, $k, [$(($j0, $j1)),*], [$($js),*])
+            }};
         }
         // A static b word with four or more varying bytes: 4 partial loads
         // plus 4 per varying byte is at least 20, the whole-word Karatsuba
         // apply is 18. The row's guard established the static bytes, so the
         // whole-word image is the partial image plus the varying rows.
+        // Under `ABV_BSTATIC_Z_SPARSE`, consecutive low/high 4..=6 varying
+        // bytes drop all-zero z-basis terms (10, 12, or 13 loads vs 15).
         macro_rules! bimg_sk {
-            ($blk:literal, $k:literal, $pairs:tt, $singles:tt) => {{
+            ($blk:literal, $k:literal, [(4, 5), (6, 7)], []) => {{
+                if V & ABV_BSTATIC_Z_SPARSE != 0 {
+                    apply_word_z_sparse::<4, true, true>(plain, kplain, !bw!($k))
+                } else {
+                    bimg_sk!(@base $blk, $k, [(4, 5), (6, 7)], [])
+                }
+            }};
+            ($blk:literal, $k:literal, [(0, 1), (2, 3)], [4]) => {{
+                if V & ABV_BSTATIC_Z_SPARSE != 0 {
+                    apply_word_z_sparse::<5, false, true>(plain, kplain, !bw!($k))
+                } else {
+                    bimg_sk!(@base $blk, $k, [(0, 1), (2, 3)], [4])
+                }
+            }};
+            ($blk:literal, $k:literal, [(3, 4), (5, 6)], [7]) => {{
+                if V & ABV_BSTATIC_Z_SPARSE != 0 {
+                    apply_word_z_sparse::<5, true, true>(plain, kplain, !bw!($k))
+                } else {
+                    bimg_sk!(@base $blk, $k, [(3, 4), (5, 6)], [7])
+                }
+            }};
+            ($blk:literal, $k:literal, [(0, 1), (2, 3), (4, 5)], []) => {{
+                if V & ABV_BSTATIC_Z_SPARSE != 0 {
+                    apply_word_z_sparse::<6, false, true>(plain, kplain, !bw!($k))
+                } else {
+                    bimg_sk!(@base $blk, $k, [(0, 1), (2, 3), (4, 5)], [])
+                }
+            }};
+            ($blk:literal, $k:literal, [(2, 3), (4, 5), (6, 7)], []) => {{
+                if V & ABV_BSTATIC_Z_SPARSE != 0 {
+                    apply_word_z_sparse::<6, true, true>(plain, kplain, !bw!($k))
+                } else {
+                    bimg_sk!(@base $blk, $k, [(2, 3), (4, 5), (6, 7)], [])
+                }
+            }};
+            (@base $blk:literal, $k:literal, $pairs:tt, $singles:tt) => {{
                 if V & ABV_KARA != 0 {
                     apply_word_into_4_regs_v::<V, false>(plain, plain_sw, kplain, bw!($k))
                 } else {
                     bimg_s!($blk, $k, $pairs, $singles)
                 }
             }};
+            ($blk:literal, $k:literal, $pairs:tt, $singles:tt) => {{
+                bimg_sk!(@base $blk, $k, $pairs, $singles)
+            }};
         }
         // A static b word whose varying bytes are exactly bytes 0..NB: under
+        // `ABV_BSTATIC_Z_SPARSE` folds `[1; 64]` into (p, q); under
         // `ABV_BSTATIC_Z` its partial image plus the varying bytes' z-form
         // image; otherwise the incumbent form `$inc`.
         macro_rules! bimg_lz {
             ($blk:literal, $k:literal, $nb:literal, $inc:expr) => {{
-                if V & ABV_BSTATIC_Z != 0 {
+                if V & ABV_BSTATIC_Z_SPARSE != 0 {
+                    apply_word_z_sparse::<$nb, false, true>(plain, kplain, !bw!($k))
+                } else if V & ABV_BSTATIC_Z != 0 {
                     let pp = pbase.add(($blk * 8 + $k) * 64);
                     let (z0, z1, z2, z3) = apply_word_z_low::<$nb>(
                         plain, kplain, transform_partial_word::<V>(bw!($k)),
@@ -218,7 +311,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
         let carry_not = vreinterpretq_u8_u16(vdupq_n_u16(!HORNER_CARRY_X16));
         let acc = match BLK {
             3 => {
-                if ((!bw!(1) & 0x0000ffffffffffff) | (!bw!(4) & 0xffff000000000000) | (!bw!(5) & 0x000000ffffffffff)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(1) & 0x0000ffffffffffff) | (!bw!(4) & 0xffff000000000000) | (!bw!(5) & 0x000000ffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -257,7 +350,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             4 => {
-                if ((!bw!(0) & 0xffff000000000000) | (!bw!(1) & 0x000000ffffffffff) | (!bw!(4) & 0xffffff0000000000) | (!bw!(5) & 0x00000000ffffffff)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0xffff000000000000) | (!bw!(1) & 0x000000ffffffffff) | (!bw!(4) & 0xffffff0000000000) | (!bw!(5) & 0x00000000ffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -296,7 +389,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             5 => {
-                if ((!bw!(0) & 0xffffffff00000000) | (!bw!(1) & 0x0000000000ffffff) | (!bw!(4) & 0xffffffffff000000) | (!bw!(5) & 0x000000000000ffff)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0xffffffff00000000) | (!bw!(1) & 0x0000000000ffffff) | (!bw!(4) & 0xffffffffff000000) | (!bw!(5) & 0x000000000000ffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -335,7 +428,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             6 => {
-                if ((!bw!(0) & 0xffffffffff000000) | (!bw!(1) & 0x000000000000ffff) | (!bw!(4) & 0xffffffffffff0000)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0xffffffffff000000) | (!bw!(1) & 0x000000000000ffff) | (!bw!(4) & 0xffffffffffff0000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -374,7 +467,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             7 => {
-                if ((!bw!(0) & 0xffffffffffffff00) | (!bw!(4) & 0x00ffffffffffffff)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0xffffffffffffff00) | (!bw!(4) & 0x00ffffffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -413,7 +506,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             8 => {
-                if ((!bw!(0) & 0x00ffffffffffffff) | (!bw!(4) & 0x0000ffffffffffff) | (!bw!(7) & 0xffff000000000000)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0x00ffffffffffffff) | (!bw!(4) & 0x0000ffffffffffff) | (!bw!(7) & 0xffff000000000000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -452,7 +545,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             9 => {
-                if ((!bw!(0) & 0x000000ffffffffff) | (!bw!(3) & 0xffffff0000000000) | (!bw!(4) & 0x00000000ffffffff) | (!bw!(7) & 0xffffff0000000000)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0x000000ffffffffff) | (!bw!(3) & 0xffffff0000000000) | (!bw!(4) & 0x00000000ffffffff) | (!bw!(7) & 0xffffff0000000000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -491,7 +584,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             10 => {
-                if ((!bw!(0) & 0x00000000ffffffff) | (!bw!(3) & 0xffffffff00000000) | (!bw!(4) & 0x0000000000ffffff) | (!bw!(7) & 0xffffffffff000000)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0x00000000ffffffff) | (!bw!(3) & 0xffffffff00000000) | (!bw!(4) & 0x0000000000ffffff) | (!bw!(7) & 0xffffffffff000000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -530,7 +623,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             11 => {
-                if ((!bw!(0) & 0x000000000000ffff) | (!bw!(3) & 0xffffffffffff0000) | (!bw!(7) & 0xffffffffffff0000)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0x000000000000ffff) | (!bw!(3) & 0xffffffffffff0000) | (!bw!(7) & 0xffffffffffff0000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -569,7 +662,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             12 => {
-                if ((!bw!(3) & 0xffffffffffffff00) | (!bw!(7) & 0x00ffffffffffffff)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(3) & 0xffffffffffffff00) | (!bw!(7) & 0x00ffffffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -608,7 +701,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             13 => {
-                if ((!bw!(3) & 0x0000ffffffffffff) | (!bw!(7) & 0x0000ffffffffffff)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(3) & 0x0000ffffffffffff) | (!bw!(7) & 0x0000ffffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -647,7 +740,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             14 => {
-                if ((!bw!(2) & 0xffff000000000000) | (!bw!(3) & 0x000000ffffffffff) | (!bw!(6) & 0xffffff0000000000) | (!bw!(7) & 0x00000000ffffffff)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(2) & 0xffff000000000000) | (!bw!(3) & 0x000000ffffffffff) | (!bw!(6) & 0xffffff0000000000) | (!bw!(7) & 0x00000000ffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -686,7 +779,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             15 => {
-                if ((!bw!(2) & 0xffffffff00000000) | (!bw!(3) & 0x0000000000ffffff) | (!bw!(6) & 0xffffffff00000000) | (!bw!(7) & 0x0000000000ffffff)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(2) & 0xffffffff00000000) | (!bw!(3) & 0x0000000000ffffff) | (!bw!(6) & 0xffffffff00000000) | (!bw!(7) & 0x0000000000ffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -725,7 +818,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             16 => {
-                if ((!bw!(2) & 0xffffffffff000000) | (!bw!(3) & 0x000000000000ffff) | (!bw!(6) & 0xffffffffffff0000)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(2) & 0xffffffffff000000) | (!bw!(3) & 0x000000000000ffff) | (!bw!(6) & 0xffffffffffff0000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -764,7 +857,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             17 => {
-                if ((!bw!(2) & 0xffffffffffffff00) | (!bw!(6) & 0xffffffffffffff00)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(2) & 0xffffffffffffff00) | (!bw!(6) & 0xffffffffffffff00)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -803,7 +896,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             18 => {
-                if ((!bw!(2) & 0x00ffffffffffffff) | (!bw!(6) & 0x0000ffffffffffff)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(2) & 0x00ffffffffffffff) | (!bw!(6) & 0x0000ffffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -842,7 +935,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             19 => {
-                if ((!bw!(1) & 0xffff000000000000) | (!bw!(2) & 0x000000ffffffffff) | (!bw!(5) & 0xffff000000000000) | (!bw!(6) & 0x000000ffffffffff)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(1) & 0xffff000000000000) | (!bw!(2) & 0x000000ffffffffff) | (!bw!(5) & 0xffff000000000000) | (!bw!(6) & 0x000000ffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -881,7 +974,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             20 => {
-                if ((!bw!(1) & 0xffffff0000000000) | (!bw!(2) & 0x00000000ffffffff) | (!bw!(5) & 0xffffffff00000000) | (!bw!(6) & 0x0000000000ffffff)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(1) & 0xffffff0000000000) | (!bw!(2) & 0x00000000ffffffff) | (!bw!(5) & 0xffffffff00000000) | (!bw!(6) & 0x0000000000ffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -920,7 +1013,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             21 => {
-                if ((!bw!(1) & 0xffffffffff000000) | (!bw!(2) & 0x000000000000ffff) | (!bw!(5) & 0xffffffffff000000) | (!bw!(6) & 0x000000000000ffff)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(1) & 0xffffffffff000000) | (!bw!(2) & 0x000000000000ffff) | (!bw!(5) & 0xffffffffff000000) | (!bw!(6) & 0x000000000000ffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -959,7 +1052,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             22 => {
-                if ((!bw!(1) & 0xffffffffffff0000) | (!bw!(5) & 0xffffffffffffff00)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(1) & 0xffffffffffff0000) | (!bw!(5) & 0xffffffffffffff00)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -998,7 +1091,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             23 => {
-                if ((!bw!(1) & 0x00ffffffffffffff) | (!bw!(5) & 0x00ffffffffffffff)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(1) & 0x00ffffffffffffff) | (!bw!(5) & 0x00ffffffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -1037,7 +1130,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             24 => {
-                if ((!bw!(1) & 0x0000ffffffffffff) | (!bw!(4) & 0xffff000000000000) | (!bw!(5) & 0x000000ffffffffff)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(1) & 0x0000ffffffffffff) | (!bw!(4) & 0xffff000000000000) | (!bw!(5) & 0x000000ffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -1076,7 +1169,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             25 => {
-                if ((!bw!(0) & 0xffffff0000000000) | (!bw!(1) & 0x00000000ffffffff) | (!bw!(4) & 0xffffff0000000000) | (!bw!(5) & 0x00000000ffffffff)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0xffffff0000000000) | (!bw!(1) & 0x00000000ffffffff) | (!bw!(4) & 0xffffff0000000000) | (!bw!(5) & 0x00000000ffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -1115,7 +1208,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             26 => {
-                if ((!bw!(0) & 0xffffffff00000000) | (!bw!(1) & 0x0000000000ffffff) | (!bw!(4) & 0xffffffffff000000) | (!bw!(5) & 0x000000000000ffff)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0xffffffff00000000) | (!bw!(1) & 0x0000000000ffffff) | (!bw!(4) & 0xffffffffff000000) | (!bw!(5) & 0x000000000000ffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -1154,7 +1247,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             27 => {
-                if ((!bw!(0) & 0xffffffffffff0000) | (!bw!(4) & 0xffffffffffff0000)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0xffffffffffff0000) | (!bw!(4) & 0xffffffffffff0000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -1193,7 +1286,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }
             28 => {
-                if ((!bw!(0) & 0xffffffffffffff00) | (!bw!(4) & 0x00ffffffffffffff)) != 0 {
+                if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0xffffffffffffff00) | (!bw!(4) & 0x00ffffffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
@@ -1457,7 +1550,7 @@ pub(crate) fn bstatic_horner_window_unit_impl<const V: u32, const HOIST: bool>(
     // at its stored value.
     match AB_ROWS_NT_CONST.get() {
         Some(true) if nt_store => {
-            if const { V & !ABV_TRANSFORM_TRIM == AB_UNIT_MAIN && HOIST } {
+            if const { V & !(ABV_TRANSFORM_TRIM | ABV_BSTATIC_CERTIFIED) == AB_UNIT_MAIN && HOIST } {
                 // The main-pool instance with non-temporal stores runs the
                 // rows with the z-basis applies in the [`ABV_Z_OUT3`] form;
                 // `FLOCK_NO_ZC_AB_Z_EOR3` takes the per-chunk rows. On top,
@@ -1467,26 +1560,24 @@ pub(crate) fn bstatic_horner_window_unit_impl<const V: u32, const HOIST: bool>(
                     const BASE: u32 = AB_UNIT_MAIN | ABV_Z_OUT3;
                     if ab_fuse_enabled() {
                         if const { V & ABV_TRANSFORM_TRIM != 0 } {
-                            // The fused rows with the complemented static-B
-                            // images take each row's short-B `x^4` word with
-                            // the weight on B ([`ABV_SPARSE_SCALE`]) and the
-                            // other `x^4` words in the lane z form
-                            // ([`ABV_KARA_LANEZ`]); this is the only fused
-                            // instance with them. `FLOCK_NO_AB_SPARSE_SCALE=1`
-                            // or `FLOCK_NO_ZC_AB_LANEZ=1` takes the per-chunk
-                            // rows, which write the same bytes (build budget:
-                            // no separate unit instance).
-                            if ab_sparse_scale_enabled() && ab_kara_lanez_enabled() {
-                                bstatic_horner_window_unit_nt::<
-                                    { BASE | AB_FUSE_FORM | ABV_TRANSFORM_TRIM | ABV_SPARSE_SCALE | ABV_KARA_LANEZ },
-                                    true,
-                                    true,
-                                >(
-                                    x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials,
-                                    out_unit,
-                                )
+                            if ab_sparse_scale_enabled() && ab_kara_lanez_enabled() && ab_sparse_z_enabled() {
+                                if const { V & ABV_BSTATIC_CERTIFIED != 0 } {
+                                    bstatic_horner_window_unit_nt::<
+                                        { BASE | AB_FUSE_FORM | ABV_TRANSFORM_TRIM | ABV_SPARSE_SCALE | ABV_KARA_LANEZ | ABV_BSTATIC_Z_SPARSE | ABV_BSTATIC_CERTIFIED },
+                                        true,
+                                        true,
+                                    >(
+                                        x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials,
+                                        out_unit,
+                                    )
+                                } else {
+                                    bstatic_horner_window_unit_per_chunk::<{ AB_UNIT_MAIN | ABV_TRANSFORM_TRIM }, HOIST>(
+                                        x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials,
+                                        out_unit, true,
+                                    )
+                                }
                             } else {
-                                bstatic_horner_window_unit_per_chunk::<V, HOIST>(
+                                bstatic_horner_window_unit_per_chunk::<{ AB_UNIT_MAIN | ABV_TRANSFORM_TRIM }, HOIST>(
                                     x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials,
                                     out_unit, true,
                                 )
@@ -1497,37 +1588,42 @@ pub(crate) fn bstatic_horner_window_unit_impl<const V: u32, const HOIST: bool>(
                             )
                         }
                     } else {
-                        // Kill switch only (build budget): the per-chunk rows
-                        // write the same bytes; no separate unit instance.
                         let _ = BASE;
-                        bstatic_horner_window_unit_per_chunk::<V, HOIST>(
+                        bstatic_horner_window_unit_per_chunk::<{ AB_UNIT_MAIN | ABV_TRANSFORM_TRIM }, HOIST>(
                             x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials, out_unit,
                             true,
                         )
                     }
                 } else {
-                    bstatic_horner_window_unit_per_chunk::<V, HOIST>(
+                    bstatic_horner_window_unit_per_chunk::<{ AB_UNIT_MAIN | ABV_TRANSFORM_TRIM }, HOIST>(
                         x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials, out_unit, true,
                     )
                 }
-            } else if const { V & !ABV_TRANSFORM_TRIM == AB_UNIT_HELPER } {
-                // The helper threads' half-pair z rows with the fused
-                // products ([`ABV_FUSE`], `FLOCK_NO_ZC_AB_FUSE_E` kills), with
-                // the same bounds checks (`HOIST`: one per window).
+            } else if const { V & !(ABV_TRANSFORM_TRIM | ABV_BSTATIC_CERTIFIED) == AB_UNIT_HELPER } {
                 if ab_fuse_e_enabled() {
                     if const { V & ABV_TRANSFORM_TRIM != 0 } {
-                        bstatic_horner_window_unit_nt::<{ AB_UNIT_HELPER | AB_FUSE_FORM | ABV_TRANSFORM_TRIM }, HOIST, true>(
-                            x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials, out_unit,
-                        )
+                        if const { V & ABV_BSTATIC_CERTIFIED != 0 } {
+                            bstatic_horner_window_unit_nt::<
+                                { AB_UNIT_HELPER | AB_FUSE_FORM | ABV_TRANSFORM_TRIM | ABV_BSTATIC_CERTIFIED },
+                                HOIST,
+                                true,
+                            >(
+                                x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials,
+                                out_unit,
+                            )
+                        } else {
+                            bstatic_horner_window_unit_per_chunk::<{ AB_UNIT_HELPER | ABV_TRANSFORM_TRIM }, HOIST>(
+                                x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials,
+                                out_unit, true,
+                            )
+                        }
                     } else {
                         bstatic_horner_window_unit_nt::<{ AB_UNIT_HELPER | AB_FUSE_FORM }, HOIST, true>(
                             x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials, out_unit,
                         )
                     }
                 } else {
-                    // Kill switch only (build budget): the per-chunk rows
-                    // write the same bytes; no separate unit instance.
-                    bstatic_horner_window_unit_per_chunk::<V, HOIST>(
+                    bstatic_horner_window_unit_per_chunk::<{ AB_UNIT_HELPER | ABV_TRANSFORM_TRIM }, HOIST>(
                         x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials, out_unit,
                         true,
                     )
@@ -1538,11 +1634,6 @@ pub(crate) fn bstatic_horner_window_unit_impl<const V: u32, const HOIST: bool>(
                 )
             }
         }
-        // Cached stores: kill switch only (build budget). Every AB precompute
-        // entry stores non-temporally unless `FLOCK_NO_ZC_AB_PRE_NT` is set, so
-        // the ranked prove never reaches this arm (counted at log2=18: zero
-        // calls in the warm-up and the timed proof). The per-chunk rows write
-        // the same bytes; no separate cached-store unit instance.
         Some(true) => bstatic_horner_window_unit_per_chunk::<V, HOIST>(
             x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials, out_unit, false,
         ),
