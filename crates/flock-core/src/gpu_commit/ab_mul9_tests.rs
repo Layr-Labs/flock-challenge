@@ -88,7 +88,7 @@ kernel void ab_arithmetic_oracle(
 
             let mut psos = Vec::new();
             let mut resources = Vec::new();
-            for (name, width) in [("zc_ab_tables", 256), ("zc_ab_gather", 64), ("zc_ab_finish", 64)] {
+            for (name, width) in [("zc_ab_tables", 256), ("zc_ab_gather", 256), ("zc_ab_finish", 64)] {
                 let pso = compile_supplemental_pipeline(gpu, &base, name).unwrap();
                 let usage = gpu.pipeline_resources(pso);
                 assert!(usage.2 >= width, "{name} threadgroup capacity");
@@ -183,8 +183,8 @@ unsafe fn ab_chunk_oracle(gpu: &Gpu, psos: &[Id], mul9: bool, next: &mut impl Fn
         let out = gpu.new_buffer(CHUNKS * 64 * 16).unwrap();
         for tops in [8, zc_ab_tops_per_group(32)] {
             #[repr(C)]
-            struct Params { tops: u32, groups: u32, shift: u32, pad: u32, bmask: [u32; 16] }
-            let p = Params { tops: tops as u32, groups: (256 / tops) as u32, shift: ZC_AB_CHUNK_SHIFT, pad: 0, bmask };
+            struct Params { tops: u32, groups: u32, shift: u32, chunks: u32, bmask: [u32; 16] }
+            let p = Params { tops: tops as u32, groups: (256 / tops) as u32, shift: ZC_AB_CHUNK_SHIFT, chunks: CHUNKS as u32, bmask };
             let bytes = core::slice::from_raw_parts((&raw const p).cast::<u8>(), core::mem::size_of::<Params>());
             std::ptr::write_bytes(gpu.buffer_contents(out), 0xa5, CHUNKS * 64 * 16);
             let mut walls = Vec::new();
@@ -203,8 +203,9 @@ unsafe fn ab_chunk_oracle(gpu: &Gpu, psos: &[Id], mul9: bool, next: &mut impl Fn
                 if pass != 0 {
                     gpu.set_bytes(enc, bytes, bindings.len());
                 }
-                let groups = match pass { 0 => 256, 1 => CHUNKS * 256 / tops, _ => CHUNKS };
-                gpu.dispatch(enc, groups as u64, if pass == 0 { 256 } else { 64 });
+                // Gather: four chunks per 256-thread threadgroup, as the ranked launch.
+                let groups = match pass { 0 => 256, 1 => CHUNKS.div_ceil(4) * (256 / tops), _ => CHUNKS };
+                gpu.dispatch(enc, groups as u64, if pass == 2 { 64 } else { 256 });
                 gpu.end_encoding(enc);
                 gpu.commit_and_wait(cb).unwrap();
                 walls.push(zc_fold_gpu_wall_ms(gpu, cb));
