@@ -2418,17 +2418,44 @@ impl AdditiveNttF128 {
         }
         // One fused pair (`layer`, `layer + 1`) over the sub-transform's
         // blocks `block_lo..block_hi` of that layer.
+        let precomp = self.precomputed_twiddles.as_deref();
+        let low_batch = crate::env_once_sweep!(std::env::var_os("FLOCK_NO_NTT_LOW_BATCH").is_none());
         let pair_blocks = |sub_data: &mut [F128], layer: usize, block_lo: usize, block_hi: usize| {
             let layer_in_sub = layer - n_top;
             let num_blocks_in_sub = 1usize << layer_in_sub;
             let block_size = 1usize << (log_d - layer);
             let quarter = block_size >> 2;
             let block_bytes = block_size * num_ntts;
-            for block_in_sub in block_lo..block_hi {
+            let stride = quarter * num_ntts;
+            let mut start = block_lo;
+            if low_batch {
+                if let Some(tw) = precomp {
+                    let g_lo = sub_idx * num_blocks_in_sub + block_lo;
+                    let n_blk = block_hi - block_lo;
+                    let o0 = (1usize << layer) - 1 + g_lo;
+                    let i0 = (1usize << (layer + 1)) - 1 + 2 * g_lo;
+                    let done = kernels::try_butterfly_fused_2layer_low_twiddles_blocks(
+                        &mut sub_data[block_lo * block_bytes..block_hi * block_bytes],
+                        stride,
+                        &tw[o0..o0 + n_blk],
+                        &tw[i0..i0 + 2 * n_blk],
+                    );
+                    start += done;
+                }
+            }
+            for block_in_sub in start..block_hi {
                 let global_block = sub_idx * num_blocks_in_sub + block_in_sub;
-                let t_outer = self.twiddle(layer, global_block);
-                let t_inner_a = self.twiddle(layer + 1, 2 * global_block);
-                let t_inner_b = self.twiddle(layer + 1, 2 * global_block + 1);
+                let (t_outer, t_inner_a, t_inner_b) = if let Some(tw) = precomp {
+                    let o = (1usize << layer) - 1 + global_block;
+                    let i = (1usize << (layer + 1)) - 1 + 2 * global_block;
+                    (tw[o], tw[i], tw[i + 1])
+                } else {
+                    (
+                        self.twiddle(layer, global_block),
+                        self.twiddle(layer + 1, 2 * global_block),
+                        self.twiddle(layer + 1, 2 * global_block + 1),
+                    )
+                };
                 let block_start = block_in_sub * block_bytes;
                 let block = &mut sub_data[block_start..block_start + block_bytes];
                 if t_outer.hi == 0
@@ -3295,6 +3322,12 @@ fn butterfly_interleaved_fused_2layer_low_twiddles_rows_seq(
     let (top_half, bot_half) = block.split_at_mut(2 * stride);
     let (q1, q2) = top_half.split_at_mut(stride);
     let (q3, q4) = bot_half.split_at_mut(stride);
+    if crate::env_once_sweep!(std::env::var_os("FLOCK_NO_NTT_LOW_BATCH").is_none()) {
+        kernels::butterfly_fused_2layer_low_twiddles(
+            q1, q2, q3, q4, t_outer, t_inner_a, t_inner_b,
+        );
+        return;
+    }
     for (((row_a, row_b), row_c), row_d) in q1
         .chunks_exact_mut(num_ntts)
         .zip(q2.chunks_exact_mut(num_ntts))

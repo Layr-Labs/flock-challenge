@@ -253,6 +253,26 @@ pub(super) fn low_twiddles_zero_tail_blocks_selected() -> bool {
     }
 }
 
+/// Process consecutive equal-stride low-twiddle blocks in one call, returning
+/// how many leading blocks were handled.
+#[inline]
+pub(super) fn try_butterfly_fused_2layer_low_twiddles_blocks(
+    blocks: &mut [F128],
+    stride: usize,
+    tw_outer: &[F128],
+    tw_inner: &[F128],
+) -> usize {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    if stride > 0 && stride.is_multiple_of(2) && aarch64::low_lazy_blocks_selected() {
+        return unsafe {
+            aarch64::butterfly_fused_2layer_low_lazy_blocks(blocks, stride, tw_outer, tw_inner)
+        };
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+    let _ = (blocks, stride, tw_outer, tw_inner);
+    0
+}
+
 /// Final low-twiddle fused pair (`quarter == 1`) over consecutive four-row
 /// blocks in one call; `twiddles(i)` gives block `i`'s three twiddles. Rows b
 /// and d must be zero in the trailing `zero_tail` lanes, which take a reduced

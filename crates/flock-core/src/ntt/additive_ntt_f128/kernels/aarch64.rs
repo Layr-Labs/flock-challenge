@@ -1681,6 +1681,90 @@ pub(super) fn low_lazy_blocks_selected() -> bool {
     })
 }
 
+/// Process a contiguous range of equal-stride fused-2-layer blocks whose
+/// twiddles have `hi == 0`, stopping at the first block with any non-zero
+/// `hi` limb and returning the number of blocks completed.
+///
+/// # Safety
+/// Requires `aes`; `blocks.len() == tw_outer.len() * 4 * stride`,
+/// `tw_inner.len() == tw_outer.len() * 2`, and `stride` is even and nonzero.
+#[target_feature(enable = "aes")]
+#[inline(never)]
+pub(super) unsafe fn butterfly_fused_2layer_low_lazy_blocks(
+    blocks: &mut [F128],
+    stride: usize,
+    tw_outer: &[F128],
+    tw_inner: &[F128],
+) -> usize {
+    let n_blocks = tw_outer.len();
+    debug_assert!(stride > 0 && stride.is_multiple_of(2));
+    debug_assert_eq!(tw_inner.len(), 2 * n_blocks);
+    debug_assert_eq!(blocks.len(), n_blocks * 4 * stride);
+    unsafe {
+        use core::arch::aarch64::*;
+        let mut base = blocks.as_mut_ptr();
+        let to_ptr = tw_outer.as_ptr();
+        let ti_ptr = tw_inner.as_ptr();
+        let pairs_per_block = stride >> 1;
+        let block_elems = 4 * stride;
+        for i in 0..n_blocks {
+            let t_o = *to_ptr.add(i);
+            let t_a = *ti_ptr.add(2 * i);
+            let t_b = *ti_ptr.add(2 * i + 1);
+            if (t_o.hi | t_a.hi | t_b.hi) != 0 {
+                return i;
+            }
+            let to = vdupq_n_u64(t_o.lo);
+            let ta = vdupq_n_u64(t_a.lo);
+            let tb = vdupq_n_u64(t_b.lo);
+            let mut pa = base;
+            let mut pb = base.add(stride);
+            let mut pc = base.add(2 * stride);
+            let mut pd = base.add(3 * stride);
+            let mut pairs = pairs_per_block;
+            while pairs != 0 {
+                let ((xa0, xa1), (xc0, xc1)) = (load_pair_q(pa), load_pair_q(pc));
+                let na0 = fused_pmull_lo_acc(xa0, xc0, to);
+                let p0 = core::mem::transmute::<u128, uint64x2_t>(vmull_high_p64(
+                    vreinterpretq_p64_u64(xc0),
+                    vreinterpretq_p64_u64(to),
+                ));
+                let na1 = fused_pmull_lo_acc(xa1, xc1, to);
+                let p1 = core::mem::transmute::<u128, uint64x2_t>(vmull_high_p64(
+                    vreinterpretq_p64_u64(xc1),
+                    vreinterpretq_p64_u64(to),
+                ));
+                let ((xb0, xb1), (xd0, xd1)) = (load_pair_q(pb), load_pair_q(pd));
+                let ((nb0, nd0), (nb1, nd1)) = (
+                    butterfly_low_fold_zero_q(xb0, xd0, to),
+                    butterfly_low_fold_zero_q(xb1, xd1, to),
+                );
+                let ((fa0, fb0), (fa1, fb1)) = (
+                    butterfly_low_fold_q(na0, nb0, ta, p0),
+                    butterfly_low_fold_q(na1, nb1, ta, p1),
+                );
+                store_pair_q_adv(&mut pa, fa0, fa1);
+                store_pair_q_adv(&mut pb, fb0, fb1);
+                let fc0 = fold_x64_plus_into(
+                    fused_pmull_lo_acc(na0, nd0, tb),
+                    fused_pmull_hi_acc(p0, nd0, tb),
+                    xc0,
+                );
+                let fc1 = fold_x64_plus_into(
+                    fused_pmull_lo_acc(na1, nd1, tb),
+                    fused_pmull_hi_acc(p1, nd1, tb),
+                    xc1,
+                );
+                store_pair_q_adv(&mut pc, fc0, fc1);
+                store_pair_q_adv(&mut pd, veorq_u64(nd0, fc0), veorq_u64(nd1, fc1));
+                pairs -= 1;
+            }
+            base = base.add(block_elems);
+        }
+        n_blocks
+    }
+}
+
 /// Final fused pair (`quarter == 1`) over consecutive four-row blocks
 /// `[a, b, c, d]` of `num_ntts` lanes each. `twiddles(i)` returns block `i`'s
 /// `(t_outer, t_inner_a, t_inner_b)`, all with a zero high limb.
