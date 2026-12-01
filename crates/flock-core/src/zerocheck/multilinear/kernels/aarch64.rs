@@ -2177,6 +2177,87 @@ unsafe fn r2_pair_fold_and_store_off<const F7: bool, const CODE: usize, const AN
     }
 }
 
+/// Kill switch for the static-one leftovers (`FLOCK_NO_ZC_STATIC_ONE_TAIL`,
+/// any value; read once per process): round-two group 4's `p1 += a1 * 1` and
+/// the K pass's lane 59 product by a known one and lane 4's lookup over a zero
+/// b delta run in full when set.
+/// Test-only per-thread override of [`zc_static_one_tail_enabled`].
+#[cfg(all(test, target_arch = "aarch64"))]
+thread_local! {
+    static STATIC_ONE_TAIL_TEST_OFF: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+#[cfg(target_arch = "aarch64")]
+fn zc_static_one_tail_enabled() -> bool {
+    #[cfg(test)]
+    if STATIC_ONE_TAIL_TEST_OFF.with(|c| c.get()) {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_STATIC_ONE_TAIL").is_none())
+}
+
+/// Kill switch for the round-two group-60 dedup (`FLOCK_NO_ZC_R2_G60_DEDUP`,
+/// any value; read once per process): when set, group 60 runs the record's
+/// four-row fold and five tri products even when row 241 is all zero.
+#[cfg(target_arch = "aarch64")]
+fn r2_g60_dedup_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_R2_G60_DEDUP").is_none())
+}
+
+/// [`r2_pair_fold_and_store`] (never padded, `skip_dead`) for pair 120 with a
+/// zero-second-row probe: when both codes of row `2 x_lo + 1` (a and b) are
+/// zero, only rows 0 are folded (the fold of the zero code is zero, the
+/// tables' index-0 entries being zero), the anchors and delta are the same
+/// stores as the four-row path (`[a0 ^ 0, b0 ^ 0]`) and `true` is returned
+/// with `a1 = b1 = 0`. Otherwise it is [`r2_pair_fold_and_store`] and
+/// `false`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn r2_pair_fold_and_store_row1_probe<const F7: bool>(
+    table_data: *const u8,
+    a_packed: *const u8,
+    b_packed: *const u8,
+    anchors: *mut F128,
+    deltas: *mut u8,
+    x_lo: usize,
+    degen: bool,
+    b_ones: core::arch::aarch64::uint64x2_t,
+    nt_deltas: bool,
+) -> (
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+    bool,
+    bool,
+) {
+    use core::arch::aarch64::*;
+    unsafe {
+        let row0 = 2 * x_lo;
+        let a1_code = u64::from_le(core::ptr::read_unaligned(a_packed.add((row0 + 1) * 8).cast::<u64>()));
+        let b1_code = u64::from_le(core::ptr::read_unaligned(b_packed.add((row0 + 1) * 8).cast::<u64>()));
+        if (a1_code | b1_code) == 0 {
+            let a0_code = u64::from_le(core::ptr::read_unaligned(a_packed.add(row0 * 8).cast::<u64>()));
+            let b0_code = u64::from_le(core::ptr::read_unaligned(b_packed.add(row0 * 8).cast::<u64>()));
+            let (a0, b0) = fold_two_rows_g::<F7>(table_data, a0_code, b0_code);
+            store_anchor_pair_nt_off::<0>(anchors.add(2 * x_lo), a0, b0);
+            if nt_deltas {
+                store_delta_pair_gpr_nt(deltas.add(x_lo * 16), a0_code, 0, b0_code, 0);
+            } else {
+                store_delta_pair_gpr(deltas.add(x_lo * 16), a0_code, 0, b0_code, 0);
+            }
+            let zero = vdupq_n_u64(0);
+            return (a0, zero, b0, zero, false, true);
+        }
+        let (a0, a1, b0, b1, deg) = r2_pair_fold_and_store::<F7>(
+            table_data, a_packed, b_packed, anchors, deltas, x_lo, false, degen, b_ones, true, nt_deltas,
+        );
+        (a0, a1, b0, b1, deg, false)
+    }
+}
+
 /// `x * t` in the field for a weight `t` given as its prepared pair
 /// `(p0, p1) = const_prep(t)` (`p0 = (t.lo, R.lo)`, `p1 = (t.hi, t.lo ^ R.hi)`,
 /// `R = t.hi * 0x87`): `x * t = L + x^64 * M` with `L = x.lo*p0.lo +
@@ -3120,6 +3201,7 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_impl<const F7: bool>(
     tail_compact: bool,
     head_fail: *const core::sync::atomic::AtomicBool,
     skip_pure: bool,
+    g60_dedup: bool,
     out: *mut F128,
 ) {
     use core::arch::aarch64::*;
@@ -3133,6 +3215,7 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_impl<const F7: bool>(
         assert!(lo_size.is_multiple_of(128));
         let head_inline = head && r2_head_inline_enabled();
         let nt_deltas = tail_compact && r2_nt_deltas_enabled();
+        let static_one_tail = zc_static_one_tail_enabled();
         let mut head_ok = true;
         let zero = vdupq_n_u64(0);
         let tri_zero = TriNeon {
@@ -3195,7 +3278,13 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_impl<const F7: bool>(
                 // a rows scaled by `$scale`; `$pad1`: the second pair is
                 // padded (its rows are zero); `$first`: accumulators are zero.
                 macro_rules! products {
-                    ($rows0:expr, $rows1:expr, $pad1:literal, $first:literal, $scale:expr) => {{
+                    ($rows0:expr, $rows1:expr, $pad1:literal, $first:literal, $scale:expr) => {
+                        products!(@ $rows0, $rows1, $pad1, $first, $scale, false)
+                    };
+                    // `$p1one`: the group's first pair is the static-one pair 8
+                    // (`FLOCK_NO_ZC_STATIC_ONE_TAIL`): when it took the degenerate
+                    // path and `b_ones` is one, `p1 += a1 * b1` is `p1 += a1`.
+                    (@ $rows0:expr, $rows1:expr, $pad1:literal, $first:literal, $scale:expr, $p1one:literal) => {{
                         let (a0, a1, b0, b1, deg0) = $rows0;
                         let (a2, a3, b2, b3, deg1) = $rows1;
                         let scale = $scale;
@@ -3215,7 +3304,11 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_impl<const F7: bool>(
                                     if $first { tri_set_q($acc, $x, $y) } else { tri_acc_q($acc, $x, $y) }
                                 };
                             }
-                            pacc!(&mut p1_even, a1w, b1);
+                            if $p1one && static_one_tail && deg0 && ones_is_one {
+                                p1_even.ll = if $first { a1w } else { veorq_u64(p1_even.ll, a1w) };
+                            } else {
+                                pacc!(&mut p1_even, a1w, b1);
+                            }
                             if !deg0 {
                                 pacc!(&mut pinf_even, veorq_u64(a0w, a1w), veorq_u64(b0, b1));
                             }
@@ -3275,10 +3368,11 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_impl<const F7: bool>(
                     }};
                 }
                 macro_rules! body_trip {
-                    ($first:literal, $xb1:literal) => {{
+                    ($first:literal, $xb1:literal) => { body_trip!($first, $xb1, false) };
+                    ($first:literal, $xb1:literal, $p1one:literal) => {{
                         let (r0, r1) = (pair_off!(0, 0), pair_off!(16, 32));
-                        if $xb1 { products!(r0, r1, false, $first, |v| v); }
-                        else { products!(r0, r1, false, $first, |v| mul_xb_q(v, xb, k87)); }
+                        if $xb1 { products!(@ r0, r1, false, $first, |v| v, $p1one); }
+                        else { products!(@ r0, r1, false, $first, |v| mul_xb_q(v, xb, k87), $p1one); }
                         let (r0, r1) = (pair_off!(32, 64), pair_off!(48, 96));
                         let (p0, p1) = (vld1q_u64(pr.cast::<u64>()), vld1q_u64(pr.add(1).cast::<u64>()));
                         step_ptrs!();
@@ -3298,7 +3392,8 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_impl<const F7: bool>(
                         }
                         xb = vdupq_n_u64(4);
                         (pr, pa, pb, pn, pd) = (pr.wrapping_add(4), pa.wrapping_add(128), pb.wrapping_add(128), pn.wrapping_add(16), pd.wrapping_add(128));
-                        body_trip!(true, false);
+                        // Group 4: pair 8 (rows 16, 17) has b = 1.
+                        body_trip!(true, false, true);
                         (3, 16)
                     } else if head {
                         for trip in 0..HC_HEAD_PAIRS / 4 {
@@ -3333,11 +3428,32 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_impl<const F7: bool>(
                     // Group 60 (`t = 0`, `b = 14`): pair 120 live, pair 121
                     // padded and, with the dead pairs skipped, not written.
                     let x_lo0 = 2 * (64 * block + 60);
-                    let rows0 = r2_pair_fold_and_store::<F7>(
-                        table_data, a_packed, b_packed, anchors, deltas, x_lo0, false, degen, b_ones,
-                        true, nt_deltas,
-                    );
-                    products!(rows0, (zero, zero, zero, zero, false), true, false, |v| mul_xb_q(v, xb, k87));
+                    if g60_dedup {
+                        // Row 241 (a and b) is zero by the circuit's layout
+                        // (constraints 15,424..15,487 are in the empty output
+                        // window), so a1 = b1 = 0: p1 and W4 vanish, and
+                        // G(inf), W3 and W5 are the one product a0 b0.
+                        let (a0, a1, b0, b1, deg0, row1_zero) = r2_pair_fold_and_store_row1_probe::<F7>(
+                            table_data, a_packed, b_packed, anchors, deltas, x_lo0, degen, b_ones, nt_deltas,
+                        );
+                        if row1_zero {
+                            let a0w = mul_xb_q(a0, xb, k87);
+                            let (ll, cross, hh) = clmul_products_q(a0w, b0);
+                            for acc in [&mut pinf_even, &mut w3, &mut w5] {
+                                acc.ll = veorq_u64(acc.ll, ll);
+                                acc.cross = veorq_u64(acc.cross, cross);
+                                acc.hh = veorq_u64(acc.hh, hh);
+                            }
+                        } else {
+                            products!((a0, a1, b0, b1, deg0), (zero, zero, zero, zero, false), true, false, |v| mul_xb_q(v, xb, k87));
+                        }
+                    } else {
+                        let rows0 = r2_pair_fold_and_store::<F7>(
+                            table_data, a_packed, b_packed, anchors, deltas, x_lo0, false, degen, b_ones,
+                            true, nt_deltas,
+                        );
+                        products!(rows0, (zero, zero, zero, zero, false), true, false, |v| mul_xb_q(v, xb, k87));
+                    }
                 }
                 // The window's sums, reduced, times its weight.
                 let lambda = vld1q_u64(eq_lo.add(2 * first + 1).cast::<u64>());
@@ -3390,12 +3506,12 @@ pub(crate) unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb(
         if table7.is_null() {
             fold_round2_compact_chunk_neon_lookahead_8_xb_impl::<false>(
                 table_data, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size, degen, tail_compact,
-                head_fail, skip_pure, out,
+                head_fail, skip_pure, r2_g60_dedup_enabled(), out,
             )
         } else {
             fold_round2_compact_chunk_neon_lookahead_8_xb_impl::<true>(
                 table7, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size, degen, tail_compact,
-                head_fail, skip_pure, out,
+                head_fail, skip_pure, r2_g60_dedup_enabled(), out,
             )
         }
     }
@@ -5934,6 +6050,7 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
             }};
         }
         let allfused = zc_k_allfused_enabled();
+        let static_one_tail = zc_static_one_tail_enabled();
         // b-one pack: block `blk`'s b outputs 4..58 at `B_PACK_BLOCK * blk`,
         // its output 60 after them; `b_ok` collects the checks of the
         // unwritten ones, `b58` holds output 58 until output 60 pairs it.
@@ -5960,7 +6077,12 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
         let n5 = out_pairs / 2;
 
         macro_rules! fold_lane {
-            ($g:expr, $b_flat:ident, $is_head:expr) => {{
+            ($g:expr, $b_flat:ident, $is_head:expr) => {
+                fold_lane!($g, $b_flat, $is_head, false)
+            };
+            // `$db0_zero`: the lane's first pair is pair 8, whose b delta is
+            // zero (both its b rows are all ones): a zero delta looks up nothing.
+            ($g:expr, $b_flat:ident, $is_head:expr, $db0_zero:expr) => {{
                 let g = $g;
                 let (anc_a0, anc_b0, anc_a1, anc_b1, da0, db0, da1, db1) = if $is_head {
                     // Head lane `g % 64` (pairs `2 (g % 64)`, `+ 1`): a only.
@@ -6005,7 +6127,11 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
                     }
                 } else {
                     $b_flat = false;
-                    let xb0 = lookup8_acc_g::<F7>(table_r1, db0, anc_b0);
+                    let xb0 = if $db0_zero && db0 == 0 {
+                        anc_b0
+                    } else {
+                        lookup8_acc_g::<F7>(table_r1, db0, anc_b0)
+                    };
                     let xb1 = lookup8_acc_g::<F7>(table_r1, db1, anc_b1);
                     mul_prep86_xor1_q(rho2_p0, rho2_p1, veorq_u64(xb0, xb1), k86, xb0)
                 };
@@ -6038,7 +6164,10 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
                 } else {
                     b_out.add($o)
                 };
-                let (a0, b0) = fold_lane!(4 * t, b_flat, is_head);
+                // Lane 4 (`t = bt0 + 1`, its first pair is pair 8). The table's
+                // index-0 entries are zero when the dead tail is skipped.
+                let (a0, b0) =
+                    fold_lane!(4 * t, b_flat, is_head, DEAD_TAIL && static_one_tail && t == bt0 + 1);
                 let (a1, b1) = fold_lane!(4 * t + 1, b_flat, is_head);
                 store_pair_nt_off::<0>(ao, a0, a1);
                 if !bpack || !is_bt0 {
@@ -6105,7 +6234,17 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
                     };
                     kacc!(&mut acc[0], a1, b1);
                     kacc!(&mut acc[1], veorq_u64(a0, a1), veorq_u64(b0, b1));
-                    kacc!(&mut acc[2], a3, b3);
+                    if bpack && static_one_tail && t == bt0 + 14 {
+                        // Lane 59: `b3` is one (`b_ok` above; a pass where it
+                        // is not is discarded), so `a3 * b3` is `a3`.
+                        if XB && $first {
+                            acc[2] = TriNeon { ll: a3, cross: zero, hh: zero };
+                        } else {
+                            acc[2].ll = veorq_u64(acc[2].ll, a3);
+                        }
+                    } else {
+                        kacc!(&mut acc[2], a3, b3);
+                    }
                     kacc!(&mut acc[3], veorq_u64(a2, a3), veorq_u64(b2, b3));
                     kacc!(&mut acc[4], a2, b2);
                     let (e_aw, e_b) = (veorq_u64(a0, a2), veorq_u64(b0, b2));
@@ -10497,6 +10636,296 @@ mod tests {
         }
     }
 
+    /// Group 60 of the window-scaled full-chunk walk with row 241 (the second
+    /// row of pair 120) zero in both a and b: the one-product form writes the
+    /// same anchors and deltas and returns the same slots as the five-product
+    /// form, for both tables and every layout; with only one of the two codes
+    /// zero, or neither, the probe fails and the walks agree too.
+    #[cfg(target_feature = "sha3")]
+    #[test]
+    fn round2_group60_single_product_matches() {
+        const LO_SIZE: usize = 2048;
+        let mut state = 0x5232_4736_3044_4544;
+        let n_groups = LO_SIZE / 2;
+        let n_blocks = LO_SIZE / 128;
+        let mut eq_lo: Vec<F128> = (0..LO_SIZE)
+            .map(|_| F128::new(splitmix64(&mut state), splitmix64(&mut state)))
+            .collect();
+        let rho = F128::new(splitmix64(&mut state), splitmix64(&mut state));
+        for first in (0..n_groups).step_by(32) {
+            eq_lo[2 * first + 3] = rho * eq_lo[2 * first + 1];
+            for t in 0..2 {
+                for b in 1..16 {
+                    eq_lo[2 * (first + 2 * b + t) + 1] =
+                        eq_lo[2 * (first + t) + 1] * F128::new(1u64 << b, 0);
+                }
+            }
+        }
+        let rho_prep = r2_full_xb_rho_prep(&eq_lo).expect("structured weights");
+        let singles: Vec<F128> =
+            (0..64).map(|_| F128::new(splitmix64(&mut state), splitmix64(&mut state))).collect();
+        let table = linear_byte_banks(&singles);
+        let t7 = r2_fold7_table(&table).expect("linear banks");
+        let poison = F128::new(0xaaaa_aaaa_aaaa_aaaa, 0x5555_5555_5555_5555);
+        // Per case: which of the block's row-241 codes are zeroed (a, b) and
+        // whether the pair's row 0 b is all ones (the degenerate shape).
+        for (zero_a, zero_b, b0_ones) in
+            [(true, true, false), (true, true, true), (true, false, false), (false, true, false), (false, false, false)]
+        {
+            let mut a_packed = vec![0u8; 16 * LO_SIZE];
+            let mut b_packed = vec![0u8; 16 * LO_SIZE];
+            for byte in a_packed.iter_mut().chain(b_packed.iter_mut()) {
+                *byte = splitmix64(&mut state) as u8;
+            }
+            for block in 0..n_blocks {
+                let row1 = 2 * (64 * block + 60) + 1;
+                if zero_a {
+                    a_packed[row1 * 8..row1 * 8 + 8].fill(0);
+                }
+                if zero_b {
+                    b_packed[row1 * 8..row1 * 8 + 8].fill(0);
+                }
+                // Alternate blocks: a lone zero row-0 a code, to cover a0 = 0.
+                if block % 2 == 1 {
+                    a_packed[(row1 - 1) * 8..row1 * 8].fill(0);
+                }
+                if b0_ones {
+                    b_packed[(row1 - 1) * 8..row1 * 8].fill(0xff);
+                }
+                // Head pairs 0..7: b all ones, as the head walk expects.
+                b_packed[block * 64 * 32..(block * 64 + 4) * 32].fill(0xff);
+            }
+            for (head, tail, degen) in [
+                (false, false, false),
+                (false, false, true),
+                (false, true, true),
+                (true, true, true),
+                (true, true, false),
+            ] {
+                for pieces in [false, true] {
+                    let run = |dedup: bool| {
+                        let a_off = n_blocks * HC_ANCHOR_GAP + HC_ANCHOR_SHIFT;
+                        let d_off = n_blocks * HC_DELTA_GAP + HC_DELTA_SHIFT;
+                        let mut anchors = vec![poison; 2 * LO_SIZE + a_off];
+                        let mut deltas = vec![0xa5u8; 16 * LO_SIZE + d_off];
+                        let mut out = [poison; 8];
+                        let flag = core::sync::atomic::AtomicBool::new(false);
+                        unsafe {
+                            let (anc, del) = if tail {
+                                (anchors.as_mut_ptr().add(a_off), deltas.as_mut_ptr().add(d_off))
+                            } else {
+                                (anchors.as_mut_ptr(), deltas.as_mut_ptr())
+                            };
+                            let hf = if head {
+                                &flag as *const core::sync::atomic::AtomicBool
+                            } else {
+                                core::ptr::null()
+                            };
+                            macro_rules! go {
+                                ($f7:literal, $tp:expr) => {
+                                    fold_round2_compact_chunk_neon_lookahead_8_xb_impl::<$f7>(
+                                        $tp,
+                                        a_packed.as_ptr(),
+                                        b_packed.as_ptr(),
+                                        anc,
+                                        del,
+                                        eq_lo.as_ptr(),
+                                        rho_prep.as_ptr(),
+                                        LO_SIZE,
+                                        degen,
+                                        tail,
+                                        hf,
+                                        false,
+                                        dedup,
+                                        out.as_mut_ptr(),
+                                    )
+                                };
+                            }
+                            if pieces {
+                                go!(true, t7.as_ptr().cast::<u8>());
+                            } else {
+                                go!(false, table.as_ptr().cast::<u8>());
+                            }
+                        }
+                        (anchors, deltas, out, flag.into_inner())
+                    };
+                    let (want, got) = (run(false), run(true));
+                    let at = format!(
+                        "zero_a {zero_a} zero_b {zero_b} b0_ones {b0_ones} head {head} tail {tail} degen {degen} pieces {pieces}"
+                    );
+                    assert_eq!(got.0, want.0, "anchors: {at}");
+                    assert_eq!(got.1, want.1, "deltas: {at}");
+                    assert_eq!(got.2, want.2, "slots: {at}");
+                    assert_eq!(got.3, want.3, "head flag: {at}");
+                    assert!(got.2.iter().all(|v| *v != poison), "slots written: {at}");
+                }
+            }
+        }
+    }
+
+    /// The static-one leftovers (round-two group 4's `p1 += a1` for the
+    /// all-ones pair 8, K lane 59's `a3` for `b3 = 1`, K lane 4's skipped
+    /// lookup over pair 8's zero b delta) leave every output, anchor, delta,
+    /// slot and verdict as the record's full products and lookups do.
+    #[cfg(target_feature = "sha3")]
+    #[test]
+    fn static_one_tail_matches_full_products() {
+        use crate::zerocheck::multilinear::UniSkipFoldTable;
+        let off = |v: bool| STATIC_ONE_TAIL_TEST_OFF.with(|c| c.set(v));
+        let mut state = 0x534f_4e45_5441_494c;
+        let rho = |state: &mut u64| F128::new(splitmix64(state), splitmix64(state));
+
+        // K pass.
+        let table = UniSkipFoldTable::new(6, rho(&mut state));
+        for case in 0..12 {
+            let out_pairs = if case % 2 == 0 { 2 * 16 * 8 } else { 2 * 16 * 4 };
+            let n_out = 2 * out_pairs;
+            let (rho1, rho2) = match case / 2 {
+                0 => (F128::ONE, F128::ONE),
+                1 => (rho(&mut state), F128::ZERO),
+                _ => (rho(&mut state), rho(&mut state)),
+            };
+            let r1 = table.scaled_linear(rho1);
+            let t7 = r2_fold7_table(&r1).expect("scaled banks are linear");
+            let mut anchors: Vec<F128> = (0..8 * out_pairs).map(|_| rho(&mut state)).collect();
+            let mut deltas: Vec<u8> =
+                (0..64 * out_pairs).map(|_| splitmix64(&mut state) as u8).collect();
+            let eq: Vec<F128> = (0..out_pairs).map(|_| rho(&mut state)).collect();
+            let eq_prep = round2_eq_prep(&eq);
+            for g in 0..n_out {
+                if matches!(g % 64, 0..4 | 59) {
+                    anchors[4 * g + 1] = F128::ONE;
+                    anchors[4 * g + 3] = F128::ONE;
+                    deltas[32 * g + 8..32 * g + 16].fill(0);
+                    deltas[32 * g + 24..32 * g + 32].fill(0);
+                } else if g % 64 == 4 && (g / 64 + case) % 3 != 2 {
+                    // Pair 8: b rows all ones, so its b delta is zero (kept
+                    // nonzero in a third of the blocks: the probe must fail).
+                    anchors[4 * g + 1] = F128::ONE;
+                    deltas[32 * g + 8..32 * g + 16].fill(0);
+                }
+            }
+            for (degen, bpack, pieces, xb) in [
+                (false, false, false, false),
+                (true, false, false, false),
+                (true, true, false, false),
+                (false, true, false, false),
+                (true, true, true, false),
+                (true, true, true, true),
+                (true, false, true, true),
+            ] {
+                let poison = F128::new(0xdead, 0xbeef);
+                let run = |disable: bool| {
+                    off(disable);
+                    let (mut a, mut b) = (vec![poison; n_out], vec![poison; n_out]);
+                    let mut o = [F128::ZERO; 8];
+                    let ok = unsafe {
+                        if xb {
+                            fold2_compact_and_round45_chunk_neon_8_fused_r1_pieces7::<true>(
+                                t7.as_ptr().cast(), rho2, anchors.as_ptr(), deltas.as_ptr(),
+                                a.as_mut_ptr(), b.as_mut_ptr(), eq_prep.as_ptr(), out_pairs, degen,
+                                o.as_mut_ptr(), bpack, false, false, F128::ONE,
+                            )
+                        } else if pieces {
+                            fold2_compact_and_round45_chunk_neon_8_fused_r1_pieces7::<false>(
+                                t7.as_ptr().cast(), rho2, anchors.as_ptr(), deltas.as_ptr(),
+                                a.as_mut_ptr(), b.as_mut_ptr(), eq_prep.as_ptr(), out_pairs, degen,
+                                o.as_mut_ptr(), bpack, false, false, F128::ONE,
+                            )
+                        } else {
+                            fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, true, false, false>(
+                                r1.as_ptr().cast(), rho2, anchors.as_ptr(), deltas.as_ptr(),
+                                a.as_mut_ptr(), b.as_mut_ptr(), eq_prep.as_ptr(), out_pairs, degen,
+                                o.as_mut_ptr(), bpack, false, false, F128::ONE,
+                            )
+                        }
+                    };
+                    off(false);
+                    (a, b, o, ok)
+                };
+                let at = format!("K case {case}, degen {degen}, bpack {bpack}, pieces {pieces}, xb {xb}");
+                let (want, got) = (run(true), run(false));
+                assert_eq!(got.0, want.0, "a outputs, {at}");
+                assert_eq!(got.1, want.1, "b outputs, {at}");
+                assert_eq!(got.2, want.2, "slots, {at}");
+                assert_eq!(got.3, want.3, "verdict, {at}");
+            }
+        }
+
+        // Round two group 4 in the head-compacted skip-pure walk.
+        const LO_SIZE: usize = 2048;
+        let n_groups = LO_SIZE / 2;
+        let n_blocks = LO_SIZE / 128;
+        let mut eq_lo: Vec<F128> = (0..LO_SIZE).map(|_| rho(&mut state)).collect();
+        let rho_w = rho(&mut state);
+        for first in (0..n_groups).step_by(32) {
+            eq_lo[2 * first + 3] = rho_w * eq_lo[2 * first + 1];
+            for t in 0..2 {
+                for b in 1..16 {
+                    eq_lo[2 * (first + 2 * b + t) + 1] =
+                        eq_lo[2 * (first + t) + 1] * F128::new(1u64 << b, 0);
+                }
+            }
+        }
+        let rho_prep = r2_full_xb_rho_prep(&eq_lo).expect("structured weights");
+        let mut singles: Vec<F128> = (0..64).map(|_| rho(&mut state)).collect();
+        let poison = F128::new(0xaaaa_aaaa_aaaa_aaaa, 0x5555_5555_5555_5555);
+        for ones_is_one in [false, true] {
+            if ones_is_one {
+                let rest = singles[..63].iter().fold(F128::ZERO, |acc, s| acc + *s);
+                singles[63] = F128::ONE + rest;
+            }
+            let table = linear_byte_banks(&singles);
+            let t7 = r2_fold7_table(&table).expect("linear banks");
+            for pair8_ones in [true, false] {
+                let mut a_packed = vec![0u8; 16 * LO_SIZE];
+                let mut b_packed = vec![0u8; 16 * LO_SIZE];
+                for byte in a_packed.iter_mut().chain(b_packed.iter_mut()) {
+                    *byte = splitmix64(&mut state) as u8;
+                }
+                for block in 0..n_blocks {
+                    // Head pairs 0..7 and (if asked) pair 8: b all ones.
+                    let end = if pair8_ones { 128 + 16 } else { 128 };
+                    b_packed[block * 64 * 32..block * 64 * 32 + end].fill(0xff);
+                }
+                for pieces in [false, true] {
+                    let run = |disable: bool| {
+                        off(disable);
+                        let a_off = n_blocks * HC_ANCHOR_GAP + HC_ANCHOR_SHIFT;
+                        let d_off = n_blocks * HC_DELTA_GAP + HC_DELTA_SHIFT;
+                        let mut anchors = vec![poison; 2 * LO_SIZE + a_off];
+                        let mut deltas = vec![0xa5u8; 16 * LO_SIZE + d_off];
+                        let mut out = [poison; 8];
+                        let flag = core::sync::atomic::AtomicBool::new(false);
+                        unsafe {
+                            let (anc, del) = (anchors.as_mut_ptr().add(a_off), deltas.as_mut_ptr().add(d_off));
+                            let hf = &flag as *const core::sync::atomic::AtomicBool;
+                            macro_rules! go {
+                                ($f7:literal, $tp:expr) => {
+                                    fold_round2_compact_chunk_neon_lookahead_8_xb_impl::<$f7>(
+                                        $tp, a_packed.as_ptr(), b_packed.as_ptr(), anc, del, eq_lo.as_ptr(),
+                                        rho_prep.as_ptr(), LO_SIZE, true, true, hf, true, true,
+                                        out.as_mut_ptr(),
+                                    )
+                                };
+                            }
+                            if pieces { go!(true, t7.as_ptr().cast::<u8>()) } else { go!(false, table.as_ptr().cast::<u8>()) }
+                        }
+                        off(false);
+                        (anchors, deltas, out, flag.into_inner())
+                    };
+                    let at = format!("R2 ones {ones_is_one} pair8 {pair8_ones} pieces {pieces}");
+                    let (want, got) = (run(true), run(false));
+                    assert_eq!(got.0, want.0, "anchors: {at}");
+                    assert_eq!(got.1, want.1, "deltas: {at}");
+                    assert_eq!(got.2, want.2, "slots: {at}");
+                    assert_eq!(got.3, want.3, "head flag: {at}");
+                    assert!(got.2.iter().all(|v| *v != poison), "slots written: {at}");
+                }
+            }
+        }
+    }
+
     /// The ranked pre-scaled loop with the reduction constant held in a
     /// register and one copy per `degen` and b == 1 flag writes the same
     /// anchors and deltas and returns the same slots as the parent loop:
@@ -11773,14 +12202,14 @@ mod tests {
                                 OUT_PAIRS, true, out.as_mut_ptr(),
                             ),
                             (false, false) => {
-                                fold2_compact_and_round45_chunk_neon_8_fused_r1::<false, false, false>(
+                                fold2_compact_and_round45_chunk_neon_8_fused_r1::<false, false, false, false>(
                                     r1.as_ptr().cast(), rho2, anchors.as_ptr(), deltas.as_ptr(),
                                     a.as_mut_ptr(), b.as_mut_ptr(), eq_prep.as_ptr(), OUT_PAIRS, true,
                                     out.as_mut_ptr(), false, false, false, F128::ONE,
                                 );
                             }
                             (false, true) => {
-                                fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, false, false>(
+                                fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, false, false, false>(
                                     r1.as_ptr().cast(), rho2, anchors.as_ptr(), deltas.as_ptr(),
                                     a.as_mut_ptr(), b.as_mut_ptr(), eq_prep.as_ptr(), OUT_PAIRS, true,
                                     out.as_mut_ptr(), false, false, false, F128::ONE,
@@ -11864,12 +12293,12 @@ mod tests {
                 let (mut ap, mut bp) = (vec![poison; n_out], vec![poison; n_out]);
                 let (mut o_full, mut o_pack) = ([F128::ZERO; 8], [F128::ZERO; 8]);
                 unsafe {
-                    fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, false, false>(
+                    fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, false, false, false>(
                         r1.as_ptr().cast(), rho2, anchors.as_ptr(), deltas.as_ptr(),
                         a.as_mut_ptr(), b.as_mut_ptr(), eq_prep.as_ptr(), out_pairs, degen,
                         o_full.as_mut_ptr(), false, false, false, F128::ONE,
                     );
-                    fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, true, false>(
+                    fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, true, false, false>(
                         r1.as_ptr().cast(), rho2, anchors.as_ptr(), deltas.as_ptr(),
                         ap.as_mut_ptr(), bp.as_mut_ptr(), eq_prep.as_ptr(), out_pairs, degen,
                         o_pack.as_mut_ptr(), false, false, false, F128::ONE,
@@ -11953,7 +12382,7 @@ mod tests {
                     let (mut a, mut b) = (vec![poison; n_out], vec![poison; n_out]);
                     let mut o = [F128::ZERO; 8];
                     let ok = unsafe {
-                        fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, true, false>(
+                        fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, true, false, false>(
                             r1.as_ptr().cast(), rho2, anchors.as_ptr(), deltas.as_ptr(),
                             a.as_mut_ptr(), b.as_mut_ptr(), eq_prep.as_ptr(), out_pairs, degen,
                             o.as_mut_ptr(), bpack, false, false, F128::ONE,
@@ -12026,13 +12455,13 @@ mod tests {
                     let mut o = [F128::ZERO; 8];
                     let ok = unsafe {
                         if pieces {
-                            fold2_compact_and_round45_chunk_neon_8_fused_r1_pieces7(
+                            fold2_compact_and_round45_chunk_neon_8_fused_r1_pieces7::<false>(
                                 t7.as_ptr().cast(), rho2, anchors.as_ptr(), deltas.as_ptr(),
                                 a.as_mut_ptr(), b.as_mut_ptr(), eq_prep.as_ptr(), out_pairs, degen,
                                 o.as_mut_ptr(), bpack, false, false, F128::ONE,
                             )
                         } else {
-                            fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, true, false>(
+                            fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, true, false, false>(
                                 r1.as_ptr().cast(), rho2, anchors.as_ptr(), deltas.as_ptr(),
                                 a.as_mut_ptr(), b.as_mut_ptr(), eq_prep.as_ptr(), out_pairs, degen,
                                 o.as_mut_ptr(), bpack, false, false, F128::ONE,
