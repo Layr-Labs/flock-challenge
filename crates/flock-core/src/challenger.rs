@@ -994,7 +994,8 @@ mod grind_worker {
 
     fn worker() -> Option<&'static Worker> {
         static W: OnceLock<Option<Worker>> = OnceLock::new();
-        if std::env::var_os("FLOCK_NO_GRIND_WORKER").is_some() {
+        static DISABLED: OnceLock<bool> = OnceLock::new();
+        if *DISABLED.get_or_init(|| std::env::var_os("FLOCK_NO_GRIND_WORKER").is_some()) {
             return None;
         }
         W.get_or_init(|| {
