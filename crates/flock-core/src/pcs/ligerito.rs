@@ -5697,9 +5697,22 @@ fn xor_collapse_cosets(data: &[F128], keep_log: usize) -> Vec<F128> {
     let keep = 1usize << keep_log;
     assert!(data.len().is_power_of_two() && data.len() >= keep);
     let cosets = data.len() >> keep_log;
-    let mut out = data[..keep].to_vec();
+    // Pooled output with the coset-0 copy folded into the accumulate pass
+    // (each chunk copies its own span, then adds the other cosets: the same
+    // XOR sums in the same order), instead of a fresh serial `to_vec`.
+    // `FLOCK_NO_SPARSE_NTT_SMALL_POOL` (any value) restores the `to_vec`.
+    let pooled = if keep >= 8192 && crate::scratch::sparse_ntt_small_pool_enabled() {
+        crate::scratch::take_sparse_ntt_small(keep)
+    } else {
+        None
+    };
+    let fused = pooled.is_some();
+    let mut out = pooled.unwrap_or_else(|| data[..keep].to_vec());
     let add_cosets = |base: usize, chunk: &mut [F128]| {
         let len = chunk.len();
+        if fused {
+            chunk.copy_from_slice(&data[base..base + len]);
+        }
         for coset in 1..cosets {
             let start = coset * keep + base;
             for (o, &s) in chunk.iter_mut().zip(&data[start..start + len]) {
@@ -8353,9 +8366,7 @@ fn direct_fold8_rest_claims_round0(
     {
         for (claim, table) in init_claims.iter().zip(init_tables.iter()) {
             super::ring_switch::compose_fold_byte_table_into(claim.eq_hi[block], table, scratch);
-            for (slot, out) in b_out.iter_mut().enumerate() {
-                *out += super::ring_switch::fold_one_slot(claim.eq_lo[slot], scratch);
-            }
+            super::ring_switch::fold_slots_add_assign(&claim.eq_lo, scratch, b_out);
         }
         super::ring_switch::compose_fold_byte_table_into(
             last_claim.eq_hi[block],
@@ -8373,9 +8384,7 @@ fn direct_fold8_rest_claims_round0(
     }
     for (claim, table) in rest_claims.iter().zip(rest_tables.iter()) {
         super::ring_switch::compose_fold_byte_table_into(claim.eq_hi[block], table, scratch);
-        for (slot, out) in b_out.iter_mut().enumerate() {
-            *out += super::ring_switch::fold_one_slot(claim.eq_lo[slot], scratch);
-        }
+        super::ring_switch::fold_slots_add_assign(&claim.eq_lo, scratch, b_out);
     }
     super::round0_deferred(f_out, b_out)
 }
@@ -8576,9 +8585,7 @@ fn materialize_direct_fold8(
                 first_table,
                 scratch,
             );
-            for (out, &eq_lo) in b_out.iter_mut().zip(first_claim.eq_lo.iter()) {
-                *out = super::ring_switch::fold_one_slot(eq_lo, scratch);
-            }
+            super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
             return direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out);
         }
         super::ring_switch::compose_fold_byte_table_into(
@@ -8799,9 +8806,7 @@ fn materialize_direct_fold8(
             first_table,
             scratch,
         );
-        for (out, &eq_lo) in b_out.iter_mut().zip(first_claim.eq_lo.iter()) {
-            *out = super::ring_switch::fold_one_slot(eq_lo, scratch);
-        }
+        super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
         direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out)
     };
     // A CPU-folded block: rebuilt rows when registered (and, under the
@@ -8845,9 +8850,7 @@ fn materialize_direct_fold8(
             first_table,
             scratch,
         );
-        for (out, &eq_lo) in b_out.iter_mut().zip(first_claim.eq_lo.iter()) {
-            *out = super::ring_switch::fold_one_slot(eq_lo, scratch);
-        }
+        super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
         direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out)
     };
 

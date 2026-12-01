@@ -5863,29 +5863,32 @@ kernel void zc_k_finish(
 #include <metal_stdlib>
 using namespace metal;
 
-// 16x16 carry-less product from 9 native 32-bit integer products: each
-// factor split by bit position mod 3, so a product of two masked parts has at
-// most 6 overlapping terms per result bit (16 bits / spacing 3) and its sums
-// stay below the next same-residue bit (no carry crosses into a kept bit).
-static inline uint zck_clmul16(uint a, uint b) {
-    // 16-bit masks: the ushort parts hold the same values, and
-    // uint(ushort) products can lower to native 16x16->32 multiplies.
-    const uint m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
-    ushort a0 = ushort(a & m0), a1 = ushort(a & m1), a2 = ushort(a & m2);
-    ushort b0 = ushort(b & m0), b1 = ushort(b & m1), b2 = ushort(b & m2);
+// 16x16 carry-less product from pre-split mod-3 residue planes via native 16x16->32 imad.
+static inline uint zck_leaf3_u16(ushort a0, ushort a1, ushort a2, ushort b0, ushort b1, ushort b2) {
     uint r0 = (uint(a0) * uint(b0) ^ uint(a1) * uint(b2) ^ uint(a2) * uint(b1)) & 0x49249249u;
     uint r1 = (uint(a0) * uint(b1) ^ uint(a1) * uint(b0) ^ uint(a2) * uint(b2)) & 0x92492492u;
     uint r2 = (uint(a0) * uint(b2) ^ uint(a1) * uint(b1) ^ uint(a2) * uint(b0)) & 0x24924924u;
     return r0 | r1 | r2;
 }
 
-// 32x32 by one Karatsuba step over 16-bit halves (27 32-bit products instead
-// of the embedded kernel's 16 64-bit ones).
+static inline uint zck_clmul16(uint a, uint b) {
+    const ushort m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
+    ushort au = ushort(a), bu = ushort(b);
+    return zck_leaf3_u16(au & m0, au & m1, au & m2, bu & m0, bu & m1, bu & m2);
+}
+
+// 32x32 by one Karatsuba step over 16-bit halves, splitting residue planes once.
 static inline ulong zck_clmul32(uint a, uint b) {
-    uint al = a & 0xffffu, ah = a >> 16, bl = b & 0xffffu, bh = b >> 16;
-    uint lo = zck_clmul16(al, bl);
-    uint hi = zck_clmul16(ah, bh);
-    uint mid = zck_clmul16(al ^ ah, bl ^ bh) ^ lo ^ hi;
+    const ushort m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
+    ushort al = ushort(a), ah = ushort(a >> 16);
+    ushort bl = ushort(b), bh = ushort(b >> 16);
+    ushort al0 = al & m0, al1 = al & m1, al2 = al & m2;
+    ushort ah0 = ah & m0, ah1 = ah & m1, ah2 = ah & m2;
+    ushort bl0 = bl & m0, bl1 = bl & m1, bl2 = bl & m2;
+    ushort bh0 = bh & m0, bh1 = bh & m1, bh2 = bh & m2;
+    uint lo = zck_leaf3_u16(al0, al1, al2, bl0, bl1, bl2);
+    uint hi = zck_leaf3_u16(ah0, ah1, ah2, bh0, bh1, bh2);
+    uint mid = zck_leaf3_u16(al0 ^ ah0, al1 ^ ah1, al2 ^ ah2, bl0 ^ bh0, bl1 ^ bh1, bl2 ^ bh2) ^ lo ^ hi;
     return ulong(lo) ^ (ulong(mid) << 16) ^ (ulong(hi) << 32);
 }
 
@@ -5904,15 +5907,17 @@ static inline ZckU128 zck_clmul64(ulong a, ulong b) {
 }
 
 // a * b mod x^128 + x^7 + x^2 + x + 1 (Karatsuba product, then reduction).
-// The Karatsuba levels on 32-bit lanes (a 64-bit v is uint2(v, v >> 32)):
-// lo ^ (mid << 16) ^ (hi << 32) is uint2(lo ^ (mid << 16), hi ^ (mid >> 16)),
-// and p_lo ^ (p_mid << 32), p_hi ^ (p_mid >> 32) are the uint4 words below,
-// so r0, r1, h0, h1 are the same limbs and the reduction is unchanged.
 static inline uint2 zck_clmul32_u(uint a, uint b) {
-    uint al = a & 0xffffu, ah = a >> 16, bl = b & 0xffffu, bh = b >> 16;
-    uint lo = zck_clmul16(al, bl);
-    uint hi = zck_clmul16(ah, bh);
-    uint mid = zck_clmul16(al ^ ah, bl ^ bh) ^ lo ^ hi;
+    const ushort m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
+    ushort al = ushort(a), ah = ushort(a >> 16);
+    ushort bl = ushort(b), bh = ushort(b >> 16);
+    ushort al0 = al & m0, al1 = al & m1, al2 = al & m2;
+    ushort ah0 = ah & m0, ah1 = ah & m1, ah2 = ah & m2;
+    ushort bl0 = bl & m0, bl1 = bl & m1, bl2 = bl & m2;
+    ushort bh0 = bh & m0, bh1 = bh & m1, bh2 = bh & m2;
+    uint lo = zck_leaf3_u16(al0, al1, al2, bl0, bl1, bl2);
+    uint hi = zck_leaf3_u16(ah0, ah1, ah2, bh0, bh1, bh2);
+    uint mid = zck_leaf3_u16(al0 ^ ah0, al1 ^ ah1, al2 ^ ah2, bl0 ^ bh0, bl1 ^ bh1, bl2 ^ bh2) ^ lo ^ hi;
     return uint2(lo ^ (mid << 16), hi ^ (mid >> 16));
 }
 
@@ -6052,7 +6057,7 @@ kernel void zc_k_fold_v2(
             }
         }
         a = xa0 ^ zck_mulc(xa0 ^ xa1, rtab);
-        b = xb0 ^ zck_mulc(xb0 ^ xb1, rtab);
+        b = (p.hc != 0u && i < 4u) ? xb0 : (xb0 ^ zck_mulc(xb0 ^ xb1, rtab));
         out_a[ulong(tg) * 244ul + ulong(i < 60u ? 60u * k + i : 240u + k)] = a;
         if (i < 4u || i == 59u) {
             if (any(b != uint4(1u, 0u, 0u, 0u))) {
@@ -6063,7 +6068,7 @@ kernel void zc_k_fold_v2(
         }
     }
     uint t = ((tg % p.sb_per_chunk) * 256u + lid) >> 2u;
-    uint4 aw = zck_mul(consts[2u + t], a);
+    uint4 aw = (i <= 60u) ? zck_mul(consts[2u + t], a) : uint4(0u);
     ushort qb = sl & ushort(0xFFFC);
     uint4 aw0 = simd_shuffle(aw, qb);
     uint4 aw1 = simd_shuffle(aw, ushort(qb + 1));
@@ -22544,12 +22549,12 @@ kernel void zc_eq_rows(
             ).unwrap();
             assert_eq!(
                 *events.lock().unwrap(),
-                [-1, 0, -1, 2, -1, 3, -1, 4, -1, 5, -1, 5, -1, 4, -1, 3, -1, 2, -1, 0]
+                [-1, 2, -1, 3, -1, 4, -1, 5, -1, 5, -1, 4, -1, 3, -1, 2]
             );
-            assert_eq!(samples.len(), 5);
-            assert_eq!(samples[0], [0.0, 0.0]);
-            assert_eq!(samples[3], [4.0, 4.0]);
-            assert_eq!(samples[4], [5.0, 5.0]);
+            assert_eq!(samples.len(), super::RANKED_EXACT_INITIAL_CANDIDATES);
+            assert_eq!(samples[0], [2.0, 2.0]);
+            assert_eq!(samples[2], [4.0, 4.0]);
+            assert_eq!(samples[3], [5.0, 5.0]);
         }
 
         #[test]
@@ -22578,11 +22583,12 @@ kernel void zc_eq_rows(
         #[test]
         fn extension_is_conditional_two_samples_each_and_bounded() {
             for (costs, extend, expected) in [
-                ([200., 150., 100., 110., 120., 90., 80.], true, vec![0,2,3,4,5,5,4,3,2,0]),
-                ([200., 150., 130., 120., 100., 110., 90.], true, vec![0,2,3,4,5,5,4,3,2,0,6,6]),
-                ([200., 150., 130., 120., 100., 90., 80.], true, vec![0,2,3,4,5,5,4,3,2,0,6,6,7,7]),
-                ([200., 150., 130., 120., 100., 90., 80.], false, vec![0,2,3,4,5,5,4,3,2,0]),
-                ([200., 150., 130., 100., 100., 90., 80.], true, vec![0,2,3,4,5,5,4,3,2,0]),
+                // Costs per candidate k = 2, 3, 4, 5, 6, 7.
+                ([150., 100., 110., 120., 90., 80.], true, vec![2,3,4,5,5,4,3,2]),
+                ([150., 130., 120., 100., 110., 90.], true, vec![2,3,4,5,5,4,3,2,6,6]),
+                ([150., 130., 120., 100., 90., 80.], true, vec![2,3,4,5,5,4,3,2,6,6,7,7]),
+                ([150., 130., 120., 100., 90., 80.], false, vec![2,3,4,5,5,4,3,2]),
+                ([150., 130., 100., 100., 90., 80.], true, vec![2,3,4,5,5,4,3,2]),
             ] {
                 let mut visited = Vec::new();
                 let samples = collect_ranked_exact_samples(extend, |k| {
@@ -22747,7 +22753,13 @@ kernel void zc_eq_rows(
                                 assert_eq!(k, DEFAULT_HYBRID_K, "{ms:?} tie={tie} keep");
                                 continue;
                             }
-                            // set[0] == 0 in every candidate set.
+                            // A set without k=0 (the ranked exact sweep) has no
+                            // pure-GPU gate: the smallest in-band share wins.
+                            if set[0] != 0 {
+                                let first = (0..set.len()).find(|&i| ms[i] <= limit).unwrap();
+                                assert_eq!(k, set[first], "{ms:?} tie={tie} -> {k}");
+                                continue;
+                            }
                             let zero_in_band = ms[0] <= limit;
                             let zero_passes = ms[0] <= ms[d] * (1.0 - 0.04);
                             if zero_in_band && zero_passes {
