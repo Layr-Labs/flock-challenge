@@ -80,6 +80,8 @@ use kernels::x86_64::shift_reduce_inner_ab_x86_avx512;
 #[cfg(all(test, target_arch = "x86_64", target_feature = "gfni"))]
 use kernels::x86_64::shift_reduce_inner_ab_x86_sse;
 
+pub use kernels::{StaticBCertScope, static_b_cert_scope};
+
 // ---------------------------------------------------------------------------
 // Protocol constants — fixed by the optimization design.
 // ---------------------------------------------------------------------------
@@ -1853,6 +1855,11 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
             nt,
             representation,
         );
+        #[cfg(target_arch = "aarch64")]
+        let static_b_certified =
+            kernels::aarch64::is_static_b_certified(b_packed.as_ptr(), b_packed.len());
+        #[cfg(not(target_arch = "aarch64"))]
+        let static_b_certified = false;
         crate::epool::run_hetero_chunks_stateful_with_tail(
             n_jobs,
             || {
@@ -1864,7 +1871,7 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
                     [F8::ZERO; ELL],
                     AbUnitScratch::new(unit_bytes),
                     window_plan,
-                    ab_window_unit_worker_plan(window_plan).zip(window_runs),
+                    ab_window_unit_worker_plan(window_plan, static_b_certified).zip(window_runs),
                     ab_mixed_row_worker_plan(),
                 )
             },
@@ -1899,6 +1906,7 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
                             window_plan,
                             window_unit,
                             mixed_plan,
+                            static_b_certified,
                         );
                     }
                 }
@@ -2265,7 +2273,7 @@ type AbWindowUnitRun = (AbWindowUnit, [&'static [[u8; 64]; 248]; 2]);
 /// the main-pool workers and of the helper threads (the complemented
 /// static-B basis) have one; `None` keeps one call per chunk.
 #[cfg(target_arch = "aarch64")]
-fn ab_window_unit_plan(rows: AbWindowRows) -> Option<AbWindowUnit> {
+fn ab_window_unit_plan(rows: AbWindowRows, certified: bool) -> Option<AbWindowUnit> {
     use kernels::aarch64::{
         self as k, bstatic_horner_window_rows_impl as per_chunk, bstatic_horner_window_unit_impl as unit,
     };
@@ -2276,10 +2284,19 @@ fn ab_window_unit_plan(rows: AbWindowRows) -> Option<AbWindowUnit> {
         | k::ABV_KARA_SLOT
         | k::ABV_HORNER2;
     const HELPER: u32 = k::AB_HZ_VARIANT | k::ABV_HORNER2;
+    let cert = certified && k::ab_certified_enabled();
     if core::ptr::fn_addr_eq(rows, per_chunk::<{ MAIN | k::ABV_TRANSFORM_TRIM }, true> as AbWindowRows) {
-        Some(unit::<{ MAIN | k::ABV_TRANSFORM_TRIM }, true>)
+        if cert {
+            Some(unit::<{ MAIN | k::ABV_TRANSFORM_TRIM | k::ABV_BSTATIC_CERTIFIED }, true>)
+        } else {
+            Some(unit::<{ MAIN | k::ABV_TRANSFORM_TRIM }, true>)
+        }
     } else if core::ptr::fn_addr_eq(rows, per_chunk::<{ HELPER | k::ABV_TRANSFORM_TRIM }, true> as AbWindowRows) {
-        Some(unit::<{ HELPER | k::ABV_TRANSFORM_TRIM }, true>)
+        if cert {
+            Some(unit::<{ HELPER | k::ABV_TRANSFORM_TRIM | k::ABV_BSTATIC_CERTIFIED }, true>)
+        } else {
+            Some(unit::<{ HELPER | k::ABV_TRANSFORM_TRIM }, true>)
+        }
     } else {
         None
     }
@@ -2288,10 +2305,10 @@ fn ab_window_unit_plan(rows: AbWindowRows) -> Option<AbWindowUnit> {
 /// A worker's unit form of its `window_plan`; `None` with
 /// [`ENV_NO_ZC_AB_WINDOW_UNIT_CALL`] set or without a plan.
 #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
-fn ab_window_unit_worker_plan(window_plan: Option<AbWindowRows>) -> Option<AbWindowUnit> {
+fn ab_window_unit_worker_plan(window_plan: Option<AbWindowRows>, certified: bool) -> Option<AbWindowUnit> {
     #[cfg(target_arch = "aarch64")]
     if ab_window_unit_enabled() {
-        return window_plan.and_then(ab_window_unit_plan);
+        return window_plan.and_then(|rows| ab_window_unit_plan(rows, certified));
     }
     None
 }
@@ -2374,6 +2391,7 @@ unsafe fn precompute_ab_unit<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
     window_plan: Option<AbWindowRows>,
     window_unit: Option<AbWindowUnitRun>,
     mixed_plan: u8,
+    static_b_certified: bool,
 ) {
     const OUTER_BYTES: usize = (1 << N_MEDIUM) * 64;
     let direct = if FORCE_DIRECT {
@@ -2414,6 +2432,7 @@ unsafe fn precompute_ab_unit<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
             unit_chunks,
             out,
             true,
+            static_b_certified,
         );
         return;
     }
@@ -5849,9 +5868,9 @@ pub fn round1_shift_reduce_extract_c_packed_padded_with_precomputed_ab(
     let eq_hi = &eq.hi;
     let (within_outer_mask, b_med_counts) = build_b_med_counts(padding);
     let ab_inner_bytes = ab_inner.as_bytes();
-    let split_ab_c = std::env::var_os("FLOCK_NO_ZC_SPLIT_AB_C").is_none();
-    let direct_ab_rows = std::env::var_os("FLOCK_NO_ZC_DIRECT_AB_ROWS").is_none();
-    let c_drain4 = std::env::var_os("FLOCK_NO_ZC_C_DRAIN4").is_none();
+    let split_ab_c = crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_SPLIT_AB_C").is_none());
+    let direct_ab_rows = crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_DIRECT_AB_ROWS").is_none());
+    let c_drain4 = crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_C_DRAIN4").is_none());
 
     // The challenge-independent AB transform finishes while the commitment is
     // still running. Its challenge-weighted completion is therefore a live
@@ -7791,7 +7810,7 @@ mod tests {
                                                         a_in, b_in, &table, within_outer_mask, &b_med_counts,
                                                         static_layout, context, $nt, false, representation, x0, n,
                                                         base, out.as_mut_ptr(), &mut a_col, &mut b_col, plan,
-                                                        window_unit, mixed_plan,
+                                                        window_unit, mixed_plan, false,
                                                     )
                                                 };
                                                 runs.is_some()
@@ -8007,52 +8026,6 @@ mod tests {
         }
     }
 
-    /// Owned-kernel interleaved A/B of the store flavor at the ranked
-    /// geometry (m=32, BLAKE3 padding). Ignored: ~1.5 GiB and seconds of
-    /// wall; run explicitly with `--ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn ab_precompute_nt_bench() {
-        use crate::zerocheck::univariate_skip::pack_bits;
-        let m = 32usize;
-        let total_bits = 1usize << m;
-        let padding = PaddingSpec {
-            k_log: 14,
-            useful_bits_per_block: 15_409,
-        };
-        let mut rng = Rng::new(0xBE9C4);
-        let mut a = rng.bits(total_bits);
-        let mut b = rng.bits(total_bits);
-        let block_size = 1usize << padding.k_log;
-        for blk in 0..(total_bits / block_size) {
-            for j in padding.useful_bits_per_block..block_size {
-                a[blk * block_size + j] = false;
-                b[blk * block_size + j] = false;
-            }
-        }
-        let (a_p, b_p) = (pack_bits(&a), pack_bits(&b));
-        drop(a);
-        drop(b);
-        let table = make_inv_table();
-        // Warmup one of each, then interleave measured reps. `compact = true`
-        // exercises the shipped QS3 path (dead tail rows never stored).
-        for nt in [false, true] {
-            let _ = precompute_round1_ab_inner_packed_padded_with_flavor(
-                &a_p, &b_p, m, K_SKIP, &table, &padding, nt, true, None,
-            );
-        }
-        for rep in 0..4 {
-            for nt in [rep % 2 == 1, rep % 2 == 0] {
-                let t0 = std::time::Instant::now();
-                let out = precompute_round1_ab_inner_packed_padded_with_flavor(
-                    &a_p, &b_p, m, K_SKIP, &table, &padding, nt, true, None,
-                );
-                let ms = t0.elapsed().as_secs_f64() * 1e3;
-                println!("rep={rep} nt={nt}: {ms:.2} ms");
-                drop(out);
-            }
-        }
-    }
 
     #[cfg(target_arch = "aarch64")]
     #[test]
@@ -8531,67 +8504,6 @@ mod tests {
             .expect("bstatic oracle thread");
     }
 
-    /// Local timing probe for the static-B Horner rows (not a correctness
-    /// test): 64 chunks, both windows, B rows forced to their static masks.
-    /// Run with `cargo test --profile challenge -p flock-core --lib
-    /// bstatic_horner_rows_timing -- --ignored --nocapture`, several times,
-    /// alternating with the build under comparison.
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    #[ignore]
-    fn bstatic_horner_rows_timing() {
-        let table = make_inv_table();
-        let mut rng = Rng::new(0xB57A_71C0_7131_0001);
-        let context =
-            kernels::aarch64::prepare_static_b_context_with_policy(&table, true, false, false)
-                .expect("enabled static-B context");
-        let kernels::aarch64::StaticBContext::Prepared { partials, .. } = context else {
-            unreachable!("prepared static-B context");
-        };
-        const CHUNKS: usize = 64;
-        let a_packed: Vec<u8> =
-            (0..CHUNKS * 2048 + 64).map(|_| (rng.next_u64() & 0xff) as u8).collect();
-        let mut b: Vec<u8> =
-            (0..CHUNKS * 2048 + 64).map(|_| (rng.next_u64() >> 9 & 0xff) as u8).collect();
-        for c in 0..CHUNKS {
-            for w in 0..2usize {
-                let (lo, hi) = kernels::aarch64::BSTATIC_HORNER_WINDOW_ROWS[w];
-                for b_med in lo..hi {
-                    let blk = w * (1 << N_MEDIUM) + b_med;
-                    for k in 0..N_CHUNKS {
-                        let off = c * 2048 + w * 1024 + b_med * N_CHUNKS * 8 + k * N_CHUNKS;
-                        let (mask, expected) = kernels::aarch64::BSTATIC_MASKS[blk][k];
-                        let word = u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
-                        b[off..off + 8].copy_from_slice(&((word & !mask) | expected).to_le_bytes());
-                    }
-                }
-            }
-        }
-        let mut out = vec![0u8; 16 * 64];
-        let mut times = Vec::new();
-        let mut sum = 0u64;
-        const REPS: usize = 40;
-        for _trial in 0..25 {
-            let t0 = std::time::Instant::now();
-            for _ in 0..REPS {
-                for c in 0..CHUNKS {
-                    for w in 0..2usize {
-                        kernels::aarch64::bstatic_horner_window_rows::<0>(
-                            w, &a_packed, &b, &table, c * 2048 + w * 1024, partials, &mut out, false,
-                        );
-                        sum = sum.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                            ^ u64::from_le_bytes(out[5 * 64..5 * 64 + 8].try_into().unwrap());
-                    }
-                }
-            }
-            times.push(t0.elapsed().as_secs_f64() * 1e9 / (REPS * CHUNKS * 26) as f64);
-        }
-        times.sort_by(|x, y| x.partial_cmp(y).unwrap());
-        eprintln!(
-            "[ab-row-timing] static-B Horner rows: min {:.3} p25 {:.3} median {:.3} ns per row, checksum {:016x}",
-            times[0], times[6], times[12], sum
-        );
-    }
 
     /// The static-B window rows with the bounds check hoisted to one per
     /// window (`FLOCK_NO_ZC_AB_ROW_SETUP_HOIST` off) against the per-row form
@@ -9065,197 +8977,7 @@ mod tests {
         assert_eq!(checked, 24 * 3 * 2 * 3);
     }
 
-    /// Local timing probe for the two forms of the static-B Horner rows (not
-    /// a correctness test): 64 chunks, both windows, B rows forced to their
-    /// static masks, the forms alternated in one process. Run with `cargo
-    /// test --profile challenge -p flock-core --lib ab_kara_rows_timing --
-    /// --ignored --nocapture` on a quiet machine.
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    #[ignore = "timing probe"]
-    fn ab_kara_rows_timing() {
-        use kernels::aarch64::{AB_ROWS_VARIANT, ABV_KARA_UNSCALED, ABV_NOSW, ABV_Z, ABV_KARA_SCALED_UNSCALED, ABV_Z_REC, ABV_Z_SCALED};
-        let table = make_inv_table();
-        let mut rng = Rng::new(0xB57A_71C0_7131_0005);
-        let context =
-            kernels::aarch64::prepare_static_b_context_with_policy(&table, true, false, false)
-                .expect("enabled static-B context");
-        let kernels::aarch64::StaticBContext::Prepared { partials, .. } = context else {
-            unreachable!("prepared static-B context");
-        };
-        const CHUNKS: usize = 64;
-        let a_packed: Vec<u8> =
-            (0..CHUNKS * 2048 + 64).map(|_| (rng.next_u64() & 0xff) as u8).collect();
-        let mut b: Vec<u8> =
-            (0..CHUNKS * 2048 + 64).map(|_| (rng.next_u64() >> 9 & 0xff) as u8).collect();
-        for c in 0..CHUNKS {
-            for w in 0..2usize {
-                let (lo, hi) = kernels::aarch64::BSTATIC_HORNER_WINDOW_ROWS[w];
-                for b_med in lo..hi {
-                    let blk = w * (1 << N_MEDIUM) + b_med;
-                    for k in 0..N_CHUNKS {
-                        let off = c * 2048 + w * 1024 + b_med * N_CHUNKS * 8 + k * N_CHUNKS;
-                        let (mask, expected) = kernels::aarch64::BSTATIC_MASKS[blk][k];
-                        let word = u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
-                        b[off..off + 8].copy_from_slice(&((word & !mask) | expected).to_le_bytes());
-                    }
-                }
-            }
-        }
-        let mut out = vec![0u8; 16 * 64];
-        const REPS: usize = 40;
-        type RowsFn = fn(usize, &[u8], &[u8], &InvNttTableByteSingleGf8, usize, &'static [[u8; 64]; 248], &mut [u8], bool);
-        use kernels::aarch64::{bstatic_horner_window_rows as bw, ABV_INLINE_WINDOW as IW, ABV_KARA as KA};
-        let all: Vec<(&str, RowsFn)> = vec![
-            ("k3 default (z plain, x4 Kara)", bw::<{ kernels::aarch64::AB_Z_VARIANT | IW }>),
-            ("z both rec nosw", bw::<{ AB_ROWS_VARIANT | ABV_KARA_UNSCALED | ABV_Z | ABV_Z_SCALED | ABV_Z_REC | ABV_NOSW }>),
-            ("z plain, x4 Kara unscaled", bw::<{ AB_ROWS_VARIANT | ABV_KARA_UNSCALED | ABV_Z | ABV_Z_REC | ABV_NOSW | ABV_KARA_SCALED_UNSCALED }>),
-            ("V=0 plain (helper form)", bw::<0>),
-            ("V=0 plain inline", bw::<{ IW }>),
-            ("Kara unscaled (pre-k3)", bw::<{ AB_ROWS_VARIANT | ABV_KARA_UNSCALED }>),
-            ("z both rec, sw partials", bw::<{ KA | IW | ABV_KARA_UNSCALED | ABV_Z | ABV_Z_SCALED | ABV_Z_REC }>),
-            ("z both, split tables nosw", bw::<{ KA | IW | ABV_KARA_UNSCALED | ABV_Z | ABV_Z_SCALED | ABV_NOSW }>),
-            ("HZ nosw (per-row calls)", bw::<{ kernels::aarch64::ABV_HZ | ABV_NOSW }>),
-            ("HZ nosw inline", bw::<{ kernels::aarch64::ABV_HZ | ABV_NOSW | IW }>),
-            ("HZ, sw partials", bw::<{ kernels::aarch64::ABV_HZ }>),
-            ("V=0 nosw partials", bw::<{ ABV_NOSW }>),
-        ];
-        let pick: Vec<usize> = std::env::var("FLOCK_PROBE_FORMS")
-            .map(|v| v.split(',').map(|x| x.parse().unwrap()).collect())
-            .unwrap_or_else(|_| (0..all.len()).collect());
-        let forms: Vec<(&str, RowsFn)> = pick.iter().map(|&i| all[i]).collect();
-        let f = forms.len();
-        let mut times: Vec<Vec<f64>> = vec![Vec::new(); f];
-        let mut sums = vec![0u64; f];
-        for round in 0..26 {
-            for k in 0..f {
-                let form = (k + round) % f;
-                let run = forms[form].1;
-                let mut sum = 0u64;
-                let t0 = std::time::Instant::now();
-                for _ in 0..REPS {
-                    for c in 0..CHUNKS {
-                        for w in 0..2usize {
-                            let base = c * 2048 + w * 1024;
-                            run(w, &a_packed, &b, &table, base, partials, &mut out, false);
-                            sum = sum.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                                ^ u64::from_le_bytes(out[5 * 64..5 * 64 + 8].try_into().unwrap());
-                        }
-                    }
-                }
-                if round > 0 {
-                    times[form].push(t0.elapsed().as_secs_f64() * 1e9 / (REPS * CHUNKS * 26) as f64);
-                }
-                sums[form] = sum;
-            }
-        }
-        assert!(sums.iter().all(|&x| x == sums[0]), "forms disagree");
-        for (form, t) in times.iter_mut().enumerate() {
-            t.sort_by(|x, y| x.partial_cmp(y).unwrap());
-            eprintln!(
-                "[ab-kara-timing] {:2} {:32} min {:.3} p25 {:.3} median {:.3} ns per row, checksum {:016x}",
-                pick[form], forms[form].0, t[0], t[6], t[12], sums[form]
-            );
-        }
-    }
 
-    /// Local timing probe of the production static-B window form (hoisted
-    /// bounds check) against candidate variant bits on top of it (not a
-    /// correctness test; the forms' checksums must agree). Same harness as
-    /// [`ab_kara_rows_timing`]. `FLOCK_PROBE_FORMS=0,1` picks forms.
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    #[ignore = "timing probe"]
-    fn ab_rows_variant_timing() {
-        use kernels::aarch64::{
-            bstatic_horner_window_rows_impl as imp, AB_Z_VARIANT, ABV_BSTATIC_Z, ABV_INLINE_WINDOW,
-            ABV_KARA_SCALED_UNSCALED, ABV_KARA_SLOT, ABV_KARA_XOR16, ABV_Z_MT,
-        };
-        const V0: u32 = AB_Z_VARIANT | ABV_INLINE_WINDOW | ABV_KARA_XOR16 | ABV_BSTATIC_Z;
-        // The production main-pool unit instance: `AB_UNIT_MAIN | ABV_Z_OUT3`.
-        const PROD: u32 = V0 | ABV_KARA_SLOT | kernels::aarch64::ABV_HORNER2 | kernels::aarch64::ABV_Z_OUT3;
-        let table = make_inv_table();
-        let mut rng = Rng::new(0xB57A_71C0_7131_0005);
-        let context =
-            kernels::aarch64::prepare_static_b_context_with_policy(&table, true, false, false)
-                .expect("enabled static-B context");
-        let kernels::aarch64::StaticBContext::Prepared { partials, .. } = context else {
-            unreachable!("prepared static-B context");
-        };
-        const CHUNKS: usize = 64;
-        let a_packed: Vec<u8> =
-            (0..CHUNKS * 2048 + 64).map(|_| (rng.next_u64() & 0xff) as u8).collect();
-        let mut b: Vec<u8> =
-            (0..CHUNKS * 2048 + 64).map(|_| (rng.next_u64() >> 9 & 0xff) as u8).collect();
-        for c in 0..CHUNKS {
-            for w in 0..2usize {
-                let (lo, hi) = kernels::aarch64::BSTATIC_HORNER_WINDOW_ROWS[w];
-                for b_med in lo..hi {
-                    let blk = w * (1 << N_MEDIUM) + b_med;
-                    for k in 0..N_CHUNKS {
-                        let off = c * 2048 + w * 1024 + b_med * N_CHUNKS * 8 + k * N_CHUNKS;
-                        let (mask, expected) = kernels::aarch64::BSTATIC_MASKS[blk][k];
-                        let word = u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
-                        b[off..off + 8].copy_from_slice(&((word & !mask) | expected).to_le_bytes());
-                    }
-                }
-            }
-        }
-        let mut out = vec![0u8; 16 * 64];
-        const REPS: usize = 40;
-        type RowsFn = fn(usize, &[u8], &[u8], &InvNttTableByteSingleGf8, usize, &'static [[u8; 64]; 248], &mut [u8], bool);
-        let all: Vec<(&str, RowsFn)> = vec![
-            ("production (hoisted)", imp::<{ V0 }, true>),
-            ("+ x4 Kara unscaled", imp::<{ V0 | ABV_KARA_SCALED_UNSCALED }, true>),
-            ("+ KARA_SLOT", imp::<{ V0 | ABV_KARA_SLOT }, true>),
-            ("+ Z_MT", imp::<{ V0 | ABV_Z_MT }, true>),
-            ("+ KARA_SLOT + Z_MT", imp::<{ V0 | ABV_KARA_SLOT | ABV_Z_MT }, true>),
-            ("+ HORNER2", imp::<{ V0 | kernels::aarch64::ABV_HORNER2 }, true>),
-            ("+ KARA_SLOT + Z_MT + HORNER2", imp::<{ V0 | ABV_KARA_SLOT | ABV_Z_MT | kernels::aarch64::ABV_HORNER2 }, true>),
-            ("E-core HZ", imp::<{ kernels::aarch64::AB_HZ_VARIANT }, false>),
-            ("E-core HZ + HORNER2", imp::<{ kernels::aarch64::AB_HZ_VARIANT | kernels::aarch64::ABV_HORNER2 }, false>),
-            ("prod (OUT3)", imp::<{ PROD }, true>),
-            ("prod + FUSE", imp::<{ PROD | kernels::aarch64::ABV_FUSE }, true>),
-            ("E HZ+H2 + FUSE", imp::<{ kernels::aarch64::AB_HZ_VARIANT | kernels::aarch64::ABV_HORNER2 | kernels::aarch64::ABV_FUSE }, false>),
-        ];
-        let pick: Vec<usize> = std::env::var("FLOCK_PROBE_FORMS")
-            .map(|v| v.split(',').map(|x| x.parse().unwrap()).collect())
-            .unwrap_or_else(|_| (0..all.len()).collect());
-        let forms: Vec<(&str, RowsFn)> = pick.iter().map(|&i| all[i]).collect();
-        let f = forms.len();
-        let mut times: Vec<Vec<f64>> = vec![Vec::new(); f];
-        let mut sums = vec![0u64; f];
-        for round in 0..41 {
-            for k in 0..f {
-                let form = (k + round) % f;
-                let run = forms[form].1;
-                let mut sum = 0u64;
-                let t0 = std::time::Instant::now();
-                for _ in 0..REPS {
-                    for c in 0..CHUNKS {
-                        for w in 0..2usize {
-                            let base = c * 2048 + w * 1024;
-                            run(w, &a_packed, &b, &table, base, partials, &mut out, false);
-                            sum = sum.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                                ^ u64::from_le_bytes(out[5 * 64..5 * 64 + 8].try_into().unwrap());
-                        }
-                    }
-                }
-                if round > 0 {
-                    times[form].push(t0.elapsed().as_secs_f64() * 1e9 / (REPS * CHUNKS * 26) as f64);
-                }
-                sums[form] = sum;
-            }
-        }
-        assert!(sums.iter().all(|&x| x == sums[0]), "forms disagree");
-        for (form, t) in times.iter_mut().enumerate() {
-            t.sort_by(|x, y| x.partial_cmp(y).unwrap());
-            eprintln!(
-                "[ab-v-timing] {:2} {:32} min {:.3} p25 {:.3} median {:.3} ns per row, checksum {:016x}",
-                pick[form], forms[form].0, t[0], t[10], t[20], sums[form]
-            );
-        }
-    }
 
     /// The unrolled window run of the Horner static-B kernel writes exactly the
     /// rows the per-row entry writes, for guard-satisfying and random B.

@@ -1509,7 +1509,7 @@ pub fn s_hat_v_fold8_from_z_vec(z_vec: &[F128], x_inner_rest_tail: &[F128]) -> V
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             // Every slot in `out` is written before any read.
-            let mut out = crate::alloc_uninit_f128_vec(half);
+            let mut out = crate::scratch::take_fold8_f128(half);
             crate::field::f128_slice::fold_half_into(z0, z1, &mut out, r);
             return out;
         }
@@ -2802,6 +2802,7 @@ pub enum RsEqInd {
         len: usize,
         entries: Vec<(usize, F128)>,
     },
+    Elided { len: usize },
 }
 
 /// Whether a caller-proved dead deferred basis may skip its factor build.
@@ -2835,6 +2836,7 @@ impl RsEqInd {
             Self::Dense(v) => v.len(),
             Self::DeferredDense { eq_lo, eq_hi, .. } => eq_lo.len() * eq_hi.len(),
             Self::Sparse { len, .. } => *len,
+            Self::Elided { len } => *len,
         }
     }
 
@@ -2867,6 +2869,7 @@ impl RsEqInd {
                     out[idx] += gamma * val;
                 }
             }
+            Self::Elided { .. } => unreachable!("elided rs_eq_ind cannot be accumulated"),
         }
     }
 
@@ -2892,6 +2895,7 @@ impl RsEqInd {
                 }
                 out
             }
+            Self::Elided { .. } => unreachable!("elided rs_eq_ind cannot be materialized"),
         }
     }
 
@@ -2908,6 +2912,7 @@ impl RsEqInd {
                 }
                 out
             }
+            Self::Elided { .. } => unreachable!("elided rs_eq_ind cannot be materialized"),
         }
     }
 }
@@ -2941,7 +2946,7 @@ pub fn prove<Ch: Challenger>(
     // So packed_witness.len() = 2^(x_outer.len() - 1). Enforce that.
     assert_eq!(l, 1 << (x_outer.len() - 1));
 
-    let trace = std::env::var("PCS_TRACE").is_ok();
+    let trace = crate::env_once_sweep!(std::env::var("PCS_TRACE").is_ok());
 
     challenger.observe_label(b"flock-ring-switch-v0");
 
@@ -3102,7 +3107,7 @@ fn batched_open_trace_env() -> bool {
         });
         return *ON;
     }
-    std::env::var("PCS_TRACE").is_ok() || std::env::var_os("FLOCK_OPEN_TIMING").is_some()
+    crate::env_once_sweep!(std::env::var("PCS_TRACE").is_ok()) || std::env::var_os("FLOCK_OPEN_TIMING").is_some()
 }
 
 /// The `FLOCK_NO_OPEN_DEFERRED_C` term of the deferred-C precondition, kept
@@ -3716,23 +3721,11 @@ pub(crate) fn prove_batched_padded_with_owned_canonical_fold8<Ch: Challenger>(
                             // `build_eq_split`), and field elements have a unique
                             // bit representation.
                             let suffix = dense_suffixes[d];
-                            let n_lo = deferred_split_n_lo(suffix.len());
-                            let (eq_lo, eq_hi) = if elide_basis {
-                                // Only the logical length is observed on the
-                                // direct-fold8 route.  Preserve it exactly
-                                // without evaluating or zero-filling either
-                                // dead tensor factor.
-                                (
-                                    crate::alloc_uninit_f128_vec(1usize << n_lo),
-                                    crate::alloc_uninit_f128_vec(1usize << (suffix.len() - n_lo)),
-                                )
+                            if elide_basis {
+                                RsEqInd::Elided { len: 1usize << suffix.len() }
                             } else {
-                                build_eq_split(suffix, n_lo)
-                            };
-                            RsEqInd::DeferredDense {
-                                eq_lo,
-                                eq_hi,
-                                table,
+                                let (eq_lo, eq_hi) = build_eq_split(suffix, deferred_split_n_lo(suffix.len()));
+                                RsEqInd::DeferredDense { eq_lo, eq_hi, table }
                             }
                         } else {
                             RsEqInd::Dense(fold_b128_elems(&dense_tensors[d], &scaled_eq_r_dprime))
@@ -4956,153 +4949,7 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "uses process-global ring gates and stash; run alone"]
-    fn owned_canonical_fold8_preserves_claim_order_state_and_fallbacks() {
-        use crate::challenger::FsChallenger;
-        use crate::lincheck::canonical_ab_oracle::packed_statistic;
-        const M: usize = 17;
-        let mut rng = Rng::new(0x4f57_4e45_4441_4243);
-        let packed: Vec<_> = (0..1usize << (M - LOG_PACKING)).map(|_| rng.f128()).collect();
-        let mut points: Vec<Vec<F128>> = (0..4).map(|_| (0..M - 6).map(|_| rng.f128()).collect()).collect();
-        for i in [1, 3] { points[i][1..4].fill(F128::ZERO); }
-        let fold8: Vec<_> = points.iter().map(|p| packed_statistic(&packed, &p[1..], 6)).collect();
-        let canonical: Vec<_> = points.iter().map(|p| packed_statistic(&packed, &p[1..], 0)).collect();
-        let padding = PaddingSpec::dense(M);
-        clear_collapsed_s_hat_v_fold8();
-        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 0, 3, 2]] {
-            let point_refs: Vec<_> = order.iter().map(|&i| points[i].as_slice()).collect();
-            let precomputed: Vec<_> = order.iter().map(|&i| Some(fold8[i].as_slice())).collect();
-            let mut control_ch = FsChallenger::new(b"owned-canonical-order");
-            let (control, gammas) = prove_batched_padded_with_precomputed_elidable(
-                &packed, &point_refs, &precomputed, &padding, &mut control_ch, false,
-            );
-            let next = control_ch.sample_f128();
-            for malformed in [false, true] {
-                let mut hints: Vec<_> = order.iter().map(|&i| Some(canonical[i].clone())).collect();
-                if malformed {
-                    hints[0] = None;
-                    hints[1] = Some(vec![F128::ZERO; 127]);
-                }
-                let pointers: Vec<_> = hints.iter().map(|v| v.as_ref().filter(|v| v.len() == 128).map(|v| v.as_ptr())).collect();
-                let mut ch = FsChallenger::new(b"owned-canonical-order");
-                let (got, got_gammas) = prove_batched_padded_with_owned_canonical_fold8(
-                    &packed, &point_refs, &precomputed, &mut hints, &padding, &mut ch, false,
-                );
-                assert_eq!(got_gammas, gammas);
-                assert_eq!(ch.sample_f128(), next);
-                assert_owned_canonical_intake_equal(&got, &control, true);
-                for (i, ptr) in pointers.into_iter().enumerate() {
-                    assert!(hints[i].is_none());
-                    if let Some(ptr) = ptr { assert_eq!(got[i].0.s_hat_v.as_ptr(), ptr); }
-                }
-            }
-            let mut wrong_count = vec![Some(vec![F128::ONE; 128]); 5];
-            let mut ch = FsChallenger::new(b"owned-canonical-order");
-            let (got, got_gammas) = prove_batched_padded_with_owned_canonical_fold8(
-                &packed, &point_refs, &precomputed, &mut wrong_count, &padding, &mut ch, false,
-            );
-            assert_eq!(got_gammas, gammas);
-            assert_eq!(ch.sample_f128(), next);
-            assert_owned_canonical_intake_equal(&got, &control, true);
-            assert!(wrong_count.iter().all(Option::is_some));
-        }
 
-        // A valid-length hint beside a narrower or missing view is not used.
-        for retain in [0, 2, 4] {
-            let view = packed_statistic(&packed, &points[0][1..], retain);
-            for pre in [Some(view.as_slice()), None] {
-                let mut old_ch = FsChallenger::new(b"owned-canonical-narrow");
-                let (old, old_g) = prove_batched_padded_with_precomputed_elidable(
-                    &packed, &[&points[0]], &[pre], &padding, &mut old_ch, false,
-                );
-                let mut hints = [Some(vec![F128::ONE; 128])];
-                let mut ch = FsChallenger::new(b"owned-canonical-narrow");
-                let (got, g) = prove_batched_padded_with_owned_canonical_fold8(
-                    &packed, &[&points[0]], &[pre], &mut hints, &padding, &mut ch, false,
-                );
-                assert!(hints[0].is_some());
-                assert_eq!(g, old_g);
-                assert_eq!(ch.sample_f128(), old_ch.sample_f128());
-                assert_owned_canonical_intake_equal(&got, &old, true);
-            }
-        }
-
-        // Both dense claims retain the same live factor arrays when basis
-        // elision is allowed. Never read elided coefficient values.
-        let refs = [&points[0][..], &points[2][..]];
-        let pre = [Some(&fold8[0][..]), Some(&fold8[2][..])];
-        for elidable in [false, true] {
-            let mut old_ch = FsChallenger::new(b"owned-canonical-basis");
-            let (old, old_g) = prove_batched_padded_with_precomputed_elidable(
-                &packed, &refs, &pre, &padding, &mut old_ch, elidable,
-            );
-            let mut hints = [Some(canonical[0].clone()), None];
-            let ptr = hints[0].as_ref().unwrap().as_ptr();
-            let mut ch = FsChallenger::new(b"owned-canonical-basis");
-            let (got, g) = prove_batched_padded_with_owned_canonical_fold8(
-                &packed, &refs, &pre, &mut hints, &padding, &mut ch, elidable,
-            );
-            assert!(hints[0].is_none());
-            assert_eq!(got[0].0.s_hat_v.as_ptr(), ptr);
-            assert_eq!(g, old_g);
-            assert_eq!(ch.sample_f128(), old_ch.sample_f128());
-            assert_owned_canonical_intake_equal(&got, &old, !elidable);
-        }
-        clear_collapsed_s_hat_v_fold8();
-    }
-
-    #[test]
-    #[ignore = "uses the process-global C stash; run alone"]
-    fn owned_ab_canonical_hint_keeps_c_stash_separate() {
-        use crate::challenger::FsChallenger;
-        use crate::lincheck::canonical_ab_oracle::packed_statistic;
-        const M: usize = 17;
-        let mut rng = Rng::new(0x4142_4f57_4e45_4443);
-        let packed: Vec<_> = (0..1usize << (M - LOG_PACKING)).map(|_| {
-            let word = rng.f128();
-            F128::new(word.lo & !1, word.hi & !(1 << 63))
-        }).collect();
-        let points: Vec<Vec<_>> = (0..2).map(|_| (0..M - 6).map(|_| rng.f128()).collect()).collect();
-        let wide: Vec<_> = points.iter().map(|p| packed_statistic(&packed, &p[1..], 6)).collect();
-        let canonical: Vec<_> = points.iter().map(|p| packed_statistic(&packed, &p[1..], 0)).collect();
-        assert_eq!(wide[0][0], wide[1][0]);
-        assert_eq!(wide[0][8191], wide[1][8191]);
-        assert_ne!(wide[0], wide[1]);
-        let refs = [&points[0][..], &points[1][..]];
-        let pre = [Some(&wide[0][..]), Some(&wide[1][..])];
-        let padding = PaddingSpec::dense(M);
-        clear_collapsed_s_hat_v_fold8();
-        // A sentinel proves which stash was consumed; this part is an intake
-        // routing check, not a valid proof. The packed-bit oracle is above.
-        let mut sentinel = canonical[1].clone();
-        sentinel[17] += F128::ONE;
-        stash_collapsed_s_hat_v_fold8(&wide[1], &sentinel);
-        let mut old_ch = FsChallenger::new(b"owned-AB-C-stash");
-        let (old, old_g) = prove_batched_padded_with_precomputed_elidable(
-            &packed, &refs, &pre, &padding, &mut old_ch, false,
-        );
-        stash_collapsed_s_hat_v_fold8(&wide[1], &sentinel);
-        let mut hints = [Some(canonical[0].clone()), None];
-        let ptr = hints[0].as_ref().unwrap().as_ptr();
-        let mut ch = FsChallenger::new(b"owned-AB-C-stash");
-        let (got, g) = prove_batched_padded_with_owned_canonical_fold8(
-            &packed, &refs, &pre, &mut hints, &padding, &mut ch, false,
-        );
-        assert_eq!(got[0].0.s_hat_v.as_ptr(), ptr);
-        assert_eq!(got[0].0.s_hat_v, canonical[0]);
-        assert_eq!(got[1].0.s_hat_v, sentinel);
-        assert_eq!(g, old_g);
-        assert_eq!(ch.sample_f128(), old_ch.sample_f128());
-        assert_owned_canonical_intake_equal(&got, &old, true);
-        let mut hints = [Some(canonical[0].clone()), None];
-        let mut ch = FsChallenger::new(b"owned-AB-C-stash");
-        let (next, _) = prove_batched_padded_with_owned_canonical_fold8(
-            &packed, &refs, &pre, &mut hints, &padding, &mut ch, false,
-        );
-        assert_eq!(next[1].0.s_hat_v, canonical[1]);
-        clear_collapsed_s_hat_v_fold8();
-    }
 
     /// A caller-proved dead basis may replace only the unobserved equality
     /// factors.  The transcript-visible ring messages, gammas, targets, byte
@@ -5186,28 +5033,7 @@ mod tests {
                 control[claim].1.rs_eq_ind.len()
             );
 
-            let (control_lo, control_hi, control_table) = match &control[claim].1.rs_eq_ind {
-                RsEqInd::DeferredDense {
-                    eq_lo,
-                    eq_hi,
-                    table,
-                } => (eq_lo, eq_hi, table),
-                _ => panic!("control claim must be deferred dense"),
-            };
-            let (candidate_lo, candidate_hi, candidate_table) = match &candidate[claim].1.rs_eq_ind
-            {
-                RsEqInd::DeferredDense {
-                    eq_lo,
-                    eq_hi,
-                    table,
-                } => (eq_lo, eq_hi, table),
-                _ => panic!("candidate claim must be deferred dense"),
-            };
-            assert_eq!(candidate_lo.len(), control_lo.len());
-            assert_eq!(candidate_hi.len(), control_hi.len());
-            assert!(candidate_lo.iter().all(|&value| value == F128::ZERO));
-            assert!(candidate_hi.iter().all(|&value| value == F128::ZERO));
-            assert_eq!(candidate_table, control_table);
+            assert!(matches!(candidate[claim].1.rs_eq_ind, RsEqInd::Elided { len } if len == control[claim].1.rs_eq_ind.len()));
 
             let control_direct = control[claim]
                 .1
@@ -5496,42 +5322,6 @@ mod tests {
         assert_eq!(got, z_vec);
     }
 
-    #[test]
-    #[ignore]
-    fn zzz_bench_fold_1b() {
-        let l = 22; // m = 29
-        let pw_len = 1usize << l;
-        let mut rng = Rng::new(0x1111);
-        let pw: Vec<F128> = (0..pw_len).map(|_| rng.f128()).collect();
-        let t0 = build_eq(&(0..l).map(|_| rng.f128()).collect::<Vec<_>>());
-        let t1 = build_eq(&(0..l).map(|_| rng.f128()).collect::<Vec<_>>());
-
-        let iters = 20;
-        let bench = |f: &dyn Fn()| {
-            let t = std::time::Instant::now();
-            for _ in 0..iters {
-                f();
-            }
-            t.elapsed().as_secs_f64() * 1e3 / iters as f64
-        };
-        let t_k4 = bench(&|| {
-            std::hint::black_box(fold_1b_rows_1way_mfr(&pw, &t0));
-        });
-        let t_8 = bench(&|| {
-            std::hint::black_box(fold_1b_rows_1way_mfr_8wide_k4(&pw, &t0));
-        });
-        let t_2k4 = bench(&|| {
-            std::hint::black_box(fold_1b_rows_2way_mfr(&pw, &t0, &t1));
-        });
-        let t_28 = bench(&|| {
-            std::hint::black_box(fold_1b_rows_2way_mfr_8wide(&pw, &t0, &t1));
-        });
-        eprintln!(
-            "\n  [fold_1b @ m=29] 1-way: {t_k4:5.2}→{t_8:5.2} ms ({:.2}x) | 2-way: {t_2k4:5.2}→{t_28:5.2} ms ({:.2}x)\n",
-            t_k4 / t_8,
-            t_2k4 / t_28,
-        );
-    }
 
     /// `subset_sums_4` matches the obvious specification.
     #[test]

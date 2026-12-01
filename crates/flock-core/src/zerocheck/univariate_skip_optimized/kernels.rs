@@ -18,10 +18,20 @@ pub(super) mod aarch64;
 
 #[cfg(target_arch = "aarch64")]
 pub(super) use aarch64::StaticBContext;
+#[cfg(target_arch = "aarch64")]
+pub use aarch64::{StaticBCertScope, static_b_cert_scope};
 
 #[cfg(not(target_arch = "aarch64"))]
 #[derive(Clone, Copy)]
 pub(super) struct StaticBContext;
+
+#[cfg(not(target_arch = "aarch64"))]
+pub struct StaticBCertScope;
+
+#[cfg(not(target_arch = "aarch64"))]
+pub unsafe fn static_b_cert_scope(_b_ptr: *const u8, _b_len: usize) -> StaticBCertScope {
+    StaticBCertScope
+}
 
 #[cfg(target_arch = "x86_64")]
 pub(super) mod x86_64;

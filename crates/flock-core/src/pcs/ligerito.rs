@@ -2134,9 +2134,9 @@ fn ranked_dense_final_direct_enabled(
             target_arch = "aarch64",
             target_feature = "aes"
         )),
-        ranked_dense_final_direct_disabled_value(
+        crate::env_once_sweep!(ranked_dense_final_direct_disabled_value(
             std::env::var_os(ENV_NO_LIG_DENSE_FINAL_DIRECT).as_deref(),
-        ),
+        )),
     )
 }
 
@@ -2204,9 +2204,9 @@ fn ranked_dense_low_domain_trunc_enabled(use_dense_final_direct: bool) -> bool {
 
     ranked_dense_low_domain_trunc_policy_selected(
         use_dense_final_direct,
-        ranked_dense_low_domain_trunc_disabled_value(
+        crate::env_once_sweep!(ranked_dense_low_domain_trunc_disabled_value(
             std::env::var_os(ENV_NO_LIG_DENSE_LOW_DOMAIN_TRUNC).as_deref(),
-        ),
+        )),
     )
 }
 
@@ -2298,9 +2298,9 @@ fn ranked_l2_pruned_sparse_ntt_enabled(
             target_arch = "aarch64",
             target_feature = "aes"
         )),
-        ranked_l2_pruned_sparse_ntt_disabled_value(
+        crate::env_once_sweep!(ranked_l2_pruned_sparse_ntt_disabled_value(
             std::env::var_os(ENV_NO_LIG_L2_PRUNED_SPARSE_NTT).as_deref(),
-        ),
+        )),
     )
 }
 
@@ -2416,9 +2416,9 @@ fn ranked_l2_fused_densify_enabled(
             target_arch = "aarch64",
             target_feature = "aes"
         )),
-        ranked_l2_fused_densify_disabled_value(
+        crate::env_once_sweep!(ranked_l2_fused_densify_disabled_value(
             std::env::var_os(ENV_NO_LIG_L2_FUSED_DENSIFY).as_deref(),
-        ),
+        )),
     )
 }
 
@@ -2507,9 +2507,9 @@ fn ranked_l2_fused_final5_enabled(
             target_arch = "aarch64",
             target_feature = "aes"
         )),
-        ranked_l2_fused_final5_disabled_value(
+        crate::env_once_sweep!(ranked_l2_fused_final5_disabled_value(
             std::env::var_os(ENV_NO_LIG_L2_FUSED_FINAL5).as_deref(),
-        ),
+        )),
     )
 }
 
@@ -2596,9 +2596,9 @@ fn ranked_l2_factored_final5_enabled(
             target_arch = "aarch64",
             target_feature = "aes"
         )),
-        ranked_l2_factored_final5_disabled_value(
+        crate::env_once_sweep!(ranked_l2_factored_final5_disabled_value(
             std::env::var_os(ENV_NO_LIG_L2_FACTORED_FINAL5).as_deref(),
-        ),
+        )),
     )
 }
 
@@ -3112,7 +3112,7 @@ fn transpose_forward_ntt_fused_3layer(
     // Read once per group, not per product; an in-process diagnostic can ablate
     // this fold without changing the transpose schedule or prepared twiddles.
     #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-    let pmull_fold = std::env::var_os("FLOCK_NO_TRANSPOSE_PAIR_PMULL").is_none();
+    let pmull_fold = crate::env_once_sweep!(std::env::var_os("FLOCK_NO_TRANSPOSE_PAIR_PMULL").is_none());
 
     type Twiddle = Fused3Twiddle;
 
@@ -3667,7 +3667,7 @@ fn use_ranked_induce_truncated_final_ntt(
             n_queries,
             alpha_len,
         )
-        && std::env::var_os("FLOCK_NO_LIG_INDUCE_TRUNCATED_NTT").is_none()
+        && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_LIG_INDUCE_TRUNCATED_NTT").is_none())
 }
 
 /// Enable the fused final-transpose/ordinary-message pass only at the exact
@@ -3712,7 +3712,7 @@ fn use_ranked_induce_fused_msg(
             n_queries,
             alpha_len,
         )
-        && std::env::var_os("FLOCK_NO_LIG_INDUCE_FUSED_MSG").is_none()
+        && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_LIG_INDUCE_FUSED_MSG").is_none())
 }
 
 /// Independent literal-`1` rollback for the five-product L0 final-three row.
@@ -5895,6 +5895,22 @@ pub(crate) fn ligero_commit(
 }
 
 /// Shared dispatch of [`ligero_commit`] / [`ligero_commit_with_tree_view`].
+/// The per-level `FLOCK_NO_RECURSIVE_FROM_MESSAGE_L{1,2}` term of
+/// [`ligero_commit_select`] (one commit per recursive level), kept once per
+/// process by name (`FLOCK_NO_ENV_ONCE_SWEEP` restores the per-call lookup).
+#[inline]
+fn recursive_from_message_level_clear(name: &str) -> bool {
+    match name {
+        "FLOCK_NO_RECURSIVE_FROM_MESSAGE_L1" => crate::env_once_sweep!(
+            std::env::var_os("FLOCK_NO_RECURSIVE_FROM_MESSAGE_L1").is_none()
+        ),
+        "FLOCK_NO_RECURSIVE_FROM_MESSAGE_L2" => crate::env_once_sweep!(
+            std::env::var_os("FLOCK_NO_RECURSIVE_FROM_MESSAGE_L2").is_none()
+        ),
+        _ => std::env::var_os(name).is_none(),
+    }
+}
+
 fn ligero_commit_select(
     poly: &[F128],
     log_msg_cols: usize,
@@ -5910,7 +5926,7 @@ fn ligero_commit_select(
         _ => None,
     };
     let recursive_from_message_shape = kind == HashKind::Blake3 && level_opt_out.is_some();
-    let level_enabled = level_opt_out.is_some_and(|name| std::env::var_os(name).is_none());
+    let level_enabled = level_opt_out.is_some_and(recursive_from_message_level_clear);
     let fuse_from_message = cfg!(all(
         target_os = "macos",
         target_arch = "aarch64",
@@ -6408,7 +6424,7 @@ fn prove_trace_env() -> bool {
         });
         return *ON;
     }
-    std::env::var("LIG_PROVE_TRACE").is_ok() || std::env::var_os("FLOCK_OPEN_TIMING").is_some()
+    crate::env_once_sweep!(std::env::var("LIG_PROVE_TRACE").is_ok()) || std::env::var_os("FLOCK_OPEN_TIMING").is_some()
 }
 
 /// [`c2::enabled`] with the `FLOCK_NO_LIG_C2` value kept the same way (the
@@ -6437,8 +6453,8 @@ fn commit_trace_env() -> bool {
         });
         return *ON;
     }
-    std::env::var_os("LIG_PROVE_TRACE").is_some()
-        || std::env::var_os("FLOCK_OPEN_TIMING").is_some()
+    crate::env_once_sweep!(std::env::var_os("LIG_PROVE_TRACE").is_some())
+        || crate::env_once_sweep!(std::env::var_os("FLOCK_OPEN_TIMING").is_some())
 }
 
 /// The `FLOCK_NO_RECURSIVE_FROM_MESSAGE` term of the recursive commit
@@ -6451,7 +6467,7 @@ fn recursive_from_message_env_clear() -> bool {
         });
         return *CLEAR;
     }
-    std::env::var_os("FLOCK_NO_RECURSIVE_FROM_MESSAGE").is_none()
+    crate::env_once_sweep!(std::env::var_os("FLOCK_NO_RECURSIVE_FROM_MESSAGE").is_none())
 }
 
 /// The `FLOCK_NO_L1_TREE_VIEW` (exact `'1'`) term of
@@ -6464,7 +6480,7 @@ fn l1_tree_view_env_on() -> bool {
         });
         return *ON;
     }
-    std::env::var("FLOCK_NO_L1_TREE_VIEW").map_or(true, |v| v != "1")
+    crate::env_once_sweep!(std::env::var("FLOCK_NO_L1_TREE_VIEW").map_or(true, |v| v != "1"))
 }
 
 /// The environment term of [`ranked_fold2_enabled`], kept the same way.
@@ -6728,6 +6744,18 @@ fn round_msg_and_eval_lsb_factorized_eq_split(
     eq_hi: &[F128],
     z_0: F128,
 ) -> (SumcheckMessage, F128) {
+    round_msg_and_eval_lsb_factorized_eq_split_arm(f, eq_lo, eq_hi, z_0, lig_fold_caller_first_enabled())
+}
+
+/// [`round_msg_and_eval_lsb_factorized_eq_split`] with the caller-first arm
+/// explicit (`false` = the rayon reduction), so tests can compare both.
+fn round_msg_and_eval_lsb_factorized_eq_split_arm(
+    f: &[F128],
+    eq_lo: &[F128],
+    eq_hi: &[F128],
+    z_0: F128,
+    caller_first: bool,
+) -> (SumcheckMessage, F128) {
     use rayon::prelude::*;
 
     assert!(eq_lo.len().is_power_of_two() && eq_lo.len() >= 2);
@@ -6757,6 +6785,25 @@ fn round_msg_and_eval_lsb_factorized_eq_split(
             s += s_chunk * hi_weight;
         }
         (a, s)
+    } else if caller_first {
+        // The `par_chunks(2 * eq_lo.len())` grid below: one chunk per
+        // `eq_hi` entry (`f.len() == 2 * eq_lo.len() * eq_hi.len()`).
+        let chunk_len = 2 * eq_lo.len();
+        let n_chunks = eq_hi.len();
+        let mut partials = vec![(F128::ZERO, F128::ZERO); n_chunks];
+        let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
+        crate::epool::run_caller_first_chunks(n_chunks, &|hi| {
+            let start = hi * chunk_len;
+            let (a_chunk, s_chunk) =
+                crate::field::f128_slice::round0_factorized_eq(&f[start..start + chunk_len], eq_lo);
+            let hi_weight = eq_hi[hi];
+            // SAFETY: the drain runs each `hi` exactly once, so each partial
+            // slot has one writer, published before the merge reads it.
+            unsafe {
+                partials_base.ptr().add(hi).write((a_chunk * hi_weight, s_chunk * hi_weight));
+            }
+        });
+        merge_chunk_partials(&partials)
     } else {
         f.par_chunks(2 * eq_lo.len())
             .zip(eq_hi.par_iter())
@@ -6828,6 +6875,29 @@ fn lig_fold_hetero_enabled() -> bool {
     *ON.get_or_init(|| !std::env::var("FLOCK_NO_LIG_FOLD_HETERO").is_ok_and(|v| v == "1"))
 }
 
+/// Caller-first main-pool fold passes (`FLOCK_NO_LIG_FOLD_CF`, any value,
+/// restores the rayon `par_chunks` reductions). Ported from accepted
+/// submission c1fbbc9e (ercumentyildirim). The fold/message passes that stay
+/// on the main pool (below the hetero floor: the mid recursive rounds, a few
+/// chunks each) and the split-OOD round message run through
+/// [`crate::epool::run_caller_first_chunks`]: the calling thread starts on
+/// chunk 0 at once and never parks on a pool latch. Same chunk grid, same
+/// per-chunk kernel and base; each chunk writes its own outputs and its own
+/// partial slot, and the partials are XOR-merged (order-free in GF(2^128)),
+/// so bytes are identical. Read once per process.
+fn lig_fold_caller_first_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_LIG_FOLD_CF").is_none())
+}
+
+/// XOR-merge per-chunk `(u_0, u_2)` partials in chunk-index order.
+#[inline]
+fn merge_chunk_partials(partials: &[(F128, F128)]) -> (F128, F128) {
+    partials
+        .iter()
+        .fold((F128::ZERO, F128::ZERO), |(a0, a2), &(c0, c2)| (a0 + c0, a2 + c2))
+}
+
 /// Same contract for the dense recursive-commit basis induction sweep:
 /// `FLOCK_NO_LIG_INDUCE_HETERO=1` (exactly `"1"`) restores the incumbent
 /// main-pool-only per-worker query split.
@@ -6865,6 +6935,19 @@ fn fold_and_msg_lsb_into(
     r: F128,
     nf: &mut Vec<F128>,
     nb: &mut Vec<F128>,
+) -> SumcheckMessage {
+    fold_and_msg_lsb_into_arm(f, b, r, nf, nb, lig_fold_caller_first_enabled())
+}
+
+/// [`fold_and_msg_lsb_into`] with the caller-first arm explicit (`false` =
+/// the rayon reduction), so tests can compare both.
+fn fold_and_msg_lsb_into_arm(
+    f: &[F128],
+    b: &[F128],
+    r: F128,
+    nf: &mut Vec<F128>,
+    nb: &mut Vec<F128>,
+    caller_first: bool,
 ) -> SumcheckMessage {
     use rayon::prelude::*;
     let n = f.len();
@@ -6974,6 +7057,26 @@ fn fold_and_msg_lsb_into(
             });
         return SumcheckMessage { u_0, u_2 };
     }
+    if caller_first {
+        // The `par_chunks_mut(CHUNK)` grid below: `half / CHUNK` chunks.
+        let n_chunks = half / CHUNK;
+        let mut partials = vec![(F128::ZERO, F128::ZERO); n_chunks];
+        let f_base = crate::epool::SyncPtr(nf.as_mut_ptr());
+        let b_base = crate::epool::SyncPtr(nb.as_mut_ptr());
+        let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
+        crate::epool::run_caller_first_chunks(n_chunks, &|ci| {
+            // SAFETY: the drain runs each `ci` exactly once; the output
+            // ranges and the partial slot are disjoint per chunk, and the
+            // drain publishes every write before the merge below reads them.
+            unsafe {
+                let fc = core::slice::from_raw_parts_mut(f_base.ptr().add(ci * CHUNK), CHUNK);
+                let bc = core::slice::from_raw_parts_mut(b_base.ptr().add(ci * CHUNK), CHUNK);
+                partials_base.ptr().add(ci).write(chunk_body(ci, fc, bc));
+            }
+        });
+        let (u_0, u_2) = merge_chunk_partials(&partials);
+        return SumcheckMessage { u_0, u_2 };
+    }
     let (u_0, u_2) = nf
         .par_chunks_mut(CHUNK)
         .zip(nb.par_chunks_mut(CHUNK))
@@ -7005,6 +7108,37 @@ fn fold_and_msg_lsb_into_with_lazy_ood_eq(
     z_0: F128,
     nf: &mut Vec<F128>,
     nb: &mut Vec<F128>,
+) -> SumcheckMessage {
+    fold_and_msg_lsb_into_with_lazy_ood_eq_arm(
+        f,
+        b,
+        deferred_basis,
+        r,
+        eq_lo,
+        eq_hi,
+        beta,
+        z_0,
+        nf,
+        nb,
+        lig_fold_caller_first_enabled(),
+    )
+}
+
+/// [`fold_and_msg_lsb_into_with_lazy_ood_eq`] with the caller-first arm
+/// explicit (`false` = the rayon reduction), so tests can compare both.
+#[allow(clippy::too_many_arguments)]
+fn fold_and_msg_lsb_into_with_lazy_ood_eq_arm(
+    f: &[F128],
+    b: &[F128],
+    deferred_basis: Option<(&[F128], F128)>,
+    r: F128,
+    eq_lo: &[F128],
+    eq_hi: &[F128],
+    beta: F128,
+    z_0: F128,
+    nf: &mut Vec<F128>,
+    nb: &mut Vec<F128>,
+    caller_first: bool,
 ) -> SumcheckMessage {
     use rayon::prelude::*;
 
@@ -7110,6 +7244,28 @@ fn fold_and_msg_lsb_into_with_lazy_ood_eq(
             .fold((F128::ZERO, F128::ZERO), |(a_0, a_2), (b_0, b_2)| {
                 (a_0 + b_0, a_2 + b_2)
             });
+        return SumcheckMessage { u_0, u_2 };
+    }
+    if caller_first {
+        // The `par_chunks_mut(chunk_w)` grid below: one chunk per `eq_hi`
+        // entry (`nf.len() == chunk_w * eq_hi.len()`, checked above).
+        let n_chunks = eq_hi.len();
+        debug_assert_eq!(nf.len(), chunk_w * n_chunks);
+        let mut partials = vec![(F128::ZERO, F128::ZERO); n_chunks];
+        let f_base = crate::epool::SyncPtr(nf.as_mut_ptr());
+        let b_base = crate::epool::SyncPtr(nb.as_mut_ptr());
+        let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
+        crate::epool::run_caller_first_chunks(n_chunks, &|hi| {
+            // SAFETY: the drain runs each `hi` exactly once; the output
+            // ranges and the partial slot are disjoint per chunk, and the
+            // drain publishes every write before the merge below reads them.
+            unsafe {
+                let fc = core::slice::from_raw_parts_mut(f_base.ptr().add(hi * chunk_w), chunk_w);
+                let bc = core::slice::from_raw_parts_mut(b_base.ptr().add(hi * chunk_w), chunk_w);
+                partials_base.ptr().add(hi).write(chunk_body(hi, fc, bc));
+            }
+        });
+        let (u_0, u_2) = merge_chunk_partials(&partials);
         return SumcheckMessage { u_0, u_2 };
     }
     let (u_0, u_2) = nf
@@ -7646,7 +7802,7 @@ fn use_ranked_direct_ab_hetero_materialize(
             claim_count,
             has_ordinary,
         )
-        && std::env::var_os("FLOCK_NO_DIRECT_AB_HETERO_MATERIALIZE").is_none()
+        && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_DIRECT_AB_HETERO_MATERIALIZE").is_none())
         && crate::epool::epool().is_some()
 }
 
@@ -8291,6 +8447,12 @@ fn materialize_direct_fold8(
     // Whole-element loads in the four-slot fold (same products, same sums;
     // see `f128_slice::fold_banked_slots4_whole_into`). The rollback runs
     // the incumbent block body.
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    let prep_weight = {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PREP_FOLD_WEIGHT").is_none());
+        enabled.then(|| crate::field::f128_slice::prepare_fold_weight_64(&fold_weight))
+    };
     let whole_fold64 = quad_fold64 && direct_fold8_whole_load_enabled();
     // Odd slots are the second halves of the padding descriptor's blocks:
     // every block starts on a 128-word boundary (`64 * block * block_len`
@@ -8360,6 +8522,31 @@ fn materialize_direct_fold8(
             while slot + 3 < block_len {
                 let base = 64 * slot;
                 if $whole {
+                    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+                    if let Some(ref pw) = prep_weight {
+                        if $odd_live == 57 && odd_slot_lo_tail {
+                            crate::field::f128_slice::fold_banked_slots4_prep64_into::<57, true>(
+                                pw,
+                                &f_in[base..base + 256],
+                                &mut f_out[slot..slot + 4],
+                            );
+                        } else {
+                            crate::field::f128_slice::fold_banked_slots4_prep64_into::<$odd_live, false>(
+                                pw,
+                                &f_in[base..base + 256],
+                                &mut f_out[slot..slot + 4],
+                            );
+                        }
+                    } else {
+                        crate::field::f128_slice::fold_banked_slots4_whole_into::<64>(
+                            &fold_weight,
+                            &f_in[base..base + 256],
+                            &mut f_out[slot..slot + 4],
+                            $odd_live,
+                            $odd_live == 57 && odd_slot_lo_tail,
+                        );
+                    }
+                    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
                     crate::field::f128_slice::fold_banked_slots4_whole_into::<64>(
                         &fold_weight,
                         &f_in[base..base + 256],
@@ -8503,6 +8690,37 @@ fn materialize_direct_fold8(
             unsafe { zr.produce_quad(q0 + slot / 8, zs.as_mut_ptr()) };
             for half in 0..2 {
                 let base = 256 * half;
+                #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+                if let Some(ref pw) = prep_weight {
+                    if odd_slot_live == 57 && odd_slot_lo_tail {
+                        crate::field::f128_slice::fold_banked_slots4_prep64_into::<57, true>(
+                            pw,
+                            &zs[base..base + 256],
+                            &mut f_out[slot..slot + 4],
+                        );
+                    } else if odd_slot_live == 57 {
+                        crate::field::f128_slice::fold_banked_slots4_prep64_into::<57, false>(
+                            pw,
+                            &zs[base..base + 256],
+                            &mut f_out[slot..slot + 4],
+                        );
+                    } else {
+                        crate::field::f128_slice::fold_banked_slots4_prep64_into::<64, false>(
+                            pw,
+                            &zs[base..base + 256],
+                            &mut f_out[slot..slot + 4],
+                        );
+                    }
+                } else {
+                    crate::field::f128_slice::fold_banked_slots4_whole_into::<64>(
+                        &fold_weight,
+                        &zs[base..base + 256],
+                        &mut f_out[slot..slot + 4],
+                        odd_slot_live,
+                        odd_slot_lo_tail,
+                    );
+                }
+                #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
                 crate::field::f128_slice::fold_banked_slots4_whole_into::<64>(
                     &fold_weight,
                     &zs[base..base + 256],
@@ -9936,7 +10154,7 @@ pub fn recursive_prover<Ch: Challenger>(
     claimed_value: F128,
     challenger: &mut Ch,
 ) -> LigeritoProof {
-    let trace = std::env::var("LIGERITO_TRACE").is_ok();
+    let trace = crate::env_once_sweep!(std::env::var("LIGERITO_TRACE").is_ok());
     macro_rules! tlog {
         ($($arg:tt)*) => { if trace { eprintln!($($arg)*); } }
     }
@@ -10013,7 +10231,7 @@ pub fn recursive_prover_with_l0<Ch: Challenger>(
     claimed_value: F128,
     challenger: &mut Ch,
 ) -> LigeritoProof {
-    let trace = std::env::var("LIGERITO_TRACE").is_ok();
+    let trace = crate::env_once_sweep!(std::env::var("LIGERITO_TRACE").is_ok());
     macro_rules! tlog {
         ($($arg:tt)*) => { if trace { eprintln!($($arg)*); } }
     }
@@ -10826,10 +11044,12 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     let mut recursive_proofs: Vec<RecursiveProof> = Vec::new();
 
     for i in 0..r {
-        if i + 2 == r || r == 1 {
+        if i + 3 == r || (r < 3 && i == 0) {
             // Publish-path warm-up (x86 fd1b67de item 20): fire the
-            // publisher's hook on an idle helper during the last two (small)
-            // levels so it is done well before the publication rename.
+            // publisher's hook three levels before the end. From the last
+            // two levels (about 0.1 ms here) its two renames were still
+            // running when the publication renamed in the same directory,
+            // and that rename then waited for them.
             // Proof-neutral; no-op unless the ranked publisher installed it.
             crate::spawn_publish_warm_hook();
         }
@@ -11296,7 +11516,7 @@ where
     // (e.g. ring_switch::eval_rs_eq_prefix + finish_from_prefix).
     F: Fn(&[F128], usize) -> Vec<F128>,
 {
-    let trace = std::env::var("LIG_VERIFY_TRACE").is_ok();
+    let trace = crate::env_once_sweep!(std::env::var("LIG_VERIFY_TRACE").is_ok());
     let mut t_merkle = std::time::Duration::ZERO;
     let mut t_sample_q = std::time::Duration::ZERO;
     let mut t_enforced = std::time::Duration::ZERO;
@@ -12865,6 +13085,72 @@ mod tests {
             })
     }
 
+    /// Caller-first fold passes (`FLOCK_NO_LIG_FOLD_CF`): the caller-first
+    /// arm returns the same message and writes the same folded states, byte
+    /// for byte, as the rayon reduction arm, in a multi-thread pool and
+    /// inline in a single-thread pool.
+    #[test]
+    fn caller_first_fold_passes_match_rayon_arm() {
+        fn lcg(state: &mut u64) -> F128 {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            F128::new(*state, state.rotate_left(29) ^ 0x3C3C_C3C3_9696_6969)
+        }
+        fn vec_of(state: &mut u64, n: usize) -> Vec<F128> {
+            (0..n).map(|_| lcg(state)).collect()
+        }
+        let mut seed = 0x5EED_CAFE_F00D_1234u64;
+        for threads in [4usize, 1] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("test pool");
+            pool.install(|| {
+                for log_half in [12usize, 13, 14, 15] {
+                    let n = 2usize << log_half;
+                    let f = vec_of(&mut seed, n);
+                    let b = vec_of(&mut seed, n);
+                    let r = lcg(&mut seed);
+                    let (mut nf_cf, mut nb_cf) = (Vec::with_capacity(n / 2), Vec::with_capacity(n / 2));
+                    let (mut nf_rb, mut nb_rb) = (Vec::with_capacity(n / 2), Vec::with_capacity(n / 2));
+                    let m_cf = fold_and_msg_lsb_into_arm(&f, &b, r, &mut nf_cf, &mut nb_cf, true);
+                    let m_rb = fold_and_msg_lsb_into_arm(&f, &b, r, &mut nf_rb, &mut nb_rb, false);
+                    assert_eq!(m_cf, m_rb, "fold msg threads={threads} log_half={log_half}");
+                    assert!(nf_cf == nf_rb && nb_cf == nb_rb, "fold state log_half={log_half}");
+                }
+                for (lo_log, hi_log) in [(10usize, 2usize), (11, 4)] {
+                    let half = 1usize << (lo_log + hi_log);
+                    let f = vec_of(&mut seed, 2 * half);
+                    let b = vec_of(&mut seed, 2 * half);
+                    let deferred = vec_of(&mut seed, 2 * half);
+                    let eq_lo = vec_of(&mut seed, 1 << lo_log);
+                    let eq_hi = vec_of(&mut seed, 1 << hi_log);
+                    let (r, beta, z_0, alpha) =
+                        (lcg(&mut seed), lcg(&mut seed), lcg(&mut seed), lcg(&mut seed));
+                    for with_deferred in [false, true] {
+                        let basis = with_deferred.then_some((deferred.as_slice(), alpha));
+                        let (mut nf_cf, mut nb_cf) = (Vec::with_capacity(half), Vec::with_capacity(half));
+                        let (mut nf_rb, mut nb_rb) = (Vec::with_capacity(half), Vec::with_capacity(half));
+                        let m_cf = fold_and_msg_lsb_into_with_lazy_ood_eq_arm(
+                            &f, &b, basis, r, &eq_lo, &eq_hi, beta, z_0, &mut nf_cf, &mut nb_cf, true,
+                        );
+                        let m_rb = fold_and_msg_lsb_into_with_lazy_ood_eq_arm(
+                            &f, &b, basis, r, &eq_lo, &eq_hi, beta, z_0, &mut nf_rb, &mut nb_rb, false,
+                        );
+                        assert_eq!(m_cf, m_rb, "lazy fold msg lo={lo_log} hi={hi_log}");
+                        assert!(nf_cf == nf_rb && nb_cf == nb_rb, "lazy fold state lo={lo_log}");
+                    }
+                    let split_cf =
+                        round_msg_and_eval_lsb_factorized_eq_split_arm(&f, &eq_lo, &eq_hi, z_0, true);
+                    let split_rb =
+                        round_msg_and_eval_lsb_factorized_eq_split_arm(&f, &eq_lo, &eq_hi, z_0, false);
+                    assert_eq!(split_cf, split_rb, "split OOD msg lo={lo_log} hi={hi_log}");
+                }
+            });
+        }
+    }
+
     #[test]
     fn quadratic_tensor_horner_matches_enumerator() {
         let mut state = 0xC0EF_FEE1_2345_6789u64;
@@ -13187,30 +13473,6 @@ mod tests {
         assert_eq!(pv_slim.recursive_ks, default_slim.recursive_ks);
     }
 
-    /// Helper: re-emit all the embedded TOMLs from `derive_paper_compatible`.
-    /// Writes to stdout (via eprintln) so the user can `>` redirect to disk.
-    /// Run with:
-    ///   cargo test --release --lib regen_embedded_tomls -- --ignored --nocapture
-    #[test]
-    #[ignore]
-    fn regen_embedded_tomls() {
-        for m in [22usize, 29, 32] {
-            for profile in [
-                LigeritoProfile::Fast,
-                LigeritoProfile::Slim,
-                LigeritoProfile::Secure,
-            ] {
-                let cfg = LigeritoSecurityConfig::derive_profile(m, profile)
-                    .unwrap_or_else(|e| panic!("derive m{m}_{}: {e}", profile.as_str()));
-                let toml = cfg.to_toml_string().expect("serialize");
-                eprintln!(
-                    "\n# ====== configs/ligerito/m{m}_{}.toml ======",
-                    profile.as_str()
-                );
-                eprintln!("{toml}");
-            }
-        }
-    }
 
     /// `validate()` rejects a config whose declared `expected_eps_pg_bits`
     /// disagrees with what Theorem 1.5 predicts for the level's
@@ -15207,447 +15469,6 @@ mod tests {
         sorted[rank - 1]
     }
 
-    /// Same-binary component adjudication at the exact ranked M32 Fast L1
-    /// geometry. The candidate moves both OOD work and the ordinary basis glue
-    /// into the next fold, so the valid component wall is the sum of the OOD,
-    /// ordinary-glue, and consuming-fold spans. The unchanged ordinary intro
-    /// is executed outside the timer; a 128 MiB conditioner models the real
-    /// open/induce gap before it.
-    ///
-    /// Run alone, under the repository's exclusive timing lock, with an empty
-    /// diagnostic/override environment and the challenge profile:
-    ///
-    /// ```text
-    /// FLOCK_RUN_LAZY_OOD_TIMING=1 RAYON_NUM_THREADS=10 \
-    /// cargo +1.97.0 test --locked --offline --profile challenge -p flock-core --lib \
-    ///   pcs::ligerito::tests::lazy_ood_l1_production_geometry_paired_timing -- \
-    ///   --ignored --exact --nocapture --test-threads=1
-    /// ```
-    #[test]
-    #[ignore = "manual exact-ranked L1 paired component timing gate"]
-    fn lazy_ood_l1_production_geometry_paired_timing() {
-        use rayon::prelude::*;
-
-        const OPT_IN: &str = "FLOCK_RUN_LAZY_OOD_TIMING";
-        const WARMUP_PAIRS: usize = 8;
-        const MEASURED_PAIRS: usize = 32;
-        const MIN_MEDIAN_WIN_MS: f64 = 0.300;
-        const CACHE_CONDITIONER_U64S: usize = (128usize << 20) / core::mem::size_of::<u64>();
-        const SEEDS: [u64; 4] = [
-            0x4F4F_445F_A11C_0001,
-            0xD1CE_600D_5EED_0002,
-            0xA5A5_19F0_CAFE_0003,
-            0x73A9_184B_F01D_0004,
-        ];
-
-        // Reject an accidental ordinary test invocation before process-global
-        // Rayon initialization or any ranked allocation.
-        assert_eq!(
-            std::env::var_os(OPT_IN).as_deref(),
-            Some(std::ffi::OsStr::new("1")),
-            "explicit exact-1 timing opt-in missing"
-        );
-        assert!(
-            !cfg!(debug_assertions),
-            "timing gate rejects debug builds; use --profile challenge"
-        );
-        assert!(
-            cfg!(all(
-                target_os = "macos",
-                target_arch = "aarch64",
-                target_feature = "aes"
-            )),
-            "timing gate requires native Apple AArch64 PMULL codegen"
-        );
-        let executable = std::env::current_exe().expect("resolve timing test executable");
-        assert!(
-            executable
-                .components()
-                .any(|component| component.as_os_str() == std::ffi::OsStr::new("challenge")),
-            "timing gate requires Cargo's challenge profile directory: {executable:?}"
-        );
-        assert_eq!(
-            std::env::var("RAYON_NUM_THREADS").as_deref(),
-            Ok("10"),
-            "timing gate requires exact RAYON_NUM_THREADS=10"
-        );
-        #[cfg(target_arch = "aarch64")]
-        assert_eq!(
-            crate::perf_core_count_cached(),
-            10,
-            "timing gate requires the official ten-performance-core topology"
-        );
-
-        let mut inherited_overrides: Vec<String> = std::env::vars_os()
-            .filter_map(|(key, _)| {
-                let key = key.to_string_lossy();
-                let forbidden = (key.starts_with("FLOCK_") && key.as_ref() != OPT_IN)
-                    || key.starts_with("BLAKE3_")
-                    || key.starts_with("LIG_")
-                    || key.starts_with("LIGERITO_")
-                    || matches!(key.as_ref(), "RAYON_RS_NUM_CPUS" | "RAYON_LOG" | "RUST_LOG")
-                    || key.starts_with("MTL_")
-                    || key.starts_with("METAL_")
-                    || key.starts_with("Malloc")
-                    || matches!(
-                        key.as_ref(),
-                        "NSZombieEnabled"
-                            | "NSAutoreleaseFreedObjectCheck"
-                            | "DYLD_INSERT_LIBRARIES"
-                    )
-                    || key.starts_with("DYLD_PRINT_");
-                forbidden.then(|| key.into_owned())
-            })
-            .collect();
-        inherited_overrides.sort_unstable();
-        assert!(
-            inherited_overrides.is_empty(),
-            "timing gate rejects inherited prover, Rayon, logging, Metal, allocator, Objective-C, or DYLD overrides: {inherited_overrides:?}"
-        );
-        assert_eq!(
-            crate::init_perf_thread_pool(),
-            Some(10),
-            "timing gate requires a fresh official ten-thread perf pool"
-        );
-        assert_eq!(
-            rayon::current_num_threads(),
-            10,
-            "Rayon global pool must contain exactly ten threads"
-        );
-
-        let mut config =
-            prover_config_for(25, 6, LigeritoProfile::Fast).expect("embedded M32 Fast config");
-        config.merkle_hash = HashKind::Blake3;
-        assert!(ranked_l1_lazy_ood_eq_enabled(
-            &config,
-            25,
-            LAZY_OOD_TIMING_LOG_N,
-            1,
-            LAZY_OOD_TIMING_LEN,
-            true,
-        ));
-
-        let mut random_state = 0x1A2B_3C4D_5E6F_7081u64;
-        let mut random_f128 = || {
-            random_state = random_state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            F128::new(
-                random_state,
-                random_state.rotate_left(29) ^ 0xA5A5_5A5A_D1CE_6EAD,
-            )
-        };
-        let f: Vec<F128> = (0..LAZY_OOD_TIMING_LEN).map(|_| random_f128()).collect();
-        let initial_basis: Vec<F128> = (0..LAZY_OOD_TIMING_LEN).map(|_| random_f128()).collect();
-        let ordinary_basis: Vec<F128> = (0..LAZY_OOD_TIMING_LEN).map(|_| random_f128()).collect();
-        let initial_target = f
-            .par_iter()
-            .zip(initial_basis.par_iter())
-            .map(|(&fv, &bv)| fv * bv)
-            .reduce(|| F128::ZERO, |left, right| left + right);
-        let ordinary_target = f
-            .par_iter()
-            .zip(ordinary_basis.par_iter())
-            .map(|(&fv, &bv)| fv * bv)
-            .reduce(|| F128::ZERO, |left, right| left + right);
-        let first_msg = round_msg_lsb(&f, &initial_basis);
-        let input = LazyOodTimingInput {
-            f,
-            initial_basis,
-            ordinary_basis,
-            initial_target,
-            ordinary_target,
-            first_msg,
-        };
-
-        let first_challenger = lazy_ood_timing_challenger(SEEDS[0], first_msg);
-        let mut slots = [
-            LazyOodTimingSlot::new(&input, &first_challenger),
-            LazyOodTimingSlot::new(&input, &first_challenger),
-        ];
-        let cache_conditioner: Vec<u64> = (0..CACHE_CONDITIONER_U64S)
-            .map(|i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-            .collect();
-        let mut records = Vec::with_capacity(MEASURED_PAIRS);
-
-        // Two warmups and eight measured pairs per challenge seed. Order
-        // alternates every pair; allocation roles mirror every two pairs, so
-        // candidate/control and first/second execution are not tied to a slot.
-        for (seed_index, &seed) in SEEDS.iter().enumerate() {
-            let challenger = lazy_ood_timing_challenger(seed, first_msg);
-            for local_pair in 0..10usize {
-                let measured = local_pair >= 2;
-                let global_pair = seed_index * 10 + local_pair;
-                let order = if global_pair.is_multiple_of(2) {
-                    LazyOodTimingOrder::ControlCandidate
-                } else {
-                    LazyOodTimingOrder::CandidateControl
-                };
-                let candidate_slot = (global_pair / 2) % 2;
-                let control_slot = 1 - candidate_slot;
-                let salt = seed ^ (global_pair as u64).rotate_left(23);
-
-                let (control, candidate) = match order {
-                    LazyOodTimingOrder::ControlCandidate => {
-                        let control = lazy_ood_timing_run_arm(
-                            &mut slots[control_slot],
-                            &input,
-                            &challenger,
-                            &cache_conditioner,
-                            LazyOodTimingArm::Control,
-                            salt ^ 0xC011_7001,
-                        );
-                        let candidate = lazy_ood_timing_run_arm(
-                            &mut slots[candidate_slot],
-                            &input,
-                            &challenger,
-                            &cache_conditioner,
-                            LazyOodTimingArm::Candidate,
-                            salt ^ 0xCAAD_1DA7,
-                        );
-                        (control, candidate)
-                    }
-                    LazyOodTimingOrder::CandidateControl => {
-                        let candidate = lazy_ood_timing_run_arm(
-                            &mut slots[candidate_slot],
-                            &input,
-                            &challenger,
-                            &cache_conditioner,
-                            LazyOodTimingArm::Candidate,
-                            salt ^ 0xCAAD_1DA7,
-                        );
-                        let control = lazy_ood_timing_run_arm(
-                            &mut slots[control_slot],
-                            &input,
-                            &challenger,
-                            &cache_conditioner,
-                            LazyOodTimingArm::Control,
-                            salt ^ 0xC011_7001,
-                        );
-                        (control, candidate)
-                    }
-                };
-
-                assert_eq!(
-                    candidate.z, control.z,
-                    "seed={seed:#x} pair={local_pair}: z"
-                );
-                assert_eq!(
-                    candidate.ood_value, control.ood_value,
-                    "seed={seed:#x} pair={local_pair}: OOD value"
-                );
-                assert_eq!(
-                    candidate.ood_intro, control.ood_intro,
-                    "seed={seed:#x} pair={local_pair}: OOD intro"
-                );
-                assert_eq!(
-                    candidate.ood_beta, control.ood_beta,
-                    "seed={seed:#x} pair={local_pair}: OOD beta"
-                );
-                assert_eq!(
-                    candidate.ordinary_intro, control.ordinary_intro,
-                    "seed={seed:#x} pair={local_pair}: ordinary intro"
-                );
-                assert_eq!(
-                    candidate.ordinary_beta, control.ordinary_beta,
-                    "seed={seed:#x} pair={local_pair}: ordinary beta"
-                );
-                assert_eq!(
-                    candidate.fold_challenge, control.fold_challenge,
-                    "seed={seed:#x} pair={local_pair}: fold challenge"
-                );
-                assert_eq!(
-                    candidate.fold_msg, control.fold_msg,
-                    "seed={seed:#x} pair={local_pair}: fold message"
-                );
-                assert_eq!(
-                    candidate.fs_continuation, control.fs_continuation,
-                    "seed={seed:#x} pair={local_pair}: FS continuation"
-                );
-                let control_state = &slots[control_slot].prover;
-                let candidate_state = &slots[candidate_slot].prover;
-                assert_eq!(
-                    candidate_state.f, control_state.f,
-                    "seed={seed:#x} pair={local_pair}: folded f"
-                );
-                assert_eq!(
-                    candidate_state.combined_basis, control_state.combined_basis,
-                    "seed={seed:#x} pair={local_pair}: folded basis"
-                );
-                assert_eq!(
-                    candidate_state.t_r, control_state.t_r,
-                    "seed={seed:#x} pair={local_pair}: target"
-                );
-                assert_eq!(
-                    candidate_state.transcript, control_state.transcript,
-                    "seed={seed:#x} pair={local_pair}: transcript"
-                );
-                assert!(candidate_state.pending_glue.is_none());
-                assert!(candidate_state.pending_fold_basis.is_none());
-                assert!(candidate_state.pending_ood_eq.is_none());
-                assert!(control_state.pending_glue.is_none());
-                assert!(control_state.pending_fold_basis.is_none());
-                assert!(control_state.pending_ood_eq.is_none());
-
-                if measured {
-                    let delta_ms = candidate.metrics.total_ms() - control.metrics.total_ms();
-                    assert!(delta_ms.is_finite());
-                    records.push(LazyOodTimingRecord {
-                        seed,
-                        pair_index: seed_index * 8 + (local_pair - 2),
-                        order,
-                        candidate_slot,
-                        control: control.metrics,
-                        candidate: candidate.metrics,
-                        delta_ms,
-                    });
-                }
-            }
-        }
-
-        assert_eq!(WARMUP_PAIRS, SEEDS.len() * 2);
-        assert_eq!(records.len(), MEASURED_PAIRS);
-        assert!(
-            records
-                .iter()
-                .enumerate()
-                .all(|(index, record)| record.pair_index == index),
-            "measured pair indices must be contiguous"
-        );
-        assert_eq!(
-            records
-                .iter()
-                .filter(|record| record.candidate_slot == 0)
-                .count(),
-            MEASURED_PAIRS / 2,
-            "candidate allocation slots must be balanced"
-        );
-        let control_total: Vec<f64> = records
-            .iter()
-            .map(|record| record.control.total_ms())
-            .collect();
-        let candidate_total: Vec<f64> = records
-            .iter()
-            .map(|record| record.candidate.total_ms())
-            .collect();
-        let deltas: Vec<f64> = records.iter().map(|record| record.delta_ms).collect();
-        let control_ood: Vec<f64> = records.iter().map(|record| record.control.ood_ms).collect();
-        let candidate_ood: Vec<f64> = records
-            .iter()
-            .map(|record| record.candidate.ood_ms)
-            .collect();
-        let control_ordinary_glue: Vec<f64> = records
-            .iter()
-            .map(|record| record.control.ordinary_glue_ms)
-            .collect();
-        let candidate_ordinary_glue: Vec<f64> = records
-            .iter()
-            .map(|record| record.candidate.ordinary_glue_ms)
-            .collect();
-        let control_fold: Vec<f64> = records
-            .iter()
-            .map(|record| record.control.fold_ms)
-            .collect();
-        let candidate_fold: Vec<f64> = records
-            .iter()
-            .map(|record| record.candidate.fold_ms)
-            .collect();
-        let control_first_deltas: Vec<f64> = records
-            .iter()
-            .filter(|record| record.order == LazyOodTimingOrder::ControlCandidate)
-            .map(|record| record.delta_ms)
-            .collect();
-        let candidate_first_deltas: Vec<f64> = records
-            .iter()
-            .filter(|record| record.order == LazyOodTimingOrder::CandidateControl)
-            .map(|record| record.delta_ms)
-            .collect();
-        assert_eq!(control_first_deltas.len(), MEASURED_PAIRS / 2);
-        assert_eq!(candidate_first_deltas.len(), MEASURED_PAIRS / 2);
-
-        let paired_median = lazy_ood_timing_median(&deltas);
-        let control_first_p90 = lazy_ood_timing_percentile(&control_first_deltas, 9, 10);
-        let candidate_first_p90 = lazy_ood_timing_percentile(&candidate_first_deltas, 9, 10);
-        let mean_delta = deltas.iter().sum::<f64>() / deltas.len() as f64;
-        let wins = deltas.iter().filter(|&&delta| delta < 0.0).count();
-
-        // All output is buffered until every observation and exact-state audit
-        // is complete, so formatting cannot perturb a later sample.
-        println!("lazy-ood-l1 raw={records:#?}");
-        println!(
-            "lazy-ood-l1 summary pairs={} wins={} paired_delta_median_ms={paired_median:.6} paired_delta_mean_ms={mean_delta:.6} paired_delta_p90_ms={:.6} paired_delta_p95_ms={:.6} control_first_delta_p90_ms={control_first_p90:.6} candidate_first_delta_p90_ms={candidate_first_p90:.6}",
-            records.len(),
-            wins,
-            lazy_ood_timing_percentile(&deltas, 9, 10),
-            lazy_ood_timing_percentile(&deltas, 95, 100),
-        );
-        println!(
-            "lazy-ood-l1 raw-walls control_median_ms={:.6} candidate_median_ms={:.6} control_p90_ms={:.6} candidate_p90_ms={:.6} control_p95_ms={:.6} candidate_p95_ms={:.6}",
-            lazy_ood_timing_median(&control_total),
-            lazy_ood_timing_median(&candidate_total),
-            lazy_ood_timing_percentile(&control_total, 9, 10),
-            lazy_ood_timing_percentile(&candidate_total, 9, 10),
-            lazy_ood_timing_percentile(&control_total, 95, 100),
-            lazy_ood_timing_percentile(&candidate_total, 95, 100),
-        );
-        println!(
-            "lazy-ood-l1 phases control_ood_median_ms={:.6} candidate_ood_median_ms={:.6} ood_delta_median_ms={:.6} control_ordinary_glue_median_ms={:.6} candidate_ordinary_glue_median_ms={:.6} ordinary_glue_delta_median_ms={:.6} control_fold_median_ms={:.6} candidate_fold_median_ms={:.6} fold_delta_median_ms={:.6}",
-            lazy_ood_timing_median(&control_ood),
-            lazy_ood_timing_median(&candidate_ood),
-            lazy_ood_timing_median(
-                &candidate_ood
-                    .iter()
-                    .zip(&control_ood)
-                    .map(|(candidate, control)| candidate - control)
-                    .collect::<Vec<_>>()
-            ),
-            lazy_ood_timing_median(&control_ordinary_glue),
-            lazy_ood_timing_median(&candidate_ordinary_glue),
-            lazy_ood_timing_median(
-                &candidate_ordinary_glue
-                    .iter()
-                    .zip(&control_ordinary_glue)
-                    .map(|(candidate, control)| candidate - control)
-                    .collect::<Vec<_>>()
-            ),
-            lazy_ood_timing_median(&control_fold),
-            lazy_ood_timing_median(&candidate_fold),
-            lazy_ood_timing_median(
-                &candidate_fold
-                    .iter()
-                    .zip(&control_fold)
-                    .map(|(candidate, control)| candidate - control)
-                    .collect::<Vec<_>>()
-            ),
-        );
-        for &seed in &SEEDS {
-            let seed_deltas: Vec<f64> = records
-                .iter()
-                .filter(|record| record.seed == seed)
-                .map(|record| record.delta_ms)
-                .collect();
-            println!(
-                "lazy-ood-l1 seed={seed:#018x} median_delta_ms={:.6} p90_delta_ms={:.6} wins={}/{}",
-                lazy_ood_timing_median(&seed_deltas),
-                lazy_ood_timing_percentile(&seed_deltas, 9, 10),
-                seed_deltas.iter().filter(|&&delta| delta < 0.0).count(),
-                seed_deltas.len(),
-            );
-        }
-
-        assert!(
-            paired_median <= -MIN_MEDIAN_WIN_MS,
-            "paired candidate-minus-control median {paired_median:.6} ms does not clear -{MIN_MEDIAN_WIN_MS:.3} ms; raw={records:#?}"
-        );
-        assert!(
-            control_first_p90 <= 0.0,
-            "control-first paired delta p90 {control_first_p90:.6} ms regressed; raw={records:#?}"
-        );
-        assert!(
-            candidate_first_p90 <= 0.0,
-            "candidate-first paired delta p90 {candidate_first_p90:.6} ms regressed; raw={records:#?}"
-        );
-    }
 
     /// End-to-end sumcheck on a single basis poly: prove `Σ_x f(x)·b(x) = h`.
     /// Stops one round early (yr length 2 sent in clear, à la Ligerito).
@@ -17685,122 +17506,6 @@ mod tests {
         }
     }
 
-    /// Exact ranked component adjudication. The control times the incumbent
-    /// full-domain densification plus its first dense radix-8 pass; the
-    /// candidate times their direct gather/materialize replacement. Sparse
-    /// grouping and the eight local prefix layers are common setup outside the
-    /// measured spans. Arm order reverses every pair and allocations are
-    /// dropped outside both timers.
-    ///
-    /// ```text
-    /// FLOCK_RUN_INDUCE_FUSED_DENSIFY_TIMING=1 RAYON_NUM_THREADS=10 \
-    /// cargo +1.97.0 test --locked --offline --profile challenge -p flock-core --lib \
-    /// pcs::ligerito::tests::fused_densify_first_ranked_shapes_paired_timing -- \
-    /// --ignored --exact --nocapture --test-threads=1
-    /// ```
-    #[test]
-    #[ignore]
-    fn fused_densify_first_ranked_shapes_paired_timing() {
-        use crate::challenger::Challenger;
-
-        if std::env::var_os("FLOCK_RUN_INDUCE_FUSED_DENSIFY_TIMING").is_none() {
-            eprintln!("set FLOCK_RUN_INDUCE_FUSED_DENSIFY_TIMING=1 to run");
-            return;
-        }
-
-        const PREFIX_K: usize = 8;
-        const WARMUP_PAIRS: usize = 6;
-        const MEASURED_PAIRS: usize = 48;
-
-        for &(label, log_d, n_queries) in &[("L0", 20usize, 218usize), ("L1", 18, 106)] {
-            let n = 1usize << log_d;
-            let mut challenger = crate::challenger::RandomChallenger::new(
-                0xD3A5_1F1E_71A1_0000 ^ ((log_d as u64) << 24) ^ n_queries as u64,
-            );
-            let mut pairs = Vec::with_capacity(n_queries);
-            while pairs.len() < n_queries {
-                let position = (challenger.sample_f128().lo as usize) % n;
-                if !pairs.iter().any(|&(p, _)| p == position) {
-                    pairs.push((position, challenger.sample_f128()));
-                }
-            }
-            pairs.sort_unstable_by_key(|&(position, _)| position);
-            let (positions, values): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
-            let ntt = AdditiveNttF128::standard(log_d);
-            let groups = group_sorted_positions(&positions, PREFIX_K);
-            let mut arena = scatter_active_windows(&groups, &positions, &values, PREFIX_K);
-            transform_active_windows(&ntt, &mut arena, &groups, &positions, &values, PREFIX_K, log_d);
-            let first_layer = log_d - PREFIX_K - 3;
-
-            let mut active_blocks = 0usize;
-            let mut previous_block = None;
-            for group in &groups {
-                let block = group.window_index >> 3;
-                if previous_block != Some(block) {
-                    active_blocks += 1;
-                    previous_block = Some(block);
-                }
-            }
-
-            let run_control = || {
-                let started = std::time::Instant::now();
-                let mut data = densify_active_windows(&arena, &groups, log_d, PREFIX_K);
-                transpose_forward_ntt_fused_3layer(&ntt, &mut data, log_d, first_layer);
-                let elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
-                let anchor =
-                    std::hint::black_box(data[0] + data[n / 7] + data[n / 2] + data[n - 1]);
-                (elapsed_ms, anchor)
-            };
-            let run_candidate = || {
-                let started = std::time::Instant::now();
-                let data = densify_active_windows_fused_first_3layer(
-                    &ntt, &arena, &groups, log_d, PREFIX_K,
-                );
-                let elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
-                let anchor =
-                    std::hint::black_box(data[0] + data[n / 7] + data[n / 2] + data[n - 1]);
-                (elapsed_ms, anchor)
-            };
-
-            let mut control_ms = Vec::with_capacity(MEASURED_PAIRS);
-            let mut candidate_ms = Vec::with_capacity(MEASURED_PAIRS);
-            let mut deltas_ms = Vec::with_capacity(MEASURED_PAIRS);
-            for pair in 0..WARMUP_PAIRS + MEASURED_PAIRS {
-                let ((control_elapsed, control_anchor), (candidate_elapsed, candidate_anchor)) =
-                    if pair.is_multiple_of(2) {
-                        let control = run_control();
-                        let candidate = run_candidate();
-                        (control, candidate)
-                    } else {
-                        let candidate = run_candidate();
-                        let control = run_control();
-                        (control, candidate)
-                    };
-                assert_eq!(candidate_anchor, control_anchor, "{label}: pair={pair}");
-                if pair >= WARMUP_PAIRS {
-                    control_ms.push(control_elapsed);
-                    candidate_ms.push(candidate_elapsed);
-                    deltas_ms.push(candidate_elapsed - control_elapsed);
-                }
-            }
-
-            let wins = deltas_ms.iter().filter(|&&delta| delta < 0.0).count();
-            let mean_delta_ms = deltas_ms.iter().sum::<f64>() / deltas_ms.len() as f64;
-            println!(
-                "fused-densify {label} windows={} active_blocks={}/{} pairs={} wins={} control_median_ms={:.6} candidate_median_ms={:.6} paired_delta_median_ms={:.6} paired_delta_mean_ms={:.6} paired_delta_p90_ms={:.6}",
-                groups.len(),
-                active_blocks,
-                1usize << first_layer,
-                MEASURED_PAIRS,
-                wins,
-                lazy_ood_timing_median(&control_ms),
-                lazy_ood_timing_median(&candidate_ms),
-                lazy_ood_timing_median(&deltas_ms),
-                mean_delta_ms,
-                lazy_ood_timing_percentile(&deltas_ms, 90, 100),
-            );
-        }
-    }
 
     #[test]
     fn ranked_induce_truncated_final_ntt_shape_gate_is_narrow() {
@@ -18334,98 +18039,6 @@ mod tests {
         assert!(fused.pending_ood_eq.is_none());
     }
 
-    /// Same-binary paired comparison at the exact ranked 2^20 -> 2^19 final
-    /// transpose geometry. The control charges the truncated final group and
-    /// its separate ordinary `round_msg_lsb`; the candidate charges the fused
-    /// group/message kernel. Input restoration is outside both measured spans.
-    ///
-    /// Run alone with the challenge profile:
-    ///
-    /// ```text
-    /// FLOCK_RUN_INDUCE_FUSED_MSG_TIMING=1 RAYON_NUM_THREADS=10 \
-    /// cargo test --profile challenge -p flock-core --lib \
-    /// pcs::ligerito::tests::ranked_final_ntt_fused_msg_paired_timing -- \
-    /// --ignored --exact --nocapture --test-threads=1
-    /// ```
-    #[test]
-    #[ignore]
-    fn ranked_final_ntt_fused_msg_paired_timing() {
-        if std::env::var_os("FLOCK_RUN_INDUCE_FUSED_MSG_TIMING").is_none() {
-            eprintln!("set FLOCK_RUN_INDUCE_FUSED_MSG_TIMING=1 to run");
-            return;
-        }
-
-        const LOG_D: usize = 20;
-        const WARMUP_PAIRS: usize = 4;
-        const MEASURED_PAIRS: usize = 32;
-        let n = 1usize << LOG_D;
-        let mut state = 0xF17E_DA7A_7A11_0001u64;
-        let mut rnd = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            F128::new(state, state.rotate_left(23) ^ 0x9E37_79B9_7F4A_7C15)
-        };
-        let source: Vec<F128> = (0..n).map(|_| rnd()).collect();
-        let f: Vec<F128> = (0..n / 2).map(|_| rnd()).collect();
-        let ntt = AdditiveNttF128::standard(LOG_D);
-        let mut control_data = source.clone();
-        let mut candidate_data = source.clone();
-        let mut control_ms = Vec::with_capacity(MEASURED_PAIRS);
-        let mut candidate_ms = Vec::with_capacity(MEASURED_PAIRS);
-        let mut deltas_ms = Vec::with_capacity(MEASURED_PAIRS);
-
-        let run_control = |data: &mut [F128]| {
-            data.copy_from_slice(&source);
-            let started = std::time::Instant::now();
-            transpose_forward_ntt_fused_final_3layer_low_half(&ntt, data, LOG_D);
-            let msg = round_msg_lsb(&f, &data[..n / 2]);
-            let elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
-            (elapsed_ms, std::hint::black_box(msg))
-        };
-        let run_candidate = |data: &mut [F128]| {
-            data.copy_from_slice(&source);
-            let started = std::time::Instant::now();
-            let msg = transpose_forward_ntt_fused_final_3layer_low_half_with_round_msg(
-                &ntt, data, LOG_D, &f,
-            );
-            let elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
-            (elapsed_ms, std::hint::black_box(msg))
-        };
-
-        for pair in 0..WARMUP_PAIRS + MEASURED_PAIRS {
-            let ((control_elapsed, control_msg), (candidate_elapsed, candidate_msg)) =
-                if pair.is_multiple_of(2) {
-                    let control = run_control(&mut control_data);
-                    let candidate = run_candidate(&mut candidate_data);
-                    (control, candidate)
-                } else {
-                    let candidate = run_candidate(&mut candidate_data);
-                    let control = run_control(&mut control_data);
-                    (control, candidate)
-                };
-            assert_eq!(candidate_msg, control_msg, "pair={pair}: message");
-            assert_eq!(candidate_data, control_data, "pair={pair}: coefficients");
-            if pair >= WARMUP_PAIRS {
-                control_ms.push(control_elapsed);
-                candidate_ms.push(candidate_elapsed);
-                deltas_ms.push(candidate_elapsed - control_elapsed);
-            }
-        }
-
-        let wins = deltas_ms.iter().filter(|&&delta| delta < 0.0).count();
-        let mean_delta_ms = deltas_ms.iter().sum::<f64>() / deltas_ms.len() as f64;
-        println!(
-            "induce-fused-msg pairs={} wins={} control_median_ms={:.6} candidate_median_ms={:.6} paired_delta_median_ms={:.6} paired_delta_mean_ms={:.6} paired_delta_p90_ms={:.6}",
-            MEASURED_PAIRS,
-            wins,
-            lazy_ood_timing_median(&control_ms),
-            lazy_ood_timing_median(&candidate_ms),
-            lazy_ood_timing_median(&deltas_ms),
-            mean_delta_ms,
-            lazy_ood_timing_percentile(&deltas_ms, 90, 100),
-        );
-    }
 
     /// Exercise the complete sparse-prefix schedule at sizes where its final
     /// dense group is layers 2,1,0. The truncated result must equal the low
@@ -18751,44 +18364,11 @@ mod tests {
         size_breakdown_at(20, 4, vec![3, 3, 3], vec![1, 2, 3, 4]);
     }
 
-    #[test]
-    #[ignore]
-    fn ligerito_size_breakdown_m24_aggressive() {
-        // Thin initial lanes + steep rate decrease.
-        size_breakdown_at(24, 3, vec![3, 3, 3, 3, 3], vec![1, 2, 3, 4, 5, 6]);
-    }
 
-    #[test]
-    #[ignore]
-    fn ligerito_size_breakdown_m24_uniform_rate() {
-        size_breakdown_at(24, 5, vec![5, 4, 3], vec![1, 1, 1, 1]);
-    }
 
-    #[test]
-    #[ignore]
-    fn ligerito_size_breakdown_m24_decreasing_rate() {
-        size_breakdown_at(24, 4, vec![4, 4, 3, 3], vec![1, 2, 3, 4, 5]);
-    }
 
-    #[test]
-    #[ignore]
-    fn ligerito_size_breakdown_m22() {
-        size_breakdown_at(22, 4, vec![4, 4, 3], vec![1, 2, 3, 4]);
-    }
 
-    /// Same total scale as m=22 but with initial_k=6 (64-lane initial leaves)
-    /// to make the L0 commit shape exactly match basefold's.
-    #[test]
-    #[ignore]
-    fn ligerito_size_breakdown_m22_initial_k6() {
-        size_breakdown_at(22, 6, vec![3, 3, 3, 3], vec![1, 2, 3, 4, 5]);
-    }
 
-    #[test]
-    #[ignore]
-    fn ligerito_size_breakdown_m23() {
-        size_breakdown_at(23, 4, vec![4, 4, 3, 3], vec![1, 2, 3, 4, 5]);
-    }
 
     /// Count the merkle multi-proof siblings that would be needed for `positions`
     /// against a tree with `num_leaves` leaves. Same algorithm as
