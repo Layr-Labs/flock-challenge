@@ -362,6 +362,27 @@ mod imp {
     }
 
     fn resv_hot_body(deadline: Instant) {
+        if resv_hot_spin_enabled() {
+            let mut idle: u32 = 0;
+            while RESV_HOT.load(Ordering::Relaxed) && POOL_SPIN.load(Ordering::Relaxed) {
+                if let Some(rayon::Yield::Executed) = rayon::yield_now() {
+                    idle = 0;
+                    continue;
+                }
+                idle = idle.wrapping_add(1);
+                if idle % HOT_PROVE_YIELD_EVERY == 0 {
+                    std::thread::yield_now();
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                } else {
+                    for _ in 0..16 {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+            return;
+        }
         while RESV_HOT.load(Ordering::Relaxed) && POOL_SPIN.load(Ordering::Relaxed) {
             if let Some(rayon::Yield::Executed) = rayon::yield_now() {
                 continue;
@@ -371,6 +392,13 @@ mod imp {
                 break;
             }
         }
+    }
+
+    fn resv_hot_spin_enabled() -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var_os("FLOCK_NO_RESV_HOT_SPIN").as_deref() != Some(std::ffi::OsStr::new("1"))
+        });
+        *ON
     }
 
     pub(super) fn start() {
