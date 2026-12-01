@@ -2288,16 +2288,18 @@ pub(crate) fn build_direct_fold8_table_from_generators(generators: &[F128]) -> V
     assert_eq!(generators.len(), 1 << LOG_PACKING);
 
     let mut out = crate::alloc_uninit_f128_vec(FOLD_TABLE_LEN);
-    for byte in 0..FOLD_N_BYTES {
-        let table = &mut out[byte * FOLD_TABLE_SIZE..(byte + 1) * FOLD_TABLE_SIZE];
-        table[0] = F128::ZERO;
-        for (bit, &generator) in generators[byte * 8..byte * 8 + 8].iter().enumerate() {
-            let half = 1usize << bit;
-            for value in 0..half {
-                table[value + half] = table[value] + generator;
+    use rayon::prelude::*;
+    out.par_chunks_mut(FOLD_TABLE_SIZE)
+        .enumerate()
+        .for_each(|(byte, table)| {
+            table[0] = F128::ZERO;
+            for (bit, &generator) in generators[byte * 8..byte * 8 + 8].iter().enumerate() {
+                let half = 1usize << bit;
+                for value in 0..half {
+                    table[value + half] = table[value] + generator;
+                }
             }
-        }
-    }
+        });
     out
 }
 
