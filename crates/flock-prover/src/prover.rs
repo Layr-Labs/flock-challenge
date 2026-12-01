@@ -75,8 +75,8 @@ fn direct_ab_env_clear() -> bool {
         });
         return *CLEAR;
     }
-    flock_core::env_once_sweep!(std::env::var_os("FLOCK_NO_OPEN_DIRECT_AB").is_none())
-        && flock_core::env_once_sweep!(std::env::var_os("FLOCK_NO_LIG_FOLD2").is_none())
+    std::env::var_os("FLOCK_NO_OPEN_DIRECT_AB").is_none()
+        && std::env::var_os("FLOCK_NO_LIG_FOLD2").is_none()
 }
 
 /// The environment term of [`ranked_lincheck_c_reuse_enabled`], kept the same
@@ -758,9 +758,6 @@ fn prove_fast_ligerito_from_witness_with_commit_codeword<Ch: Challenger>(
     // PCS and its helper scope have finished all reads of this owner.
     if recycle_bound && let Some(statistic) = s_hat_v_ab {
         flock_core::scratch::give_lincheck_eq(statistic);
-    }
-    if let Some(fold8) = s_hat_v_c.fold8 {
-        flock_core::scratch::give_fold8_f128(fold8);
     }
     flock_core::epool::set_linger_phase(false);
     flock_core::tmark::mark("open returned");
