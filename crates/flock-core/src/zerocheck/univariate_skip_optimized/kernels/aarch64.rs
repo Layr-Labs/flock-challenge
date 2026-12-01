@@ -2329,6 +2329,28 @@ unsafe fn fuse_absorb_first(
     }
 }
 
+/// Single-term [`ABV_FUSE`] form of the [`ABV_HORNER2`] K1 step:
+/// `acc = (acc << 2) ^ fold(acc >> 14) ^ (P << 1)`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn fuse_absorb_k1_one(
+    acc: &mut [core::arch::aarch64::uint16x8_t; 8],
+    o: &AbKOperands,
+) {
+    use core::arch::aarch64::*;
+    unsafe {
+        let p = fuse_products(o);
+        let fold = vld1q_u8(HORNER2_FOLD.as_ptr());
+        for i in 0..8 {
+            let t = acc[i];
+            let s2 = vreinterpretq_u8_u16(vshlq_n_u16::<2>(t));
+            let f = vqtbl1q_u8(fold, vreinterpretq_u8_u16(vshrq_n_u16::<14>(t)));
+            let p1 = vreinterpretq_u8_u16(vshlq_n_u16::<1>(p[i]));
+            acc[i] = vreinterpretq_u16_u8(xor3_u8(s2, f, p1));
+        }
+    }
+}
+
 /// [`ABV_FUSE`] form of the [`ABV_HORNER2`] K1 step:
 /// `acc = (acc << 2) ^ fold(acc >> 14) ^ ((P1 ^ P5') << 1)`.
 #[cfg(target_arch = "aarch64")]
@@ -4579,6 +4601,279 @@ unsafe fn apply_word_z_low<const NB: u32>(
     }
 }
 
+/// Row-body variant bit (with [`ABV_TRANSFORM_TRIM`], [`ABV_Z`], and [`ABV_Z_REC`]):
+/// extends z-basis sparse static-B word apply to BOTH low (`0..NB`) and high
+/// (`8-NB..8`) consecutive varying-byte windows for `NB` in `2..=6`, folding the
+/// complemented `[1; 64]` seed into the spread terms `(p, q)`. Uses the existing
+/// `t0`, `AB_Z_REC`, and `AB_Z_SL2` tables (zero extra L1 working set).
+#[cfg(target_arch = "aarch64")]
+pub(crate) const ABV_BSTATIC_Z_SPARSE: u32 = 1 << 22;
+
+/// Row-body variant bit: producer-certified static-B guards. Only set when the
+/// live `b_packed` buffer matches an active [`StaticBCertScope`] issued by the
+/// BLAKE3 R1CS witness builder, where every static `0xff` byte in `BSTATIC_MASKS`
+/// holds unconditionally by construction. Eliminates all 26 per-row static-B
+/// guards and cold fallback frames inside the unrolled window loop.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const ABV_BSTATIC_CERTIFIED: u32 = 1 << 23;
+
+/// Kill switch for [`ABV_BSTATIC_CERTIFIED`]: `FLOCK_NO_AB_CERTIFIED=1` keeps
+/// the runtime per-BLK static-B guards and fallback checks active.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn ab_certified_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var_os("FLOCK_NO_AB_CERTIFIED").as_deref() != Some(std::ffi::OsStr::new("1"));
+            STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+static STATIC_B_CERT_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_arch = "aarch64")]
+static STATIC_B_CERT_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// RAII scope certifying that `(b_ptr, b_len)` was written exclusively by the
+/// BLAKE3 R1CS witness builder and satisfies all 26 `BSTATIC_MASKS`.
+#[cfg(target_arch = "aarch64")]
+pub struct StaticBCertScope {
+    prev_ptr: usize,
+    prev_len: usize,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Drop for StaticBCertScope {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        STATIC_B_CERT_LEN.store(self.prev_len, Ordering::Release);
+        STATIC_B_CERT_PTR.store(self.prev_ptr, Ordering::Release);
+    }
+}
+
+/// Certify `(b_ptr, b_len)` for the lifetime of the returned guard.
+///
+/// # Safety
+/// The caller must guarantee that every byte in `[b_ptr, b_ptr + b_len)` was
+/// produced by the BLAKE3 R1CS witness layout and satisfies `BSTATIC_MASKS`
+/// for the entire lifetime of the guard.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn static_b_cert_scope(b_ptr: *const u8, b_len: usize) -> StaticBCertScope {
+    use std::sync::atomic::Ordering;
+    let prev_ptr = STATIC_B_CERT_PTR.swap(b_ptr as usize, Ordering::AcqRel);
+    let prev_len = STATIC_B_CERT_LEN.swap(b_len, Ordering::AcqRel);
+    StaticBCertScope { prev_ptr, prev_len }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) fn is_static_b_certified(b_ptr: *const u8, b_len: usize) -> bool {
+    use std::sync::atomic::Ordering;
+    let ptr = STATIC_B_CERT_PTR.load(Ordering::Acquire);
+    ptr != 0 && ptr == b_ptr as usize && STATIC_B_CERT_LEN.load(Ordering::Acquire) == b_len
+}
+
+/// Kill switch for [`ABV_BSTATIC_Z_SPARSE`]: `FLOCK_NO_AB_SPARSE_Z=1` takes the
+/// per-chunk rows in the main-pool window unit (same output bytes).
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn ab_sparse_z_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var_os("FLOCK_NO_AB_SPARSE_Z").as_deref() != Some(std::ffi::OsStr::new("1"));
+            STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// Sparse z-basis apply of `nb` (`!b` under [`ABV_TRANSFORM_TRIM`]) whose only
+/// non-zero bytes are `0..NB` (`HIGH = false`) or `8-NB..8` (`HIGH = true`),
+/// for `2 <= NB <= 6`. When `XOR_ONE = true`, XORs `[1; 64]` (i.e. `T(all-ones)`)
+/// directly into the spread vectors `(p, q)` so the result equals `T(b)`.
+///
+/// Load counts vs full 15-load `apply_word_z` / `4*NB`-load `bimg_s!`:
+/// `NB=2`: 6, `NB=3`: 8, `NB=4`: 10, `NB=5`: 12, `NB=6`: 13.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn apply_word_z_sparse<const NB: u32, const HIGH: bool, const XOR_ONE: bool>(
+    t0: *const u8,
+    kara: *const u8,
+    nb: u64,
+) -> (
+    core::arch::aarch64::uint8x16_t,
+    core::arch::aarch64::uint8x16_t,
+    core::arch::aarch64::uint8x16_t,
+    core::arch::aarch64::uint8x16_t,
+) {
+    use core::arch::aarch64::*;
+    const { assert!(NB >= 2 && NB <= 7) };
+    unsafe {
+        let v = if HIGH { nb.swap_bytes() } else { nb };
+        debug_assert_eq!(v >> (8 * NB), 0);
+        let z = kara.add(2 * AB_KARA_IMAGE_BYTES);
+        let ys = v ^ (v >> 8);
+        let yall = if NB == 2 {
+            ys
+        } else if NB <= 4 {
+            ys ^ (ys >> 16)
+        } else {
+            let ysl1 = ys ^ (ys >> 16);
+            ysl1 ^ (ysl1 >> 32)
+        };
+        let ld = |base: *const u8, off: usize| vld1q_u8(base.add(off));
+        let r0 = t0.add(ab_z_idx::<0, 6>(yall));
+        let (l0, l1, l2, l3) = (ld(r0, 0), ld(r0, 16), ld(r0, 32), ld(r0, 48));
+        let rec = |i: usize| -> *const u8 {
+            let a: usize;
+            core::arch::asm!("add {a}, {b}, {i}", a = lateout(reg) a, b = in(reg) z.add(AB_Z_REC), i = in(reg) i,
+                options(pure, nomem, nostack, preserves_flags));
+            a as *const u8
+        };
+        // {1,3,5,7}: b1 ^ b3 ^ b5 (b7 == 0 for NB <= 7).
+        let d_idx = if NB <= 3 {
+            ab_z_idx::<1, 7>(v)
+        } else if NB <= 5 {
+            ab_z_idx::<1, 7>(v ^ (v >> 16))
+        } else {
+            let yl1 = v ^ (v >> 16);
+            ab_z_idx::<1, 7>(yl1 ^ (yl1 >> 32))
+        };
+        let a = rec(d_idx);
+        let (d01, d23) = (ld(a, 64), ld(a, 80));
+        let one = vdupq_n_u8(1);
+        let (p, q) = if NB <= 3 {
+            if XOR_ONE {
+                (veorq_u8(d01, one), veorq_u8(d23, one))
+            } else {
+                (d01, d23)
+            }
+        } else if NB <= 5 {
+            // {3,7}: b3 (b7 == 0).
+            let a = rec(ab_z_idx::<3, 7>(v));
+            let (e0, e2) = (ld(a, 96), ld(a, 112));
+            if XOR_ONE {
+                (xor3_u8(d01, e0, one), xor3_u8(d23, e2, one))
+            } else {
+                (veorq_u8(d01, e0), veorq_u8(d23, e2))
+            }
+        } else {
+            // NB == 6 or 7: {3,7} = b3 and {5,7} = b5 (b7 == 0).
+            let a = rec(ab_z_idx::<3, 7>(v));
+            let (e0, e2) = (ld(a, 96), ld(a, 112));
+            let f = ld(z.add(AB_Z_SL2), ab_z_idx::<5, 4>(v));
+            let f1 = if XOR_ONE { veorq_u8(f, one) } else { f };
+            (xor3_u8(d01, e0, f1), xor3_u8(d23, e2, f1))
+        };
+        let p = vreinterpretq_u64_u8(p);
+        let q = vreinterpretq_u64_u8(q);
+        let b0 = vreinterpretq_u8_u64(vzip1q_u64(p, p));
+        let b1 = vreinterpretq_u8_u64(vzip2q_u64(p, p));
+        let b2 = vreinterpretq_u8_u64(vzip1q_u64(q, q));
+        let b3 = vreinterpretq_u8_u64(vzip2q_u64(q, q));
+        let (o0, o1, o2, o3) = if NB == 2 {
+            (veorq_u8(l0, b0), veorq_u8(l1, b1), veorq_u8(l2, b2), veorq_u8(l3, b3))
+        } else if NB <= 4 {
+            // {2,3,6,7}: b2 for NB==3, b2 ^ b3 for NB==4 (b6=b7=0).
+            let m_idx = if NB == 3 { ab_z_idx::<2, 7>(v) } else { ab_z_idx::<2, 7>(ys) };
+            let a = rec(m_idx);
+            let (m0, m2) = (ld(a, 0), ld(a, 16));
+            (xor3_u8(l0, m0, b0), xor3_u8(l1, m0, b1), xor3_u8(l2, m2, b2), xor3_u8(l3, m2, b3))
+        } else if NB <= 6 {
+            // NB == 5 or 6: {2,3,6,7} = b2^b3, {4,5,6,7} = b4 (NB==5) or b4^b5 (NB==6).
+            let a = rec(ab_z_idx::<2, 7>(ys));
+            let (m0, m2) = (ld(a, 0), ld(a, 16));
+            let n_idx = if NB == 5 { ab_z_idx::<4, 7>(v) } else { ab_z_idx::<4, 7>(ys) };
+            let a = rec(n_idx);
+            let (n0, n1) = (ld(a, 32), ld(a, 48));
+            (
+                xor3_u8(veorq_u8(m0, n0), l0, b0),
+                xor3_u8(veorq_u8(m0, n1), l1, b1),
+                xor3_u8(veorq_u8(m2, n0), l2, b2),
+                xor3_u8(veorq_u8(m2, n1), l3, b3),
+            )
+        } else {
+            // NB == 7 (b7 == 0): {2,3,6,7} = b2^b3^b6, {4,5,6,7} = b4^b5^b6, {6,7} = b6.
+            let ysl2 = ys ^ (ys >> 32);
+            let ysl1 = ys ^ (ys >> 16);
+            let a = rec(ab_z_idx::<2, 7>(ysl2));
+            let (m0, m2) = (ld(a, 0), ld(a, 16));
+            let a = rec(ab_z_idx::<4, 7>(ysl1));
+            let (n0, n1) = (ld(a, 32), ld(a, 48));
+            let k = ld(z.add(AB_Z_L12), ab_z_idx::<6, 4>(v));
+            (
+                xor3_u8(xor3_u8(m0, k, n0), l0, b0),
+                xor3_u8(xor3_u8(m0, k, n1), l1, b1),
+                xor3_u8(xor3_u8(m2, k, n0), l2, b2),
+                xor3_u8(xor3_u8(m2, k, n1), l3, b3),
+            )
+        };
+        if HIGH {
+            (
+                vextq_u8::<8>(o3, o3),
+                vextq_u8::<8>(o2, o2),
+                vextq_u8::<8>(o1, o1),
+                vextq_u8::<8>(o0, o0),
+            )
+        } else {
+            (o0, o1, o2, o3)
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn ab_z_sparse_matches_plain_apply() {
+    use crate::ntt::AdditiveNttGf8;
+    use core::arch::aarch64::*;
+    let table =
+        InvNttTableByteSingleGf8::new(&AdditiveNttGf8::new(6, F8::ZERO), &AdditiveNttGf8::new(6, F8(1 << 6)));
+    let kara = ab_kara_tables(&table);
+    let plain = table.data_ptr();
+    let plain_sw = table.half_swapped_data_ptr();
+    let bytes = |v: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t)| {
+        let mut out = [0u8; 64];
+        unsafe {
+            vst1q_u8(out.as_mut_ptr(), v.0);
+            vst1q_u8(out.as_mut_ptr().add(16), v.1);
+            vst1q_u8(out.as_mut_ptr().add(32), v.2);
+            vst1q_u8(out.as_mut_ptr().add(48), v.3);
+        }
+        out
+    };
+    let mut x = 0x5EED_5A00_B57A_0001u64;
+    macro_rules! check {
+        ($nb:literal, $high:literal) => {{
+            let vary: u64 = (1u64 << (8 * $nb)) - 1;
+            let vary = if $high { vary.swap_bytes() } else { vary };
+            for i in 0..512u64 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let nb = (if i < 256 { (i * 0x0101_0101_0101_0101) ^ x } else { x }) & vary;
+                let b = !nb;
+                let want = unsafe { bytes(apply_word_into_4_regs(plain, plain_sw, b)) };
+                let got = unsafe { bytes(apply_word_z_sparse::<$nb, $high, true>(plain, kara, nb)) };
+                assert_eq!(got, want, "nb={} high={} b={:#018x}", $nb, $high, b);
+            }
+        }};
+    }
+    check!(2, false); check!(2, true);
+    check!(3, false); check!(3, true);
+    check!(4, false); check!(4, true);
+    check!(5, false); check!(5, true);
+    check!(6, false); check!(6, true);
+    check!(7, false);
+}
+
 /// Row-body variant bit (with [`ABV_TRANSFORM_TRIM`], [`ABV_FUSE`] and the
 /// z-basis plain apply): in each static-B Horner row the one `x^4` word
 /// (`k >= 4`) whose B varies only in `NB <= 4` consecutive bytes at the low
@@ -4669,6 +4964,19 @@ unsafe fn apply_word_sparse_x4<const NB: u32, const HIGH: bool>(
             let a = at(ab_z_idx::<1, 7>(v));
             (o0, o1, o2, o3) = (ld(a, 0), ld(a, 16), ld(a, 32), ld(a, 48));
         }
+        // x^4 · 1 in GF(2^8).
+        let c = vdupq_n_u8(0x10);
+        let sw = |x: uint8x16_t| vextq_u8::<8>(x, x);
+        if NB == 3 && !HIGH {
+            let a = at(ab_z_idx::<2, 7>(w));
+            let (m01, m23) = (veorq_u8(ld(a, 64), c), veorq_u8(ld(a, 80), c));
+            return (
+                xor3_u8(e0, m01, sw(o0)),
+                xor3_u8(e1, m01, sw(o1)),
+                xor3_u8(e2, m23, sw(o2)),
+                xor3_u8(e3, m23, sw(o3)),
+            );
+        }
         if NB >= 3 {
             let a = at(ab_z_idx::<2, 7>(w));
             let (m01, m23) = (ld(a, 64), ld(a, 80));
@@ -4679,9 +4987,6 @@ unsafe fn apply_word_sparse_x4<const NB: u32, const HIGH: bool>(
             let (m01, m23) = (ld(a, 64), ld(a, 80));
             (o0, o1, o2, o3) = (veorq_u8(o0, m01), veorq_u8(o1, m01), veorq_u8(o2, m23), veorq_u8(o3, m23));
         }
-        // x^4 · 1 in GF(2^8).
-        let c = vdupq_n_u8(0x10);
-        let sw = |x: uint8x16_t| vextq_u8::<8>(x, x);
         if NB == 1 {
             return if HIGH {
                 (veorq_u8(c, sw(e3)), veorq_u8(c, sw(e2)), veorq_u8(c, sw(e1)), veorq_u8(c, sw(e0)))
@@ -5361,6 +5666,191 @@ pub(crate) fn ab_hz_tables(inv_table: &InvNttTableByteSingleGf8) -> *const u8 {
     unsafe { tables.storage.as_ptr().add(tables.offset) }
 }
 
+/// Row-body variant bit (with [`ABV_HZ`] and [`ABV_TRANSFORM_TRIM`]): E-core
+/// helper static-B words with `NB ∈ 2..=6` consecutive low or high varying
+/// bytes use [`apply_word_hz_sparse`] over the existing 24 KiB `t0 + sg`
+/// tables with `[1; 64]` folded into `(x, yv)`, cutting ~242 loads and ~300
+/// XOR/EXT ops per 2-chunk pair on E-cores with zero extra L1D working set.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const ABV_HZ_SPARSE: u32 = 1 << 24;
+
+/// Kill switch for [`ABV_HZ_SPARSE`]: `FLOCK_NO_AB_HZ_SPARSE=1` keeps the
+/// incumbent E-core partial path. Read once per process.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn ab_hz_sparse_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var_os("FLOCK_NO_AB_HZ_SPARSE").as_deref() != Some(std::ffi::OsStr::new("1"));
+            STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// Sparse half-pair z-basis apply (`apply_word_hz` specialized for `NB ∈ 2..=7`
+/// consecutive low or high varying bytes, `nb = !b`, optional folded `[1; 64]`).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn apply_word_hz_sparse<const NB: u32, const HIGH: bool, const XOR_ONE: bool>(
+    t0: *const u8,
+    sg: *const u8,
+    nb: u64,
+) -> (
+    core::arch::aarch64::uint8x16_t,
+    core::arch::aarch64::uint8x16_t,
+    core::arch::aarch64::uint8x16_t,
+    core::arch::aarch64::uint8x16_t,
+) {
+    use core::arch::aarch64::*;
+    const { assert!(NB >= 2 && NB <= 7) };
+    unsafe {
+        let v = if HIGH { nb.swap_bytes() } else { nb };
+        debug_assert_eq!(v >> (8 * NB), 0);
+        let y = v ^ (v >> 8);
+        let ld = |base: *const u8, off: usize| vld1q_u8(base.add(off));
+        let at = |base: *const u8, i: usize| -> *const u8 {
+            let a: usize;
+            core::arch::asm!("add {a}, {b}, {i}", a = lateout(reg) a, b = in(reg) base, i = in(reg) i,
+                options(pure, nomem, nostack, preserves_flags));
+            a as *const u8
+        };
+        let one = vdupq_n_u8(1);
+        let r0 = at(t0, ab_z_idx::<0, 6>(y));
+        let s0 = at(sg, ab_z_idx::<1, 5>(v));
+        let (p0, q0) = (ld(s0, 0), ld(s0, 16));
+        let (x, yv) = if NB <= 3 {
+            if XOR_ONE {
+                (veorq_u8(p0, one), veorq_u8(q0, one))
+            } else {
+                (p0, q0)
+            }
+        } else if NB <= 5 {
+            let s1 = at(sg, ab_z_idx::<3, 5>(v));
+            let (p1, q1) = (ld(s1, 0), ld(s1, 16));
+            let p1s = vextq_u8::<8>(p1, p1);
+            let q1s = vextq_u8::<8>(q1, q1);
+            if XOR_ONE {
+                (xor3_u8(p0, p1s, one), xor3_u8(q0, q1s, one))
+            } else {
+                (veorq_u8(p0, p1s), veorq_u8(q0, q1s))
+            }
+        } else {
+            // NB == 6 or 7 (b7 == 0 => s3 == 0).
+            let s1 = at(sg, ab_z_idx::<3, 5>(v));
+            let (p1, q1) = (ld(s1, 0), ld(s1, 16));
+            let s2 = at(sg, ab_z_idx::<5, 5>(v));
+            let (p2, q2) = (ld(s2, 0), ld(s2, 16));
+            let p1s = vextq_u8::<8>(p1, p1);
+            let q1s = vextq_u8::<8>(q1, q1);
+            if XOR_ONE {
+                (xor3_u8(veorq_u8(p0, one), p1s, q2), xor3_u8(veorq_u8(q0, one), q1s, p2))
+            } else {
+                (xor3_u8(p0, p1s, q2), xor3_u8(q0, q1s, p2))
+            }
+        };
+        let x = vreinterpretq_u64_u8(x);
+        let yv = vreinterpretq_u64_u8(yv);
+        let t0d = vreinterpretq_u8_u64(vzip1q_u64(x, x));
+        let t1d = vreinterpretq_u8_u64(vzip2q_u64(x, x));
+        let t2d = vreinterpretq_u8_u64(vzip1q_u64(yv, yv));
+        let t3d = vreinterpretq_u8_u64(vzip2q_u64(yv, yv));
+        let (o0, o1, o2, o3) = if NB == 2 {
+            (
+                veorq_u8(ld(r0, 0), t0d),
+                veorq_u8(ld(r0, 16), t1d),
+                veorq_u8(ld(r0, 32), t2d),
+                veorq_u8(ld(r0, 48), t3d),
+            )
+        } else if NB <= 4 {
+            let r1 = at(t0, ab_z_idx::<2, 6>(if NB == 3 { v } else { y }));
+            (
+                xor3_u8(ld(r0, 0), ld(r1, 16), t0d),
+                xor3_u8(ld(r0, 16), ld(r1, 0), t1d),
+                xor3_u8(ld(r0, 32), ld(r1, 48), t2d),
+                xor3_u8(ld(r0, 48), ld(r1, 32), t3d),
+            )
+        } else if NB <= 6 {
+            let r1 = at(t0, ab_z_idx::<2, 6>(y));
+            let r2 = at(t0, ab_z_idx::<4, 6>(if NB == 5 { v } else { y }));
+            (
+                veorq_u8(xor3_u8(ld(r0, 0), ld(r1, 16), ld(r2, 32)), t0d),
+                veorq_u8(xor3_u8(ld(r0, 16), ld(r1, 0), ld(r2, 48)), t1d),
+                veorq_u8(xor3_u8(ld(r0, 32), ld(r1, 48), ld(r2, 0)), t2d),
+                veorq_u8(xor3_u8(ld(r0, 48), ld(r1, 32), ld(r2, 16)), t3d),
+            )
+        } else {
+            // NB == 7 (b7 == 0): r3 uses byte 6 of `v` directly.
+            let r1 = at(t0, ab_z_idx::<2, 6>(y));
+            let r2 = at(t0, ab_z_idx::<4, 6>(y));
+            let r3 = at(t0, ab_z_idx::<6, 6>(v));
+            (
+                xor3_u8(xor3_u8(ld(r0, 0), ld(r1, 16), ld(r2, 32)), ld(r3, 48), t0d),
+                xor3_u8(xor3_u8(ld(r0, 16), ld(r1, 0), ld(r2, 48)), ld(r3, 32), t1d),
+                xor3_u8(xor3_u8(ld(r0, 32), ld(r1, 48), ld(r2, 0)), ld(r3, 16), t2d),
+                xor3_u8(xor3_u8(ld(r0, 48), ld(r1, 32), ld(r2, 16)), ld(r3, 0), t3d),
+            )
+        };
+        if HIGH {
+            (
+                vextq_u8::<8>(o3, o3),
+                vextq_u8::<8>(o2, o2),
+                vextq_u8::<8>(o1, o1),
+                vextq_u8::<8>(o0, o0),
+            )
+        } else {
+            (o0, o1, o2, o3)
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn ab_hz_sparse_matches_plain_apply() {
+    use crate::ntt::AdditiveNttGf8;
+    use core::arch::aarch64::*;
+    let table =
+        InvNttTableByteSingleGf8::new(&AdditiveNttGf8::new(6, F8::ZERO), &AdditiveNttGf8::new(6, F8(1 << 6)));
+    let hz = ab_hz_tables(&table);
+    let (plain, plain_sw) = (table.data_ptr(), table.half_swapped_data_ptr());
+    let bytes = |v: (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t)| {
+        let mut out = [0u8; 64];
+        unsafe {
+            vst1q_u8(out.as_mut_ptr(), v.0);
+            vst1q_u8(out.as_mut_ptr().add(16), v.1);
+            vst1q_u8(out.as_mut_ptr().add(32), v.2);
+            vst1q_u8(out.as_mut_ptr().add(48), v.3);
+        }
+        out
+    };
+    let mut x = 0x5EED_4200_B57A_0001u64;
+    macro_rules! check {
+        ($nb:literal, $high:literal) => {{
+            let vary: u64 = (1u64 << (8 * $nb)) - 1;
+            let vary = if $high { vary.swap_bytes() } else { vary };
+            for i in 0..512u64 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let nb = (if i < 256 { (i * 0x0101_0101_0101_0101) ^ x } else { x }) & vary;
+                let b = !nb;
+                let want = unsafe { bytes(apply_word_into_4_regs(plain, plain_sw, b)) };
+                let got = unsafe { bytes(apply_word_hz_sparse::<$nb, $high, true>(plain, hz, nb)) };
+                assert_eq!(got, want, "hz_sparse nb={} high={} b={:#018x}", $nb, $high, b);
+            }
+        }};
+    }
+    check!(2, false); check!(2, true);
+    check!(3, false); check!(3, true);
+    check!(4, false); check!(4, true);
+    check!(5, false); check!(5, true);
+    check!(6, false); check!(6, true);
+    check!(7, false);
+}
+
 /// [`apply_word_into_4_regs`] in the half-pair z form: `t0` is the table
 /// image (64-byte rows), `sg` its [`AB_HZ_IMAGE_BYTES`] sigma table.
 #[cfg(target_arch = "aarch64")]
@@ -5555,7 +6045,7 @@ pub(crate) fn prepare_static_b_context(
     inv_table: &InvNttTableByteSingleGf8,
     blake3_static_layout: bool,
 ) -> Option<StaticBContext> {
-    if std::env::var_os("FLOCK_ZC_BSTATIC_CONTEXT_LEGACY").is_some() {
+    if crate::env_once_sweep!(std::env::var_os("FLOCK_ZC_BSTATIC_CONTEXT_LEGACY").is_some()) {
         return blake3_static_layout.then_some(StaticBContext::LegacyPerCall);
     }
     prepare_static_b_context_with_policy(
@@ -6150,6 +6640,312 @@ pub(crate) fn ab_mixed_row_residual(
 /// Produce the residual mixed rows of every even/odd chunk pair in a unit
 /// (`b_med = 2` with mask `0x03` on even chunks, `b_med = 13` with mask `0xf0`
 /// on odd chunks), hoisting the Karatsuba branch and bounds check once per unit.
+/// Kill switch for the certified fused unit residual mixed-row kernel
+/// ([`ab_mixed_rows_residual_unit_certified`]): any value of
+/// `FLOCK_NO_AB_MIXED_UNIT_OPT` keeps the per-row calls to
+/// `shift_reduce_inner_mixed_const_b_h4`. Read once per process.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn ab_mixed_unit_opt_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var_os("FLOCK_NO_AB_MIXED_UNIT_OPT").is_none();
+            STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// Fused unit-level certified residual mixed-row kernel for the live ranked
+/// `defer_ab = true` path (`BLK 2` even `b_med = 2` and `BLK 29` odd `b_med = 13`).
+///
+/// Hoists `ab_kara_tables`, table bases, and `nt_store = true` once per unit
+/// (eliminating 8 out-of-line calls and 8 `OnceLock` loads per unit), uses
+/// single-term [`fuse_absorb_k1_one`], and exploits the producer-certified
+/// BLAKE3 static-`0xFF` bytes of `BLK 2` (`K5` varies only at byte 7 ->
+/// `apply_word_sparse_x4::<1, true>` on `B5` + plain `apply_word_z` on `A5`,
+/// `-14` loads) and `BLK 29` (`K0` varies only at bytes 6..7 ->
+/// `apply_word_z_sparse::<2, true, true>`, `-9` loads; `K3` has static byte 7
+/// -> `apply_word_z_sparse::<7, false, true>`, `-1` load).
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn ab_mixed_rows_residual_unit_certified(
+    a_packed: &[u8],
+    b_packed: &[u8],
+    inv_table: &InvNttTableByteSingleGf8,
+    chunk_byte_base: usize,
+    unit_chunks: usize,
+    out_unit: &mut [u8],
+) {
+    use crate::field::gf2_8::neon::gf8_reduce_vec16;
+    use core::arch::aarch64::*;
+    const MAIN: u32 = AB_MIXED_H2_VARIANT | ABV_FUSE | ABV_KARA_LANEZ | ABV_OMIT_MIXED_ONES;
+    const ROW_BYTES: usize = N_CHUNKS * 8;
+    const OUTER_BYTES: usize = 16 * ROW_BYTES;
+    let plain = inv_table.data_ptr();
+    let plain_sw = inv_table.half_swapped_data_ptr();
+    let scaled = inv_table.scaled_x4_data_ptr();
+    let scaled_sw = inv_table.scaled_x4_half_swapped_data_ptr();
+    let kplain = ab_kara_tables(inv_table);
+    let kscaled = kplain.wrapping_add(AB_KARA_IMAGE_BYTES);
+    let a_ptr = a_packed.as_ptr();
+    let b_ptr = b_packed.as_ptr();
+    let out_ptr = out_unit.as_mut_ptr();
+    let mut local = 0usize;
+    unsafe {
+        while local < unit_chunks {
+            // ---- Even chunk, BLK 2 (b_med = 2): K0, K1 omitted; K5 B has vary=[7] ----
+            let even_off = local * OUTER_BYTES + 2 * ROW_BYTES;
+            let a_base = a_ptr.add(chunk_byte_base + even_off);
+            let b_base = b_ptr.add(chunk_byte_base + even_off);
+            macro_rules! aw {
+                ($k:literal) => {
+                    u64::from_le(core::ptr::read_unaligned(a_base.add($k * N_CHUNKS).cast::<u64>()))
+                };
+            }
+            macro_rules! bw {
+                ($k:literal) => {
+                    u64::from_le(core::ptr::read_unaligned(b_base.add($k * N_CHUNKS).cast::<u64>()))
+                };
+            }
+            macro_rules! op_plain {
+                ($k:literal) => {{
+                    let (da0, da1, da2, da3) =
+                        apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, aw!($k));
+                    let (db0, db1, db2, db3) =
+                        apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, bw!($k));
+                    ([da0, da1, da2, da3], [db0, db1, db2, db3])
+                }};
+            }
+            macro_rules! op_scaled {
+                ($k:literal) => {{
+                    let (da0, da1, da2, da3) =
+                        apply_word_into_4_regs_v::<MAIN, true>(scaled, scaled_sw, kscaled, aw!($k));
+                    let (db0, db1, db2, db3) =
+                        apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, bw!($k));
+                    ([da0, da1, da2, da3], [db0, db1, db2, db3])
+                }};
+            }
+            let o3 = op_plain!(3);
+            let o7 = op_scaled!(7);
+            let mut acc = fuse_seed(&o3, &o7);
+            let o2 = op_plain!(2);
+            let o6 = op_scaled!(6);
+            fuse_absorb_first(&mut acc, &o2, &o6);
+            // BLK 2 K5: B5 has static 0xFF in bytes 0..=6 (vary=[7]). Move x^4 onto B5
+            // via 4-load `apply_word_sparse_x4::<1, true>` and apply plain z-basis to A5!
+            let bw5 = bw!(5);
+            debug_assert_eq!(!bw5 & 0x00ff_ffff_ffff_ffff, 0);
+            let o5 = {
+                let (da0, da1, da2, da3) =
+                    apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, aw!(5));
+                let (db0, db1, db2, db3) = apply_word_sparse_x4::<1, true>(kscaled, !bw5);
+                ([da0, da1, da2, da3], [db0, db1, db2, db3])
+            };
+            fuse_absorb_k1_one(&mut acc, &o5);
+            let o4 = op_scaled!(4);
+            acc = fuse_acc(&acc, &o4);
+            let r0 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc[0]), vreinterpretq_u8_u16(acc[1]));
+            let r1 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc[2]), vreinterpretq_u8_u16(acc[3]));
+            let r2 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc[4]), vreinterpretq_u8_u16(acc[5]));
+            let r3 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc[6]), vreinterpretq_u8_u16(acc[7]));
+            store_row_64(out_ptr.add(even_off), true, r0, r1, r2, r3);
+
+            // ---- Odd chunk, BLK 29 (b_med = 13): K4..K7 omitted; K0 vary=[6,7], K3 vary=[0..7] ----
+            let odd_off = (local + 1) * OUTER_BYTES + 13 * ROW_BYTES;
+            let a_base = a_ptr.add(chunk_byte_base + odd_off);
+            let b_base = b_ptr.add(chunk_byte_base + odd_off);
+            let bw3 = u64::from_le(core::ptr::read_unaligned(b_base.add(3 * N_CHUNKS).cast::<u64>()));
+            debug_assert_eq!(!bw3 & 0xff00_0000_0000_0000, 0);
+            let o3 = {
+                let aw3 = u64::from_le(core::ptr::read_unaligned(a_base.add(3 * N_CHUNKS).cast::<u64>()));
+                let (da0, da1, da2, da3) =
+                    apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, aw3);
+                let (db0, db1, db2, db3) = apply_word_z_sparse::<7, false, true>(plain, kplain, !bw3);
+                ([da0, da1, da2, da3], [db0, db1, db2, db3])
+            };
+            let mut acc = fuse_products(&o3);
+            let o2 = {
+                let aw2 = u64::from_le(core::ptr::read_unaligned(a_base.add(2 * N_CHUNKS).cast::<u64>()));
+                let bw2 = u64::from_le(core::ptr::read_unaligned(b_base.add(2 * N_CHUNKS).cast::<u64>()));
+                let (da0, da1, da2, da3) =
+                    apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, aw2);
+                let (db0, db1, db2, db3) =
+                    apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, bw2);
+                ([da0, da1, da2, da3], [db0, db1, db2, db3])
+            };
+            fuse_absorb_first_one(&mut acc, &o2);
+            let o1 = {
+                let aw1 = u64::from_le(core::ptr::read_unaligned(a_base.add(N_CHUNKS).cast::<u64>()));
+                let bw1 = u64::from_le(core::ptr::read_unaligned(b_base.add(N_CHUNKS).cast::<u64>()));
+                let (da0, da1, da2, da3) =
+                    apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, aw1);
+                let (db0, db1, db2, db3) =
+                    apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, bw1);
+                ([da0, da1, da2, da3], [db0, db1, db2, db3])
+            };
+            fuse_absorb_k1_one(&mut acc, &o1);
+            let bw0 = u64::from_le(core::ptr::read_unaligned(b_base.cast::<u64>()));
+            debug_assert_eq!(!bw0 & 0x0000_ffff_ffff_ffff, 0);
+            let o0 = {
+                let aw0 = u64::from_le(core::ptr::read_unaligned(a_base.cast::<u64>()));
+                let (da0, da1, da2, da3) =
+                    apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, aw0);
+                let (db0, db1, db2, db3) = apply_word_z_sparse::<2, true, true>(plain, kplain, !bw0);
+                ([da0, da1, da2, da3], [db0, db1, db2, db3])
+            };
+            acc = fuse_acc(&acc, &o0);
+            let r0 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc[0]), vreinterpretq_u8_u16(acc[1]));
+            let r1 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc[2]), vreinterpretq_u8_u16(acc[3]));
+            let r2 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc[4]), vreinterpretq_u8_u16(acc[5]));
+            let r3 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc[6]), vreinterpretq_u8_u16(acc[7]));
+            store_row_64(out_ptr.add(odd_off), true, r0, r1, r2, r3);
+
+            local += 2;
+        }
+    }
+}
+
+/// E-core certified fused residual mixed-row unit kernel (`ABV_HZ` +
+/// `ABV_HZ_SPARSE`): hoists `ab_hz_tables`, table bases, and `nt_store = true`
+/// once per unit and uses sparse static-B on `BLK 2 K5` (`vary=[7]`, 4 vs 24
+/// loads), `BLK 29 K0` (`vary=[6,7]`, 6 vs 24 loads), and `BLK 29 K3`
+/// (`vary=[0..7]`, 22 vs 24 loads).
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn ab_mixed_rows_residual_unit_hz_certified(
+    a_packed: &[u8],
+    b_packed: &[u8],
+    inv_table: &InvNttTableByteSingleGf8,
+    chunk_byte_base: usize,
+    unit_chunks: usize,
+    out_unit: &mut [u8],
+) {
+    use crate::field::gf2_8::neon::gf8_reduce_vec16;
+    use core::arch::aarch64::*;
+    const ROW_BYTES: usize = N_CHUNKS * 8;
+    const OUTER_BYTES: usize = 16 * ROW_BYTES;
+    let plain = inv_table.data_ptr();
+    let scaled = inv_table.scaled_x4_data_ptr();
+    let hz_plain = ab_hz_tables(inv_table);
+    let hz_scaled = hz_plain.wrapping_add(AB_HZ_IMAGE_BYTES);
+    let a_ptr = a_packed.as_ptr();
+    let b_ptr = b_packed.as_ptr();
+    let out_ptr = out_unit.as_mut_ptr();
+    let one = unsafe { vdupq_n_u8(1) };
+    let mut local = 0usize;
+    unsafe {
+        while local < unit_chunks {
+            let even_off = local * OUTER_BYTES + 2 * ROW_BYTES;
+            let a_base = a_ptr.add(chunk_byte_base + even_off);
+            let b_base = b_ptr.add(chunk_byte_base + even_off);
+            macro_rules! aw {
+                ($k:literal) => {
+                    u64::from_le(core::ptr::read_unaligned(a_base.add($k * N_CHUNKS).cast::<u64>()))
+                };
+            }
+            macro_rules! bw {
+                ($k:literal) => {
+                    u64::from_le(core::ptr::read_unaligned(b_base.add($k * N_CHUNKS).cast::<u64>()))
+                };
+            }
+            macro_rules! op_p {
+                ($k:literal) => {{
+                    let (a0, a1, a2, a3) = apply_word_hz(plain, hz_plain, aw!($k));
+                    let (b0, b1, b2, b3) = apply_word_hz(plain, hz_plain, bw!($k));
+                    ([a0, a1, a2, a3], [b0, b1, b2, b3])
+                }};
+            }
+            macro_rules! op_s {
+                ($k:literal) => {{
+                    let (a0, a1, a2, a3) = apply_word_hz(scaled, hz_scaled, aw!($k));
+                    let (b0, b1, b2, b3) = apply_word_hz(plain, hz_plain, bw!($k));
+                    ([a0, a1, a2, a3], [b0, b1, b2, b3])
+                }};
+            }
+            let o3 = op_p!(3);
+            let o7 = op_s!(7);
+            let mut acc = fuse_seed(&o3, &o7);
+            let o2 = op_p!(2);
+            let o6 = op_s!(6);
+            fuse_absorb_first(&mut acc, &o2, &o6);
+            // BLK 2 K5: B5 has vary=[7] (4 loads vs 24 loads).
+            let bw5 = bw!(5);
+            debug_assert_eq!(!bw5 & 0x00ff_ffff_ffff_ffff, 0);
+            let o5 = {
+                let (a0, a1, a2, a3) = apply_word_hz(scaled, hz_scaled, aw!(5));
+                let r = plain.add(ab_z_idx::<7, 6>(!bw5));
+                let (l0, l1, l2, l3) = (vld1q_u8(r), vld1q_u8(r.add(16)), vld1q_u8(r.add(32)), vld1q_u8(r.add(48)));
+                let b = [
+                    veorq_u8(one, vextq_u8::<8>(l3, l3)),
+                    veorq_u8(one, vextq_u8::<8>(l2, l2)),
+                    veorq_u8(one, vextq_u8::<8>(l1, l1)),
+                    veorq_u8(one, vextq_u8::<8>(l0, l0)),
+                ];
+                ([a0, a1, a2, a3], b)
+            };
+            fuse_absorb_k1_one(&mut acc, &o5);
+            let o4 = op_s!(4);
+            acc = fuse_acc(&acc, &o4);
+            let r0 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc[0]), vreinterpretq_u8_u16(acc[1]));
+            let r1 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc[2]), vreinterpretq_u8_u16(acc[3]));
+            let r2 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc[4]), vreinterpretq_u8_u16(acc[5]));
+            let r3 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc[6]), vreinterpretq_u8_u16(acc[7]));
+            store_row_64(out_ptr.add(even_off), true, r0, r1, r2, r3);
+
+            let odd_off = (local + 1) * OUTER_BYTES + 13 * ROW_BYTES;
+            let a_base = a_ptr.add(chunk_byte_base + odd_off);
+            let b_base = b_ptr.add(chunk_byte_base + odd_off);
+            let bw3 = u64::from_le(core::ptr::read_unaligned(b_base.add(3 * N_CHUNKS).cast::<u64>()));
+            debug_assert_eq!(!bw3 & 0xff00_0000_0000_0000, 0);
+            let o3 = {
+                let aw3 = u64::from_le(core::ptr::read_unaligned(a_base.add(3 * N_CHUNKS).cast::<u64>()));
+                let (a0, a1, a2, a3) = apply_word_hz(plain, hz_plain, aw3);
+                let (b0, b1, b2, b3) = apply_word_hz_sparse::<7, false, true>(plain, hz_plain, !bw3);
+                ([a0, a1, a2, a3], [b0, b1, b2, b3])
+            };
+            let mut acc = fuse_products(&o3);
+            let o2 = {
+                let aw2 = u64::from_le(core::ptr::read_unaligned(a_base.add(2 * N_CHUNKS).cast::<u64>()));
+                let bw2 = u64::from_le(core::ptr::read_unaligned(b_base.add(2 * N_CHUNKS).cast::<u64>()));
+                let (a0, a1, a2, a3) = apply_word_hz(plain, hz_plain, aw2);
+                let (b0, b1, b2, b3) = apply_word_hz(plain, hz_plain, bw2);
+                ([a0, a1, a2, a3], [b0, b1, b2, b3])
+            };
+            fuse_absorb_first_one(&mut acc, &o2);
+            let o1 = {
+                let aw1 = u64::from_le(core::ptr::read_unaligned(a_base.add(N_CHUNKS).cast::<u64>()));
+                let bw1 = u64::from_le(core::ptr::read_unaligned(b_base.add(N_CHUNKS).cast::<u64>()));
+                let (a0, a1, a2, a3) = apply_word_hz(plain, hz_plain, aw1);
+                let (b0, b1, b2, b3) = apply_word_hz(plain, hz_plain, bw1);
+                ([a0, a1, a2, a3], [b0, b1, b2, b3])
+            };
+            fuse_absorb_k1_one(&mut acc, &o1);
+            let bw0 = u64::from_le(core::ptr::read_unaligned(b_base.cast::<u64>()));
+            debug_assert_eq!(!bw0 & 0x0000_ffff_ffff_ffff, 0);
+            let o0 = {
+                let aw0 = u64::from_le(core::ptr::read_unaligned(a_base.cast::<u64>()));
+                let (a0, a1, a2, a3) = apply_word_hz(plain, hz_plain, aw0);
+                let (b0, b1, b2, b3) = apply_word_hz_sparse::<2, true, true>(plain, hz_plain, !bw0);
+                ([a0, a1, a2, a3], [b0, b1, b2, b3])
+            };
+            acc = fuse_acc(&acc, &o0);
+            let r0 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc[0]), vreinterpretq_u8_u16(acc[1]));
+            let r1 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc[2]), vreinterpretq_u8_u16(acc[3]));
+            let r2 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc[4]), vreinterpretq_u8_u16(acc[5]));
+            let r3 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc[6]), vreinterpretq_u8_u16(acc[7]));
+            store_row_64(out_ptr.add(odd_off), true, r0, r1, r2, r3);
+
+            local += 2;
+        }
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -6161,6 +6957,7 @@ pub(crate) fn ab_mixed_rows_residual_unit(
     unit_chunks: usize,
     out_unit: &mut [u8],
     nt_store: bool,
+    certified: bool,
 ) {
     const MAIN: u32 = AB_MIXED_H2_VARIANT | ABV_FUSE | ABV_KARA_LANEZ | ABV_OMIT_MIXED_ONES;
     const HELPER: u32 = ABV_HZ | ABV_OMIT_MIXED_ONES;
@@ -6175,6 +6972,19 @@ pub(crate) fn ab_mixed_rows_residual_unit(
         .checked_add((unit_chunks - 1) * OUTER_BYTES + 14 * ROW_BYTES)
         .expect("residual unit byte offset overflow");
     assert!(last_end <= a_packed.len().min(b_packed.len()));
+    if certified && nt_store && ab_certified_enabled() && ab_mixed_unit_opt_enabled() {
+        if ab_kara_enabled() {
+            ab_mixed_rows_residual_unit_certified(
+                a_packed, b_packed, inv_table, chunk_byte_base, unit_chunks, out_unit,
+            );
+            return;
+        } else if ab_hz_sparse_enabled() {
+            ab_mixed_rows_residual_unit_hz_certified(
+                a_packed, b_packed, inv_table, chunk_byte_base, unit_chunks, out_unit,
+            );
+            return;
+        }
+    }
     let out_ptr = out_unit.as_mut_ptr();
     macro_rules! run_unit {
         ($variant:ident) => {

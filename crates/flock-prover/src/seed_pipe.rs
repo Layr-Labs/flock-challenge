@@ -899,18 +899,40 @@ fn arm_publish_rename_warm(proof_path: &Path) {
     }
     if std::fs::write(publish_sibling(proof_path, ".rnw"), b"w").is_ok() {
         let _ = PUBLISH_RN_WARM_PATH.set(proof_path.to_path_buf());
-        let _ = flock_core::PUBLISH_WARM_HOOK.set(publish_rename_warm_hook);
+        // The warm-up runs on its own thread, created here (before the ready
+        // file) and parked until the hook wakes it. No thread: no hook.
+        let spawned = std::thread::Builder::new()
+            .name("flock-rn-warm".into())
+            .spawn(|| {
+                flock_core::set_calling_thread_prover_qos();
+                while !PUBLISH_RN_WARM_GO.load(Ordering::Acquire) {
+                    std::thread::park();
+                }
+                if let Some(path) = PUBLISH_RN_WARM_PATH.get() {
+                    publish_rename_warm_at(path);
+                }
+            });
+        if let Ok(handle) = spawned {
+            let _ = PUBLISH_RN_WARM_THREAD.set(handle.thread().clone());
+            let _ = flock_core::PUBLISH_WARM_HOOK.set(publish_rename_warm_hook);
+        }
     }
 }
 
-/// Runs on an idle helper thread during the PCS open's last two recursive
-/// levels: stat the proof directory and the (not yet existing) proof path,
+/// The parked thread that runs the rename warm-up, and its start flag.
+static PUBLISH_RN_WARM_THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
+static PUBLISH_RN_WARM_GO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Fired from the PCS open three recursive levels before its end; wakes the
+/// parked warm-up thread, which then runs [`publish_rename_warm_at`]: stat
+/// the proof directory and the (not yet existing) proof path,
 /// then rename the private dummy away and back, so the publication's own
 /// rename in the same directory finds the directory, name-cache and file
 /// system state warm. Touches no proof bytes; every error is ignored.
 fn publish_rename_warm_hook() {
-    if let Some(path) = PUBLISH_RN_WARM_PATH.get() {
-        publish_rename_warm_at(path);
+    if let Some(thread) = PUBLISH_RN_WARM_THREAD.get() {
+        PUBLISH_RN_WARM_GO.store(true, Ordering::Release);
+        thread.unpark();
     }
 }
 
