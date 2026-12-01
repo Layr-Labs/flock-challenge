@@ -2071,6 +2071,12 @@ fn r2_c_capture_terms(table: &UniSkipFoldTable, rows: &[F128], mlv_challenges: &
 /// producer supplies complete 8192-byte A/B units, whose constant primed rows
 /// are identical between quads, and the chunk is exclusively CPU owned.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+fn r2_quad_hoist_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_R2_QUAD_HOIST").is_none())
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 #[allow(clippy::too_many_arguments)]
 unsafe fn r2_rebuild_quad_walk(
     r: &crate::zerocheck::univariate_skip_optimized::Round2AbRebuild,
@@ -2086,6 +2092,60 @@ unsafe fn r2_rebuild_quad_walk(
     assert!((16 * lo).is_multiple_of(unit));
     let pairs = unit / 16;
     let units = 16 * lo / unit;
+    if !xb_rho.is_null() && r2_quad_hoist_enabled() {
+        return R2_AB_SCRATCH.with(|s| {
+            if s.bytes.get() != unit {
+                let old = s.ptr.replace(core::ptr::null_mut());
+                if !old.is_null() {
+                    let layout =
+                        std::alloc::Layout::from_size_align(2 * s.bytes.get(), R2AbScratch::ALIGN).expect("layout");
+                    unsafe { std::alloc::dealloc(old, layout) };
+                }
+                let layout = std::alloc::Layout::from_size_align(2 * unit, R2AbScratch::ALIGN).expect("layout");
+                let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+                if ptr.is_null() {
+                    std::alloc::handle_alloc_error(layout);
+                }
+                s.ptr.set(ptr);
+                s.bytes.set(unit);
+                s.primed_id.set(0);
+            }
+            let a_mut = s.ptr.get();
+            let b_mut = unsafe { a_mut.add(unit) };
+            let (a, b) = (a_mut.cast_const(), b_mut.cast_const());
+            let mut primed = s.primed_id.get() == r.id;
+            let mut out = [F128::ZERO; 8];
+            let base_unit = x_hi * units;
+            for j in 0..units {
+                unsafe { r.produce_into(base_unit + j, a_mut, b_mut, primed) };
+                primed = true;
+                let at = j * pairs;
+                let blocks = at / 128;
+                let (anchor_at, delta_at) = if !head.is_null() {
+                    (blocks * kernels::aarch64::HC_ANCHORS_PER_BLOCK,
+                     blocks * kernels::aarch64::HC_DELTA_BYTES_PER_BLOCK)
+                } else if tail {
+                    (blocks * kernels::aarch64::TC_ANCHORS_PER_BLOCK,
+                     blocks * kernels::aarch64::TC_DELTA_BYTES_PER_BLOCK)
+                } else {
+                    (2 * at, 16 * at)
+                };
+                let mut part = [F128::ZERO; 8];
+                unsafe {
+                    kernels::aarch64::fold_round2_compact_chunk_neon_lookahead_8_xb(
+                        table, fold7 as *const u8, a, b, anchors.add(anchor_at), deltas.add(delta_at),
+                        eq.add(at), xb_rho, pairs, true, tail, head, skip_pure,
+                        part.as_mut_ptr(),
+                    );
+                }
+                for lane in 0..8 { out[lane] += part[lane]; }
+            }
+            if units > 0 {
+                s.primed_id.set(r.id);
+            }
+            out
+        });
+    }
     let mut out = [F128::ZERO; 8];
     for j in 0..units {
         // One scratch slot is reused. r2_rebuild_chunk marks it primed
