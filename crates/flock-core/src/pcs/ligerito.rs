@@ -6064,6 +6064,7 @@ fn ligero_commit_impl_view(
     let mut raced_tree: Option<Vec<Hash>> = None;
     let mut race_ran = false;
     let mut overlap_session: Option<crate::gpu_commit::L1MerkleOverlap> = None;
+    let mut l2_fused_tree: Option<Vec<Hash>> = None;
     match overlap {
         // First eligible L1 commit of the process (the warmup prove):
         // dual-run overlapped-then-incumbent and latch the faster arm. The
@@ -6090,6 +6091,46 @@ fn ligero_commit_impl_view(
                 |offset, chunk| session.chunk_ready(offset, chunk.len()),
             );
             overlap_session = Some(session);
+        }
+        None if fuse_from_message
+            && kind == HashKind::Blake3
+            && leaf_size_bytes == 128
+            && block_len == 65_536
+            && recursive_subtree_merkle_enabled()
+            && crate::ntt::additive_ntt_f128::l2_fused_ntop6_enabled() =>
+        {
+            let mut tree = crate::scratch::take_hash_tree(2 * block_len - 1);
+            let tree_ptr = crate::epool::SyncPtr(tree.as_mut_ptr());
+            ntt.forward_transform_interleaved_from_message_fused3_and_then(
+                poly,
+                &mut mat,
+                num_interleaved,
+                log_inv_rate,
+                |offset_elems, chunk| {
+                    let leaf0 = offset_elems / num_interleaved;
+                    let n_leaves = chunk.len() / num_interleaved;
+                    debug_assert!(n_leaves.is_multiple_of(1024));
+                    let bytes = unsafe {
+                        core::slice::from_raw_parts(
+                            chunk.as_ptr().cast::<u8>(),
+                            chunk.len() * core::mem::size_of::<F128>(),
+                        )
+                    };
+                    let mut off = 0usize;
+                    while off < n_leaves {
+                        unsafe {
+                            merkle::hash_blake3_subtree_1024(
+                                tree_ptr.ptr(),
+                                block_len,
+                                leaf0 + off,
+                                &bytes[off * 128..(off + 1024) * 128],
+                            );
+                        }
+                        off += 1024;
+                    }
+                },
+            );
+            l2_fused_tree = Some(tree);
         }
         None if fuse_from_message => {
             // Write the first nontrivial radix-8 result straight from the
@@ -6129,7 +6170,9 @@ fn ligero_commit_impl_view(
     // (kill switch `FLOCK_NO_GPU_RECURSIVE_MERKLE=1`, non-Blake3 hashes,
     // other shapes, and every GPU failure).
     let mut tree_view: Option<(usize, usize)> = None;
-    let gpu_tree = if race_ran {
+    let gpu_tree = if let Some(tree) = l2_fused_tree {
+        Some(merkle::merkle_tree_from_prehashed_level(tree, block_len, kind, 10))
+    } else if race_ran {
         raced_tree
     } else if let Some(session) = overlap_session {
         // Drain the overlapped leaf pass; any failure falls back to the
@@ -21519,66 +21562,6 @@ mod tests {
         assert_eq!(w.root(), w2.root());
     }
 }
-// Redraw marker 4 (drift probe): zero-diff; prior draws 1,205,646 / 1,205,107 / 1,206,245.
-// RealAdii draw 1 on 1a6ad0e.
-// RealAdii draw 1 on 76f9e98.
-// RealAdii draw 2 on 76f9e98 (draw 1: 1,250,243.88).
-// RealAdii draw 3 on 76f9e98.
-// angelX disclosed draw 3 on 39541e2 (draws 1-2: 1,252,541 / 1,241,514; zero-diff marker per board protocol).
-// angelX disclosed draw 7 of the tree on 775378c (prior: 1,252,541 / 1,241,514 / 1,255,076 P / 1,245,411 / 1,249,152 / pending; zero-diff marker).
-// RealAdii sample 1 on beeedc6.
-// RealAdii sample 1 on 88aff39.
-// RealAdii sample 1 on 281206e.
-// RealAdii sample 2 on 281206e.
-// RealAdii sample 1 on 31a9c72.
-// numinous draw 8 1785734384494936424
-// RealAdii sample 1 on f6e921b.
-// RealAdii sample 1 on 81acf4f.
-// RealAdii sample 2 on 81acf4f.
-// RealAdii sample 3 on 81acf4f.
-// RealAdii sample 4 on 81acf4f.
-// RealAdii sample 5 on 81acf4f.
-// RealAdii sample 6 on 81acf4f.
-// RealAdii sample 7 on 81acf4f.
-// RealAdii sample 8 on 81acf4f.
-// RealAdii sample 1 on dc385af.
-// RealAdii sample 2 on dc385af.
-// RealAdii sample 3 on dc385af.
-// RealAdii sample 4 on dc385af.
-// RealAdii sample 5 on dc385af.
-// RealAdii sample 6 on dc385af.
-// RealAdii sample 7 on dc385af.
-// RealAdii sample 1 on 18f9d67.
-// RealAdii sample 2 on 18f9d67.
-// RealAdii sample 3 on 18f9d67.
-// RealAdii sample 4 on 18f9d67.
-// RealAdii sample 1 on c52fba6.
-// RealAdii sample 2 on c52fba6.
-// RealAdii sample 3 on c52fba6.
-// RealAdii sample 4 on c52fba6.
-// RealAdii sample 5 on c52fba6.
-// RealAdii sample 6 on c52fba6.
-// RealAdii sample 7 on c52fba6.
-// RealAdii sample 8 on c52fba6.
-// RealAdii sample 9 on c52fba6.
-// RealAdii fresh-tree pull 1 on cc1d811.
-// RealAdii frontier pull 2 on cc1d811.
-// RealAdii frontier pull 3 on cc1d811.
-// welttowelt disclosed cadence resample 4 of the record tree on f027957 (previous draw: 1703434.61020512; zero-diff marker per board protocol).
-// RealAdii sample 1 on 368da6d.
-// angelx lane-warm draw 31 on frontier 2d89d2b (resample 31).
-// angelx lane-warm draw 49 on frontier d9b4232 (resample 49).
-// RealAdii next sample on 90b93d6 (marker 22229).
-
-// angel resample r463 of the current bar tree (629d733, JH-321 zerocheck) — measurement draw 2 (bar 1764890.73).
-// RealAdii next sample on 17c0767 (marker 5149).
-// RealAdii next sample on 8697f1c (marker 26269).
-
-// r475 official cadence marker: promoted r472 tree, fresh draw after benchmark lifecycle interruption.
-
-// r491: explicit-benchmark-ID submission probe; archive-distinct, no semantic change.
-
-// r492: archive-distinct candidate marker; no runtime effect.
 
 // r493: archive identity marker for Hilbert credential-route experiment.
 

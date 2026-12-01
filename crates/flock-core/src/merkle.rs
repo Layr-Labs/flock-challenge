@@ -734,6 +734,44 @@ pub(crate) fn merkle_tree_into(
 /// BLAKE3 kernel as the level-by-level builder, so the flat tree is
 /// byte-identical. Falls back to [`merkle_tree_into`] for every shape it does
 /// not cover (non-BLAKE3, non-batchable leaf sizes, `sub_log` out of range).
+/// Hash one aligned 1024-leaf (`128 KiB`) BLAKE3 subtree (`sub_log = 10`)
+/// directly into the flat tree at `tree_base`, while the NTT chunk is hot in cache.
+pub(crate) unsafe fn hash_blake3_subtree_1024(
+    tree_base: *mut Hash,
+    num_leaves: usize,
+    leaf_start: usize,
+    chunk_bytes: &[u8],
+) {
+    const SUB_LEAVES: usize = 1024;
+    debug_assert_eq!(chunk_bytes.len(), SUB_LEAVES * 128);
+    debug_assert!(leaf_start.is_multiple_of(SUB_LEAVES) && leaf_start + SUB_LEAVES <= num_leaves);
+    unsafe {
+        let leaves = core::slice::from_raw_parts_mut(tree_base.add(leaf_start), SUB_LEAVES);
+        let batched = blake3_hash_many_leaves(chunk_bytes, 128, leaves);
+        debug_assert!(batched);
+        let mut read_level_start = 0usize;
+        let mut read_level_len = num_leaves;
+        let mut local_start = leaf_start;
+        let mut local_len = SUB_LEAVES;
+        while local_len > 1 {
+            let write_level_start = read_level_start + read_level_len;
+            let read = core::slice::from_raw_parts(
+                tree_base.add(read_level_start + local_start).cast::<u8>(),
+                local_len * 32,
+            );
+            let write = core::slice::from_raw_parts_mut(
+                tree_base.add(write_level_start + (local_start >> 1)),
+                local_len >> 1,
+            );
+            blake3_hash_many_parents(read, write);
+            read_level_start = write_level_start;
+            read_level_len >>= 1;
+            local_start >>= 1;
+            local_len >>= 1;
+        }
+    }
+}
+
 pub(crate) fn merkle_tree_into_subtrees(
     tree: Vec<Hash>,
     data: &[u8],

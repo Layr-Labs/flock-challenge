@@ -561,6 +561,12 @@ fn l1_tail_split_count(log_d: usize, start_layer: usize, num_subs: usize) -> usi
 /// otherwise-idle efficiency cores (the same ownership argument as the
 /// ranked L0 top); outputs are bit-identical either way because every
 /// (block, tile) job writes disjoint destination rows.
+/// Kill switch for L2 `N_TOP=6` (64 × 1024-leaf = 128 KiB) fused NTT→Merkle.
+#[inline]
+pub(crate) fn l2_fused_ntop6_enabled() -> bool {
+    crate::env_once_sweep!(std::env::var_os("FLOCK_NO_L2_FUSED_NTOP6").is_none())
+}
+
 #[inline]
 fn recursive_top_hetero_enabled() -> bool {
     crate::env_once_sweep!(std::env::var_os("FLOCK_NO_RECURSIVE_TOP_HETERO").is_none())
@@ -2159,30 +2165,22 @@ impl AdditiveNttF128 {
     ) where
         F: Fn(usize, &[F128]) + Sync + Send,
     {
-        const N_TOP: usize = 5;
-
         let log_d = log2_pow2(data.len() / num_ntts);
         debug_assert!(
             matches!((log_d, num_ntts, start_layer), (18, 8, 5) | (16, 8, 6)),
             "recursive deep helper only serves the L1/L2 ranked shapes"
         );
-        let sub_size_positions = 1usize << (log_d - N_TOP);
+        let n_top: usize = if (log_d, num_ntts, start_layer) == (16, 8, 6) && l2_fused_ntop6_enabled() {
+            6
+        } else {
+            5
+        };
+        let sub_size_positions = 1usize << (log_d - n_top);
         let sub_bytes = sub_size_positions * num_ntts;
-        let num_subs = 1usize << N_TOP;
+        let num_subs = 1usize << n_top;
         debug_assert_eq!(data.len(), num_subs * sub_bytes);
 
         let base = crate::epool::SyncPtr(data.as_mut_ptr());
-        // Ragged-tail split (L1 only: 13 deep layers, the first one alone).
-        // The last `n_split` subtrees run as two claims each: claim A does
-        // the subtree's lone first layer (the only butterfly that couples its
-        // halves), publishes it, then finishes layers 6.. on the first half;
-        // claim B waits for that publish and finishes the second half. The
-        // halves are exactly the n_top = 6 sub-transforms `2s` and `2s+1`
-        // (same blocks, same twiddles, same kernels — the block/twiddle index
-        // algebra is `s·2^(L-5) + h·2^(L-6) + b = (2s+h)·2^(L-6) + b`), so the
-        // codeword is bit-identical; only the claim granularity of the queue's
-        // last subtrees changes. A is always claimed before B (ascending
-        // cursor) and never waits, so B's wait is bounded by one layer.
         let n_split = l1_tail_split_count(log_d, start_layer, num_subs);
         if n_split > 0 {
             let n_whole = num_subs - n_split;
@@ -2192,12 +2190,11 @@ impl AdditiveNttF128 {
                 .collect();
             let run_job = |job: usize| {
                 if job < n_whole {
-                    // SAFETY: as in `run_sub` below — one disjoint subtree.
                     let sub_data = unsafe {
                         std::slice::from_raw_parts_mut(base.ptr().add(job * sub_bytes), sub_bytes)
                     };
                     self.forward_transform_interleaved_deep_subtree(
-                        sub_data, num_ntts, start_layer, N_TOP, log_d, job,
+                        sub_data, num_ntts, start_layer, n_top, log_d, job,
                     );
                     finish_chunk(job * sub_bytes, sub_data);
                     return;
@@ -2206,9 +2203,6 @@ impl AdditiveNttF128 {
                 let sub_idx = n_whole + k;
                 let half = (job - n_whole) % 2;
                 if half == 0 {
-                    // SAFETY: claim A owns the whole subtree until it
-                    // publishes `first_done[k]`; afterwards it touches only
-                    // the first half.
                     let sub_data = unsafe {
                         std::slice::from_raw_parts_mut(base.ptr().add(sub_idx * sub_bytes), sub_bytes)
                     };
@@ -2220,7 +2214,7 @@ impl AdditiveNttF128 {
                         lo,
                         num_ntts,
                         start_layer + 1,
-                        N_TOP + 1,
+                        n_top + 1,
                         log_d,
                         2 * sub_idx,
                     );
@@ -2235,8 +2229,6 @@ impl AdditiveNttF128 {
                             std::thread::yield_now();
                         }
                     }
-                    // SAFETY: after the Acquire above, claim A no longer
-                    // touches the second half; this claim owns it alone.
                     let hi = unsafe {
                         std::slice::from_raw_parts_mut(
                             base.ptr().add(sub_idx * sub_bytes + half_bytes),
@@ -2247,7 +2239,7 @@ impl AdditiveNttF128 {
                         hi,
                         num_ntts,
                         start_layer + 1,
-                        N_TOP + 1,
+                        n_top + 1,
                         log_d,
                         2 * sub_idx + 1,
                     );
@@ -2258,9 +2250,6 @@ impl AdditiveNttF128 {
             return;
         }
         let run_sub = |sub_idx: usize| {
-            // SAFETY: the shared queue issues each `sub_idx` once. Its range
-            // is exactly one disjoint `sub_bytes` partition of `data`, and
-            // `run_chunks_with_helper` joins both pools before returning.
             let sub_data = unsafe {
                 std::slice::from_raw_parts_mut(base.ptr().add(sub_idx * sub_bytes), sub_bytes)
             };
@@ -2268,16 +2257,10 @@ impl AdditiveNttF128 {
                 sub_data,
                 num_ntts,
                 start_layer,
-                N_TOP,
+                n_top,
                 log_d,
                 sub_idx,
             );
-            // Per-claim finalized-chunk callback: this claim exclusively
-            // owned its `sub_bytes` range and has just run every remaining
-            // layer inside it, so the transform never reads or writes the
-            // range again — the same never-touched-again contract as the
-            // Rayon tail's per-chunk callback in
-            // `forward_transform_interleaved_deep_from_layer_and_then`.
             finish_chunk(sub_idx * sub_bytes, sub_data);
         };
         crate::epool::run_chunks_with_helper(num_subs, &run_sub, Some(helper));
