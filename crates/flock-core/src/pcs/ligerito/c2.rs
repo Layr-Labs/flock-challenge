@@ -229,6 +229,26 @@ impl Dual {
         let mask = cache_len - 1;
         let inv_layers = depth + 1;
         let lane_weights = build_eq_table(lane_challenges);
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        let prep64 = if lane_weights.len() == 64
+            && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_C2_PREP64").is_none())
+        {
+            Some(crate::field::f128_slice::prepare_fold_weight_64(
+                lane_weights.as_slice().try_into().unwrap(),
+            ))
+        } else {
+            None
+        };
+        let dot_pair = |a: &[F128], b: &[F128]| -> [F128; 2] {
+            #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+            if let Some(ref prep) = prep64 {
+                if a.len() == 64 && b.len() == 64 {
+                    let shared = c2_shared_tail_enabled() && a[ROW_HEAD..] == b[ROW_HEAD..];
+                    return crate::field::f128_slice::fold_pair64_prep64(prep, a, b, shared);
+                }
+            }
+            row_dot_pair(a, b, &lane_weights)
+        };
         let weights: Vec<F128> = if queries.is_empty() {
             Vec::new()
         } else {
@@ -263,7 +283,7 @@ impl Dual {
                     let qoff = q - base;
                     let mut cache = [F128::ZERO; 16];
                     for j in (0..cache_len).step_by(2) {
-                        [cache[j], cache[j + 1]] = row_dot_pair(row(base + j), row(base + j + 1), &lane_weights);
+                        [cache[j], cache[j + 1]] = dot_pair(row(base + j), row(base + j + 1));
                     }
                     let enf = w.mul_unreduced(cache[qoff]);
                     *stage_out = invert_local_staged(
@@ -304,7 +324,7 @@ impl Dual {
                 let qoff = q - base;
                 let mut cache = [F128::ZERO; 16];
                 for j in (0..cache_len).step_by(2) {
-                    [cache[j], cache[j + 1]] = row_dot_pair(row(base + j), row(base + j + 1), &lane_weights);
+                    [cache[j], cache[j + 1]] = dot_pair(row(base + j), row(base + j + 1));
                 }
                 enf_sum ^= w.mul_unreduced(cache[qoff]);
                 *stage_out = invert_local_staged(

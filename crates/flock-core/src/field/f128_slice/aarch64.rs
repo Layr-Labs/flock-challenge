@@ -959,6 +959,74 @@ pub(super) unsafe fn fold_banked_slots4_prep64_into<const ODD_LIVE: usize, const
     }
 }
 
+/// Two-row 64-bank dot product `[a · w, b · w]` using pre-unzipped weights
+/// (`PreparedFoldWeight64`). When `shared_tail` is true (`a[57..] == b[57..]`),
+/// banks `57..64` are multiplied once and XORed into both unreduced Karatsuba
+/// accumulators before a single paired reduction.
+#[inline]
+#[target_feature(enable = "aes")]
+pub(super) unsafe fn fold_pair64_prep64(
+    prep: &PreparedFoldWeight64,
+    a: &[F128],
+    b: &[F128],
+    shared_tail: bool,
+) -> [F128; 2] {
+    unsafe {
+        debug_assert!(a.len() >= 64 && b.len() >= 64);
+        let mut acc0 = KaraNeon::zero();
+        let mut acc1 = KaraNeon::zero();
+        let mut wp = prep.triples.as_ptr().cast::<F128>();
+        let mut ap = a.as_ptr();
+        let mut bp = b.as_ptr();
+        let end = if shared_tail { 56usize } else { 64usize };
+        let mut bank = 0usize;
+        while bank < end {
+            let (w_lo, w_hi) = load_pair_whole(wp);
+            let w_mid = load_whole(wp.add(2));
+            let (a0, a1) = load_pair_whole(ap);
+            kara_acc_two_banks(&mut acc0, a0, a1, w_lo, w_hi, w_mid);
+            let (b0, b1) = load_pair_whole(bp);
+            kara_acc_two_banks(&mut acc1, b0, b1, w_lo, w_hi, w_mid);
+            wp = wp.add(3);
+            ap = ap.add(2);
+            bp = bp.add(2);
+            bank += 2;
+        }
+        if shared_tail {
+            // Pair (56, 57): bank 56 differs between a/b, bank 57 is shared.
+            let (w_lo, w_hi) = load_pair_whole(wp);
+            let w_mid = load_whole(wp.add(2));
+            let (a0, a1) = load_pair_whole(ap);
+            kara_acc_two_banks(&mut acc0, a0, a1, w_lo, w_hi, w_mid);
+            let (b0, b1) = load_pair_whole(bp);
+            kara_acc_two_banks(&mut acc1, b0, b1, w_lo, w_hi, w_mid);
+            wp = wp.add(3);
+            ap = ap.add(2);
+            // Banks 58..64 are shared: accumulate once into `tail` and XOR into both.
+            let mut tail = KaraNeon::zero();
+            for _ in 0..3 {
+                let (w_lo, w_hi) = load_pair_whole(wp);
+                let w_mid = load_whole(wp.add(2));
+                let (a0, a1) = load_pair_whole(ap);
+                kara_acc_two_banks(&mut tail, a0, a1, w_lo, w_hi, w_mid);
+                wp = wp.add(3);
+                ap = ap.add(2);
+            }
+            acc0.ll = veorq_u64(acc0.ll, tail.ll);
+            acc0.hh = veorq_u64(acc0.hh, tail.hh);
+            acc0.mm = veorq_u64(acc0.mm, tail.mm);
+            acc1.ll = veorq_u64(acc1.ll, tail.ll);
+            acc1.hh = veorq_u64(acc1.hh, tail.hh);
+            acc1.mm = veorq_u64(acc1.mm, tail.mm);
+        }
+        let r = reduce_wide_pair(kara_to_wide(acc0), kara_to_wide(acc1));
+        [
+            transmute::<uint64x2_t, F128>(r[0]),
+            transmute::<uint64x2_t, F128>(r[1]),
+        ]
+    }
+}
+
 /// Fixed 128-bank by 64-lane bank-major fold for the ranked zerocheck AB
 /// completion. Two consecutive weights are unzipped once and shared across
 /// four adjacent lanes with macro-fused [`KaraNeon`] accumulators.

@@ -6198,9 +6198,12 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
         // `$o`: the index of the group's first output in `a_out` / `b_out`.
         macro_rules! k_group {
             ($t:expr, $o:expr) => {
-                k_group!(@ $t, $o, false, ($t) == bt0, false, true)
+                k_group!(@ $t, $o, false, ($t) == bt0, false, true, ($t) == bt0 + 1, ($t) == bt0 + 14, true)
             };
-            (@ $t:expr, $o:expr, $fused:literal, $is_bt0:expr, $first:literal, $step_flush:literal) => {{
+            (@ $t:expr, $o:expr, $fused:literal, $is_bt0:expr, $first:literal, $step_flush:literal) => {
+                k_group!(@ $t, $o, $fused, $is_bt0, $first, $step_flush, ($t) == bt0 + 1, ($t) == bt0 + 14, true)
+            };
+            (@ $t:expr, $o:expr, $fused:literal, $is_bt0:expr, $first:literal, $step_flush:literal, $is_pair8:expr, $is_tail14:expr, $check_b_flat:literal) => {{
                 macro_rules! kacc {
                     ($acc:expr, $x:expr, $y:expr) => {
                         if XB && $first { tri_set_q($acc, $x, $y) }
@@ -6211,7 +6214,8 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
                 let t = $t;
                 let is_bt0 = $is_bt0;
                 let is_head = head_compact && is_bt0;
-                let mut b_flat = true;
+                let is_tail14 = $is_tail14;
+                let mut b_flat = $check_b_flat;
                 let ao = a_out.add($o);
                 // bpack: group `bt0` (b outputs 0..3) has no b entries, group
                 // `bt0 + 14` stores outputs 56, 57 and keeps 58 for output 60.
@@ -6223,7 +6227,7 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
                 // Lane 4 (`t = bt0 + 1`, its first pair is pair 8). The table's
                 // index-0 entries are zero when the dead tail is skipped.
                 let (a0, b0) =
-                    fold_lane!(4 * t, b_flat, is_head, DEAD_TAIL && static_one_tail && t == bt0 + 1);
+                    fold_lane!(4 * t, b_flat, is_head, DEAD_TAIL && static_one_tail && $is_pair8);
                 let (a1, b1) = fold_lane!(4 * t + 1, b_flat, is_head);
                 store_pair_nt_off::<0>(ao, a0, a1);
                 if !bpack || !is_bt0 {
@@ -6239,7 +6243,7 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
                         vorrq_u64(veorq_u64(b0, one_q), veorq_u64(b1, one_q)),
                         vorrq_u64(veorq_u64(b2, one_q), veorq_u64(b3, one_q)),
                     ));
-                } else if t == bt0 + 14 {
+                } else if is_tail14 {
                     b58 = b2;
                     b_ok &= is_zero_q(veorq_u64(b3, one_q));
                 } else {
@@ -6255,7 +6259,8 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
                         if one_xb { $v } else { mul_xb_q($v, xb_q, k87) }
                     };
                 }
-                if b_flat
+                if $check_b_flat
+                    && b_flat
                     && is_zero_q(vorrq_u64(
                         vorrq_u64(veorq_u64(b0, one_q), veorq_u64(b1, one_q)),
                         vorrq_u64(veorq_u64(b2, one_q), veorq_u64(b3, one_q)),
@@ -6299,7 +6304,7 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
                     };
                     kacc!(&mut acc[0], a1, b1);
                     kacc!(&mut acc[1], veorq_u64(a0, a1), veorq_u64(b0, b1));
-                    if bpack && static_one_tail && t == bt0 + 14 {
+                    if bpack && static_one_tail && is_tail14 {
                         // Lane 59: `b3` is one (`b_ok` above; a pass where it
                         // is not is discarded), so `a3 * b3` is `a3`.
                         if XB && $first {
@@ -6329,6 +6334,12 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
         // superblock's four are written as one 64-byte line.
         let mut stage_a = [zero; 4];
         let mut stage_b = [zero; 4];
+        let head_b_one = DEAD_TAIL
+            && head_compact
+            && bpack
+            && XB
+            && head_b == F128::ONE
+            && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_K_HEAD1_SPEC").is_none());
         if DEAD_TAIL {
             debug_assert!(n5.is_multiple_of(16));
             debug_assert!(!PACK || (n5 / 16).is_multiple_of(PACK_BLOCKS));
@@ -6356,18 +6367,50 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
                 }
                 if allfused {
                     // Two 8-group XB windows: peel `t0` & `t0+8`, share 3-pair body, flush at `t0+7`/`t0+15`.
-                    k_group!(@ t0, o0, true, true, true, false);
+                    if head_b_one {
+                        macro_rules! fold_head_a {
+                            ($gi:literal) => {{
+                                let hp = head_a.add(2 * $gi).cast::<u64>();
+                                let hd = head_d.add(16 * $gi);
+                                let xa0 = lookup8_acc_g::<F7>(
+                                    table_r1,
+                                    u64::from_le(core::ptr::read_unaligned(hd.cast::<u64>())),
+                                    vld1q_u64(hp),
+                                );
+                                let xa1 = lookup8_acc_g::<F7>(
+                                    table_r1,
+                                    u64::from_le(core::ptr::read_unaligned(hd.add(8).cast::<u64>())),
+                                    vld1q_u64(hp.add(2)),
+                                );
+                                mul_prep86_xor1_q(rho2_p0, rho2_p1, veorq_u64(xa0, xa1), k86, xa0)
+                            }};
+                        }
+                        let (a0, a1) = (fold_head_a!(0), fold_head_a!(1));
+                        let ao = a_out.add(o0);
+                        store_pair_nt_off::<0>(ao, a0, a1);
+                        let (a2, a3) = (fold_head_a!(2), fold_head_a!(3));
+                        store_pair_nt_off::<32>(ao, a2, a3);
+                        wacc = LookaheadTriAcc::zero();
+                        (wacc.0[0].ll, wacc.0[2].ll, wacc.0[4].ll) = (a1, a3, a2);
+                        xb_q = vdupq_n_u64(4);
+                    } else {
+                        k_group!(@ t0, o0, true, true, true, false, false, false, true);
+                    }
                     for win in 0..2usize {
                         let base = t0 + 8 * win;
-                        if win == 1 { k_group!(@ base, o0 + 4 * (base - t0), true, false, true, false); }
+                        if win == 1 {
+                            k_group!(@ base, o0 + 4 * (base - t0), true, false, true, false, false, false, true);
+                        }
                         let mut t = base + 1;
                         while t < base + 7 {
-                            k_group!(@ t, o0 + 4 * (t - t0), true, false, false, false);
-                            k_group!(@ t + 1, o0 + 4 * (t + 1 - t0), true, false, false, false);
+                            // `t` is odd (`t0+{1,3,5,9,11,13}`), so never `bt0+14`;
+                            // `t+1` is even (`t0+{2,4,6,10,12,14}`), so never `bt0+1`.
+                            k_group!(@ t, o0 + 4 * (t - t0), true, false, false, false, t == bt0 + 1, false, true);
+                            k_group!(@ t + 1, o0 + 4 * (t + 1 - t0), true, false, false, false, false, t + 1 == bt0 + 14, true);
                             t += 2;
                         }
                         if win == 0 {
-                            k_group!(@ base + 7, o0 + 28, true, false, false, false);
+                            k_group!(@ base + 7, o0 + 28, true, false, false, false, false, false, true);
                             if XB { k_xb_flush!(t0); }
                         }
                     }
