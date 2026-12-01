@@ -229,26 +229,6 @@ pub(crate) fn fold_banked_slots4_whole_into<const BANKS: usize>(
     out[..4].copy_from_slice(&fold_banked_slots4::<BANKS>(weight, input));
 }
 
-#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-pub(crate) use aarch64::PreparedFoldWeight64;
-
-#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-#[inline]
-pub(crate) fn prepare_fold_weight_64(weight: &[F128; 64]) -> PreparedFoldWeight64 {
-    unsafe { aarch64::prepare_fold_weight_64(weight) }
-}
-
-#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-#[inline(always)]
-pub(crate) fn fold_banked_slots4_prep64_into<const ODD_LIVE: usize, const ODD_LO_TAIL: bool>(
-    prep: &PreparedFoldWeight64,
-    input: &[F128],
-    out: &mut [F128],
-) {
-    assert!(input.len() >= 4 * 64 && out.len() >= 4);
-    unsafe { aarch64::fold_banked_slots4_prep64_into::<ODD_LIVE, ODD_LO_TAIL>(prep, input, out) }
-}
-
 
 /// Fold the ranked zerocheck AB bank matrix, laid out bank-major, into its
 /// 64 lane sums. Two adjacent lanes share each of the 128 weight loads, and
