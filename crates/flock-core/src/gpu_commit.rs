@@ -5854,256 +5854,131 @@ kernel void zc_k_finish(
 }
 "#;
 
-    /// The K arm's faster fold kernel: the two rho2 products by a per-prove
-    /// nibble table, the other products from 16-bit carry-less pieces
+    /// The K arm's faster fold kernel: 12 KiB Apple9-native threadgroup SRAM
+    /// (`nib[256]` delta nibble table + `rtab[512]` 2x256 `rho2` byte table,
+    /// reusing `nib` for reduction; zero `constant` lookup tables), XB-shift
+    /// weight factoring, premasked `clmul128`, and deferred reduction
     /// (`FLOCK_NO_ZC_K_V2` keeps the embedded `zc_k_fold`). Compiled from
     /// source on the prewarm thread; the embedded `zc_k_finish` sums its
     /// superblock partials unchanged.
     const ZC_K_V2_MSL_SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
-
-// 16x16 carry-less product from 9 native 32-bit integer products: each
-// factor split by bit position mod 3, so a product of two masked parts has at
-// most 6 overlapping terms per result bit (16 bits / spacing 3) and its sums
-// stay below the next same-residue bit (no carry crosses into a kept bit).
-static inline uint zck_clmul16(uint a, uint b) {
-    // 16-bit masks: the ushort parts hold the same values, and
-    // uint(ushort) products can lower to native 16x16->32 multiplies.
-    const uint m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
-    ushort a0 = ushort(a & m0), a1 = ushort(a & m1), a2 = ushort(a & m2);
-    ushort b0 = ushort(b & m0), b1 = ushort(b & m1), b2 = ushort(b & m2);
-    uint r0 = (uint(a0) * uint(b0) ^ uint(a1) * uint(b2) ^ uint(a2) * uint(b1)) & 0x49249249u;
-    uint r1 = (uint(a0) * uint(b1) ^ uint(a1) * uint(b0) ^ uint(a2) * uint(b2)) & 0x92492492u;
-    uint r2 = (uint(a0) * uint(b2) ^ uint(a1) * uint(b1) ^ uint(a2) * uint(b0)) & 0x24924924u;
-    return r0 | r1 | r2;
-}
-
-// 32x32 by one Karatsuba step over 16-bit halves (27 32-bit products instead
-// of the embedded kernel's 16 64-bit ones).
-static inline ulong zck_clmul32(uint a, uint b) {
-    uint al = a & 0xffffu, ah = a >> 16, bl = b & 0xffffu, bh = b >> 16;
-    uint lo = zck_clmul16(al, bl);
-    uint hi = zck_clmul16(ah, bh);
-    uint mid = zck_clmul16(al ^ ah, bl ^ bh) ^ lo ^ hi;
-    return ulong(lo) ^ (ulong(mid) << 16) ^ (ulong(hi) << 32);
-}
-
-struct ZckU128 { ulong lo; ulong hi; };
-
-static inline ZckU128 zck_clmul64(ulong a, ulong b) {
-    uint al = uint(a), ah = uint(a >> 32);
-    uint bl = uint(b), bh = uint(b >> 32);
-    ulong p_lo = zck_clmul32(al, bl);
-    ulong p_hi = zck_clmul32(ah, bh);
-    ulong p_mid = zck_clmul32(al ^ ah, bl ^ bh) ^ p_lo ^ p_hi;
-    ZckU128 r;
-    r.lo = p_lo ^ (p_mid << 32);
-    r.hi = p_hi ^ (p_mid >> 32);
-    return r;
-}
-
-// a * b mod x^128 + x^7 + x^2 + x + 1 (Karatsuba product, then reduction).
-// The Karatsuba levels on 32-bit lanes (a 64-bit v is uint2(v, v >> 32)):
-// lo ^ (mid << 16) ^ (hi << 32) is uint2(lo ^ (mid << 16), hi ^ (mid >> 16)),
-// and p_lo ^ (p_mid << 32), p_hi ^ (p_mid >> 32) are the uint4 words below,
-// so r0, r1, h0, h1 are the same limbs and the reduction is unchanged.
-static inline uint2 zck_clmul32_u(uint a, uint b) {
-    uint al = a & 0xffffu, ah = a >> 16, bl = b & 0xffffu, bh = b >> 16;
-    uint lo = zck_clmul16(al, bl);
-    uint hi = zck_clmul16(ah, bh);
-    uint mid = zck_clmul16(al ^ ah, bl ^ bh) ^ lo ^ hi;
-    return uint2(lo ^ (mid << 16), hi ^ (mid >> 16));
-}
-
-static inline uint4 zck_clmul64_u(uint2 a, uint2 b) {
-    uint2 p0 = zck_clmul32_u(a.x, b.x);
-    uint2 p2 = zck_clmul32_u(a.y, b.y);
-    uint2 pm = zck_clmul32_u(a.x ^ a.y, b.x ^ b.y) ^ p0 ^ p2;
-    return uint4(p0.x, p0.y ^ pm.x, p2.x ^ pm.y, p2.y);
-}
-
-static inline uint4 zck_mul(uint4 a, uint4 b) {
-    uint4 p0 = zck_clmul64_u(a.xy, b.xy);
-    uint4 p2 = zck_clmul64_u(a.zw, b.zw);
-    uint4 pm = zck_clmul64_u(a.xy ^ a.zw, b.xy ^ b.zw) ^ p0 ^ p2;
-    ulong r0 = (ulong(p0.y) << 32) | p0.x;
-    ulong r1 = (ulong(p0.w ^ pm.y) << 32) | (p0.z ^ pm.x);
-    ulong h0 = (ulong(p2.y ^ pm.w) << 32) | (p2.x ^ pm.z);
-    ulong h1 = (ulong(p2.w) << 32) | p2.z;
-    ulong t0 = h0 ^ (h0 << 1) ^ (h0 << 2) ^ (h0 << 7);
-    ulong t1 = h1 ^ (h1 << 1) ^ (h1 << 2) ^ (h1 << 7)
-             ^ (h0 >> 63) ^ (h0 >> 62) ^ (h0 >> 57);
-    ulong ov = (h1 >> 63) ^ (h1 >> 62) ^ (h1 >> 57);
-    t0 ^= ov ^ (ov << 1) ^ (ov << 2) ^ (ov << 7);
-    ulong l0 = r0 ^ t0, l1 = r1 ^ t1;
-    return uint4(uint(l0), uint(l0 >> 32), uint(l1), uint(l1 >> 32));
-}
-
-// T(code) for one 8-byte delta code (lo = bytes 0..3, hi = bytes 4..7).
-static inline uint4 zck_fold8(uint lo, uint hi, threadgroup const uint4* nib) {
-    uint4 acc = uint4(0u);
-    for (uint j = 0u; j < 4u; j++) {
-        uint v = (lo >> (8u * j)) & 0xffu;
-        acc ^= nib[j * 32u + (v & 15u)] ^ nib[j * 32u + 16u + (v >> 4u)];
-    }
-    for (uint j = 0u; j < 4u; j++) {
-        uint v = (hi >> (8u * j)) & 0xffu;
-        acc ^= nib[(j + 4u) * 32u + (v & 15u)] ^ nib[(j + 4u) * 32u + 16u + (v >> 4u)];
-    }
-    return acc;
-}
-
-// x * rho2 for the pass's fixed rho2: rho2 * x is F2-linear in x, so it is
-// the XOR over the 32 nibbles of x of the precomputed rho2 * (v << 4k)
-// (`rt[16k + v]`, built on the host per prove, 8 KiB in threadgroup memory).
-static inline uint4 zck_mulc(uint4 x, threadgroup const uint4* rt) {
-    uint4 acc = uint4(0u);
-    for (uint w = 0u; w < 4u; w++) {
-        uint v = x[w];
-        for (uint j = 0u; j < 8u; j++) {
-            acc ^= rt[(w * 8u + j) * 16u + ((v >> (4u * j)) & 15u)];
-        }
-    }
-    return acc;
-}
-
-struct ZcKParams {
-    uint sb_per_chunk;
-    uint eq_hi_off;
-    // Compact-state layout (tail-compacted, optionally head-compacted; see
-    // `UniSkipCompactFold::anchor_index` / `delta_offset`): pair p = 128 B + q
-    // of block B. Non-head pairs: [a, b] anchors at a_base + a_stride B +
-    // 2q - a_shift, 16 delta bytes at uint4 d_base + d_stride B + q - d_shift.
-    // Head pairs (hc, q < 8): a anchor at a_base + a_stride B + q, 8 a delta
-    // bytes at byte 16 (d_base + d_stride B) + 8q; b anchor head_b, b delta 0.
-    uint hc;
-    uint a_base;
-    uint a_stride;
-    uint a_shift;
-    uint d_base;
-    uint d_stride;
-    uint d_shift;
-    uint pad0;
-    uint pad1;
-    uint pad2;
-};
-
-// One threadgroup per 256-output superblock (four dead-tail blocks of 64);
-// thread `lid` = output 64k + i of block B = 4 tg + k (pairs 2i, 2i + 1 of
-// the block). Outputs i = 61..63 are structural zeros (dead pairs): never
-// loaded or stored; output 60 has only its first pair live. The a outputs
-// land in the packed layout (244 per superblock: 60 per block, then the
-// four outputs 60); the b outputs in the b-one-packed layout (56 per block:
-// outputs 4..58, then output 60). The b outputs 0..3 and 59 are not stored:
-// each must be one, and any that is not sets `flag`. `consts[0]` = rho2,
-// `consts[1]` = head_b, `consts[2 + t]` = w_t = eq_lo[2t + 1],
-// `consts[eq_hi_off + c]` = eq_hi[c].
+static inline uint zck_c16(ushort a0,ushort a1,ushort a2,ushort b0,ushort b1,ushort b2){
+uint r0=(uint(a0)*uint(b0)^uint(a1)*uint(b2)^uint(a2)*uint(b1))&0x49249249u;
+uint r1=(uint(a0)*uint(b1)^uint(a1)*uint(b0)^uint(a2)*uint(b2))&0x92492492u;
+uint r2=(uint(a0)*uint(b2)^uint(a1)*uint(b1)^uint(a2)*uint(b0))&0x24924924u;
+return r0|r1|r2;}
+struct ZckM32{ushort l0,l1,l2,h0,h1,h2;};
+static inline ZckM32 zck_m32(uint a){const ushort m0=0x9249u,m1=0x2492u,m2=0x4924u;
+ushort al=ushort(a),ah=ushort(a>>16);
+return{ushort(al&m0),ushort(al&m1),ushort(al&m2),ushort(ah&m0),ushort(ah&m1),ushort(ah&m2)};}
+static inline ZckM32 zck_x32(ZckM32 x,ZckM32 y){
+return{ushort(x.l0^y.l0),ushort(x.l1^y.l1),ushort(x.l2^y.l2),ushort(x.h0^y.h0),ushort(x.h1^y.h1),ushort(x.h2^y.h2)};}
+static inline uint2 zck_c32(ZckM32 a,ZckM32 b){
+uint lo=zck_c16(a.l0,a.l1,a.l2,b.l0,b.l1,b.l2),hi=zck_c16(a.h0,a.h1,a.h2,b.h0,b.h1,b.h2);
+uint mid=zck_c16(a.l0^a.h0,a.l1^a.h1,a.l2^a.h2,b.l0^b.h0,b.l1^b.h1,b.l2^b.h2)^lo^hi;
+return uint2(lo^(mid<<16),hi^(mid>>16));}
+static inline uint4 zck_c64(ZckM32 a0,ZckM32 a1,ZckM32 b0,ZckM32 b1){
+uint2 p0=zck_c32(a0,b0),p2=zck_c32(a1,b1),pm=zck_c32(zck_x32(a0,a1),zck_x32(b0,b1))^p0^p2;
+return uint4(p0.x,p0.y^pm.x,p2.x^pm.y,p2.y);}
+struct ZckU256{uint4 lo;uint4 hi;};
+static inline ZckU256 zck_c128(uint4 a,uint4 b){
+ZckM32 a0=zck_m32(a.x),a1=zck_m32(a.y),a2=zck_m32(a.z),a3=zck_m32(a.w);
+ZckM32 b0=zck_m32(b.x),b1=zck_m32(b.y),b2=zck_m32(b.z),b3=zck_m32(b.w);
+uint4 p0=zck_c64(a0,a1,b0,b1),p2=zck_c64(a2,a3,b2,b3);
+uint4 pm=zck_c64(zck_x32(a0,a2),zck_x32(a1,a3),zck_x32(b0,b2),zck_x32(b1,b3))^p0^p2;
+return{uint4(p0.x,p0.y,p0.z^pm.x,p0.w^pm.y),uint4(p2.x^pm.z,p2.y^pm.w,p2.z,p2.w)};}
+static inline uint4 zck_red(ZckU256 p){
+uint h0=p.hi.x,h1=p.hi.y,h2=p.hi.z,h3=p.hi.w,ov=(h3>>31)^(h3>>30)^(h3>>25);
+uint t0=h0^(h0<<1)^(h0<<2)^(h0<<7)^ov^(ov<<1)^(ov<<2)^(ov<<7);
+uint t1=h1^(h1<<1)^(h1<<2)^(h1<<7)^(h0>>31)^(h0>>30)^(h0>>25);
+uint t2=h2^(h2<<1)^(h2<<2)^(h2<<7)^(h1>>31)^(h1>>30)^(h1>>25);
+uint t3=h3^(h3<<1)^(h3<<2)^(h3<<7)^(h2>>31)^(h2>>30)^(h2>>25);
+return p.lo^uint4(t0,t1,t2,t3);}
+static inline uint4 zck_mul(uint4 a,uint4 b){return zck_red(zck_c128(a,b));}
+static inline uint4 zck_shl_small(uint4 a,uint s){if(s==0u)return a;uint rs=32u-s,h=a.w>>rs;
+return uint4((a.x<<s)^(h^(h<<1)^(h<<2)^(h<<7)),(a.y<<s)|(a.x>>rs),(a.z<<s)|(a.y>>rs),(a.w<<s)|(a.z>>rs));}
+static inline uint4 zck_shl16(uint4 a){uint h=a.w>>16;
+return uint4((a.x<<16)^((h<<7)^(h<<2)^(h<<1)^h),(a.y<<16)|(a.x>>16),(a.z<<16)|(a.y>>16),(a.w<<16)|(a.z>>16));}
+// 2x256 byte-table multiply in 8 KiB TG SRAM (16 lookups vs 32 in nibble table).
+static inline uint4 zck_rho16(uint4 x,threadgroup const uint4* t){
+uchar4 b3=as_type<uchar4>(x.w);uint4 a=t[b3.z]^t[256u+b3.w];a=zck_shl16(a)^t[b3.x]^t[256u+b3.y];
+uchar4 b2=as_type<uchar4>(x.z);a=zck_shl16(a)^t[b2.z]^t[256u+b2.w];a=zck_shl16(a)^t[b2.x]^t[256u+b2.y];
+uchar4 b1=as_type<uchar4>(x.y);a=zck_shl16(a)^t[b1.z]^t[256u+b1.w];a=zck_shl16(a)^t[b1.x]^t[256u+b1.y];
+uchar4 b0=as_type<uchar4>(x.x);a=zck_shl16(a)^t[b0.z]^t[256u+b0.w];return zck_shl16(a)^t[b0.x]^t[256u+b0.y];}
+// 8-byte delta fold in 4 KiB TG SRAM (16 nibble lookups, unrolled).
+static inline uint4 zck_fold8(uint lo,uint hi,threadgroup const uint4* nib){
+uchar4 b0=as_type<uchar4>(lo),b1=as_type<uchar4>(hi);
+return nib[b0.x&15u]^nib[16u+(b0.x>>4u)]^nib[32u+(b0.y&15u)]^nib[48u+(b0.y>>4u)]
+      ^nib[64u+(b0.z&15u)]^nib[80u+(b0.z>>4u)]^nib[96u+(b0.w&15u)]^nib[112u+(b0.w>>4u)]
+      ^nib[128u+(b1.x&15u)]^nib[144u+(b1.x>>4u)]^nib[160u+(b1.y&15u)]^nib[176u+(b1.y>>4u)]
+      ^nib[192u+(b1.z&15u)]^nib[208u+(b1.z>>4u)]^nib[224u+(b1.w&15u)]^nib[240u+(b1.w>>4u)];}
+struct ZcKParams{uint sb_per_chunk,eq_hi_off,hc,a_base,a_stride,a_shift,d_base,d_stride,d_shift,use_xb,pad1,pad2;};
 kernel void zc_k_fold_v2(
-    device const uint4* anchors [[buffer(0)]],
-    device const uint4* deltas  [[buffer(1)]],
-    device const uint4* nib_dev [[buffer(2)]],
-    device const uint4* consts  [[buffer(3)]],
-    device uint4*       out_a   [[buffer(4)]],
-    device uint4*       out_b   [[buffer(5)]],
-    device uint4*       tg_part [[buffer(6)]],
-    constant ZcKParams& p       [[buffer(7)]],
-    device atomic_uint* flag    [[buffer(8)]],
-    uint tg  [[threadgroup_position_in_grid]],
-    uint lid [[thread_index_in_threadgroup]],
-    ushort sl [[thread_index_in_simdgroup]],
-    ushort sg [[simdgroup_index_in_threadgroup]])
-{
-    threadgroup uint4 nib[256];
-    threadgroup uint4 rtab[512];
-    threadgroup uint4 sred[8][8];
-    nib[lid] = nib_dev[lid];
-    rtab[lid] = nib_dev[256u + lid];
-    rtab[256u + lid] = nib_dev[512u + lid];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint i = lid & 63u;
-    uint k = lid >> 6u;
-    ulong blk = ulong(tg) * 4ul + ulong(k);
-    uint4 a = uint4(0u);
-    uint4 b = uint4(0u);
-    if (i <= 60u) {
-        uint4 xa0, xb0;
-        uint4 xa1 = uint4(0u);
-        uint4 xb1 = uint4(0u);
-        ulong ab = ulong(p.a_base) + blk * ulong(p.a_stride);
-        ulong db = ulong(p.d_base) + blk * ulong(p.d_stride);
-        if (p.hc != 0u && i < 4u) {
-            uint4 dd = deltas[db + ulong(i)];
-            xa0 = anchors[ab + 2ul * ulong(i)] ^ zck_fold8(dd.x, dd.y, nib);
-            xa1 = anchors[ab + 2ul * ulong(i) + 1ul] ^ zck_fold8(dd.z, dd.w, nib);
-            xb0 = consts[1];
-            xb1 = consts[1];
-        } else {
-            ab += 4ul * ulong(i) - ulong(p.a_shift);
-            db += 2ul * ulong(i) - ulong(p.d_shift);
-            uint4 d0 = deltas[db];
-            xa0 = anchors[ab] ^ zck_fold8(d0.x, d0.y, nib);
-            xb0 = anchors[ab + 1ul] ^ zck_fold8(d0.z, d0.w, nib);
-            if (i < 60u) {
-                uint4 d1 = deltas[db + 1ul];
-                xa1 = anchors[ab + 2ul] ^ zck_fold8(d1.x, d1.y, nib);
-                xb1 = anchors[ab + 3ul] ^ zck_fold8(d1.z, d1.w, nib);
-            }
-        }
-        a = xa0 ^ zck_mulc(xa0 ^ xa1, rtab);
-        b = xb0 ^ zck_mulc(xb0 ^ xb1, rtab);
-        out_a[ulong(tg) * 244ul + ulong(i < 60u ? 60u * k + i : 240u + k)] = a;
-        if (i < 4u || i == 59u) {
-            if (any(b != uint4(1u, 0u, 0u, 0u))) {
-                atomic_fetch_or_explicit(flag, 1u, memory_order_relaxed);
-            }
-        } else {
-            out_b[blk * 56ul + ulong(i == 60u ? 55u : i - 4u)] = b;
-        }
-    }
-    uint t = ((tg % p.sb_per_chunk) * 256u + lid) >> 2u;
-    uint4 aw = zck_mul(consts[2u + t], a);
-    ushort qb = sl & ushort(0xFFFC);
-    uint4 aw0 = simd_shuffle(aw, qb);
-    uint4 aw1 = simd_shuffle(aw, ushort(qb + 1));
-    uint4 aw2 = simd_shuffle(aw, ushort(qb + 2));
-    uint4 aw3 = simd_shuffle(aw, ushort(qb + 3));
-    uint4 b0 = simd_shuffle(b, qb);
-    uint4 b1 = simd_shuffle(b, ushort(qb + 1));
-    uint4 b2 = simd_shuffle(b, ushort(qb + 2));
-    uint4 b3 = simd_shuffle(b, ushort(qb + 3));
-    // Quad lane q owns aggregate slots 2q and 2q + 1.
-    uint q = lid & 3u;
-    uint4 x0, y0, x1, y1;
-    if (q == 0u) {
-        x0 = aw1; y0 = b1; x1 = aw0 ^ aw1; y1 = b0 ^ b1;
-    } else if (q == 1u) {
-        x0 = aw3; y0 = b3; x1 = aw2 ^ aw3; y1 = b2 ^ b3;
-    } else if (q == 2u) {
-        x0 = aw2; y0 = b2; x1 = aw0 ^ aw2; y1 = b0 ^ b2;
-    } else {
-        x0 = aw1 ^ aw3; y0 = b1 ^ b3;
-        x1 = aw0 ^ aw1 ^ aw2 ^ aw3; y1 = b0 ^ b1 ^ b2 ^ b3;
-    }
-    uint4 r0 = zck_mul(x0, y0);
-    uint4 r1 = zck_mul(x1, y1);
-    for (ushort off = 4; off < 32; off <<= 1) {
-        r0 ^= simd_shuffle_xor(r0, off);
-        r1 ^= simd_shuffle_xor(r1, off);
-    }
-    if (sl < 4) {
-        sred[sg][2u * uint(sl)] = r0;
-        sred[sg][2u * uint(sl) + 1u] = r1;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lid < 8u) {
-        uint4 s = uint4(0u);
-        for (uint j = 0u; j < 8u; j++) { s ^= sred[j][lid]; }
-        tg_part[ulong(tg) * 8ul + ulong(lid)] = s;
-    }
+device const uint4* anchors[[buffer(0)]],device const uint4* deltas[[buffer(1)]],
+device const uint4* nib_dev[[buffer(2)]],device const uint4* consts[[buffer(3)]],
+device uint4* out_a[[buffer(4)]],device uint4* out_b[[buffer(5)]],
+device uint4* tg_part[[buffer(6)]],constant ZcKParams& p[[buffer(7)]],
+device atomic_uint* flag[[buffer(8)]],uint tg[[threadgroup_position_in_grid]],
+uint lid[[thread_index_in_threadgroup]],ushort sl[[thread_index_in_simdgroup]],
+ushort sg[[simdgroup_index_in_threadgroup]]){
+threadgroup uint4 nib[256];
+threadgroup uint4 rtab[512];
+nib[lid]=nib_dev[lid];
+rtab[lid]=nib_dev[256u+lid];
+rtab[256u+lid]=nib_dev[512u+lid];
+threadgroup_barrier(mem_flags::mem_threadgroup);
+uint i=lid&63u,k=lid>>6u;ulong blk=ulong(tg)*4ul+ulong(k);
+uint4 a=uint4(0u),b=uint4(0u);
+if(i<=60u){
+uint4 xa0,xb0,xa1=uint4(0u),xb1=uint4(0u);
+ulong ab=ulong(p.a_base)+blk*ulong(p.a_stride),db=ulong(p.d_base)+blk*ulong(p.d_stride);
+const bool is_head=(p.hc!=0u)&&(i<4u);
+if(is_head){
+uint4 dd=deltas[db+ulong(i)];
+xa0=anchors[ab+2ul*ulong(i)]^zck_fold8(dd.x,dd.y,nib);
+xa1=anchors[ab+2ul*ulong(i)+1ul]^zck_fold8(dd.z,dd.w,nib);
+xb0=consts[1];xb1=xb0;
+}else{
+ab+=4ul*ulong(i)-ulong(p.a_shift);db+=2ul*ulong(i)-ulong(p.d_shift);
+uint4 d0=deltas[db];
+xa0=anchors[ab]^zck_fold8(d0.x,d0.y,nib);xb0=anchors[ab+1ul]^zck_fold8(d0.z,d0.w,nib);
+if(i<60u){uint4 d1=deltas[db+1ul];xa1=anchors[ab+2ul]^zck_fold8(d1.x,d1.y,nib);xb1=anchors[ab+3ul]^zck_fold8(d1.z,d1.w,nib);}
 }
-
+a=xa0^zck_rho16(xa0^xa1,rtab);b=is_head?xb0:(xb0^zck_rho16(xb0^xb1,rtab));
+out_a[ulong(tg)*244ul+ulong(i<60u?60u*k+i:240u+k)]=a;
+if(i<4u||i==59u){if(any(b!=uint4(1u,0u,0u,0u))){atomic_fetch_or_explicit(flag,1u,memory_order_relaxed);}}
+else{out_b[blk*56ul+ulong(i==60u?55u:i-4u)]=b;}
+}
+uint sb_t0=(tg%p.sb_per_chunk)*64u,t=sb_t0+(lid>>2u);
+uint4 aw=(p.use_xb!=0u)?zck_shl_small(a,(t&7u)<<1u):zck_mul(consts[2u+t],a);
+ushort qb=sl&ushort(0xFFFC);
+uint4 aw0=simd_shuffle(aw,qb),aw1=simd_shuffle(aw,ushort(qb+1));
+uint4 aw2=simd_shuffle(aw,ushort(qb+2)),aw3=simd_shuffle(aw,ushort(qb+3));
+uint4 b0=simd_shuffle(b,qb),b1=simd_shuffle(b,ushort(qb+1));
+uint4 b2=simd_shuffle(b,ushort(qb+2)),b3=simd_shuffle(b,ushort(qb+3));
+uint q=lid&3u;uint4 x0,y0,x1,y1;
+if(q==0u){x0=aw1;y0=b1;x1=aw0^aw1;y1=b0^b1;}
+else if(q==1u){x0=aw3;y0=b3;x1=aw2^aw3;y1=b2^b3;}
+else if(q==2u){x0=aw2;y0=b2;x1=aw0^aw2;y1=b0^b2;}
+else{x0=aw1^aw3;y0=b1^b3;x1=aw0^aw1^aw2^aw3;y1=b0^b1^b2^b3;}
+ZckU256 p0=zck_c128(x0,y0),p1=zck_c128(x1,y1);
+for(ushort off=4;off<32;off<<=1){
+p0.lo^=simd_shuffle_xor(p0.lo,off);p0.hi^=simd_shuffle_xor(p0.hi,off);
+p1.lo^=simd_shuffle_xor(p1.lo,off);p1.hi^=simd_shuffle_xor(p1.hi,off);}
+// Retire table reads before reusing nib[0..192] as reduction scratch (12 KiB total TG SRAM).
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if(sl<4){nib[uint(sg)*8u+2u*uint(sl)]=zck_red(p0);nib[uint(sg)*8u+2u*uint(sl)+1u]=zck_red(p1);}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if(p.use_xb!=0u){
+if(lid<64u){uint sg_i=lid>>3u,slot=lid&7u;ZckU256 pr=zck_c128(consts[2u+sb_t0+sg_i*8u],nib[sg_i*8u+slot]);nib[64u+lid]=pr.lo;nib[128u+lid]=pr.hi;}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if(lid<8u){ZckU256 acc={uint4(0u),uint4(0u)};for(uint j=0u;j<8u;j++){acc.lo^=nib[64u+j*8u+lid];acc.hi^=nib[128u+j*8u+lid];}tg_part[ulong(tg)*8ul+ulong(lid)]=zck_red(acc);}
+}else{
+if(lid<8u){uint4 s=uint4(0u);for(uint j=0u;j<8u;j++){s^=nib[j*8u+lid];}tg_part[ulong(tg)*8ul+ulong(lid)]=s;}
+}
+}
 "#;
 
     /// The leaf + parent3 kernel's straight-line compression (see
@@ -28458,19 +28333,30 @@ kernel void zc_ab_finish(
                     *nib.add(j * 32 + 16 + n) = table[j * 256 + (n << 4)];
                 }
             }
-            if ZC_K_V2_ACTIVE.load(Ordering::Relaxed) {
-                // rho2 * (v << 4k) for the 32 nibbles k of the other factor.
-                for k in 0..32usize {
-                    for v in 0..16u64 {
-                        let x = if k < 16 {
-                            F128::new(v << (4 * k), 0)
-                        } else {
-                            F128::new(0, v << (4 * (k - 16)))
-                        };
-                        *nib.add(256 + 16 * k + v as usize) = rho2 * x;
+            let v2_active = ZC_K_V2_ACTIVE.load(Ordering::Relaxed);
+            if v2_active {
+                // 2 x 256 byte table for rho2 (b * rho2 and b * x^8 * rho2, 8 KiB).
+                let mut pw = [F128::ZERO; 16];
+                pw[0] = rho2;
+                for p in 1..16usize {
+                    pw[p] = crate::field::mul_by_x(pw[p - 1]);
+                }
+                for half in 0..2usize {
+                    let dst = nib.add(256 + half * 256);
+                    *dst = F128::ZERO;
+                    let base = half * 8;
+                    for v in 1..256usize {
+                        *dst.add(v) = *dst.add(v & (v - 1)) + pw[base + v.trailing_zeros() as usize];
                     }
                 }
             }
+            let use_xb = v2_active
+                && !super::env_is_one("FLOCK_NO_ZC_K_XB")
+                && n_weights.is_multiple_of(8)
+                && (0..n_weights).step_by(8).all(|first| {
+                    let lam = eq_lo[2 * first + 1];
+                    (1..8).all(|j| eq_lo[2 * (first + j) + 1] == lam * F128::new(1u64 << (2 * j), 0))
+                });
             let consts = gpu.buffer_contents(state.consts_buf).cast::<F128>();
             *consts = rho2;
             *consts.add(1) = head_b;
@@ -28490,7 +28376,8 @@ kernel void zc_ab_finish(
                 d_base: u32,
                 d_stride: u32,
                 d_shift: u32,
-                pad: [u32; 3],
+                use_xb: u32,
+                pad: [u32; 2],
             }
             let params = P {
                 sb_per_chunk: sb_per_chunk as u32,
@@ -28502,7 +28389,8 @@ kernel void zc_ab_finish(
                 d_base: (layout.d_base / 16) as u32,
                 d_stride: (layout.d_stride / 16) as u32,
                 d_shift: (layout.d_shift / 16) as u32,
-                pad: [0; 3],
+                use_xb: u32::from(use_xb),
+                pad: [0; 2],
             };
             let pb = std::slice::from_raw_parts((&raw const params).cast::<u8>(), core::mem::size_of::<P>());
             let pool = gpu.pool_push();
@@ -30086,19 +29974,10 @@ struct ZfParams {
     uint out_lo;     // first absolute output index of this dispatch
     uint out_n;      // outputs in this dispatch (multiple of 32)
     uint block_log;  // log2 outputs per CPU block (cutoff granularity)
+    uint odd_live57; // nonzero when odd outputs have banks 57..63 identically zero
 };
 
-static inline uint4 gf_mulx(uint4 v) {
-    uint carry = v.w >> 31;
-    uint4 r;
-    r.w = (v.w << 1) | (v.z >> 31);
-    r.z = (v.z << 1) | (v.y >> 31);
-    r.y = (v.y << 1) | (v.x >> 31);
-    r.x = (v.x << 1) ^ (carry * 0x87u);
-    return r;
-}
-
-static inline uint4 gf_shl16(uint4 a) {
+static inline uint4 zf_shl16(uint4 a) {
     uint h = a.w >> 16;
     uint4 r;
     r.w = (a.w << 16) | (a.z >> 16);
@@ -30108,134 +29987,135 @@ static inline uint4 gf_shl16(uint4 a) {
     return r;
 }
 
-// The commit NTT's 64-thread byte-table build (gf_build_byte16) for one
-// constant `c`: tab[b] = b * c, tab[256 + b] = b * (c x^8). `c8` is the
-// host-computed `c x^8` (consts[6 + i] for consts[i]), so the upper half no
-// longer runs an 8-step gf_mulx chain inside every group's barrier pair.
-static inline void zf_build(threadgroup uint4* tabB, uint4 c, uint4 c8, uint lid)
-{
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint t  = lid >> 5;
-    const uint u  = lid & 31u;
-    const uint aa = u & 3u;
-    const uint cc = u >> 2;
-    uint4 e0 = (t != 0u) ? c8 : c;
-    uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
-    uint4 f0 = gf_mulx(e3), f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
-    uint4 A = uint4(0u);
-    if (aa & 1u) { A ^= e2; }
-    if (aa & 2u) { A ^= e3; }
-    const uint4 L0 = A, L1 = A ^ e0, L2 = A ^ e1, L3 = A ^ e0 ^ e1;
-    uint4 C = uint4(0u);
-    if (cc & 1u) { C ^= f1; }
-    if (cc & 2u) { C ^= f2; }
-    if (cc & 4u) { C ^= f3; }
-    const uint4 H0 = C, H1 = C ^ f0;
-    threadgroup uint4* dst = &tabB[t << 8];
-    const uint o0 = (cc << 5) + (aa << 2);
-    const uint o1 = o0 + 16u;
-    dst[o0 + 0u] = L0 ^ H0;
-    dst[o0 + 1u] = L1 ^ H0;
-    dst[o0 + 2u] = L2 ^ H0;
-    dst[o0 + 3u] = L3 ^ H0;
-    dst[o1 + 0u] = L0 ^ H1;
-    dst[o1 + 1u] = L1 ^ H1;
-    dst[o1 + 2u] = L2 ^ H1;
-    dst[o1 + 3u] = L3 ^ H1;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+static inline uint4 zf_shl32(uint4 a) { return zf_shl16(zf_shl16(a)); }
+static inline uint4 zf_shl64(uint4 a) { return zf_shl32(zf_shl32(a)); }
+
+static inline uint4 zf_mul_tg(uint4 v, threadgroup const uint4* tab) {
+    uint h = v.w >> 16;
+    uint4 a = tab[h & 255u] ^ tab[256u + (h >> 8)];
+    h = v.w & 0xffffu; a = zf_shl16(a) ^ tab[h & 255u] ^ tab[256u + (h >> 8)];
+    h = v.z >> 16;     a = zf_shl16(a) ^ tab[h & 255u] ^ tab[256u + (h >> 8)];
+    h = v.z & 0xffffu; a = zf_shl16(a) ^ tab[h & 255u] ^ tab[256u + (h >> 8)];
+    h = v.y >> 16;     a = zf_shl16(a) ^ tab[h & 255u] ^ tab[256u + (h >> 8)];
+    h = v.y & 0xffffu; a = zf_shl16(a) ^ tab[h & 255u] ^ tab[256u + (h >> 8)];
+    h = v.x >> 16;     a = zf_shl16(a) ^ tab[h & 255u] ^ tab[256u + (h >> 8)];
+    h = v.x & 0xffffu; a = zf_shl16(a) ^ tab[h & 255u] ^ tab[256u + (h >> 8)];
+    return a;
 }
 
-static inline void zf_mul_x2(uint4 va, uint4 vb,
-                             threadgroup const uint4* tab,
-                             thread uint4& ra, thread uint4& rb)
-{
-    uint4 a = uint4(0u);
-    uint4 b = uint4(0u);
-    for (int i = 7; i >= 0; i--) {
-        a = gf_shl16(a);
-        b = gf_shl16(b);
-        uint ha = (va[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
-        uint hb = (vb[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
-        a ^= tab[ha & 255u] ^ tab[256u + (ha >> 8)];
-        b ^= tab[hb & 255u] ^ tab[256u + (hb >> 8)];
-    }
-    ra = a;
-    rb = b;
+static inline uint4 zf_mul_dev(uint4 v, device const uint4* tab) {
+    uint h = v.w >> 16;
+    uint4 a = tab[h & 255u] ^ tab[256u + (h >> 8)];
+    h = v.w & 0xffffu; a = zf_shl16(a) ^ tab[h & 255u] ^ tab[256u + (h >> 8)];
+    h = v.z >> 16;     a = zf_shl16(a) ^ tab[h & 255u] ^ tab[256u + (h >> 8)];
+    h = v.z & 0xffffu; a = zf_shl16(a) ^ tab[h & 255u] ^ tab[256u + (h >> 8)];
+    h = v.y >> 16;     a = zf_shl16(a) ^ tab[h & 255u] ^ tab[256u + (h >> 8)];
+    h = v.y & 0xffffu; a = zf_shl16(a) ^ tab[h & 255u] ^ tab[256u + (h >> 8)];
+    h = v.x >> 16;     a = zf_shl16(a) ^ tab[h & 255u] ^ tab[256u + (h >> 8)];
+    h = v.x & 0xffffu; a = zf_shl16(a) ^ tab[h & 255u] ^ tab[256u + (h >> 8)];
+    return a;
 }
 
-#define ZF_LEVEL(J)                                                    \
-    {                                                                  \
-        constexpr uint st = 1u << (J);                                 \
-        zf_build(tabB, consts[2u + (J)], consts[8u + (J)], lid);       \
-        for (uint e = 0u; e < 16u; e += 2u * st) {                     \
-            uint4 pa;                                                  \
-            uint4 pb;                                                  \
-            zf_mul_x2(ea[e] ^ ea[e + st], eb[e] ^ eb[e + st],          \
-                      &tabB[0], pa, pb);                               \
-            ea[e] ^= pa;                                               \
-            eb[e] ^= pb;                                               \
-        }                                                              \
+static inline uint4 zf_fold_tail(uint4 r, uint lane, device const uint4* alltabs) {
+    device const uint4* tab0 = alltabs;
+    device const uint4* tab1 = alltabs + 512u;
+    device const uint4* tab2 = alltabs + 1024u;
+    // Bit 0 (xor 1): 2-lane 64-bit split across (lane & 1); only tab0 (8 KiB) live.
+    {
+        uint4 s = simd_shuffle_xor(r, ushort(1));
+        uint4 d = r ^ s;
+        uint2 hv = (lane & 1u) ? uint2(d.z, d.w) : uint2(d.x, d.y);
+        uint h = hv.y >> 16;
+        uint4 ph = tab0[h & 255u] ^ tab0[256u + (h >> 8)];
+        h = hv.y & 0xffffu; ph = zf_shl16(ph) ^ tab0[h & 255u] ^ tab0[256u + (h >> 8)];
+        h = hv.x >> 16;     ph = zf_shl16(ph) ^ tab0[h & 255u] ^ tab0[256u + (h >> 8)];
+        h = hv.x & 0xffffu; ph = zf_shl16(ph) ^ tab0[h & 255u] ^ tab0[256u + (h >> 8)];
+        if (lane & 1u) ph = zf_shl64(ph);
+        r ^= ph ^ simd_shuffle_xor(ph, ushort(1));
     }
+    // Bit 1 (xor 2): 4-lane 32-bit split across (lane & 3); only tab1 (8 KiB) live.
+    {
+        uint4 s = simd_shuffle_xor(r, ushort(2));
+        uint4 d = simd_shuffle(r ^ s, ushort(lane & ~3u));
+        uint sq = lane & 3u;
+        uint w = (sq == 0u) ? d.x : (sq == 1u) ? d.y : (sq == 2u) ? d.z : d.w;
+        uint hi16 = w >> 16, lo16 = w & 0xffffu;
+        uint4 pw = zf_shl16(tab1[hi16 & 255u] ^ tab1[256u + (hi16 >> 8)])
+                 ^ tab1[lo16 & 255u] ^ tab1[256u + (lo16 >> 8)];
+        if (sq & 1u) pw = zf_shl32(pw);
+        if (sq & 2u) pw = zf_shl64(pw);
+        pw ^= simd_shuffle_xor(pw, ushort(1));
+        pw ^= simd_shuffle_xor(pw, ushort(2));
+        r ^= pw;
+    }
+    // Bit 2 (xor 4): 8-lane 16-bit split across (lane & 7); only tab2 (8 KiB) live.
+    {
+        uint4 s = simd_shuffle_xor(r, ushort(4));
+        uint4 d = simd_shuffle(r ^ s, ushort(lane & ~7u));
+        uint sq = lane & 7u;
+        uint w = (sq < 2u) ? d.x : (sq < 4u) ? d.y : (sq < 6u) ? d.z : d.w;
+        uint h16 = (sq & 1u) ? (w >> 16) : (w & 0xffffu);
+        uint4 ph = tab2[h16 & 255u] ^ tab2[256u + (h16 >> 8)];
+        if (sq & 1u) ph = zf_shl16(ph);
+        if (sq & 2u) ph = zf_shl32(ph);
+        if (sq & 4u) ph = zf_shl64(ph);
+        ph ^= simd_shuffle_xor(ph, ushort(1));
+        ph ^= simd_shuffle_xor(ph, ushort(2));
+        ph ^= simd_shuffle_xor(ph, ushort(4));
+        r ^= ph;
+    }
+    return r;
+}
 
-[[max_total_threads_per_threadgroup(64)]]
-kernel void zf_fold8(device const uint4* z      [[buffer(0)]],
-                     device const uint4* consts [[buffer(1)]],
-                     device uint4* out          [[buffer(2)]],
-                     constant ZfParams& P       [[buffer(3)]],
+// Apple9-native 8-threads/output fold8: tab3 (called 4x while streaming z) is
+// staged into dedicated 8 KiB TG SRAM (4 TGs/core) from 1 KiB nibbles in one
+// entry barrier, keeping live device-const table footprint <= 8 KiB at every
+// stage (tab4 -> tab5 -> tab0 -> tab1 -> tab2), zero inner barriers, zero constant LUTs.
+// alltabs layout: [0..512) tab0, [512..1024) tab1, [1024..1536) tab2,
+//                 [1536..2048) tab4, [2048..2560) tab5, [2560..2624) nib3.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void zf_fold8(device const uint4* z       [[buffer(0)]],
+                     device const uint4* alltabs [[buffer(1)]],
+                     device uint4* out           [[buffer(2)]],
+                     constant ZfParams& P        [[buffer(3)]],
                      volatile device const uint* cut [[buffer(4)]],
                      uint tgid [[threadgroup_position_in_grid]],
                      uint lid  [[thread_index_in_threadgroup]])
 {
-    threadgroup uint4 tabB[512u];
-    // Blocks at or above the CPU's steal boundary are never read from this
-    // arm's output: skip them (uniform per group, before any barrier). A
-    // stale read only costs wasted work, never a wrong output.
-    if (((P.out_lo + (tgid << 5)) >> P.block_log) >= cut[0]) { return; }
-    const uint q  = lid & 3u;
-    const uint o  = lid >> 2;
-    const uint oa = P.out_lo + (tgid << 5) + o;
-    const uint ob = oa + 16u;
-    const uint ba = (oa << 6) + q;
-    const uint bb = (ob << 6) + q;
-    uint4 ea[16];
-    uint4 eb[16];
-    for (uint e = 0u; e < 16u; e++) {
-        ea[e] = z[ba + (e << 2)];
-        eb[e] = z[bb + (e << 2)];
+    threadgroup uint4 tab3[512u];
+    threadgroup uint skip_tg;
+    if (lid == 0u) {
+        skip_tg = (((P.out_lo + (tgid << 5)) >> P.block_log) >= cut[0]) ? 1u : 0u;
     }
-    ZF_LEVEL(0u)
-    ZF_LEVEL(1u)
-    ZF_LEVEL(2u)
-    ZF_LEVEL(3u)
-    uint4 ra = ea[0];
-    uint4 rb = eb[0];
-    zf_build(tabB, consts[0], consts[6], lid);
-    {
-        uint4 sa = simd_shuffle_xor(ra, ushort(1));
-        uint4 sb = simd_shuffle_xor(rb, ushort(1));
-        uint4 la = (q & 1u) ? sa : ra;
-        uint4 lb = (q & 1u) ? sb : rb;
-        uint4 pa;
-        uint4 pb;
-        zf_mul_x2(ra ^ sa, rb ^ sb, &tabB[0], pa, pb);
-        ra = la ^ pa;
-        rb = lb ^ pb;
-    }
-    zf_build(tabB, consts[1], consts[7], lid);
-    {
-        uint4 sa = simd_shuffle_xor(ra, ushort(2));
-        uint4 sb = simd_shuffle_xor(rb, ushort(2));
-        uint4 la = (q & 2u) ? sa : ra;
-        uint4 lb = (q & 2u) ? sb : rb;
-        uint4 pa;
-        uint4 pb;
-        zf_mul_x2(ra ^ sa, rb ^ sb, &tabB[0], pa, pb);
-        ra = la ^ pa;
-        rb = lb ^ pb;
-    }
+    const uint lo = lid & 15u, hi = lid >> 4u;
+    device const uint4* n3 = alltabs + 2560u;
+    tab3[lid]        = n3[lo] ^ n3[16u + hi];
+    tab3[256u + lid] = n3[32u + lo] ^ n3[48u + hi];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (skip_tg != 0u) { return; }
+
+    const uint lane = lid & 31u;
+    const uint q    = lid & 7u;
+    const uint o    = lid >> 3;
+    const uint oa   = P.out_lo + (tgid << 5) + o;
+    const uint ba   = (oa << 6) + q;
+    device const uint4* tab4 = alltabs + 1536u;
+    device const uint4* tab5 = alltabs + 2048u;
+    uint4 a0 = z[ba + 0u],  a1 = z[ba + 8u];
+    uint4 t0 = a0 ^ zf_mul_tg(a0 ^ a1, tab3);
+    uint4 a2 = z[ba + 16u], a3 = z[ba + 24u];
+    uint4 t1 = a2 ^ zf_mul_tg(a2 ^ a3, tab3);
+    uint4 u0 = t0 ^ zf_mul_dev(t0 ^ t1, tab4);
+    uint4 a4 = z[ba + 32u], a5 = z[ba + 40u];
+    uint4 t2 = a4 ^ zf_mul_tg(a4 ^ a5, tab3);
+    uint4 a6 = z[ba + 48u];
+    uint4 a7 = (P.odd_live57 != 0u && (oa & 1u) != 0u && q != 0u) ? uint4(0u) : z[ba + 56u];
+    uint4 t3 = a6 ^ zf_mul_tg(a6 ^ a7, tab3);
+    uint4 u1 = t2 ^ zf_mul_dev(t2 ^ t3, tab4);
+    uint4 r  = u0 ^ zf_mul_dev(u0 ^ u1, tab5);
+    r = zf_fold_tail(r, lane, alltabs);
     if (q == 0u) {
-        out[oa] = ra;
-        out[ob] = rb;
+        out[oa] = r;
     }
 }
 
@@ -30267,11 +30147,17 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
 }
 "#;
 
-        /// Outputs folded by one 64-thread group.
+        /// Outputs folded by one 256-thread group (8 threads per output).
         pub(crate) const ZF_OUTS_PER_TG: usize = 32;
 
+        #[allow(dead_code)]
         pub(crate) const ZF_CONSTS_BYTES: usize = 12 * 16;
 
+        /// 5 byte tables (tab0, tab1, tab2, tab4, tab5: 5 * 512) + 1 nibble table (nib3: 64) = 41 KiB.
+        pub(crate) const ZF_TABS_LEN: usize = 5 * 512 + 64;
+        pub(crate) const ZF_TABS_BYTES: usize = ZF_TABS_LEN * 16;
+
+        #[allow(dead_code)]
         pub(crate) fn zf_consts(challenges: &[F128; 6]) -> [F128; 12] {
             std::array::from_fn(|i| {
                 let mut v = challenges[i % 6];
@@ -30284,11 +30170,54 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
             })
         }
 
+        pub(crate) fn zf_fill_tabs(challenges: &[F128; 6], dst: &mut [F128; ZF_TABS_LEN]) {
+            let fill_bt = |c: F128, out: &mut [F128]| {
+                let mut basis = [F128::ZERO; 16];
+                basis[0] = c;
+                for k in 1..16 {
+                    basis[k] = crate::field::mul_by_x(basis[k - 1]);
+                }
+                for half in 0..2 {
+                    let base = half * 256;
+                    out[base] = F128::ZERO;
+                    for bit in 0..8 {
+                        let step = 1usize << bit;
+                        let e = basis[half * 8 + bit];
+                        for j in 0..step {
+                            out[base + step + j] = out[base + j] + e;
+                        }
+                    }
+                }
+            };
+            fill_bt(challenges[0], &mut dst[0..512]);
+            fill_bt(challenges[1], &mut dst[512..1024]);
+            fill_bt(challenges[2], &mut dst[1024..1536]);
+            fill_bt(challenges[4], &mut dst[1536..2048]);
+            fill_bt(challenges[5], &mut dst[2048..2560]);
+            // nib3: 2-byte nibble table for challenges[3] (expanded into 8 KiB TG SRAM by zf_fold8).
+            let mut basis = [F128::ZERO; 16];
+            basis[0] = challenges[3];
+            for k in 1..16 {
+                basis[k] = crate::field::mul_by_x(basis[k - 1]);
+            }
+            for k in 0..2 {
+                for h in 0..2 {
+                    let base = 2560 + k * 32 + h * 16;
+                    dst[base] = F128::ZERO;
+                    let b0 = 8 * k + 4 * h;
+                    for v in 1..16usize {
+                        dst[base + v] = dst[base + (v & (v - 1))] + basis[b0 + v.trailing_zeros() as usize];
+                    }
+                }
+            }
+        }
+
         #[repr(C)]
         pub(crate) struct ZfParams {
             pub(crate) out_lo: u32,
             pub(crate) out_n: u32,
             pub(crate) block_log: u32,
+            pub(crate) odd_live57: u32,
         }
 
         /// Encode one fold dispatch over absolute outputs
@@ -30303,6 +30232,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
             out: Id,
             cut: Id,
             block_log: u32,
+            odd_live57: bool,
             out_lo: usize,
             out_n: usize,
         ) {
@@ -30311,6 +30241,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                 out_lo: out_lo as u32,
                 out_n: out_n as u32,
                 block_log,
+                odd_live57: u32::from(odd_live57),
             };
             unsafe {
                 gpu.set_pipeline(enc, pso);
@@ -30323,7 +30254,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                     core::mem::size_of::<ZfParams>(),
                 );
                 gpu.set_bytes(enc, bytes, 3);
-                gpu.dispatch(enc, (out_n / ZF_OUTS_PER_TG) as u64, 64);
+                gpu.dispatch(enc, (out_n / ZF_OUTS_PER_TG) as u64, 256);
             }
         }
 
@@ -30368,7 +30299,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                 let r = (|| -> Result<ZfState, String> {
                     let pso = zc_shared_library(&gpu.api, gpu.device).and_then(|lib| build_pso(&gpu.api, gpu.device, lib, "zf_fold8").ok())
                         .map_or_else(|| compile_supplemental_pipeline(gpu, ZF_MSL_SOURCE, "zf_fold8"), Ok)?;
-                    let consts = gpu.new_buffer(ZF_CONSTS_BYTES)?;
+                    let consts = gpu.new_buffer(ZF_TABS_BYTES)?;
                     let cut = gpu.new_buffer(16)?;
                     let ev: Id = send!(
                         gpu.api,
@@ -30492,6 +30423,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
             block_len: usize,
             gpu_blocks: usize,
             chunk_blocks: usize,
+            odd_live57: bool,
         ) -> Option<ZfJob> {
             if gpu_blocks == 0
                 || !block_len.is_power_of_two()
@@ -30510,7 +30442,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                 let bytes = core::mem::size_of_val(z);
                 state.wraps.iter().find(|(p, l, _)| *p == addr && *l == bytes).map(|w| w.2)?
             };
-            launch_on(z_buf, z.len(), challenges, block_len, gpu_blocks, chunk_blocks)
+            launch_on(z_buf, z.len(), challenges, block_len, gpu_blocks, chunk_blocks, odd_live57)
         }
 
         /// [`launch`] over an explicit GPU view `z_buf` of `z_len` elements.
@@ -30521,6 +30453,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
             block_len: usize,
             gpu_blocks: usize,
             chunk_blocks: usize,
+            odd_live57: bool,
         ) -> Option<ZfJob> {
             let n_blocks = z_len / (64 * block_len);
             let gpu_blocks = gpu_blocks.min(n_blocks);
@@ -30546,12 +30479,8 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                     st.out = fresh;
                     st.out_cap = out_need;
                 }
-                let consts = zf_consts(challenges);
-                std::ptr::copy_nonoverlapping(
-                    consts.as_ptr().cast::<u8>(),
-                    st.gpu.buffer_contents(st.consts),
-                    ZF_CONSTS_BYTES,
-                );
+                let tab_dst = &mut *st.gpu.buffer_contents(st.consts).cast::<[F128; ZF_TABS_LEN]>();
+                zf_fill_tabs(challenges, tab_dst);
                 let cut = st.gpu.buffer_contents(st.cut).cast::<u32>();
                 cut.write_volatile(n_blocks as u32);
                 let pool = st.gpu.pool_push();
@@ -30574,6 +30503,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                             st.out,
                             st.cut,
                             block_log,
+                            odd_live57,
                             b0 * block_len,
                             (b1 - b0) * block_len,
                         );
