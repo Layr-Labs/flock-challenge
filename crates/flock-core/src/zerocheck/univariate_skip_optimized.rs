@@ -1522,7 +1522,7 @@ fn precompute_round1_ab_inner_packed_padded_body(
         assert_eq!(padding.useful_bits_per_block, 15_409);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let mixed_residual_enabled = kernels::aarch64::ab_mixed_row_residual_enabled()
-            && std::env::var_os("FLOCK_NO_ZC_AB_C_MIXED_RECOVERY").is_none();
+            && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_AB_C_MIXED_RECOVERY").is_none());
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let mixed_residual_enabled = false;
         if mixed_residual_enabled
@@ -1762,8 +1762,10 @@ fn ranked_ab_pre_fast_policy_hoist_shape(
 pub const ENV_NO_ZC_AB_PRE_FAST_POLICY_HOIST: &str = "FLOCK_NO_ZC_AB_PRE_FAST_POLICY_HOIST";
 
 fn zc_ab_pre_fast_policy_hoist_enabled() -> bool {
-    std::env::var_os(ENV_NO_ZC_AB_PRE_FAST_POLICY_HOIST).as_deref()
-        != Some(std::ffi::OsStr::new("1"))
+    crate::env_once_sweep!(
+        std::env::var_os(ENV_NO_ZC_AB_PRE_FAST_POLICY_HOIST).as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+    )
 }
 
 /// Compile-time default for the QS5 hetero AB-precompute drain (the ranked
@@ -1822,6 +1824,9 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
     let chunks_per_job = ab_pre_chunks_per_job(n_chunks);
     let out_base = crate::epool::SyncPtr(out_bytes.as_mut_ptr());
     // Resolve the rollback once before worker/row dispatch; no table setup.
+    #[cfg(target_arch = "aarch64")]
+    let transform_trim = ab_transform_trim_enabled();
+    #[cfg(not(target_arch = "aarch64"))]
     let transform_trim = std::env::var_os("FLOCK_NO_TRANSFORM_TRIM").as_deref()
         != Some(std::ffi::OsStr::new("1"));
     if let Some(producer) = producer {
@@ -3502,7 +3507,9 @@ fn ab_eq_fold_from_env() -> AbEqFold {
 }
 
 fn zc_ab_bank_deferred_enabled() -> bool {
-    zc_ab_bank_deferred_enabled_from_value(std::env::var_os(ENV_NO_ZC_AB_BANK_DEFERRED).as_deref())
+    crate::env_once_sweep!(zc_ab_bank_deferred_enabled_from_value(
+        std::env::var_os(ENV_NO_ZC_AB_BANK_DEFERRED).as_deref()
+    ))
 }
 
 fn zc_ab_bank_deferred_enabled_from_value(value: Option<&std::ffi::OsStr>) -> bool {
