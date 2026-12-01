@@ -179,29 +179,6 @@ unsafe fn kara_acc_single(
     }
 }
 
-/// `acc0 += a0 * b0` and `acc1 += a1 * b1` in [`KaraNeon`] form using paired
-/// mid-sum lanes (`6` macro-fused `pmull+eor` pairs instead of `8`).
-#[inline(always)]
-unsafe fn kara_acc_pair(
-    acc0: &mut KaraNeon,
-    acc1: &mut KaraNeon,
-    a0: uint64x2_t,
-    b0: uint64x2_t,
-    a1: uint64x2_t,
-    b1: uint64x2_t,
-) {
-    unsafe {
-        let ma = veorq_u64(vuzp1q_u64(a0, a1), vuzp2q_u64(a0, a1));
-        let mb = veorq_u64(vuzp1q_u64(b0, b1), vuzp2q_u64(b0, b1));
-        acc0.ll = fused_pmull_lo_acc(acc0.ll, a0, b0);
-        acc0.hh = fused_pmull_hi_acc(acc0.hh, a0, b0);
-        acc0.mm = fused_pmull_lo_acc(acc0.mm, ma, mb);
-        acc1.ll = fused_pmull_lo_acc(acc1.ll, a1, b1);
-        acc1.hh = fused_pmull_hi_acc(acc1.hh, a1, b1);
-        acc1.mm = fused_pmull_hi_acc(acc1.mm, ma, mb);
-    }
-}
-
 /// `acc += a * b` in [`TriNeon`] form using pre-swapped `a_sw = swap_halves(a)`:
 /// four macro-fused `pmull+eor` / `pmull2+eor` SIMD issue slots.
 #[inline(always)]
@@ -1231,8 +1208,10 @@ pub(super) unsafe fn round0_add_basis<D: FnMut(usize) -> F128>(
         debug_assert_eq!(witness.len(), basis.len());
         debug_assert!(witness.len().is_multiple_of(2));
 
-        let mut u0 = KaraNeon::zero();
-        let mut u2 = KaraNeon::zero();
+        let mut u0_a = TriNeon::zero();
+        let mut u0_b = TriNeon::zero();
+        let mut u2_a = TriNeon::zero();
+        let mut u2_b = TriNeon::zero();
 
         let n = witness.len();
         let main = n & !3;
@@ -1252,27 +1231,27 @@ pub(super) unsafe fn round0_add_basis<D: FnMut(usize) -> F128>(
             let b1 = update(i + 1);
             let b2 = update(i + 2);
             let b3 = update(i + 3);
-            let b02_lo = vuzp1q_u64(b0, b2);
-            let b02_hi = vuzp2q_u64(b0, b2);
-            let b02_mid = veorq_u64(b02_lo, b02_hi);
-            kara_acc_two_banks(&mut u0, a0, a2, b02_lo, b02_hi, b02_mid);
-            let s01 = veorq_u64(b0, b1);
-            let s23 = veorq_u64(b2, b3);
-            let s_lo = vuzp1q_u64(s01, s23);
-            let s_hi = vuzp2q_u64(s01, s23);
-            let s_mid = veorq_u64(s_lo, s_hi);
-            kara_acc_two_banks(&mut u2, veorq_u64(a0, a1), veorq_u64(a2, a3), s_lo, s_hi, s_mid);
+            tri_acc_q(&mut u0_a, a0, b0);
+            tri_acc_q(&mut u0_b, a2, b2);
+            tri_acc_q(&mut u2_a, veorq_u64(a0, a1), veorq_u64(b0, b1));
+            tri_acc_q(&mut u2_b, veorq_u64(a2, a3), veorq_u64(b2, b3));
             i += 4;
         }
         while i < n {
             let (a0, a1) = load_pair_whole(wp.add(i));
             let b0 = update(i);
             let b1 = update(i + 1);
-            kara_acc_pair(&mut u0, &mut u2, a0, b0, veorq_u64(a0, a1), veorq_u64(b0, b1));
+            tri_acc_q(&mut u0_a, a0, b0);
+            tri_acc_q(&mut u2_a, veorq_u64(a0, a1), veorq_u64(b0, b1));
             i += 2;
         }
 
-        let reduced = reduce_wide_pair(kara_to_wide(u0), kara_to_wide(u2));
+        for (left, right) in [(&mut u0_a, u0_b), (&mut u2_a, u2_b)] {
+            left.ll = veorq_u64(left.ll, right.ll);
+            left.hh = veorq_u64(left.hh, right.hh);
+            left.cross = veorq_u64(left.cross, right.cross);
+        }
+        let reduced = reduce_wide_pair(tri_to_wide(u0_a), tri_to_wide(u2_a));
         (
             transmute::<uint64x2_t, F128>(reduced[0]),
             transmute::<uint64x2_t, F128>(reduced[1]),
