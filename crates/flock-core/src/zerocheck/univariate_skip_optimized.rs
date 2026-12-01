@@ -804,7 +804,30 @@ pub struct Round1AbInner {
     /// of the allocation only on such a hit (allocation identity), and
     /// re-wraps otherwise. Never read by any CPU computation.
     provenance_hit: bool,
+    /// GPU residual rows (`gpu_commit::ENV_NO_ZC_AB_ROWS_GPU`), when the
+    /// kernel may run on this transform; see [`AbRowsGpu`].
+    rows_gpu: Option<AbRowsGpu>,
 }
+
+/// What the round-one GPU completion launch needs to run the residual-rows
+/// kernel (`gpu_commit`'s `zc_ab_rows`) on a transform: the packed A/B
+/// buffers the transform came from, and how many leading completion chunks
+/// the CPU's AB arm left untransformed for the kernel (`0` in the warm-up
+/// prove, whose launch only runs the kernel's oracle).
+#[derive(Clone, Copy)]
+struct AbRowsGpu {
+    a: usize,
+    b: usize,
+    len: usize,
+    /// Start of the transform's storage, taken while it was exclusively
+    /// borrowed: the CPU fallback fills the skipped rows through it.
+    out: usize,
+    skipped_chunks: usize,
+}
+
+/// Bytes of `ab_inner` per completion chunk at the GPU completion arm's
+/// only shape (`n_lo = 12`: 4096 rows of 1 KiB).
+const AB_ROWS_GPU_CHUNK_BYTES: usize = 1 << 22;
 
 /// Representation carried with the large round-one AB transform backing.
 /// An omitted buffer is a residual component and must never reach a consumer
@@ -848,6 +871,13 @@ impl Round1AbRepresentation {
 }
 
 impl Round1AbInner {
+    /// Leading completion chunks the AB arm left to the GPU residual-rows
+    /// kernel (`0`: every row is in the storage).
+    #[inline]
+    fn rows_gpu_skipped(&self) -> usize {
+        self.rows_gpu.map_or(0, |rows| rows.skipped_chunks)
+    }
+
     #[inline]
     fn as_bytes(&self) -> &[u8] {
         unsafe {
@@ -1273,6 +1303,134 @@ pub(crate) fn round2_ab_rebuild_take(a_packed: &[u8], b_packed: &[u8]) -> Option
     Some(list.swap_remove(at))
 }
 
+/// Leading bytes of these buffers whose global rows the registered round-two
+/// A/B rebuild publishes (`None`: no registration, every row is published).
+fn round2_ab_rebuild_published_of(a_packed: &[u8], b_packed: &[u8]) -> Option<usize> {
+    let list = R2_AB_REBUILDS.lock().unwrap_or_else(|e| e.into_inner());
+    list.iter()
+        .find(|r| {
+            r.a == a_packed.as_ptr() as usize && r.b == b_packed.as_ptr() as usize && r.len == a_packed.len()
+        })
+        .map(|r| r.published)
+}
+
+/// The GPU residual-rows kernel's only shape: the ranked BLAKE3 statement
+/// (4 MiB completion chunks, two 1 KiB rows per block).
+fn ab_rows_gpu_shape(m: usize, k_skip: usize, padding: &PaddingSpec) -> bool {
+    m == 32 && k_skip == K_SKIP && padding.k_log == 14 && padding.useful_bits_per_block == 15_409
+}
+
+/// Plan the GPU residual rows of one AB precompute (see [`AbRowsGpu`]).
+/// `None`: kernel switched off, another shape, the split tuner's replay, or
+/// the kernel's chunks of the packed A/B rows are not published.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[allow(clippy::too_many_arguments)]
+fn ab_rows_gpu_plan(
+    a_packed: &[u8],
+    b_packed: &[u8],
+    out: *mut u8,
+    m: usize,
+    k_skip: usize,
+    padding: &PaddingSpec,
+    produced: bool,
+    from_backing: bool,
+) -> Option<AbRowsGpu> {
+    if from_backing || !ab_rows_gpu_shape(m, k_skip, padding) {
+        return None;
+    }
+    let share = crate::gpu_commit::gpu_zc_ab_rows_share();
+    if share == 0 {
+        return None;
+    }
+    let published = round2_ab_rebuild_published_of(a_packed, b_packed).unwrap_or(a_packed.len());
+    if share * AB_ROWS_GPU_CHUNK_BYTES > published.min(a_packed.len()) {
+        return None;
+    }
+    // Only the fused deferred-producer arm skips (its units are whole
+    // blocks, so a chunk boundary is a unit boundary).
+    let skipped_chunks = if produced { crate::gpu_commit::zc_ab_rows_admitted_chunks() } else { 0 };
+    Some(AbRowsGpu {
+        a: a_packed.as_ptr() as usize,
+        b: b_packed.as_ptr() as usize,
+        len: a_packed.len(),
+        out: out as usize,
+        skipped_chunks,
+    })
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[allow(clippy::too_many_arguments)]
+fn ab_rows_gpu_plan(
+    _a_packed: &[u8],
+    _b_packed: &[u8],
+    _out: *mut u8,
+    _m: usize,
+    _k_skip: usize,
+    _padding: &PaddingSpec,
+    _produced: bool,
+    _from_backing: bool,
+) -> Option<AbRowsGpu> {
+    None
+}
+
+/// Leading bytes the split tuner's AB replay leaves untransformed, standing
+/// in for the rows the timed prove leaves to the GPU residual-rows kernel.
+fn ab_rows_gpu_replay_skip_bytes(m: usize, k_skip: usize, padding: &PaddingSpec) -> usize {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if ab_rows_gpu_shape(m, k_skip, padding) {
+        return crate::gpu_commit::zc_ab_rows_planned_chunks() * AB_ROWS_GPU_CHUNK_BYTES;
+    }
+    let _ = (m, k_skip, padding);
+    0
+}
+
+/// Compute on the CPU the residual rows the AB arm left to the GPU kernel:
+/// the completion launch declined or failed after the skip. Runs the plain
+/// drain over the leading chunks of the published A/B rows (the same bytes
+/// the fused arm writes) and latches the kernel off for the process.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn ab_rows_gpu_cpu_fill(ab_inner: &Round1AbInner, padding: &PaddingSpec) {
+    let Some(rows) = ab_inner.rows_gpu else { return };
+    let bytes = rows.skipped_chunks * AB_ROWS_GPU_CHUNK_BYTES;
+    if bytes == 0 {
+        return;
+    }
+    crate::gpu_commit::zc_ab_rows_disable();
+    assert!(bytes <= rows.len);
+    const OUTER_BYTES: usize = (1 << N_MEDIUM) * 64;
+    let inv_table = InvNttTableByteSingleGf8::cached_standard_k6();
+    let (within_outer_mask, b_med_counts) = build_b_med_counts(padding);
+    let blake3_static_layout = padding.k_log == 14 && padding.useful_bits_per_block == 15_409;
+    let static_b_context = kernels::prepare_static_b_context(inv_table, blake3_static_layout);
+    // SAFETY: the packed buffers outlive round one and their leading `bytes`
+    // hold published rows (checked when the skip was planned); nothing else
+    // reads or writes the skipped rows of the transform until this returns.
+    let (a, b, out) = unsafe {
+        (
+            core::slice::from_raw_parts(rows.a as *const u8, bytes),
+            core::slice::from_raw_parts(rows.b as *const u8, bytes),
+            core::slice::from_raw_parts_mut(rows.out as *mut u8, bytes),
+        )
+    };
+    precompute_ab_hetero::<{ kernels::AB_FAST_POLICY_PROCESS }, false>(
+        a,
+        b,
+        inv_table,
+        within_outer_mask,
+        &b_med_counts,
+        blake3_static_layout,
+        static_b_context,
+        false,
+        false,
+        ab_inner.representation,
+        bytes / OUTER_BYTES,
+        out,
+        None,
+        None,
+        0,
+    );
+}
+
 /// Same-binary control for the fused producer path: with exactly
 /// `FLOCK_NO_ZC_AB_PRODUCER_FUSED=1` every unit is produced up front (no
 /// scratch) and the incumbent precompute then reads the buffers.
@@ -1589,6 +1747,24 @@ fn precompute_round1_ab_inner_packed_padded_body(
     let compact = compact && token_hit;
     let out_bytes: &mut [u8] =
         unsafe { core::slice::from_raw_parts_mut(storage.as_mut_ptr() as *mut u8, total_bytes) };
+    // GPU residual rows: an admitted deferred-producer prove leaves the
+    // transform of the leading completion chunks to the kernel that runs
+    // after the root; the split tuner's replay leaves out the same chunks.
+    let rows_gpu = ab_rows_gpu_plan(
+        a_packed,
+        b_packed,
+        out_bytes.as_mut_ptr(),
+        m,
+        k_skip,
+        padding,
+        producer.is_some(),
+        from_backing,
+    );
+    let rows_skip_bytes = if from_backing {
+        ab_rows_gpu_replay_skip_bytes(m, k_skip, padding)
+    } else {
+        rows_gpu.map_or(0, |rows| rows.skipped_chunks * AB_ROWS_GPU_CHUNK_BYTES)
+    };
 
     if zc_ab_pre_hetero_enabled() {
         // QS5 hetero drain: feed the precompute through the shared two-pool
@@ -1641,6 +1817,7 @@ fn precompute_round1_ab_inner_packed_padded_body(
                     out_bytes,
                     tail,
                     producer,
+                    rows_skip_bytes,
                 );
             } else {
                 precompute_ab_hetero::<{ kernels::AB_FAST_POLICY_FORCE_FAST }, false>(
@@ -1658,6 +1835,7 @@ fn precompute_round1_ab_inner_packed_padded_body(
                     out_bytes,
                     tail,
                     producer,
+                    rows_skip_bytes,
                 );
             }
         } else {
@@ -1676,12 +1854,14 @@ fn precompute_round1_ab_inner_packed_padded_body(
                 out_bytes,
                 tail,
                 producer,
+                rows_skip_bytes,
             );
         }
         return Round1AbInner {
             storage,
             representation,
             provenance_hit,
+            rows_gpu,
         };
     }
 
@@ -1721,6 +1901,7 @@ fn precompute_round1_ab_inner_packed_padded_body(
         storage,
         representation,
         provenance_hit,
+        rows_gpu: None,
     }
 }
 
@@ -1804,6 +1985,10 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
     out_bytes: &mut [u8],
     tail: Option<&(dyn Fn() + Sync)>,
     producer: Option<Round1AbProducer<'_>>,
+    // Leading output bytes whose rows the GPU residual-rows kernel writes
+    // (whole completion chunks; 0 = none): their units are produced (global
+    // A/B rows, lincheck stripe) but not transformed.
+    rows_skip_bytes: usize,
 ) {
     // This is a private specialization contract, but keep it checked in
     // release builds so a future caller cannot accidentally select
@@ -1836,6 +2021,7 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
         assert!(unit_chunks > 0 && unit_bytes.is_multiple_of(OUTER_BYTES));
         assert!(n_chunks.is_multiple_of(unit_chunks));
         let n_units = n_chunks / unit_chunks;
+        let rows_skip_units = rows_skip_bytes / unit_bytes;
         // Even, so unit pairs (2u, 2u + 1) always share a job and a thread
         // (the producer may pair them; see `zc_ab_producer_fused_active`).
         // 42 at the ranked shape, unchanged.
@@ -1884,6 +2070,9 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
                 for unit in unit_start..unit_end {
                     let (a_unit, b_unit) =
                         scratch.fill(unit, |a, b, primed| (producer.produce)(unit, a, b, primed));
+                    if unit < rows_skip_units {
+                        continue;
+                    }
                     // SAFETY: this job owns the output of its units.
                     unsafe {
                         precompute_ab_unit::<FAST_POLICY, FORCE_DIRECT>(
@@ -1916,6 +2105,7 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
         return;
     }
     let n_jobs = n_chunks.div_ceil(chunks_per_job);
+    let rows_skip_outer = rows_skip_bytes / OUTER_BYTES;
     crate::epool::run_hetero_chunks_stateful_with_tail(
         n_jobs,
         || {
@@ -1936,6 +2126,9 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
             let slab_len = chunk_end - chunk_start;
             for offset in 0..slab_len {
                 let x_outer = chunk_start + offset;
+                if x_outer < rows_skip_outer {
+                    continue;
+                }
                 // aarch64: this drain walks its slab monotonically, so the
                 // next chunk's packed rows are known. Start their lines while
                 // this chunk is transformed; the hint addresses are inside
@@ -4188,6 +4381,12 @@ impl AbGpuPrefix {
         self.job.gpu_chunks()
     }
 
+    /// Leading chunks whose residual rows the launch's kernel writes.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn rows_run(&self) -> usize {
+        self.job.rows_run()
+    }
+
     /// Join the GPU. Admitted prove: writes the GPU's partials into
     /// `partials[..cpu_base()]` and returns `true`. Oracle probe: compares
     /// the GPU's partials with the CPU's complete `partials` (verdict kept for
@@ -4401,6 +4600,34 @@ fn launch_ab_completion_gpu_prefix(
             *row |= 1 << bot;
         }
     }
+    // Residual rows on the GPU: the kernel selects rows with the gather's
+    // `bmask` and drops the mixed rows' certified B = 1 words exactly as the
+    // CPU's residual kernel does (K0..1 of `b_med` 2 in even 1 KiB rows,
+    // K4..7 of the last-but-one `b_med` in odd rows).
+    let rows_req = ab_inner.rows_gpu.and_then(|rows| {
+        if within_outer_mask != 1 || b_med_counts[1] < 2 {
+            return None;
+        }
+        let omit = ab_inner.representation.omits_mixed_ones();
+        // SAFETY: the packed A/B buffers outlive round one (zerocheck's
+        // caller holds them through round two).
+        let (a, b) = unsafe {
+            (
+                core::slice::from_raw_parts(rows.a as *const u8, rows.len),
+                core::slice::from_raw_parts(rows.b as *const u8, rows.len),
+            )
+        };
+        Some(crate::gpu_commit::ZcAbRowsReq {
+            a,
+            b,
+            skipped: rows.skipped_chunks,
+            b13: u32::from(b_med_counts[1]) - 2,
+            kmask: if omit { [0x03, 0xf0] } else { [0, 0] },
+        })
+    });
+    if ab_inner.rows_gpu_skipped() > 0 && rows_req.is_none() {
+        return None;
+    }
     let r_lo = &r_outer[..n_lo];
     let eq_bot = build_eq(&r_lo[..4]);
     let e_top = build_eq_scaled(&r_lo[4..], d_inv());
@@ -4414,6 +4641,7 @@ fn launch_ab_completion_gpu_prefix(
         &e_top,
         &eq_bot,
         &eq_hi,
+        rows_req.as_ref(),
     )?;
     Some(AbGpuPrefix { job })
 }
@@ -4479,6 +4707,12 @@ where
     } else {
         None
     };
+    // Rows the AB arm left to the GPU residual-rows kernel: unless this
+    // launch writes them, the CPU computes them before anything reads them.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if gpu_prefix.as_ref().map_or(0, AbGpuPrefix::rows_run) < ab_inner.rows_gpu_skipped() {
+        ab_rows_gpu_cpu_fill(ab_inner, padding);
+    }
     let setup = || {
         if let Some(bank_bits) = bank_bits {
             // The folded arm builds its low factors below and never reads eq.lo.
@@ -4664,7 +4898,15 @@ where
                     // The oracle probe compares against the CPU's complete
                     // per-chunk partials, so reassemble before joining.
                     reassemble(&mut partials);
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    let rows_run = prefix.rows_run();
                     if !prefix.finish(&mut partials) {
+                        // The failed job's residual-rows kernel may have
+                        // written nothing: compute its rows first.
+                        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                        if rows_run > 0 {
+                            ab_rows_gpu_cpu_fill(ab_inner, padding);
+                        }
                         // GPU failed after admission: CPU computes its chunks
                         // with the same kernel (the arm is now disabled).
                         crate::epool::run_hetero_chunks_caller_tail(

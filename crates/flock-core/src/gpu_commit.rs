@@ -1141,6 +1141,37 @@ pub(crate) fn gpu_zc_ab_completion_share() -> usize {
     if gpu_commit_enabled() { *SHARE } else { 0 }
 }
 
+/// Kill switch (exactly `1`) for the GPU production of round-one AB residual
+/// rows. With the arm on, the rows of the leading
+/// [`gpu_zc_ab_rows_share`] completion chunks are written after the root by
+/// the Metal kernel `zc_ab_rows` (see the section of that name in `imp`)
+/// instead of by the CPU's AB arm before it; the kernel's bytes are the CPU
+/// transform's bytes, checked row for row in the untimed warm-up prove.
+pub const ENV_NO_ZC_AB_ROWS_GPU: &str = "FLOCK_NO_ZC_AB_ROWS_GPU";
+
+/// Leading completion chunks whose residual rows the GPU kernel writes
+/// (`FLOCK_ZC_AB_ROWS_GPU_CHUNKS=<n>`, clamped to the completion arm's share;
+/// unset = [`ZC_AB_ROWS_GPU_DEFAULT_CHUNKS`]).
+pub const ENV_ZC_AB_ROWS_GPU_CHUNKS: &str = "FLOCK_ZC_AB_ROWS_GPU_CHUNKS";
+// 12 of the completion arm's 32: the kernel adds about 0.08 ms of GPU time
+// per chunk on an M5 Max (1.33 ms measured for 16), and round one's GPU
+// arm must still finish before the CPU drain does on a GPU half as fast.
+const ZC_AB_ROWS_GPU_DEFAULT_CHUNKS: usize = 12;
+
+/// Requested share of the residual-rows GPU kernel in completion chunks; `0`
+/// = off. Read once per process.
+pub(crate) fn gpu_zc_ab_rows_share() -> usize {
+    static SHARE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        if std::env::var_os(ENV_NO_ZC_AB_ROWS_GPU).as_deref() == Some(std::ffi::OsStr::new("1")) {
+            return 0;
+        }
+        std::env::var_os(ENV_ZC_AB_ROWS_GPU_CHUNKS)
+            .and_then(|value| value.to_str().and_then(|text| text.trim().parse::<usize>().ok()))
+            .unwrap_or(ZC_AB_ROWS_GPU_DEFAULT_CHUNKS)
+    });
+    (*SHARE).min(gpu_zc_ab_completion_share())
+}
+
 pub const ENV_NO_ZC_AB_SCHED: &str = "FLOCK_NO_ZC_AB_SCHED";
 
 pub(crate) fn gpu_zc_ab_one_cb_enabled() -> bool {
@@ -27295,6 +27326,9 @@ kernel void zc_ab_finish(
     /// `zerocheck::univariate_skip_optimized::ab_completion_gpu_prewarm`).
     pub(crate) fn zc_ab_prewarm(basis: &[F128; 128]) {
         let _ = zc_ab_state(basis);
+        // The residual-rows kernel's pipeline, tables and scratch, off the
+        // proving thread as well.
+        let _ = zc_ab_rows_state();
     }
 
     fn zc_ab_state(basis: &[F128; 128]) -> Option<&'static std::sync::Mutex<ZcAb>> {
@@ -27327,6 +27361,13 @@ kernel void zc_ab_finish(
         groups_per_chunk: usize,
         calibration: bool,
         submitted: std::time::Instant,
+        /// Leading chunks whose residual rows this job's `zc_ab_rows`
+        /// dispatch wrote into `ab_inner` (the CPU left them untransformed).
+        rows_run: usize,
+        /// Warm-up oracle of `zc_ab_rows`: `(ab_inner ptr, len, chunks)` whose
+        /// CPU rows the kernel's scratch rows are compared with at the join.
+        rows_cal: Option<(usize, usize, usize)>,
+        rows_bmask: [u32; 16],
     }
 
     // SAFETY: the command buffer handle is only waited/released by the
@@ -27334,6 +27375,11 @@ kernel void zc_ab_finish(
     unsafe impl Send for ZcAbJob {}
 
     impl ZcAbJob {
+        /// Leading chunks whose residual rows this job wrote on the GPU.
+        pub(crate) fn rows_run(&self) -> usize {
+            self.rows_run
+        }
+
         /// First chunk the CPU drains. Zero for the warm-up oracle probe (the
         /// CPU computes every chunk; the GPU's are compared, then discarded).
         pub(crate) fn cpu_base(&self) -> usize {
@@ -27375,6 +27421,7 @@ kernel void zc_ab_finish(
         e_top: &[F128],
         eq_bot: &[F128],
         eq_hi: &[F128],
+        rows: Option<&ZcAbRowsReq<'_>>,
     ) -> Option<ZcAbJob> {
         use std::sync::atomic::Ordering;
         // A view handed to the K pass arm never outlives the prove whose
@@ -27400,6 +27447,59 @@ kernel void zc_ab_finish(
             return None;
         }
         let gpu = gpu().ok()?;
+        // Residual rows on the GPU (`zc_ab_rows`): `run` chunks the CPU arm
+        // left untransformed (the kernel must write them or this launch
+        // declines and the caller computes them), or the warm-up oracle's
+        // `cal` chunks written to scratch and compared at the join.
+        let rows_mode = ZC_AB_ROWS_MODE.load(Ordering::Relaxed);
+        let rows_run = rows.map_or(0, |r| r.skipped);
+        let rows_cal = match rows {
+            Some(_) if rows_run == 0 && mode == ZC_AB_UNCALIBRATED && rows_mode == ZC_AB_ROWS_UNCALIBRATED => {
+                super::gpu_zc_ab_rows_share().min(chunks)
+            }
+            _ => 0,
+        };
+        let rows_chunks = rows_run.max(rows_cal);
+        // (pipeline, a, b, tables, scratch) of the rows dispatch.
+        let rows_plan: Option<(Id, Id, Id, Id, Id)> = match rows {
+            Some(req) if rows_chunks > 0 => {
+                let plan = (|| {
+                    if rows_chunks > chunks
+                        || req.a.len() != ab.len()
+                        || req.b.len() != ab.len()
+                        || (rows_run > 0 && rows_mode != ZC_AB_ROWS_ADMITTED)
+                    {
+                        return None;
+                    }
+                    let (pso, tables, scratch, scratch_chunks) = {
+                        let rs = zc_ab_rows_state()?.lock().ok()?;
+                        (rs.pso, rs.tables_buf, rs.scratch_buf, rs.scratch_chunks)
+                    };
+                    if rows_cal > scratch_chunks {
+                        return None;
+                    }
+                    // SAFETY: both slices are the prove's live packed A/B
+                    // buffers (page-aligned pool allocations, as round two
+                    // wraps them).
+                    let (a_buf, b_buf) = unsafe { zc_ab_rows_views(gpu, req.a, req.b)? };
+                    Some((pso, a_buf, b_buf, tables, scratch))
+                })();
+                if plan.is_none() {
+                    if rows_run > 0 {
+                        if debug {
+                            eprintln!("[zc-ab-gpu] rows kernel unavailable after the CPU skip; arm skipped, CPU computes the rows");
+                        }
+                        return None;
+                    }
+                    ZC_AB_ROWS_MODE.store(ZC_AB_ROWS_DISABLED, Ordering::Relaxed);
+                }
+                plan
+            }
+            _ => None,
+        };
+        if rows_run > 0 && (rows_plan.is_none() || zc_ab_rows_test_decline()) {
+            return None;
+        }
         let state_mutex = zc_ab_state(basis)?;
         // Not poison-tolerant (the wrap swap below is not unwind-atomic):
         // a poisoned lock keeps the arm off, which is the exact incumbent.
@@ -27466,6 +27566,23 @@ kernel void zc_ab_finish(
                 bmask: *bmask,
             };
             let pb = std::slice::from_raw_parts((&raw const params).cast::<u8>(), core::mem::size_of::<P>());
+            #[repr(C)]
+            struct RowsP {
+                rows: u32,
+                b13: u32,
+                kmask0: u32,
+                kmask1: u32,
+                bmask: [u32; 16],
+            }
+            let rows_params = RowsP {
+                rows: (rows_chunks << (ZC_AB_CHUNK_SHIFT - 10)) as u32,
+                b13: rows.map_or(0, |r| r.b13),
+                kmask0: rows.map_or(0, |r| r.kmask[0]),
+                kmask1: rows.map_or(0, |r| r.kmask[1]),
+                bmask: *bmask,
+            };
+            let rows_pb =
+                std::slice::from_raw_parts((&raw const rows_params).cast::<u8>(), core::mem::size_of::<RowsP>());
             let pool = gpu.pool_push();
             let one_cb = super::gpu_zc_ab_one_cb_enabled();
             let submitted = (|| -> Result<(Id, Id, Option<DoneSig>), String> {
@@ -27480,6 +27597,17 @@ kernel void zc_ab_finish(
                 gpu.end_encoding(enc);
                 let cb = if one_cb { cb_tables } else { gpu.command_buffer()? };
                 let enc = gpu.compute_encoder(cb)?;
+                // Residual rows first: an admitted prove's gather below reads
+                // them from `ab_inner`; the oracle writes scratch only.
+                if let Some((rows_pso, a_buf, b_buf, rows_tables, scratch)) = rows_plan {
+                    gpu.set_pipeline(enc, rows_pso);
+                    gpu.set_buffer(enc, a_buf, 0, 0);
+                    gpu.set_buffer(enc, b_buf, 0, 1);
+                    gpu.set_buffer(enc, rows_tables, 0, 2);
+                    gpu.set_buffer(enc, if rows_run > 0 { ab_buf } else { scratch }, 0, 3);
+                    gpu.set_bytes(enc, rows_pb, 4);
+                    gpu.dispatch(enc, (rows_chunks * 256) as u64, 256);
+                }
                 gpu.set_pipeline(enc, state.gather_pso);
                 gpu.set_buffer(enc, ab_buf, 0, 0);
                 gpu.set_buffer(enc, state.tables_buf, 0, 1);
@@ -27519,6 +27647,9 @@ kernel void zc_ab_finish(
                     groups_per_chunk,
                     calibration: mode == ZC_AB_UNCALIBRATED,
                     submitted: std::time::Instant::now(),
+                    rows_run: if rows_plan.is_some() { rows_run } else { 0 },
+                    rows_cal: (rows_plan.is_some() && rows_cal > 0).then_some((ptr, len, rows_cal)),
+                    rows_bmask: *bmask,
                 }),
                 Err(e) => {
                     if debug {
@@ -27626,6 +27757,49 @@ kernel void zc_ab_finish(
             } else {
                 (0..job.chunks).find(|&c| out[c] != cpu_partials[c])
             };
+            // ---- Warm-up oracle of `zc_ab_rows`: every materialized row of
+            // its chunks, the kernel's scratch bytes against the CPU's own.
+            if let Some((ab_ptr, ab_len, rows_chunks)) = job.rows_cal {
+                let equal = (|| -> Option<bool> {
+                    let rs = ZC_AB_ROWS_STATE.get()?.as_ref()?.lock().ok()?;
+                    let n_rows = rows_chunks << (ZC_AB_CHUNK_SHIFT - 10);
+                    if rows_chunks > rs.scratch_chunks || (n_rows << 10) > ab_len {
+                        return None;
+                    }
+                    let got = gpu.buffer_contents(rs.scratch_buf).cast_const();
+                    let want = ab_ptr as *const u8;
+                    for row in 0..n_rows {
+                        for (b, mask) in job.rows_bmask.iter().enumerate() {
+                            if (mask >> (row & 15)) & 1 == 0 {
+                                continue;
+                            }
+                            let off = row * 1024 + b * 64;
+                            // SAFETY: `off + 64` is within both the scratch
+                            // buffer and the caller's live `ab_inner`.
+                            if std::slice::from_raw_parts(got.add(off), 64) != std::slice::from_raw_parts(want.add(off), 64) {
+                                return Some(false);
+                            }
+                        }
+                    }
+                    Some(true)
+                })();
+                let admitted = equal == Some(true) && mismatch.is_none();
+                ZC_AB_ROWS_MODE.store(
+                    if admitted { ZC_AB_ROWS_ADMITTED } else { ZC_AB_ROWS_DISABLED },
+                    Ordering::Relaxed,
+                );
+                if debug {
+                    eprintln!(
+                        "[zc-ab-gpu] rows oracle: GPU residual rows of chunks 0..{rows_chunks} {} the CPU's -> {}",
+                        match equal {
+                            Some(true) => "EQUAL",
+                            Some(false) => "DIFFER from",
+                            None => "could not be compared with",
+                        },
+                        if admitted { "admitted" } else { "disabled" },
+                    );
+                }
+            }
             match mismatch {
                 None => {
                     ZC_AB_MODE.store(ZC_AB_ADMITTED, Ordering::Relaxed);
@@ -27647,6 +27821,305 @@ kernel void zc_ab_finish(
             }
             ZcAbResult::Calibrated
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Round-one AB residual rows on the GPU (`super::ENV_NO_ZC_AB_ROWS_GPU`).
+    //
+    // The completion arm above folds a prefix of `ab_inner` after the root.
+    // A row of `ab_inner` is the CPU's shift-reduce transform of one 512-bit
+    // window of the packed A/B rows, 64 bytes over GF(2^8):
+    //     V[t] = sum_K x^K ext(a_K)[t] * ext(b_K)[t],
+    // `ext` = the Cauchy matrix M[t][s] = h(s ^ t) of `InvNttTableByteSingleGf8`.
+    // `zc_ab_rows` writes the same bytes without a field product of two data
+    // values. By partial fractions of 1/((l+s)(l+s')), with
+    // D(v)[s] = sum_{s' != s} v[s'] / (s ^ s') and kappa = 64 h(0):
+    //     V[t] = sum_s C[s] h(s^t)^2 + kappa sum_s E[s] h(s^t),
+    //     C[s] = sum_K x^K (a_K & b_K)[s],
+    //     E[s] = sum_K x^K (a_K[s] D(b_K)[s] + b_K[s] D(a_K)[s]).
+    // The three fixed dyadic convolutions (kernels 1/u, h^2, kappa h) run in
+    // the z-basis over the three high index bits: 27 gathers of 8 bytes per
+    // 64-bit word, from 48 KiB of tables. The CPU's AB arm skips the
+    // transform of the rows this kernel writes. The untimed warm-up prove
+    // byte-compares the kernel's rows with the CPU's own and admits the arm
+    // for the process only on full equality; a launch that cannot run the
+    // kernel after a CPU skip declines, and the caller computes the rows.
+    // -----------------------------------------------------------------------
+
+    /// Residual-rows request of one completion launch.
+    pub(crate) struct ZcAbRowsReq<'a> {
+        /// The prove's packed A and B buffers (same length as `ab_inner`).
+        pub(crate) a: &'a [u8],
+        pub(crate) b: &'a [u8],
+        /// Leading chunks the CPU left untransformed (0 = none).
+        pub(crate) skipped: usize,
+        /// `b_med` of the mixed row of odd 1 KiB rows.
+        pub(crate) b13: u32,
+        /// K words dropped from the mixed rows (`b_med` 2 of even rows, `b13`
+        /// of odd rows): the certified B = 1 terms recovered from C.
+        pub(crate) kmask: [u32; 2],
+    }
+
+    const ZC_AB_ROWS_MSL: &str = r#"#include <metal_stdlib>
+using namespace metal;
+struct ZcAbRowsP { uint rows; uint b13; uint kmask0; uint kmask1; uint bmask[16]; };
+static inline uint zr_xt(uint v) { return ((v & 0x7f7f7f7fu) << 1) ^ (((v >> 7) & 0x01010101u) * 0x1bu); }
+static inline uint zr_spread(uint x) { return ((x * 0x00204081u) & 0x01010101u) * 0xffu; }
+static inline uint zr_nib(uint x, uint i) { return ((((x >> i) & 0x01010101u) * 0x01020408u) >> 24) & 15u; }
+// r = w (*) kernel `base` over index s = 8 j + lo: zeta over j, 27 table
+// terms T[K][byte J] into r[J | K] (J & K = 0), zeta back.
+static inline void zr_conv(uint lo, uint hi, const device uint2* T, uint base, thread uint2* r) {
+  lo ^= (lo >> 8) & 0x00ff00ffu; hi ^= (hi >> 8) & 0x00ff00ffu;
+  lo ^= (lo >> 16) & 0x0000ffffu; hi ^= (hi >> 16) & 0x0000ffffu;
+  lo ^= hi;
+  for (uint u = 0; u < 8u; u++) r[u] = uint2(0u);
+/*PAIRS*/
+  r[0] ^= r[1]; r[2] ^= r[3]; r[4] ^= r[5]; r[6] ^= r[7];
+  r[0] ^= r[2]; r[1] ^= r[3]; r[4] ^= r[6]; r[5] ^= r[7];
+  r[0] ^= r[4]; r[1] ^= r[5]; r[2] ^= r[6]; r[3] ^= r[7];
+}
+// One thread per (1 KiB row, b_med): gid = row * 16 + b_med.
+kernel void zc_ab_rows(device const uint2* A [[buffer(0)]], device const uint2* B [[buffer(1)]],
+                       device const uint2* T [[buffer(2)]], device uint4* O [[buffer(3)]],
+                       constant ZcAbRowsP& P [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+  uint row = gid >> 4, bm = gid & 15u;
+  if (row >= P.rows || ((P.bmask[bm] >> (row & 15u)) & 1u) == 0u) return;
+  uint kmask = ((row & 1u) == 0u) ? ((bm == 2u) ? P.kmask0 : 0u) : ((bm == P.b13) ? P.kmask1 : 0u);
+  uint base = gid * 8u;
+  uint2 accE[8], accC[8];
+  for (uint u = 0; u < 8u; u++) { accE[u] = uint2(0u); accC[u] = uint2(0u); }
+  for (int k = 7; k >= 0; k--) {
+    uint2 a = A[base + uint(k)], b = B[base + uint(k)];
+    if (((kmask >> uint(k)) & 1u) != 0u) a = uint2(0u);
+    uint2 da[8], db[8], ch[8];
+    zr_conv(a.x, a.y, T, 0u, da);
+    zr_conv(b.x, b.y, T, 0u, db);
+    zr_conv(a.x & b.x, a.y & b.y, T, 2048u, ch);
+    for (uint j = 0; j < 8u; j++) {
+      uint ab = ((j < 4u) ? (a.x >> (8u * j)) : (a.y >> (8u * (j - 4u)))) & 255u;
+      uint bb = ((j < 4u) ? (b.x >> (8u * j)) : (b.y >> (8u * (j - 4u)))) & 255u;
+      uint2 ma = uint2(zr_spread(ab & 15u), zr_spread(ab >> 4));
+      uint2 mb = uint2(zr_spread(bb & 15u), zr_spread(bb >> 4));
+      accE[j] = uint2(zr_xt(accE[j].x), zr_xt(accE[j].y)) ^ (ma & db[j]) ^ (mb & da[j]);
+      accC[j] = uint2(zr_xt(accC[j].x), zr_xt(accC[j].y)) ^ ch[j];
+    }
+  }
+  uint2 accV[8];
+  for (uint u = 0; u < 8u; u++) accV[u] = uint2(0u);
+  for (int i = 7; i >= 0; i--) {
+    uint lo = 0u, hi = 0u;
+    for (uint j = 0; j < 4u; j++) {
+      lo |= (zr_nib(accE[j].x, uint(i)) | (zr_nib(accE[j].y, uint(i)) << 4)) << (8u * j);
+      hi |= (zr_nib(accE[j + 4u].x, uint(i)) | (zr_nib(accE[j + 4u].y, uint(i)) << 4)) << (8u * j);
+    }
+    uint2 cv[8];
+    zr_conv(lo, hi, T, 4096u, cv);
+    for (uint j = 0; j < 8u; j++) accV[j] = uint2(zr_xt(accV[j].x), zr_xt(accV[j].y)) ^ cv[j];
+  }
+  for (uint q = 0; q < 4u; q++)
+    O[gid * 4u + q] = uint4(accV[2u * q] ^ accC[2u * q], accV[2u * q + 1u] ^ accC[2u * q + 1u]);
+}
+"#;
+
+    fn zc_ab_rows_msl() -> String {
+        let mut pairs = String::new();
+        for j in 0..8usize {
+            let byte = if j < 4 {
+                format!("((lo >> {}u) & 255u)", 8 * j)
+            } else {
+                format!("((hi >> {}u) & 255u)", 8 * (j - 4))
+            };
+            pairs.push_str(&format!("  {{ uint v = {byte};\n"));
+            for k in 0..8usize {
+                if k & j == 0 {
+                    pairs.push_str(&format!("    r[{}] ^= T[base + {}u + v];\n", j | k, k * 256));
+                }
+            }
+            pairs.push_str("  }\n");
+        }
+        ZC_AB_ROWS_MSL.replace("/*PAIRS*/", &pairs)
+    }
+
+    /// `table[w][K][v]`, 8 bytes each: the z-basis block `K` of kernel `w`
+    /// (0: 1/u, 1: h^2, 2: kappa h) convolved over the low three index bits
+    /// with the bit set `v`.
+    fn zc_ab_rows_tables() -> Vec<u64> {
+        use crate::field::F8;
+        let inv_table = crate::ntt::InvNttTableByteSingleGf8::cached_standard_k6();
+        // h(u) = M[u][0]: the image of input bit 0.
+        let mut h = [F8::ZERO; 64];
+        inv_table.apply(&[1u8, 0, 0, 0, 0, 0, 0, 0], &mut h);
+        let kappa = h[0] * F8(64);
+        let mut kernels = [[0u8; 64]; 3];
+        for u in 0..64usize {
+            kernels[0][u] = if u == 0 { 0 } else { F8(u as u8).inv().0 };
+            kernels[1][u] = (h[u] * h[u]).0;
+            kernels[2][u] = (kappa * h[u]).0;
+        }
+        let mut table = vec![0u64; 3 * 8 * 256];
+        for (w, kernel) in kernels.iter().enumerate() {
+            let mut gt = [[0u8; 8]; 8];
+            for (kk, row) in gt.iter_mut().enumerate() {
+                for k in 0..8usize {
+                    if k & kk == kk {
+                        for (lo, slot) in row.iter_mut().enumerate() {
+                            *slot ^= kernel[8 * k + lo];
+                        }
+                    }
+                }
+            }
+            for (kk, row) in gt.iter().enumerate() {
+                for v in 0..256usize {
+                    let mut entry = 0u64;
+                    for t in 0..8usize {
+                        let mut o = 0u8;
+                        for s in 0..8usize {
+                            if (v >> s) & 1 == 1 {
+                                o ^= row[s ^ t];
+                            }
+                        }
+                        entry |= u64::from(o) << (8 * t);
+                    }
+                    table[w * 2048 + kk * 256 + v] = entry;
+                }
+            }
+        }
+        table
+    }
+
+    struct ZcAbRows {
+        pso: Id,
+        /// [`zc_ab_rows_tables`] (48 KiB).
+        tables_buf: Id,
+        /// The warm-up oracle's rows (`scratch_chunks << ZC_AB_CHUNK_SHIFT` bytes).
+        scratch_buf: Id,
+        scratch_chunks: usize,
+    }
+
+    // SAFETY: the Metal handles are only read under the state mutex; Metal
+    // objects themselves are thread-safe.
+    unsafe impl Send for ZcAbRows {}
+
+    static ZC_AB_ROWS_STATE: std::sync::OnceLock<Option<std::sync::Mutex<ZcAbRows>>> =
+        std::sync::OnceLock::new();
+    /// 0 = uncalibrated (the warm-up completion launch runs the oracle),
+    /// 1 = admitted, 2 = disabled for the rest of the process.
+    static ZC_AB_ROWS_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    const ZC_AB_ROWS_UNCALIBRATED: u8 = 0;
+    const ZC_AB_ROWS_ADMITTED: u8 = 1;
+    const ZC_AB_ROWS_DISABLED: u8 = 2;
+
+    fn zc_ab_rows_init(gpu: &'static Gpu, chunks: usize) -> Result<ZcAbRows, String> {
+        unsafe {
+            let pool = gpu.pool_push();
+            let built = (|| -> Result<Id, String> {
+                let library = compile_library(&gpu.api, gpu.device, &zc_ab_rows_msl(), "zc-ab-rows")?;
+                let pso = build_pso(&gpu.api, gpu.device, library, "zc_ab_rows");
+                gpu.release(library);
+                pso
+            })();
+            gpu.pool_pop(pool);
+            let pso = built?;
+            let max_threads: u64 =
+                send!(gpu.api, unsafe extern "C" fn(Id, Sel) -> u64, pso, c"maxTotalThreadsPerThreadgroup");
+            if max_threads < 256 {
+                gpu.release(pso);
+                return Err("zc-ab-rows PSO cannot run 256-thread groups".into());
+            }
+            let table = zc_ab_rows_tables();
+            let table_bytes = core::mem::size_of_val(table.as_slice());
+            let tables_buf = match gpu.new_buffer(table_bytes) {
+                Ok(b) => b,
+                Err(e) => {
+                    gpu.release(pso);
+                    return Err(e);
+                }
+            };
+            std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), gpu.buffer_contents(tables_buf), table_bytes);
+            let scratch_buf = match gpu.new_buffer(chunks << ZC_AB_CHUNK_SHIFT) {
+                Ok(b) => b,
+                Err(e) => {
+                    gpu.release(pso);
+                    gpu.release(tables_buf);
+                    return Err(e);
+                }
+            };
+            Ok(ZcAbRows { pso, tables_buf, scratch_buf, scratch_chunks: chunks })
+        }
+    }
+
+    fn zc_ab_rows_state() -> Option<&'static std::sync::Mutex<ZcAbRows>> {
+        ZC_AB_ROWS_STATE
+            .get_or_init(|| {
+                let chunks = super::gpu_zc_ab_rows_share();
+                if chunks == 0 || chunks > ZC_AB_MAX_CHUNKS {
+                    return None;
+                }
+                let gpu = gpu().ok()?;
+                match zc_ab_rows_init(gpu, chunks) {
+                    Ok(s) => Some(std::sync::Mutex::new(s)),
+                    Err(e) => {
+                        if super::gpu_zc_ab_debug() {
+                            eprintln!("[zc-ab-gpu] rows kernel init failed (rows stay on the CPU): {e}");
+                        }
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    /// No-copy views of the prove's packed A/B buffers, shared with the
+    /// round-two arm's cache (one view per allocation).
+    unsafe fn zc_ab_rows_views(gpu: &Gpu, a: &[u8], b: &[u8]) -> Option<(Id, Id)> {
+        let mut state = zc_r2_state()?.lock().ok()?;
+        let a_buf = unsafe { zc_r2_wrap(&mut state, gpu, a).ok()? };
+        let b_buf = unsafe { zc_r2_wrap(&mut state, gpu, b).ok()? };
+        Some((a_buf, b_buf))
+    }
+
+    /// Leading completion chunks whose residual rows the next prove's CPU
+    /// arm may leave to `zc_ab_rows`: the kernel's share once it and the
+    /// completion arm are both admitted, `0` otherwise.
+    pub(crate) fn zc_ab_rows_admitted_chunks() -> usize {
+        use std::sync::atomic::Ordering;
+        if ZC_AB_ROWS_MODE.load(Ordering::Relaxed) != ZC_AB_ROWS_ADMITTED
+            || ZC_AB_MODE.load(Ordering::Relaxed) != ZC_AB_ADMITTED
+        {
+            return 0;
+        }
+        super::gpu_zc_ab_rows_share()
+    }
+
+    /// Chunks the split tuner's AB replay leaves out, standing in for the
+    /// rows an admitted timed prove leaves to the kernel: the share unless
+    /// the kernel is already disabled for the process or failed to build.
+    pub(crate) fn zc_ab_rows_planned_chunks() -> usize {
+        use std::sync::atomic::Ordering;
+        if ZC_AB_ROWS_MODE.load(Ordering::Relaxed) == ZC_AB_ROWS_DISABLED
+            || ZC_AB_MODE.load(Ordering::Relaxed) == ZC_AB_DISABLED
+            || matches!(ZC_AB_ROWS_STATE.get(), Some(None))
+        {
+            return 0;
+        }
+        super::gpu_zc_ab_rows_share()
+    }
+
+    /// Test hook, exactly `FLOCK_ZC_AB_ROWS_GPU_DECLINE=1`: every launch that
+    /// should run the kernel after a CPU skip declines instead, so the
+    /// caller's CPU fallback computes the rows (the path a Metal failure
+    /// takes). Read once per process; the ranked harness clears the
+    /// environment.
+    fn zc_ab_rows_test_decline() -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var_os("FLOCK_ZC_AB_ROWS_GPU_DECLINE").as_deref() == Some(std::ffi::OsStr::new("1"))
+        });
+        *ON
+    }
+
+    /// Latch the residual-rows kernel off for the rest of the process.
+    pub(crate) fn zc_ab_rows_disable() {
+        ZC_AB_ROWS_MODE.store(ZC_AB_ROWS_DISABLED, std::sync::atomic::Ordering::Relaxed);
     }
 
     // -----------------------------------------------------------------------
@@ -30662,6 +31135,8 @@ pub(crate) use imp::{
 /// Round-one AB completion GPU prefix arm (see `ENV_NO_GPU_ZC_AB_COMPLETION`).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use imp::{ZcAbJob, ZcAbResult, launch_zc_ab_completion, zc_ab_prewarm, zc_ab_wait};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use imp::{ZcAbRowsReq, zc_ab_rows_admitted_chunks, zc_ab_rows_disable, zc_ab_rows_planned_chunks};
 
 /// Zerocheck cascade K pass GPU prefix arm (see `ENV_NO_ZC_K_GPU`).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

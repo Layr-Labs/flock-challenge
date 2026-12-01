@@ -3202,6 +3202,83 @@ fn r2_body_straight_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FLOCK_NO_R2_BODY_STRAIGHT").is_none())
 }
 
+/// Kill switch for the round-two static-one peel (`FLOCK_NO_R2_STATIC_ONE_PEEL`,
+/// any value: the window trips outside the straight body run as before).
+/// Read once per process.
+///
+/// With the straight body ([`r2_body_straight_enabled`]) on a plain chunk (no
+/// head compaction, no C capture), the trips left outside the body loop are
+/// straight-line too, and the ranked shape's all-ones b rows take the b == 1
+/// shortcut instead of the general four-row path:
+/// - window 0: one check that the b codes of pairs 0..8 (groups 0..3 and pair
+///   8, the identity prefix) are all ones and `b_ones` is one; then groups 0..3
+///   fold the a rows only and add the scaled a rows (the b == 1 group
+///   shortcut, which the record's first trip already takes and its body trip
+///   1 did not), and group 4 takes the static-one `p1 += a1` with pair 8's
+///   G(inf) term (a zero b delta) left out; the body loop starts at trip 3.
+///   Otherwise the record's first trip runs and the body starts at trip 1;
+/// - window 1: the first trip (groups 32, 33) runs the body's straight form
+///   (no per-pair b check), and the last trip (groups 58, 59) is peeled with
+///   group 59 (rows 236..239, all-ones b at the ranked shape) on the b == 1
+///   shortcut after one check of its four b codes, else the straight form.
+///
+/// Same loads, same anchor and delta bytes (a degenerate pair's anchor is
+/// `[a0, fold(1s)]` and its delta `[a0 ^ a1, 0]` on either path), and every
+/// shortcut product is the general product with `b = 1` or a zero b delta
+/// (field arithmetic is exact), so the eight slots are unchanged.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+fn r2_static_one_peel_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_R2_STATIC_ONE_PEEL").is_none());
+    *ON
+}
+
+/// Whether the `Q` pairs' b codes starting `OFF` bytes after `b_row` (16 bytes
+/// per pair) are all ones.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn r2_b_codes_all_ones<const OFF: usize, const Q: usize>(b_row: *const u8) -> bool {
+    use core::arch::aarch64::*;
+    unsafe {
+        let mut acc = vld1q_u64(b_row.add(OFF).cast::<u64>());
+        let mut i = 1;
+        while i < Q {
+            acc = vandq_u64(acc, vld1q_u64(b_row.add(OFF + 16 * i).cast::<u64>()));
+            i += 1;
+        }
+        vminvq_u32(vreinterpretq_u32_u64(acc)) == u32::MAX
+    }
+}
+
+/// [`r2_pair_fold_and_store_off`]'s degenerate branch (b codes all ones) with
+/// the non-temporal delta store, for a pair whose b codes the caller checked:
+/// the same loads of the a codes, the same anchor `[a0, b_ones]` and delta
+/// `[a0 ^ a1, 0]` stores, and the same returned rows.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn r2_pair_fold_and_store_off_one<const F7: bool, const CODE: usize, const ANC: usize>(
+    table_data: *const u8,
+    a_row: *const u8,
+    anchors: *mut F128,
+    deltas: *mut u8,
+    b_ones: core::arch::aarch64::uint64x2_t,
+) -> (
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+    bool,
+) {
+    unsafe {
+        let a0_code = u64::from_le(core::ptr::read_unaligned(a_row.add(CODE).cast::<u64>()));
+        let a1_code = u64::from_le(core::ptr::read_unaligned(a_row.add(CODE + 8).cast::<u64>()));
+        let (a0, a1) = fold_two_rows_g::<F7>(table_data, a0_code, a1_code);
+        store_anchor_pair_nt_off::<ANC>(anchors, a0, b_ones);
+        store_delta_a_only_gpr_nt_off::<CODE>(deltas, a0_code, a1_code);
+        (a0, a1, b_ones, b_ones, true)
+    }
+}
+
 /// As [`fold_round2_compact_chunk_neon_lookahead_8`] with `periodic_padding`,
 /// `skip_dead`, a block mask of 127 with 121 useful pairs, a chunk that
 /// starts on a block and `lo_size` a multiple of 128; `eq_lo` must satisfy
@@ -3210,7 +3287,11 @@ fn r2_body_straight_enabled() -> bool {
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 #[target_feature(enable = "aes")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_impl<const F7: bool, const BODY_STRAIGHT: bool>(
+unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_impl<
+    const F7: bool,
+    const BODY_STRAIGHT: bool,
+    const PEEL: bool,
+>(
     table_data: *const u8,
     a_packed: *const u8,
     b_packed: *const u8,
@@ -3239,6 +3320,8 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_impl<const F7: bool, con
         let nt_deltas = tail_compact && r2_nt_deltas_enabled();
         let static_one_tail = zc_static_one_tail_enabled();
         let mut head_ok = true;
+        // Static-one peel (`r2_static_one_peel_enabled`): plain chunks only.
+        let peel = PEEL && BODY_STRAIGHT && !head && !skip_pure;
         let zero = vdupq_n_u64(0);
         let tri_zero = TriNeon {
             ll: zero,
@@ -3416,10 +3499,52 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_impl<const F7: bool, con
                         products!(r0, r1, false, false, |v| mul_prep86_seeded_q(p0, p1, v, k86));
                     }};
                 }
+                // Static-one peel: a pair on the degenerate branch, its b
+                // codes checked by the caller.
+                macro_rules! pair_one {
+                    ($c:literal, $n:literal) => {
+                        r2_pair_fold_and_store_off_one::<F7, $c, $n>(table_data, pa, pn, pd, b_ones)
+                    };
+                }
+                // The b == 1 group shortcut of `products!` (both pairs
+                // degenerate, `b_ones` one).
+                macro_rules! products_one {
+                    ($rows0:expr, $rows1:expr, $first:literal, $scale:expr) => {{
+                        let (_, a1, _, _, _) = $rows0;
+                        let (a2, a3, _, _, _) = $rows1;
+                        let scale = $scale;
+                        p1_even.ll = if $first { scale(a1) } else { veorq_u64(p1_even.ll, scale(a1)) };
+                        p1_odd.ll = if $first { scale(a3) } else { veorq_u64(p1_odd.ll, scale(a3)) };
+                        w0.ll = if $first { scale(a2) } else { veorq_u64(w0.ll, scale(a2)) };
+                    }};
+                }
                 // Peeled head / first-live trips: body loop has no `skip_pure` or `head`
                 // branches, skips `mul_xb_q` when `xb == 1`, and initializes with `tri_set_q`.
                 let (body_start, body_end) = if win == 0 {
-                    if skip_pure {
+                    if peel && ones_is_one && r2_b_codes_all_ones::<0, 9>(pb) {
+                        // Groups 0..3: all-ones b, the b == 1 shortcut.
+                        let (r0, r1) = (pair_one!(0, 0), pair_one!(16, 32));
+                        products_one!(r0, r1, true, |v| v);
+                        let (r0, r1) = (pair_one!(32, 64), pair_one!(48, 96));
+                        let (p0, p1) = (vld1q_u64(pr.cast::<u64>()), vld1q_u64(pr.add(1).cast::<u64>()));
+                        step_ptrs!();
+                        products_one!(r0, r1, false, |v| mul_prep86_seeded_q(p0, p1, v, k86));
+                        let (r0, r1) = (pair_one!(0, 0), pair_one!(16, 32));
+                        products_one!(r0, r1, false, |v| mul_xb_q(v, xb, k87));
+                        let (r0, r1) = (pair_one!(32, 64), pair_one!(48, 96));
+                        let (p0, p1) = (vld1q_u64(pr.cast::<u64>()), vld1q_u64(pr.add(1).cast::<u64>()));
+                        step_ptrs!();
+                        products_one!(r0, r1, false, |v| mul_prep86_seeded_q(p0, p1, v, k86));
+                        // Group 4: pair 8 all-ones b (static one), pair 9
+                        // general; group 5 general.
+                        let (r0, r1) = (pair_one!(0, 0), pair_off!(body 16, 32));
+                        products!(@ r0, r1, false, false, |v| mul_xb_q(v, xb, k87), true);
+                        let (r0, r1) = (pair_off!(body 32, 64), pair_off!(body 48, 96));
+                        let (p0, p1) = (vld1q_u64(pr.cast::<u64>()), vld1q_u64(pr.add(1).cast::<u64>()));
+                        step_ptrs!();
+                        products!(r0, r1, false, false, |v| mul_prep86_seeded_q(p0, p1, v, k86));
+                        (3, 16)
+                    } else if skip_pure {
                         for g in 0..HC_HEAD_PAIRS / 2 {
                             head_ok &= r2_head_group_store_even::<F7>(
                                 table_data, pa.wrapping_add(32 * g), pb.wrapping_add(32 * g),
@@ -3447,12 +3572,38 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_impl<const F7: bool, con
                         body_trip!(true, true);
                         (1, 16)
                     }
+                } else if peel {
+                    // Groups 32, 33: the body's straight form, first trip.
+                    let (r0, r1) = (pair_off!(body 0, 0), pair_off!(body 16, 32));
+                    products!(@ r0, r1, false, true, |v| v, false);
+                    let (r0, r1) = (pair_off!(body 32, 64), pair_off!(body 48, 96));
+                    let (p0, p1) = (vld1q_u64(pr.cast::<u64>()), vld1q_u64(pr.add(1).cast::<u64>()));
+                    step_ptrs!();
+                    products!(r0, r1, false, false, |v| mul_prep86_seeded_q(p0, p1, v, k86));
+                    // Trip 13 (groups 58, 59) is peeled below.
+                    (1, 13)
                 } else {
                     body_trip!(true, true);
                     (1, if skip_pure { 13 } else { 14 })
                 };
                 for _ in body_start..body_end {
                     body_trip!(loop_body);
+                }
+                if win == 1 && peel {
+                    // Group 58 straight; group 59 (rows 236..239) on the
+                    // b == 1 shortcut when its four b codes are all ones.
+                    let (r0, r1) = (pair_off!(body 0, 0), pair_off!(body 16, 32));
+                    products!(@ r0, r1, false, false, |v| mul_xb_q(v, xb, k87), false);
+                    let (p0, p1) = (vld1q_u64(pr.cast::<u64>()), vld1q_u64(pr.add(1).cast::<u64>()));
+                    if ones_is_one && r2_b_codes_all_ones::<32, 2>(pb) {
+                        let (r0, r1) = (pair_one!(32, 64), pair_one!(48, 96));
+                        step_ptrs!();
+                        products_one!(r0, r1, false, |v| mul_prep86_seeded_q(p0, p1, v, k86));
+                    } else {
+                        let (r0, r1) = (pair_off!(body 32, 64), pair_off!(body 48, 96));
+                        step_ptrs!();
+                        products!(r0, r1, false, false, |v| mul_prep86_seeded_q(p0, p1, v, k86));
+                    }
                 }
                 if win == 1 && skip_pure {
                     products!(pair_off!(0, 0), pair_off!(16, 32), false, false, |v| mul_xb_q(v, xb, k87));
@@ -3471,7 +3622,8 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_impl<const F7: bool, con
                         // window), so a1 = b1 = 0: p1 and W4 vanish, and
                         // G(inf), W3 and W5 are the one product a0 b0.
                         let (a0, a1, b0, b1, deg0, row1_zero) = r2_pair_fold_and_store_row1_probe::<F7>(
-                            table_data, a_packed, b_packed, anchors, deltas, x_lo0, degen, b_ones, nt_deltas,
+                            table_data, a_packed, b_packed, anchors, deltas, x_lo0, degen, b_ones,
+                            (PEEL && BODY_STRAIGHT) || nt_deltas,
                         );
                         if row1_zero {
                             let a0w = mul_xb_q(a0, xb, k87);
@@ -3542,20 +3694,29 @@ pub(crate) unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb(
     unsafe {
         let g60 = r2_g60_dedup_enabled();
         let straight = tail_compact && r2_nt_deltas_enabled() && r2_body_straight_enabled();
-        match (table7.is_null(), straight) {
-            (true, true) => fold_round2_compact_chunk_neon_lookahead_8_xb_impl::<false, true>(
+        let peel = straight && r2_static_one_peel_enabled();
+        match (table7.is_null(), straight, peel) {
+            (true, true, true) => fold_round2_compact_chunk_neon_lookahead_8_xb_impl::<false, true, true>(
                 table_data, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size, degen, tail_compact,
                 head_fail, skip_pure, g60, out,
             ),
-            (true, false) => fold_round2_compact_chunk_neon_lookahead_8_xb_impl::<false, false>(
+            (true, true, false) => fold_round2_compact_chunk_neon_lookahead_8_xb_impl::<false, true, false>(
                 table_data, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size, degen, tail_compact,
                 head_fail, skip_pure, g60, out,
             ),
-            (false, true) => fold_round2_compact_chunk_neon_lookahead_8_xb_impl::<true, true>(
+            (true, false, _) => fold_round2_compact_chunk_neon_lookahead_8_xb_impl::<false, false, false>(
+                table_data, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size, degen, tail_compact,
+                head_fail, skip_pure, g60, out,
+            ),
+            (false, true, true) => fold_round2_compact_chunk_neon_lookahead_8_xb_impl::<true, true, true>(
                 table7, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size, degen, tail_compact,
                 head_fail, skip_pure, g60, out,
             ),
-            (false, false) => fold_round2_compact_chunk_neon_lookahead_8_xb_impl::<true, false>(
+            (false, true, false) => fold_round2_compact_chunk_neon_lookahead_8_xb_impl::<true, true, false>(
+                table7, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size, degen, tail_compact,
+                head_fail, skip_pure, g60, out,
+            ),
+            (false, false, _) => fold_round2_compact_chunk_neon_lookahead_8_xb_impl::<true, false, false>(
                 table7, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size, degen, tail_compact,
                 head_fail, skip_pure, g60, out,
             ),
