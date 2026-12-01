@@ -1171,10 +1171,11 @@ pub(super) unsafe fn round0(witness: &[F128], basis: &[F128]) -> (F128, F128) {
         debug_assert_eq!(witness.len(), basis.len());
         debug_assert!(witness.len().is_multiple_of(2));
 
-        let mut u0_a = TriNeon::zero();
-        let mut u0_b = TriNeon::zero();
-        let mut u2_a = TriNeon::zero();
-        let mut u2_b = TriNeon::zero();
+        // Two KaraNeon accumulators: the two `u0` products of a 4-slot step
+        // share one unzipped Karatsuba pass, as do the two `u2` products
+        // (12 carry-less multiplies per step instead of 16).
+        let mut u0 = KaraNeon::zero();
+        let mut u2 = KaraNeon::zero();
 
         let n = witness.len();
         let main = n & !3;
@@ -1186,26 +1187,26 @@ pub(super) unsafe fn round0(witness: &[F128], basis: &[F128]) -> (F128, F128) {
             let (a2, a3) = load_pair_whole(wp.add(i + 2));
             let (b0, b1) = load_pair_whole(bp.add(i));
             let (b2, b3) = load_pair_whole(bp.add(i + 2));
-            tri_acc_q(&mut u0_a, a0, b0);
-            tri_acc_q(&mut u0_b, a2, b2);
-            tri_acc_q(&mut u2_a, veorq_u64(a0, a1), veorq_u64(b0, b1));
-            tri_acc_q(&mut u2_b, veorq_u64(a2, a3), veorq_u64(b2, b3));
+            let b02_lo = vuzp1q_u64(b0, b2);
+            let b02_hi = vuzp2q_u64(b0, b2);
+            let b02_mid = veorq_u64(b02_lo, b02_hi);
+            kara_acc_two_banks(&mut u0, a0, a2, b02_lo, b02_hi, b02_mid);
+            let s01 = veorq_u64(b0, b1);
+            let s23 = veorq_u64(b2, b3);
+            let s_lo = vuzp1q_u64(s01, s23);
+            let s_hi = vuzp2q_u64(s01, s23);
+            let s_mid = veorq_u64(s_lo, s_hi);
+            kara_acc_two_banks(&mut u2, veorq_u64(a0, a1), veorq_u64(a2, a3), s_lo, s_hi, s_mid);
             i += 4;
         }
         while i < n {
             let (a0, a1) = load_pair_whole(wp.add(i));
             let (b0, b1) = load_pair_whole(bp.add(i));
-            tri_acc_q(&mut u0_a, a0, b0);
-            tri_acc_q(&mut u2_a, veorq_u64(a0, a1), veorq_u64(b0, b1));
+            kara_acc_pair(&mut u0, &mut u2, a0, b0, veorq_u64(a0, a1), veorq_u64(b0, b1));
             i += 2;
         }
 
-        for (left, right) in [(&mut u0_a, u0_b), (&mut u2_a, u2_b)] {
-            left.ll = veorq_u64(left.ll, right.ll);
-            left.hh = veorq_u64(left.hh, right.hh);
-            left.cross = veorq_u64(left.cross, right.cross);
-        }
-        let reduced = reduce_wide_pair(tri_to_wide(u0_a), tri_to_wide(u2_a));
+        let reduced = reduce_wide_pair(kara_to_wide(u0), kara_to_wide(u2));
         (
             transmute::<uint64x2_t, F128>(reduced[0]),
             transmute::<uint64x2_t, F128>(reduced[1]),
