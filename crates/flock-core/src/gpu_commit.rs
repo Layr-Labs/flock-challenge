@@ -3277,6 +3277,18 @@ pub(crate) fn gpu_g4x2_zl_one_round_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FLOCK_NO_G4X2_ZL_ONE_ROUND").is_none())
 }
 
+/// H32B products in the one-round zero-lane g4x2 groups (`FLOCK_NO_G4X2_H32B`, any value, keeps the record's
+/// byte16 products and the double-buffered tables). Every twiddle gets four pre-reduced byte tables
+/// `T_t[b] = b * (tw * x^(8t))`, t = 0..3 (16 KiB, one table set, no double buffer), and a product is a Horner
+/// loop over the four 32-bit words of `v` (`acc = acc * x^32 ^ T_0[b0] ^ T_1[b1] ^ T_2[b2] ^ T_3[b3]`):
+/// the same field products with 16 table reads each and no 16-bit shift steps. The group keeps the record's
+/// 24,576 B of threadgroup memory (16,384 B tables + 1,024 B twiddles x^0/8/16/24 + 7,168 B pad). Read once per
+/// process.
+pub(crate) fn gpu_g4x2_h32b_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_G4X2_H32B").is_none())
+}
+
 /// Double-buffered byte tables in the one-round g4x2 groups
 /// (`FLOCK_NO_G4X2_TAB_DBUF`, any value, keeps one table and two barriers per
 /// build). The group's 15 builds alternate between two 8 KiB tables
@@ -6969,6 +6981,115 @@ EXPORT_ZERO_ROOT_TABLES(export_zero_root_old, build_zero_root_tabs_old)
         ("pad[(lid + 1u) % 252u]", "pad[(lid + 1u) % 992u]"),
     ];
 
+    /// H32B splices of the one-round text (see [`super::gpu_g4x2_h32b_enabled`]): the 128-thread build of the four
+    /// byte tables, the products, the 16 KiB table, four prefetched twiddle multiples, and the pad that keeps
+    /// the group at 24,576 B. Applied instead of the double buffer.
+    const G4X2_H32B: [(&str, &str); 8] = [
+        (r#"static inline void gf_build_byte16_twl(
+    threadgroup uint4* tabB, threadgroup const uint4* twl, uint k, uint lid)
+{
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint t  = lid >> 6;        // 0: b*tw          1: b*(tw*x^8)
+    const uint u  = lid & 63u;       // entry bits 0..5; bits 6..7 = store index
+    uint4 e0 = twl[(t << 4) + k];
+    uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
+    uint4 f0 = gf_mulx(e3), f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
+    uint4 A = uint4(0u);
+    if (u & 1u) { A ^= e0; }
+    if (u & 2u) { A ^= e1; }
+    if (u & 4u) { A ^= e2; }
+    if (u & 8u) { A ^= e3; }
+    if (u & 16u) { A ^= f0; }
+    if (u & 32u) { A ^= f1; }
+    const uint4 A2 = A ^ f2;
+    threadgroup uint4* dst = &tabB[(t << 8) + u];
+    dst[0u]   = A;
+    dst[64u]  = A2;
+    dst[128u] = A ^ f3;
+    dst[192u] = A2 ^ f3;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+"#, r#"static inline void gf_build_byte16_twl(
+    threadgroup uint4* tabB, threadgroup const uint4* twl, uint k, uint lid)
+{
+    // H32B (flock1201): four byte tables T_t[b] = b * (tw * x^(8t)), t = 0..3, 16 KiB. 32 lanes per table;
+    // entry bits 0..4 are the lane u, bits 5..7 the store index (lane-linear stores, 8 per lane).
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint t  = lid >> 5;
+    const uint u  = lid & 31u;
+    uint4 e0 = twl[(t << 4) + k];
+    uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
+    uint4 f0 = gf_mulx(e3), f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
+    uint4 A = uint4(0u);
+    if (u & 1u) { A ^= e0; }
+    if (u & 2u) { A ^= e1; }
+    if (u & 4u) { A ^= e2; }
+    if (u & 8u) { A ^= e3; }
+    if (u & 16u) { A ^= f0; }
+    const uint4 A1 = A ^ f1, A2 = A ^ f2, A3 = A1 ^ f2;
+    threadgroup uint4* dst = &tabB[(t << 8) + u];
+    dst[0u]   = A;
+    dst[32u]  = A1;
+    dst[64u]  = A2;
+    dst[96u]  = A3;
+    dst[128u] = A ^ f3;
+    dst[160u] = A1 ^ f3;
+    dst[192u] = A2 ^ f3;
+    dst[224u] = A3 ^ f3;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// a * x^32 mod P: word move plus one fold of the top word.
+static inline uint4 gf_shl32(uint4 a) {
+    uint h = a.w;
+    return uint4(h ^ (h << 1) ^ (h << 2) ^ (h << 7),
+                 a.x ^ ((h >> 31) ^ (h >> 30) ^ (h >> 25)),
+                 a.y,
+                 a.z);
+}
+
+// v * tw for two values, Horner over the four 32-bit words: acc = acc * x^32 ^ T_0[b0] ^ T_1[b1] ^ T_2[b2] ^ T_3[b3].
+// The same field products as gf_mul_byte16_x2 with 16 table reads each and no 16-bit shifts.
+static inline void gf_mul_h32b_x2(uint4 va, uint4 vb, threadgroup const uint4* tab,
+                                  thread uint4& ra, thread uint4& rb)
+{
+    uint4 a = uint4(0u);
+    uint4 b = uint4(0u);
+    for (int w = 3; w >= 0; w--) {
+        a = gf_shl32(a);
+        b = gf_shl32(b);
+        const uint xa = va[w];
+        const uint xb = vb[w];
+        a ^= tab[xa & 255u] ^ tab[256u + ((xa >> 8) & 255u)]
+           ^ tab[512u + ((xa >> 16) & 255u)] ^ tab[768u + (xa >> 24)];
+        b ^= tab[xb & 255u] ^ tab[256u + ((xb >> 8) & 255u)]
+           ^ tab[512u + ((xb >> 16) & 255u)] ^ tab[768u + (xb >> 24)];
+    }
+    ra = a;
+    rb = b;
+}
+"#),
+        (r#"gf_mul_byte16_x2(ea[ev], eb[ev], &tabB[0], pa, pb);"#, r#"gf_mul_h32b_x2(ea[ev], eb[ev], &tabB[0], pa, pb);"#),
+        (r#"    threadgroup uint4 tabB[512u];"#, r#"    threadgroup uint4 tabB[1024u];"#),
+        (r#"    threadgroup uint4 twl[32u];
+"#, r#"    threadgroup uint4 twl[64u];
+"#),
+        (r#"    threadgroup uint4 pad[992u];
+"#, r#"    threadgroup uint4 pad[448u];
+"#),
+        (r#"pad[lid % 992u]"#, r#"pad[lid % 448u]"#),
+        (r#"pad[(lid + 1u) % 992u]"#, r#"pad[(lid + 1u) % 448u]"#),
+        (r#"        twl[16u + lid] = g;
+    }
+"#, r#"        twl[16u + lid] = g;
+        for (uint m = 0; m < 8u; m++) { g = gf_mulx(g); }
+        twl[32u + lid] = g;
+        for (uint m = 0; m < 8u; m++) { g = gf_mulx(g); }
+        twl[48u + lid] = g;
+    }
+"#),
+    ];
+
     /// `src` (a two-round g4x2 text with the record's build) with the
     /// one-round build, the 128-thread bound and pad.
     fn g4x2_one_round_common(src: &str) -> Option<String> {
@@ -6976,6 +7097,11 @@ EXPORT_ZERO_ROOT_TABLES(export_zero_root_old, build_zero_root_tabs_old)
         let mut reps: Vec<(&str, &str)> = vec![(build.as_str(), G4X2_TWL_BUILD_128)];
         reps.extend(G4X2_ONE_ROUND_PAD.iter().copied());
         let s = splice_exact(src, &reps)?;
+        if super::gpu_g4x2_h32b_enabled() {
+            if let Some(h) = splice_exact(&s, &G4X2_H32B) {
+                return Some(h);
+            }
+        }
         if !super::gpu_g4x2_tab_dbuf_enabled() {
             return Some(s);
         }
