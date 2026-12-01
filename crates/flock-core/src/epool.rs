@@ -484,7 +484,7 @@ pub fn helper_pool() -> Option<&'static rayon::ThreadPool> {
 }
 
 /// Don't engage the helper pool below this many chunks: tiny jobs (recursive
-const EPOOL_MIN_CHUNKS: usize = 4;
+const EPOOL_MIN_CHUNKS: usize = 6;
 
 /// Process chunks `0..n_chunks` exactly once each, in parallel, drawing from
 /// a shared atomic queue drained by the main rayon pool plus (when present
