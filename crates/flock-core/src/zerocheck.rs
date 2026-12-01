@@ -1093,6 +1093,7 @@ fn prove_packed_padded_inner<C: Challenger>(
                     &mut b_out,
                     tri_steps > 0 && multilinear::zc_k_dead_pack_enabled(),
                     true,
+                    Some((a_packed, b_packed)),
                 );
             if tail_round_timing {
                 eprintln!(

@@ -991,6 +991,9 @@ pub struct UniSkipCompactFold {
     pub head_compact: bool,
     /// The b anchor of every head pair of a head-compacted state.
     pub head_b: F128,
+    /// Number of leading chunks whose raw `a_packed`/`b_packed` rows are
+    /// published in DRAM (`usize::MAX` = all chunks published).
+    pub ab_ready_chunks: usize,
 }
 
 impl UniSkipCompactFold {
@@ -1138,6 +1141,7 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_with_deltas(
         tail_base_blocks: 0,
         head_compact: false,
         head_b: F128::ZERO,
+        ab_ready_chunks: usize::MAX,
     };
 
     let eq = take_or_build_r2_eq(&mlv_challenges[1..], COMPACT_RECONSTRUCTION_N_HI);
@@ -1426,6 +1430,7 @@ pub fn uni_skip_fold_and_round_pair_compact_padded_stream(
             tail_base_blocks: 0,
             head_compact: false,
             head_b: F128::ZERO,
+            ab_ready_chunks: usize::MAX,
         };
 
         let eq = take_or_build_r2_eq(&mlv_challenges[1..], COMPACT_RECONSTRUCTION_N_HI);
@@ -2284,6 +2289,7 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
         tail_base_blocks: 0,
         head_compact: false,
         head_b: F128::ZERO,
+        ab_ready_chunks: usize::MAX,
     };
     // K pass GPU prefix arm (`FLOCK_NO_ZC_K_PREMAP` kills this step): map
     // its view of the anchors prefix now, while round two runs, so the K
@@ -2329,6 +2335,7 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     let rebuild_from = rebuild.map_or(hi_size, |r| r.rebuild_from / chunk_ab_bytes);
     #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(unused_variables))]
     let ab_ready = rebuild.map_or(hi_size, |r| r.published / chunk_ab_bytes);
+    compact.ab_ready_chunks = ab_ready;
     // Chunk `x_hi`'s a and b rows: in the buffers, or (past the published
     // prefix) rebuilt into this worker's scratch, valid until its next
     // rebuild.
@@ -3705,7 +3712,7 @@ pub(crate) fn fold2_compact_and_round45_into_packed(
     pack: bool,
 ) -> (F128, F128, Round3Lookahead, bool, bool) {
     let (m1, minf, la, packed, bpacked, _) = fold2_compact_and_round45_into_packed_gpu(
-        compact, table, rho1, rho2, r_next4, a_out, b_out, pack, false,
+        compact, table, rho1, rho2, r_next4, a_out, b_out, pack, false, None,
     );
     (m1, minf, la, packed, bpacked)
 }
@@ -3752,17 +3759,20 @@ pub(crate) fn fold2_compact_and_round45_into_packed_gpu(
     b_out: &mut [F128],
     pack: bool,
     gpu: bool,
+    raw_ab: Option<(&[u8], &[u8])>,
 ) -> (F128, F128, Round3Lookahead, bool, bool, Option<KGpuPrefix>) {
     let bpack = pack && zc_k_bone_pack_enabled();
     if bpack {
-        if let Some(r) =
-            fold2_compact_and_round45_into_packed_b(compact, table, rho1, rho2, r_next4, a_out, b_out, pack, true, gpu)
-        {
+        if let Some(r) = fold2_compact_and_round45_into_packed_b(
+            compact, table, rho1, rho2, r_next4, a_out, b_out, pack, true, gpu, raw_ab,
+        ) {
             return r;
         }
     }
-    fold2_compact_and_round45_into_packed_b(compact, table, rho1, rho2, r_next4, a_out, b_out, pack, false, false)
-        .expect("a K pass without the b-one pack always completes")
+    fold2_compact_and_round45_into_packed_b(
+        compact, table, rho1, rho2, r_next4, a_out, b_out, pack, false, false, raw_ab,
+    )
+    .expect("a K pass without the b-one pack always completes")
 }
 
 /// [`fold2_compact_and_round45_into_packed`] with the b-one pack requested
@@ -3780,8 +3790,9 @@ fn fold2_compact_and_round45_into_packed_b(
     pack: bool,
     bpack: bool,
     gpu: bool,
+    raw_ab: Option<(&[u8], &[u8])>,
 ) -> Option<(F128, F128, Round3Lookahead, bool, bool, Option<KGpuPrefix>)> {
-    let _ = gpu;
+    let _ = (gpu, raw_ab);
     let n_pairs = compact.len();
     let n_groups = n_pairs / 2;
     assert!(n_groups >= 4 && n_groups.is_power_of_two());
@@ -3926,6 +3937,9 @@ fn fold2_compact_and_round45_into_packed_b(
                 },
                 d_shift: if hc { kernels::aarch64::HC_DELTA_SHIFT } else { 0 },
             };
+            let gpu_raw = raw_ab
+                .filter(|_| share <= compact.ab_ready_chunks)
+                .map(|(ap, bp)| (ap, bp, table.data.as_slice(), rho1));
             crate::gpu_commit::launch_zc_k_prefix(
                 &compact.anchors,
                 &compact.deltas,
@@ -3938,6 +3952,7 @@ fn fold2_compact_and_round45_into_packed_b(
                 share,
                 out_chunk / 256 * 244,
                 out_chunk / 64 * b_block,
+                gpu_raw,
             )
         } else {
             None
@@ -4084,14 +4099,42 @@ fn fold2_compact_and_round45_into_packed_b(
     };
     crate::epool::run_hetero_chunks(hi_size - cpu_base, |i| chunk_body(cpu_base + i));
 
-    // Join the GPU prefix (it was submitted first and is normally done).
+    // Join the GPU prefix (with dynamic CPU tail-stealing when GPU is late).
     #[allow(unused_mut)]
     let mut gpu_prefix: Option<KGpuPrefix> = None;
     #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3"))]
     if let Some(job) = gpu_job {
         let calibration = job.calibration();
         let chunks = job.chunks();
-        match crate::gpu_commit::zc_k_wait(job, hi_size) {
+        let mut taken = chunks;
+        if job.can_steal() && !job.done() {
+            let floor = job.steal_floor();
+            let steal_blocks = cpu_base.saturating_sub(floor) / 4;
+            if steal_blocks > 0 {
+                let claims = std::sync::Mutex::new((cpu_base, false));
+                crate::epool::run_hetero_chunks(steal_blocks, |_| {
+                    let base = {
+                        let mut g = claims.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.1 || g.0 < floor + 4 {
+                            return;
+                        }
+                        if job.done() {
+                            g.1 = true;
+                            return;
+                        }
+                        let next = g.0 - 4;
+                        job.set_cut(next);
+                        g.0 = next;
+                        next
+                    };
+                    for c in base..base + 4 {
+                        chunk_body(c);
+                    }
+                });
+                taken = claims.into_inner().unwrap_or_else(|e| e.into_inner()).0;
+            }
+        }
+        match crate::gpu_commit::zc_k_wait_taken(job, hi_size, taken) {
             crate::gpu_commit::ZcKResult::Prefix { parts, a, b, len_a, len_b, b_ones } => {
                 if !b_ones {
                     // A b output of the GPU's chunks that the pack skips is
@@ -4121,14 +4164,16 @@ fn fold2_compact_and_round45_into_packed_b(
                         }
                     }
                 } else {
-                    partials[..chunks].copy_from_slice(&parts);
-                    gpu_prefix = Some(KGpuPrefix { a, b, len_a, len_b });
+                    partials[..taken].copy_from_slice(&parts);
+                    if taken > 0 {
+                        gpu_prefix = Some(KGpuPrefix { a, b, len_a, len_b });
+                    }
                 }
             }
             crate::gpu_commit::ZcKResult::Failed => {
-                // The GPU failed after admission: the CPU folds the prefix
-                // chunks with the same kernel (the arm is now disabled).
-                crate::epool::run_hetero_chunks(cpu_base, &chunk_body);
+                // The GPU failed after admission: the CPU folds the remaining
+                // prefix chunks with the same kernel (the arm is now disabled).
+                crate::epool::run_hetero_chunks(taken, &chunk_body);
             }
         }
     }
@@ -6747,7 +6792,7 @@ mod tests {
                 deltas[16 * p + 8..16 * p + 16].fill(0);
             }
         }
-        let compact = UniSkipCompactFold { anchors, deltas, dead_tail: true, tail_compact: false, tail_base_blocks: 0, head_compact: false, head_b: F128::ZERO };
+        let compact = UniSkipCompactFold { anchors, deltas, dead_tail: true, tail_compact: false, tail_base_blocks: 0, head_compact: false, head_b: F128::ZERO, ab_ready_chunks: usize::MAX };
         let (rho1, rho2) = (rng.f128(), rng.f128());
         let mut r_next4 = vec![F128::ONE; log_groups];
         for r in &mut r_next4[1..] {
@@ -6848,7 +6893,7 @@ mod tests {
                 deltas[16 * p + 8..16 * p + 16].fill(0);
             }
         }
-        let dense = UniSkipCompactFold { anchors, deltas, dead_tail: true, tail_compact: false, tail_base_blocks: 0, head_compact: false, head_b: F128::ZERO };
+        let dense = UniSkipCompactFold { anchors, deltas, dead_tail: true, tail_compact: false, tail_base_blocks: 0, head_compact: false, head_b: F128::ZERO, ab_ready_chunks: usize::MAX };
         let mut tc = UniSkipCompactFold {
             anchors: vec![F128::new(3, 3); 2 * n_pairs],
             deltas: crate::scratch::ScratchBytes::take(16 * n_pairs),
@@ -6857,6 +6902,7 @@ mod tests {
             tail_base_blocks: cascade_k_pairs_per_chunk(n_pairs) / 128,
             head_compact: false,
             head_b: F128::ZERO,
+            ab_ready_chunks: usize::MAX,
         };
         for blk in 0..n_pairs / 128 {
             let (ia, id) = (tc.anchor_index(128 * blk), tc.delta_offset(128 * blk));
