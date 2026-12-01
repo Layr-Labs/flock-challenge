@@ -1238,6 +1238,9 @@ pub(crate) fn gpu_zc_k_share() -> usize {
         if std::env::var_os(ENV_NO_ZC_K_GPU).is_some() {
             return 0;
         }
+        if let Some(share) = crate::tmark::diag::k_share() {
+            return share;
+        }
         match std::env::var_os(ENV_ZC_K_GPU_CHUNKS) {
             None if zc_k_v2_enabled() && std::env::var_os(ENV_NO_ZC_K_SHARE800).is_none() => {
                 ZC_K_GPU_V2_RUNNER_CHUNKS
@@ -14820,6 +14823,7 @@ kernel void blake3_pow_seg_tail(
         {
             let (cb2_s, cb2_e) = cb2_gpu_interval(gpu, cb2);
             crate::tmark::mark_gpu("cb2 gpu start", "cb2 gpu end", cb2_s, cb2_e);
+                    crate::tmark::diag::stamp_s(crate::tmark::diag::CB2_END, cb2_e);
         }
         gpu.release(cb3);
         r?;
@@ -15000,6 +15004,7 @@ kernel void blake3_pow_seg_tail(
                     // Same clock as the command buffers' GPU timestamps.
                     let cpu_done_s = crate::tmark::now_ns() as f64 * 1e-9;
                     crate::tmark::mark("hybrid cpu ntt done");
+                    crate::tmark::diag::stamp(crate::tmark::diag::CPU_NTT);
                     // CPU tail hash (see `super::ENV_NO_HYBRID_CPU_TAIL_HASH`):
                     // only while cb2 still runs once the AB sibling has
                     // returned (the CPU is idle only then), never in the
@@ -15086,6 +15091,7 @@ kernel void blake3_pow_seg_tail(
                     let (cb2_s, cb2_e) = cb2_gpu_interval(gpu, cb2);
                     let (cb3_s, cb3_e) = cb_gpu_interval(gpu, cb3);
                     crate::tmark::mark_gpu("cb2 gpu start", "cb2 gpu end", cb2_s, cb2_e);
+                    crate::tmark::diag::stamp_s(crate::tmark::diag::CB2_END, cb2_e);
                     crate::tmark::mark_gpu("cb3 gpu start", "cb3 gpu end", cb3_s, cb3_e);
                     record_hybrid_arms(k_split, (cb3_e - cb2_s) * 1e3, cpu_ntt_ms);
                     record_fine_arms(k_split, (cb2_e - cb2_s) * 1e3, cpu_ntt_ms, (cb3_e - cb3_s) * 1e3);
@@ -18201,6 +18207,7 @@ kernel void blake3_pow_seg_tail(
         }
 
         crate::tmark::mark("root ready");
+                    crate::tmark::diag::stamp(crate::tmark::diag::ROOT);
         let total_nodes = 2 * stream.n_leaves - 1;
         let codeword_len = params.codeword_len_f128();
         let tree = unsafe {
@@ -28579,6 +28586,12 @@ kernel void zc_ab_finish(
                 gpu.join_cb_sig(job.cb, job.sig.as_ref(), 2.0)
             };
             if ok.is_ok() {
+                if !job.calibration {
+                    // Diagnostic: the buffer's own end time needs its
+                    // completed status, which the signal join does not wait for.
+                    let _ = gpu.wait_cb(job.cb);
+                    crate::tmark::diag::k_gpu_end(cb_gpu_interval(gpu, job.cb).1);
+                }
                 Gpu::recycle_done(job.sig);
             }
             let wait_ms = waited.elapsed().as_secs_f64() * 1e3;

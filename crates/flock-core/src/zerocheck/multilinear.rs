@@ -4098,6 +4098,7 @@ fn fold2_compact_and_round45_into_packed_b(
         }
     };
     crate::epool::run_hetero_chunks(hi_size - cpu_base, |i| chunk_body(cpu_base + i));
+    crate::tmark::diag::k_cpu_end();
 
     // Join the GPU prefix (it was submitted first and is normally done).
     #[allow(unused_mut)]
