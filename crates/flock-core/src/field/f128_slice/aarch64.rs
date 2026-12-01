@@ -1504,8 +1504,8 @@ unsafe fn fold_two_and_msg_impl<const PREP: bool>(
     unsafe {
         let r_q = transmute::<F128, uint64x2_t>(r);
         let r_prep = const_prep(r_q);
-        let mut u0 = TriNeon::zero();
-        let mut u2 = TriNeon::zero();
+        let mut u0 = KaraNeon::zero();
+        let mut u2 = KaraNeon::zero();
         let mut t = 0;
         while t < nf.len() {
             let source = 2 * (base + t);
@@ -1552,11 +1552,10 @@ unsafe fn fold_two_and_msg_impl<const PREP: bool>(
             vst1q_u64(nb.as_mut_ptr().add(t).cast::<u64>(), b0);
             vst1q_u64(nb.as_mut_ptr().add(t + 1).cast::<u64>(), b1);
 
-            tri_acc_q(&mut u0, f0, b0);
-            tri_acc_q(&mut u2, veorq_u64(f0, f1), veorq_u64(b0, b1));
+            kara_acc_pair(&mut u0, &mut u2, f0, b0, veorq_u64(f0, f1), veorq_u64(b0, b1));
             t += 2;
         }
-        let reduced = reduce_wide_pair(tri_to_wide(u0), tri_to_wide(u2));
+        let reduced = reduce_wide_pair(kara_to_wide(u0), kara_to_wide(u2));
         (
             transmute::<uint64x2_t, F128>(reduced[0]),
             transmute::<uint64x2_t, F128>(reduced[1]),
@@ -1602,8 +1601,8 @@ unsafe fn fold_two_and_msg_in_place_impl<const PREP: bool>(
         let half = f.len() / 2;
         let r_q = transmute::<F128, uint64x2_t>(r);
         let r_prep = const_prep(r_q);
-        let mut u0 = TriNeon::zero();
-        let mut u2 = TriNeon::zero();
+        let mut u0 = KaraNeon::zero();
+        let mut u2 = KaraNeon::zero();
         let mut t = 0;
         while t < half {
             let source = 2 * t;
@@ -1650,11 +1649,10 @@ unsafe fn fold_two_and_msg_in_place_impl<const PREP: bool>(
             vst1q_u64(b_ptr.add(t).cast::<u64>(), b0);
             vst1q_u64(b_ptr.add(t + 1).cast::<u64>(), b1);
 
-            tri_acc_q(&mut u0, f0, b0);
-            tri_acc_q(&mut u2, veorq_u64(f0, f1), veorq_u64(b0, b1));
+            kara_acc_pair(&mut u0, &mut u2, f0, b0, veorq_u64(f0, f1), veorq_u64(b0, b1));
             t += 2;
         }
-        let reduced = reduce_wide_pair(tri_to_wide(u0), tri_to_wide(u2));
+        let reduced = reduce_wide_pair(kara_to_wide(u0), kara_to_wide(u2));
         (
             transmute::<uint64x2_t, F128>(reduced[0]),
             transmute::<uint64x2_t, F128>(reduced[1]),
@@ -1709,8 +1707,8 @@ unsafe fn fold_two_and_msg_with_scaled_basis_addend_impl<const PREP: bool>(
         let r_prep = const_prep(r_q);
         let scale_q = transmute::<F128, uint64x2_t>(scale);
         let scale_prep = const_prep(scale_q);
-        let mut u0 = TriNeon::zero();
-        let mut u2 = TriNeon::zero();
+        let mut u0 = KaraNeon::zero();
+        let mut u2 = KaraNeon::zero();
         let mut t = 0usize;
         while t < nf.len() {
             let source = 2 * (base + t);
@@ -1773,11 +1771,10 @@ unsafe fn fold_two_and_msg_with_scaled_basis_addend_impl<const PREP: bool>(
             vst1q_u64(nb.as_mut_ptr().add(t).cast::<u64>(), b0);
             vst1q_u64(nb.as_mut_ptr().add(t + 1).cast::<u64>(), b1);
 
-            tri_acc_q(&mut u0, f0, b0);
-            tri_acc_q(&mut u2, veorq_u64(f0, f1), veorq_u64(b0, b1));
+            kara_acc_pair(&mut u0, &mut u2, f0, b0, veorq_u64(f0, f1), veorq_u64(b0, b1));
             t += 2;
         }
-        let reduced = reduce_wide_pair(tri_to_wide(u0), tri_to_wide(u2));
+        let reduced = reduce_wide_pair(kara_to_wide(u0), kara_to_wide(u2));
         (
             transmute::<uint64x2_t, F128>(reduced[0]),
             transmute::<uint64x2_t, F128>(reduced[1]),
@@ -1951,10 +1948,8 @@ unsafe fn fold_two_and_msg_with_deferred_basis_and_scaled_local_addend_impl<cons
             }
         }
 
-        let mut u0_a = TriNeon::zero();
-        let mut u0_b = TriNeon::zero();
-        let mut u2_a = TriNeon::zero();
-        let mut u2_b = TriNeon::zero();
+        let mut u0 = KaraNeon::zero();
+        let mut u2 = KaraNeon::zero();
         let main = nf.len() & !3;
         let mut t = 0usize;
         while t < main {
@@ -1962,25 +1957,25 @@ unsafe fn fold_two_and_msg_with_deferred_basis_and_scaled_local_addend_impl<cons
             let (f2, f3) = load_pair_whole(nf.as_ptr().add(t + 2));
             let (b0, b1) = load_pair_whole(nb.as_ptr().add(t));
             let (b2, b3) = load_pair_whole(nb.as_ptr().add(t + 2));
-            tri_acc_q(&mut u0_a, f0, b0);
-            tri_acc_q(&mut u0_b, f2, b2);
-            tri_acc_q(&mut u2_a, veorq_u64(f0, f1), veorq_u64(b0, b1));
-            tri_acc_q(&mut u2_b, veorq_u64(f2, f3), veorq_u64(b2, b3));
+            let b02_lo = vuzp1q_u64(b0, b2);
+            let b02_hi = vuzp2q_u64(b0, b2);
+            let b02_mid = veorq_u64(b02_lo, b02_hi);
+            kara_acc_two_banks(&mut u0, f0, f2, b02_lo, b02_hi, b02_mid);
+            let s01 = veorq_u64(b0, b1);
+            let s23 = veorq_u64(b2, b3);
+            let s_lo = vuzp1q_u64(s01, s23);
+            let s_hi = vuzp2q_u64(s01, s23);
+            let s_mid = veorq_u64(s_lo, s_hi);
+            kara_acc_two_banks(&mut u2, veorq_u64(f0, f1), veorq_u64(f2, f3), s_lo, s_hi, s_mid);
             t += 4;
         }
         while t < nf.len() {
             let (f0, f1) = load_pair_whole(nf.as_ptr().add(t));
             let (b0, b1) = load_pair_whole(nb.as_ptr().add(t));
-            tri_acc_q(&mut u0_a, f0, b0);
-            tri_acc_q(&mut u2_a, veorq_u64(f0, f1), veorq_u64(b0, b1));
+            kara_acc_pair(&mut u0, &mut u2, f0, b0, veorq_u64(f0, f1), veorq_u64(b0, b1));
             t += 2;
         }
-        for (left, right) in [(&mut u0_a, u0_b), (&mut u2_a, u2_b)] {
-            left.ll = veorq_u64(left.ll, right.ll);
-            left.hh = veorq_u64(left.hh, right.hh);
-            left.cross = veorq_u64(left.cross, right.cross);
-        }
-        let reduced = reduce_wide_pair(tri_to_wide(u0_a), tri_to_wide(u2_a));
+        let reduced = reduce_wide_pair(kara_to_wide(u0), kara_to_wide(u2));
         (
             transmute::<uint64x2_t, F128>(reduced[0]),
             transmute::<uint64x2_t, F128>(reduced[1]),

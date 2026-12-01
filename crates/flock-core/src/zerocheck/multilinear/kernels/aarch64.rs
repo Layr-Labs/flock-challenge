@@ -1552,6 +1552,17 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_pieces7<
     }
 }
 
+/// Kill switch for the straight-line steady-state groups of the K pass
+/// (`FLOCK_NO_ZC_K_BODY_STRAIGHT=1` restores the per-lane `degen` test and the
+/// group-level `b == 1` shortcut in them). Bit-identical for every input: the
+/// general four-row fold/accumulate path they skip computes the same values.
+/// Read once per process.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+pub(crate) fn zc_k_body_straight_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_K_BODY_STRAIGHT").is_none())
+}
+
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 pub(crate) fn zc_k_xb_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -6047,6 +6058,49 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
     head_compact: bool,
     head_b: F128,
 ) -> bool {
+    unsafe {
+        if DEAD_TAIL && XB && zc_k_body_straight_enabled() {
+            fold2_compact_and_round45_chunk_neon_8_fused_r1_impl::<DEAD_TAIL, PACK, F7, XB, ONE_SKIP, true>(
+                table_r1, rho2, anchors, deltas, a_out, b_out, eq_prep, out_pairs, degen, out, bpack,
+                tail_compact, head_compact, head_b,
+            )
+        } else {
+            fold2_compact_and_round45_chunk_neon_8_fused_r1_impl::<DEAD_TAIL, PACK, F7, XB, ONE_SKIP, false>(
+                table_r1, rho2, anchors, deltas, a_out, b_out, eq_prep, out_pairs, degen, out, bpack,
+                tail_compact, head_compact, head_b,
+            )
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[target_feature(enable = "aes")]
+#[allow(clippy::too_many_arguments)]
+// `b58` is assigned in groups of non-PACK instances that never read it.
+#[allow(unused_assignments)]
+unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_impl<
+    const DEAD_TAIL: bool,
+    const PACK: bool,
+    const F7: bool,
+    const XB: bool,
+    const ONE_SKIP: bool,
+    const BODY_STRAIGHT: bool,
+>(
+    table_r1: *const u8,
+    rho2: F128,
+    anchors: *const F128,
+    deltas: *const u8,
+    a_out: *mut F128,
+    b_out: *mut F128,
+    eq_prep: *const F128,
+    out_pairs: usize,
+    degen: bool,
+    out: *mut F128,
+    bpack: bool,
+    tail_compact: bool,
+    head_compact: bool,
+    head_b: F128,
+) -> bool {
     const { assert!(DEAD_TAIL || !PACK) };
     const { assert!(XB || !ONE_SKIP) };
     use core::arch::aarch64::*;
@@ -6134,11 +6188,17 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
 
         macro_rules! fold_lane {
             ($g:expr, $b_flat:ident, $is_head:expr) => {
-                fold_lane!($g, $b_flat, $is_head, false)
+                fold_lane!($g, $b_flat, $is_head, false, true)
+            };
+            ($g:expr, $b_flat:ident, $is_head:expr, $db0_zero:expr) => {
+                fold_lane!($g, $b_flat, $is_head, $db0_zero, true)
             };
             // `$db0_zero`: the lane's first pair is pair 8, whose b delta is
             // zero (both its b rows are all ones): a zero delta looks up nothing.
-            ($g:expr, $b_flat:ident, $is_head:expr, $db0_zero:expr) => {{
+            // `$deg` false (steady-state body groups, see `k_body_straight_enabled`):
+            // the `degen` b-constant-group shortcut is compiled out; the general
+            // lookup path it falls back to yields the same b value.
+            ($g:expr, $b_flat:ident, $is_head:expr, $db0_zero:expr, $deg:literal) => {{
                 let g = $g;
                 let (anc_a0, anc_b0, anc_a1, anc_b1, da0, db0, da1, db1) = if $is_head {
                     // Head lane `g % 64` (pairs `2 (g % 64)`, `+ 1`): a only.
@@ -6173,7 +6233,7 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
                 let xa0 = lookup8_acc_g::<F7>(table_r1, da0, anc_a0);
                 let xa1 = lookup8_acc_g::<F7>(table_r1, da1, anc_a1);
                 let av = mul_prep86_xor1_q(rho2_p0, rho2_p1, veorq_u64(xa0, xa1), k86, xa0);
-                let bv = if degen && (db0 | db1) == 0 {
+                let bv = if $deg && degen && (db0 | db1) == 0 {
                     let bd = veorq_u64(anc_b0, anc_b1);
                     if is_zero_q(bd) {
                         anc_b0
@@ -6227,14 +6287,14 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
                 // Lane 4 (`t = bt0 + 1`, its first pair is pair 8). The table's
                 // index-0 entries are zero when the dead tail is skipped.
                 let (a0, b0) =
-                    fold_lane!(4 * t, b_flat, is_head, DEAD_TAIL && static_one_tail && $is_pair8);
-                let (a1, b1) = fold_lane!(4 * t + 1, b_flat, is_head);
+                    fold_lane!(4 * t, b_flat, is_head, DEAD_TAIL && static_one_tail && $is_pair8, $check_b_flat);
+                let (a1, b1) = fold_lane!(4 * t + 1, b_flat, is_head, false, $check_b_flat);
                 store_pair_nt_off::<0>(ao, a0, a1);
                 if !bpack || !is_bt0 {
                     store_pair_nt_off::<0>(bo, b0, b1);
                 }
-                let (a2, b2) = fold_lane!(4 * t + 2, b_flat, is_head);
-                let (a3, b3) = fold_lane!(4 * t + 3, b_flat, is_head);
+                let (a2, b2) = fold_lane!(4 * t + 2, b_flat, is_head, false, $check_b_flat);
+                let (a3, b3) = fold_lane!(4 * t + 3, b_flat, is_head, false, $check_b_flat);
                 store_pair_nt_off::<32>(ao, a2, a3);
                 if !bpack {
                     store_pair_nt_off::<32>(bo, b2, b3);
@@ -6402,12 +6462,31 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
                             k_group!(@ base, o0 + 4 * (base - t0), true, false, true, false, false, false, true);
                         }
                         let mut t = base + 1;
-                        while t < base + 7 {
-                            // `t` is odd (`t0+{1,3,5,9,11,13}`), so never `bt0+14`;
-                            // `t+1` is even (`t0+{2,4,6,10,12,14}`), so never `bt0+1`.
-                            k_group!(@ t, o0 + 4 * (t - t0), true, false, false, false, t == bt0 + 1, false, true);
-                            k_group!(@ t + 1, o0 + 4 * (t + 1 - t0), true, false, false, false, false, t + 1 == bt0 + 14, true);
+                        macro_rules! steady {
+                            ($tt:expr) => {
+                                if BODY_STRAIGHT {
+                                    k_group!(@ $tt, o0 + 4 * ($tt - t0), true, false, false, false, false, false, false)
+                                } else {
+                                    k_group!(@ $tt, o0 + 4 * ($tt - t0), true, false, false, false, false, false, true)
+                                }
+                            };
+                        }
+                        if win == 0 {
+                            // Peeled: first group's first pair is pair 8.
+                            k_group!(@ t, o0 + 4 * (t - t0), true, false, false, false, true, false, true);
+                            steady!(t + 1);
                             t += 2;
+                        }
+                        let t_end = if win == 1 { base + 5 } else { base + 7 };
+                        while t < t_end {
+                            steady!(t);
+                            steady!(t + 1);
+                            t += 2;
+                        }
+                        if win == 1 {
+                            // Peeled: `t + 1 == bt0 + 14` (lane 59 closes the block).
+                            steady!(t);
+                            k_group!(@ t + 1, o0 + 4 * (t + 1 - t0), true, false, false, false, false, true, true);
                         }
                         if win == 0 {
                             k_group!(@ base + 7, o0 + 28, true, false, false, false, false, false, true);
@@ -10459,7 +10538,7 @@ mod tests {
                             };
                             macro_rules! go {
                                 ($f7:literal, $tp:expr) => {
-                                    fold_round2_compact_chunk_neon_lookahead_8_xb_impl::<$f7>(
+                                    fold_round2_compact_chunk_neon_lookahead_8_xb_impl::<$f7, false>(
                                         $tp,
                                         a_packed.as_ptr(),
                                         b_packed.as_ptr(),
@@ -10569,7 +10648,7 @@ mod tests {
                                 o.as_mut_ptr(), bpack, false, false, F128::ONE,
                             )
                         } else {
-                            fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, true, false, false>(
+                            fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, true, false, false, false>(
                                 r1.as_ptr().cast(), rho2, anchors.as_ptr(), deltas.as_ptr(),
                                 a.as_mut_ptr(), b.as_mut_ptr(), eq_prep.as_ptr(), out_pairs, degen,
                                 o.as_mut_ptr(), bpack, false, false, F128::ONE,
@@ -10638,7 +10717,7 @@ mod tests {
                             let hf = &flag as *const core::sync::atomic::AtomicBool;
                             macro_rules! go {
                                 ($f7:literal, $tp:expr) => {
-                                    fold_round2_compact_chunk_neon_lookahead_8_xb_impl::<$f7>(
+                                    fold_round2_compact_chunk_neon_lookahead_8_xb_impl::<$f7, false>(
                                         $tp, a_packed.as_ptr(), b_packed.as_ptr(), anc, del, eq_lo.as_ptr(),
                                         rho_prep.as_ptr(), LO_SIZE, true, true, hf, true, true,
                                         out.as_mut_ptr(),
@@ -11852,14 +11931,14 @@ mod tests {
                                 OUT_PAIRS, true, out.as_mut_ptr(),
                             ),
                             (false, false) => {
-                                fold2_compact_and_round45_chunk_neon_8_fused_r1::<false, false, false, false>(
+                                fold2_compact_and_round45_chunk_neon_8_fused_r1::<false, false, false, false, false>(
                                     r1.as_ptr().cast(), rho2, anchors.as_ptr(), deltas.as_ptr(),
                                     a.as_mut_ptr(), b.as_mut_ptr(), eq_prep.as_ptr(), OUT_PAIRS, true,
                                     out.as_mut_ptr(), false, false, false, F128::ONE,
                                 );
                             }
                             (false, true) => {
-                                fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, false, false, false>(
+                                fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, false, false, false, false>(
                                     r1.as_ptr().cast(), rho2, anchors.as_ptr(), deltas.as_ptr(),
                                     a.as_mut_ptr(), b.as_mut_ptr(), eq_prep.as_ptr(), OUT_PAIRS, true,
                                     out.as_mut_ptr(), false, false, false, F128::ONE,
@@ -11943,12 +12022,12 @@ mod tests {
                 let (mut ap, mut bp) = (vec![poison; n_out], vec![poison; n_out]);
                 let (mut o_full, mut o_pack) = ([F128::ZERO; 8], [F128::ZERO; 8]);
                 unsafe {
-                    fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, false, false, false>(
+                    fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, false, false, false, false>(
                         r1.as_ptr().cast(), rho2, anchors.as_ptr(), deltas.as_ptr(),
                         a.as_mut_ptr(), b.as_mut_ptr(), eq_prep.as_ptr(), out_pairs, degen,
                         o_full.as_mut_ptr(), false, false, false, F128::ONE,
                     );
-                    fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, true, false, false>(
+                    fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, true, false, false, false>(
                         r1.as_ptr().cast(), rho2, anchors.as_ptr(), deltas.as_ptr(),
                         ap.as_mut_ptr(), bp.as_mut_ptr(), eq_prep.as_ptr(), out_pairs, degen,
                         o_pack.as_mut_ptr(), false, false, false, F128::ONE,
@@ -12032,7 +12111,7 @@ mod tests {
                     let (mut a, mut b) = (vec![poison; n_out], vec![poison; n_out]);
                     let mut o = [F128::ZERO; 8];
                     let ok = unsafe {
-                        fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, true, false, false>(
+                        fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, true, false, false, false>(
                             r1.as_ptr().cast(), rho2, anchors.as_ptr(), deltas.as_ptr(),
                             a.as_mut_ptr(), b.as_mut_ptr(), eq_prep.as_ptr(), out_pairs, degen,
                             o.as_mut_ptr(), bpack, false, false, F128::ONE,
@@ -12111,7 +12190,7 @@ mod tests {
                                 o.as_mut_ptr(), bpack, false, false, F128::ONE,
                             )
                         } else {
-                            fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, true, false, false>(
+                            fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, true, false, false, false>(
                                 r1.as_ptr().cast(), rho2, anchors.as_ptr(), deltas.as_ptr(),
                                 a.as_mut_ptr(), b.as_mut_ptr(), eq_prep.as_ptr(), out_pairs, degen,
                                 o.as_mut_ptr(), bpack, false, false, F128::ONE,
