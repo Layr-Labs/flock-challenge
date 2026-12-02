@@ -2103,14 +2103,59 @@ pub(crate) fn table_bank_ptrs(tables: &[F128]) -> [*const F128; FOLD_N_BYTES] {
     }
 }
 
-/// Core 16-bank reduction into `(u0, u1)` via precomputed per-bank pointers
-/// (7 `veor3q_u64` ops, depth 3, 2-insn `ubfx`+`ldr` per byte).
+/// Kill switch: `FLOCK_NO_RS_UNSCALED=1` keeps scaled `ldr q, [bank, idx, lsl #4]`
+/// gathers in ring-switch direct-fold8 (`fold_slots_assign`, `fold_slots_add_assign`,
+/// `compose_fold_byte_table_fused`, `round0_add_basis`).
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline]
+pub(crate) fn rs_unscaled_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_RS_UNSCALED").is_none())
+}
+
+/// Unscaled byte-offset table load (`ubfiz` / `and 0xff0, w, lsr #k` + `ldr q, [t, off]`),
+/// avoiding the extra scaled-load uop (`lsl #4`) on Apple Silicon cores.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn rs_ld<const SHIFT: usize>(t: *const F128, w: usize) -> core::arch::aarch64::uint64x2_t {
+    let out: core::arch::aarch64::uint64x2_t;
+    unsafe {
+        if SHIFT == 0 {
+            core::arch::asm!(
+                "ubfiz {idx}, {w}, #4, #8",
+                "ldr {out:q}, [{t}, {idx}]",
+                w = in(reg) w,
+                t = in(reg) t,
+                idx = out(reg) _,
+                out = lateout(vreg) out,
+                options(pure, readonly, nostack, preserves_flags),
+            );
+        } else {
+            core::arch::asm!(
+                "and {idx}, {mask}, {w}, lsr #{shift}",
+                "ldr {out:q}, [{t}, {idx}]",
+                shift = const (SHIFT + 60) % 64,
+                mask = in(reg) 0xff0usize,
+                w = in(reg) w,
+                t = in(reg) t,
+                idx = out(reg) _,
+                out = lateout(vreg) out,
+                options(pure, readonly, nostack, preserves_flags),
+            );
+        }
+    }
+    out
+}
+
+/// Core 16-bank reduction into `(u0, u1)` via precomputed per-bank pointers.
+/// When `UNSCALED == true`, uses unscaled byte-offset loads (`rs_ld`) to avoid
+/// Apple Silicon's extra `lsl #4` scaled-load uop.
 ///
 /// # Safety
 /// Every `banks[k]` must point to 256 valid `F128` entries.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 #[inline(always)]
-unsafe fn fold_one_slot_halves_banks(
+unsafe fn fold_one_slot_halves_banks_mode<const UNSCALED: bool>(
     elem: F128,
     banks: &[*const F128; FOLD_N_BYTES],
 ) -> (core::arch::aarch64::uint64x2_t, core::arch::aarch64::uint64x2_t) {
@@ -2118,6 +2163,36 @@ unsafe fn fold_one_slot_halves_banks(
     let lo = elem.lo as usize;
     let hi = elem.hi as usize;
     unsafe {
+        if UNSCALED {
+            let t0 = veor3q_u64(
+                rs_ld::<0>(banks[0], lo),
+                rs_ld::<8>(banks[1], lo),
+                rs_ld::<16>(banks[2], lo),
+            );
+            let t1 = veor3q_u64(
+                rs_ld::<24>(banks[3], lo),
+                rs_ld::<32>(banks[4], lo),
+                rs_ld::<40>(banks[5], lo),
+            );
+            let t2 = veor3q_u64(
+                rs_ld::<48>(banks[6], lo),
+                rs_ld::<56>(banks[7], lo),
+                rs_ld::<0>(banks[8], hi),
+            );
+            let u0 = veor3q_u64(t0, t1, t2);
+            let t3 = veor3q_u64(
+                rs_ld::<8>(banks[9], hi),
+                rs_ld::<16>(banks[10], hi),
+                rs_ld::<24>(banks[11], hi),
+            );
+            let t4 = veor3q_u64(
+                rs_ld::<32>(banks[12], hi),
+                rs_ld::<40>(banks[13], hi),
+                rs_ld::<48>(banks[14], hi),
+            );
+            let u1 = veor3q_u64(t3, t4, rs_ld::<56>(banks[15], hi));
+            return (u0, u1);
+        }
         let load = |bank: usize, byte: usize| -> uint64x2_t {
             vld1q_u64(banks[bank].add(byte).cast::<u64>())
         };
@@ -2152,6 +2227,23 @@ unsafe fn fold_one_slot_halves_banks(
     }
 }
 
+/// One folded output slot via precomputed per-bank pointers (const-generic unscaled mode).
+///
+/// # Safety
+/// Every `banks[k]` must point to 256 valid `F128` entries (from [`table_bank_ptrs`]).
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+pub(crate) unsafe fn fold_one_slot_banks_mode<const UNSCALED: bool>(
+    elem: F128,
+    banks: &[*const F128; FOLD_N_BYTES],
+) -> F128 {
+    use core::arch::aarch64::{uint64x2_t, veorq_u64};
+    unsafe {
+        let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(elem, banks);
+        core::mem::transmute::<uint64x2_t, F128>(veorq_u64(u0, u1))
+    }
+}
+
 /// One folded output slot via precomputed per-bank pointers.
 ///
 /// # Safety
@@ -2162,10 +2254,12 @@ pub(crate) unsafe fn fold_one_slot_banks(
     elem: F128,
     banks: &[*const F128; FOLD_N_BYTES],
 ) -> F128 {
-    use core::arch::aarch64::{uint64x2_t, veorq_u64};
     unsafe {
-        let (u0, u1) = fold_one_slot_halves_banks(elem, banks);
-        core::mem::transmute::<uint64x2_t, F128>(veorq_u64(u0, u1))
+        if rs_unscaled_enabled() {
+            fold_one_slot_banks_mode::<true>(elem, banks)
+        } else {
+            fold_one_slot_banks_mode::<false>(elem, banks)
+        }
     }
 }
 
@@ -2309,9 +2403,33 @@ pub(crate) fn rs_dual_eor3_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FLOCK_NO_RS_DUAL_EOR3").is_none())
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(never)]
+fn fold_slots_assign_sha3<const UNSCALED: bool>(eq_lo: &[F128], tables: &[F128], out: &mut [F128]) {
+    use core::arch::aarch64::{veorq_u64, vst1q_u64};
+    let n = out.len();
+    let eq_ptr = eq_lo.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let banks = table_bank_ptrs(tables);
+    let mut i = 0usize;
+    unsafe {
+        while i + 1 < n {
+            let (u0a, u1a) = fold_one_slot_halves_banks_mode::<UNSCALED>(*eq_ptr.add(i), &banks);
+            let (u0b, u1b) = fold_one_slot_halves_banks_mode::<UNSCALED>(*eq_ptr.add(i + 1), &banks);
+            vst1q_u64(out_ptr.add(i).cast::<u64>(), veorq_u64(u0a, u1a));
+            vst1q_u64(out_ptr.add(i + 1).cast::<u64>(), veorq_u64(u0b, u1b));
+            i += 2;
+        }
+        if i < n {
+            let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(*eq_ptr.add(i), &banks);
+            vst1q_u64(out_ptr.add(i).cast::<u64>(), veorq_u64(u0, u1));
+        }
+    }
+}
+
 /// Fold `eq_lo` into `out` via `tables` (assign). When `FLOCK_NO_RS_DUAL_EOR3`
-/// is unset, uses precomputed per-bank pointers (`ubfx`+`ldr`), unchecked raw
-/// pointers, and dual-slot NEON vector stores.
+/// is unset, uses precomputed per-bank pointers, unchecked raw pointers, and
+/// dual-slot NEON vector stores.
 #[inline]
 pub(crate) fn fold_slots_assign(eq_lo: &[F128], tables: &[F128], out: &mut [F128]) {
     assert_eq!(eq_lo.len(), out.len());
@@ -2324,26 +2442,10 @@ pub(crate) fn fold_slots_assign(eq_lo: &[F128], tables: &[F128], out: &mut [F128
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     {
-        use core::arch::aarch64::{veorq_u64, vst1q_u64};
-        let n = out.len();
-        let eq_ptr = eq_lo.as_ptr();
-        let out_ptr = out.as_mut_ptr();
-        let banks = table_bank_ptrs(tables);
-        let mut i = 0usize;
-        // SAFETY: `eq_lo.len() == out.len() == n` and `tables.len() == FOLD_TABLE_LEN`
-        // asserted above; `F128` is `#[repr(C, align(16))]` matching `uint64x2_t`.
-        unsafe {
-            while i + 1 < n {
-                let (u0a, u1a) = fold_one_slot_halves_banks(*eq_ptr.add(i), &banks);
-                let (u0b, u1b) = fold_one_slot_halves_banks(*eq_ptr.add(i + 1), &banks);
-                vst1q_u64(out_ptr.add(i).cast::<u64>(), veorq_u64(u0a, u1a));
-                vst1q_u64(out_ptr.add(i + 1).cast::<u64>(), veorq_u64(u0b, u1b));
-                i += 2;
-            }
-            if i < n {
-                let (u0, u1) = fold_one_slot_halves_banks(*eq_ptr.add(i), &banks);
-                vst1q_u64(out_ptr.add(i).cast::<u64>(), veorq_u64(u0, u1));
-            }
+        if rs_unscaled_enabled() {
+            fold_slots_assign_sha3::<true>(eq_lo, tables, out);
+        } else {
+            fold_slots_assign_sha3::<false>(eq_lo, tables, out);
         }
     }
     #[cfg(not(all(target_arch = "aarch64", target_feature = "sha3")))]
@@ -2359,6 +2461,40 @@ pub(crate) fn fold_slots_assign(eq_lo: &[F128], tables: &[F128], out: &mut [F128
         }
         if i < n {
             out[i] = fold_one_slot(eq_lo[i], tables);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(never)]
+fn fold_slots_add_assign_sha3<const UNSCALED: bool>(
+    eq_lo: &[F128],
+    tables: &[F128],
+    out: &mut [F128],
+) {
+    use core::arch::aarch64::{veor3q_u64, vld1q_u64, vst1q_u64};
+    let n = out.len();
+    let eq_ptr = eq_lo.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let banks = table_bank_ptrs(tables);
+    let mut i = 0usize;
+    unsafe {
+        while i + 1 < n {
+            let p0 = out_ptr.add(i).cast::<u64>();
+            let p1 = out_ptr.add(i + 1).cast::<u64>();
+            let prev0 = vld1q_u64(p0);
+            let prev1 = vld1q_u64(p1);
+            let (u0a, u1a) = fold_one_slot_halves_banks_mode::<UNSCALED>(*eq_ptr.add(i), &banks);
+            let (u0b, u1b) = fold_one_slot_halves_banks_mode::<UNSCALED>(*eq_ptr.add(i + 1), &banks);
+            vst1q_u64(p0, veor3q_u64(u0a, u1a, prev0));
+            vst1q_u64(p1, veor3q_u64(u0b, u1b, prev1));
+            i += 2;
+        }
+        if i < n {
+            let p = out_ptr.add(i).cast::<u64>();
+            let prev = vld1q_u64(p);
+            let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(*eq_ptr.add(i), &banks);
+            vst1q_u64(p, veor3q_u64(u0, u1, prev));
         }
     }
 }
@@ -2379,32 +2515,10 @@ pub(crate) fn fold_slots_add_assign(eq_lo: &[F128], tables: &[F128], out: &mut [
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     {
-        use core::arch::aarch64::{veor3q_u64, vld1q_u64, vst1q_u64};
-        let n = out.len();
-        let eq_ptr = eq_lo.as_ptr();
-        let out_ptr = out.as_mut_ptr();
-        let banks = table_bank_ptrs(tables);
-        let mut i = 0usize;
-        // SAFETY: `eq_lo.len() == out.len() == n` and `tables.len() == FOLD_TABLE_LEN`
-        // asserted above; `F128` is `#[repr(C, align(16))]` matching `uint64x2_t`.
-        unsafe {
-            while i + 1 < n {
-                let p0 = out_ptr.add(i).cast::<u64>();
-                let p1 = out_ptr.add(i + 1).cast::<u64>();
-                let prev0 = vld1q_u64(p0);
-                let prev1 = vld1q_u64(p1);
-                let (u0a, u1a) = fold_one_slot_halves_banks(*eq_ptr.add(i), &banks);
-                let (u0b, u1b) = fold_one_slot_halves_banks(*eq_ptr.add(i + 1), &banks);
-                vst1q_u64(p0, veor3q_u64(u0a, u1a, prev0));
-                vst1q_u64(p1, veor3q_u64(u0b, u1b, prev1));
-                i += 2;
-            }
-            if i < n {
-                let p = out_ptr.add(i).cast::<u64>();
-                let prev = vld1q_u64(p);
-                let (u0, u1) = fold_one_slot_halves_banks(*eq_ptr.add(i), &banks);
-                vst1q_u64(p, veor3q_u64(u0, u1, prev));
-            }
+        if rs_unscaled_enabled() {
+            fold_slots_add_assign_sha3::<true>(eq_lo, tables, out);
+        } else {
+            fold_slots_add_assign_sha3::<false>(eq_lo, tables, out);
         }
     }
     #[cfg(not(all(target_arch = "aarch64", target_feature = "sha3")))]
@@ -2556,7 +2670,11 @@ fn pcs_compose_fused_enabled() -> bool {
 /// nibble-joined entries directly into `out`.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 #[inline(never)]
-fn compose_fold_byte_table_fused(e_hi: F128, base: &[F128], out: &mut [F128]) {
+fn compose_fold_byte_table_fused<const UNSCALED: bool>(
+    e_hi: F128,
+    base: &[F128],
+    out: &mut [F128],
+) {
     use core::arch::aarch64::{uint64x2_t, vdupq_n_u64, veorq_u64, vst1q_u64};
     debug_assert_eq!(base.len(), FOLD_TABLE_LEN);
     debug_assert_eq!(out.len(), FOLD_TABLE_LEN);
@@ -2570,27 +2688,27 @@ fn compose_fold_byte_table_fused(e_hi: F128, base: &[F128], out: &mut [F128]) {
         for _k in 0..FOLD_N_BYTES {
             let bp0 = bp;
             let bp1 = mul_by_x(bp0);
-            let (u0, u1) = fold_one_slot_halves_banks(bp0, &banks);
+            let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(bp0, &banks);
             let g0 = veorq_u64(u0, u1);
-            let (u0, u1) = fold_one_slot_halves_banks(bp1, &banks);
+            let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(bp1, &banks);
             let g1 = veorq_u64(u0, u1);
             let bp2 = mul_by_x(bp1);
             let bp3 = mul_by_x(bp2);
-            let (u0, u1) = fold_one_slot_halves_banks(bp2, &banks);
+            let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(bp2, &banks);
             let g2 = veorq_u64(u0, u1);
-            let (u0, u1) = fold_one_slot_halves_banks(bp3, &banks);
+            let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(bp3, &banks);
             let g3 = veorq_u64(u0, u1);
             let bp4 = mul_by_x(bp3);
             let bp5 = mul_by_x(bp4);
-            let (u0, u1) = fold_one_slot_halves_banks(bp4, &banks);
+            let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(bp4, &banks);
             let g4 = veorq_u64(u0, u1);
-            let (u0, u1) = fold_one_slot_halves_banks(bp5, &banks);
+            let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(bp5, &banks);
             let g5 = veorq_u64(u0, u1);
             let bp6 = mul_by_x(bp5);
             let bp7 = mul_by_x(bp6);
-            let (u0, u1) = fold_one_slot_halves_banks(bp6, &banks);
+            let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(bp6, &banks);
             let g6 = veorq_u64(u0, u1);
-            let (u0, u1) = fold_one_slot_halves_banks(bp7, &banks);
+            let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(bp7, &banks);
             let g7 = veorq_u64(u0, u1);
             bp = mul_by_x(bp7);
 
@@ -2664,7 +2782,11 @@ pub(crate) fn compose_fold_byte_table_into(e_hi: F128, base: &[F128], out: &mut 
         && compose_nibble_join_enabled()
         && pcs_compose_fused_enabled()
     {
-        compose_fold_byte_table_fused(e_hi, base, out);
+        if rs_unscaled_enabled() {
+            compose_fold_byte_table_fused::<true>(e_hi, base, out);
+        } else {
+            compose_fold_byte_table_fused::<false>(e_hi, base, out);
+        }
         return;
     }
     compose_fold_byte_table_into_mode(e_hi, base, out, compose_x_ladder_enabled());

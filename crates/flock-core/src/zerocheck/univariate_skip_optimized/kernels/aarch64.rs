@@ -684,6 +684,13 @@ unsafe fn mul_xb_u8(
     out
 }
 
+/// Kill switch: `FLOCK_NO_AB_K7_SNAKE=1` disables alternating forward/reverse
+/// bank traversal and next-bank L1D prefetching in [`sweep_ab_nomul_k7_chunk`].
+fn ab_k7_snake_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_K7_SNAKE").is_none())
+}
+
 /// 7-bank (`28 KiB`) folded round-one AB sweep over `w_start..w_end` (each `w`
 /// covering all `1 << bank_bits` banks `u`), replacing the 16-bank (`64 KiB`)
 /// per-row table sweep with two 7-row halves bridged by one `mul_by_x7` per
@@ -706,7 +713,7 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn sweep_one_w<const STORE: bool>(
+    unsafe fn sweep_one_w<const STORE: bool, const REV: bool, const PF: bool>(
         ab_w_base: *const u8,
         tw: *const u8,
         banks_base: *mut u8,
@@ -777,7 +784,21 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
                 }};
             }
 
-            for u in 0..n_banks {
+            for step in 0..n_banks {
+                let u = if REV { n_banks - 1 - step } else { step };
+                if PF && step + 1 < n_banks {
+                    let un = if REV { u - 1 } else { u + 1 };
+                    let nf = if (un & 1) == 0 { f0_bytes } else { f1_bytes };
+                    let p = ab_w_base.add(un * 1024 + nf);
+                    core::arch::asm!(
+                        "prfm pldl1keep, [{p}]",
+                        "prfm pldl1keep, [{p}, #256]",
+                        "prfm pldl1keep, [{p}, #512]",
+                        "prfm pldl1keep, [{p}, #768]",
+                        p = in(reg) p,
+                        options(nostack, readonly, preserves_flags),
+                    );
+                }
                 let first_off = if (u & 1) == 0 { f0_bytes } else { f1_bytes };
                 let mut mid = ab_w_base.add(u * 1024 + first_off + 7 * 64);
                 let mut slot = banks_base.add(u * 1024);
@@ -848,32 +869,75 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
         if w_start >= w_end {
             return;
         }
+        let snake = ab_k7_snake_enabled();
         let mut w = w_start;
-        if STORE_FIRST {
-            sweep_one_w::<true>(
-                ab_chunk_base.add((w << bank_bits) * 1024),
-                tables_base.add(w * 7 * 4096),
-                banks_base,
-                n_banks,
-                f0_bytes,
-                f1_bytes,
-                xb7,
-                k87,
-            );
-            w += 1;
-        }
-        while w < w_end {
-            sweep_one_w::<false>(
-                ab_chunk_base.add((w << bank_bits) * 1024),
-                tables_base.add(w * 7 * 4096),
-                banks_base,
-                n_banks,
-                f0_bytes,
-                f1_bytes,
-                xb7,
-                k87,
-            );
-            w += 1;
+        if snake {
+            if STORE_FIRST {
+                sweep_one_w::<true, false, true>(
+                    ab_chunk_base.add((w << bank_bits) * 1024),
+                    tables_base.add(w * 7 * 4096),
+                    banks_base,
+                    n_banks,
+                    f0_bytes,
+                    f1_bytes,
+                    xb7,
+                    k87,
+                );
+                w += 1;
+            }
+            while w < w_end {
+                if ((w - w_start) & 1) != 0 {
+                    sweep_one_w::<false, true, true>(
+                        ab_chunk_base.add((w << bank_bits) * 1024),
+                        tables_base.add(w * 7 * 4096),
+                        banks_base,
+                        n_banks,
+                        f0_bytes,
+                        f1_bytes,
+                        xb7,
+                        k87,
+                    );
+                } else {
+                    sweep_one_w::<false, false, true>(
+                        ab_chunk_base.add((w << bank_bits) * 1024),
+                        tables_base.add(w * 7 * 4096),
+                        banks_base,
+                        n_banks,
+                        f0_bytes,
+                        f1_bytes,
+                        xb7,
+                        k87,
+                    );
+                }
+                w += 1;
+            }
+        } else {
+            if STORE_FIRST {
+                sweep_one_w::<true, false, false>(
+                    ab_chunk_base.add((w << bank_bits) * 1024),
+                    tables_base.add(w * 7 * 4096),
+                    banks_base,
+                    n_banks,
+                    f0_bytes,
+                    f1_bytes,
+                    xb7,
+                    k87,
+                );
+                w += 1;
+            }
+            while w < w_end {
+                sweep_one_w::<false, false, false>(
+                    ab_chunk_base.add((w << bank_bits) * 1024),
+                    tables_base.add(w * 7 * 4096),
+                    banks_base,
+                    n_banks,
+                    f0_bytes,
+                    f1_bytes,
+                    xb7,
+                    k87,
+                );
+                w += 1;
+            }
         }
     }
 }
