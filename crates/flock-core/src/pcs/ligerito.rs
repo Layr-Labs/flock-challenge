@@ -11159,6 +11159,29 @@ fn direct_fold8_rest_claims_round0(
         && b_out.len().is_multiple_of(2)
         && last_claim.eq_lo.len() == b_out.len()
     {
+        // Direct prepared-multiply fold8 (4d746b8c): evaluate every claim
+        // against its shared base table at `eq_lo[slot] * eq_hi[block]`
+        // instead of composing a per-block table (same values).
+        #[cfg(target_feature = "sha3")]
+        if super::ring_switch::direct_mul_fold8_enabled() {
+            for (claim, table) in init_claims.iter().zip(init_tables.iter()) {
+                super::ring_switch::fold_slots_scaled_add_assign(
+                    claim.eq_hi[block],
+                    &claim.eq_lo,
+                    table,
+                    b_out,
+                );
+            }
+            let prep = super::ring_switch::PreparedMulF128::new(last_claim.eq_hi[block]);
+            let banks = super::ring_switch::table_bank_ptrs(last_table);
+            let eq_lo: &[F128] = &last_claim.eq_lo;
+            // SAFETY: `last_claim.eq_lo.len() == b_out.len()` is checked above and
+            // `round0_add_basis` invokes the closure only for `slot < b_out.len()`.
+            return crate::field::f128_slice::round0_add_basis(f_out, b_out, |slot| {
+                let elem = unsafe { *eq_lo.get_unchecked(slot) };
+                unsafe { super::ring_switch::fold_one_slot_banks(prep.mul(elem), &banks) }
+            });
+        }
         for (claim, table) in init_claims.iter().zip(init_tables.iter()) {
             super::ring_switch::compose_fold_byte_table_into(claim.eq_hi[block], table, scratch);
             super::ring_switch::fold_slots_add_assign(&claim.eq_lo, scratch, b_out);
@@ -11612,6 +11635,16 @@ fn materialize_direct_fold8(
                     slot += 8;
                 }
             }
+            #[cfg(target_feature = "sha3")]
+            if super::ring_switch::direct_mul_fold8_enabled() {
+                super::ring_switch::fold_slots_scaled_assign(
+                    first_claim.eq_hi[block],
+                    &first_claim.eq_lo,
+                    first_table,
+                    b_out,
+                );
+                return direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out);
+            }
             super::ring_switch::compose_fold_byte_table_into(
                 first_claim.eq_hi[block],
                 first_table,
@@ -11694,6 +11727,16 @@ fn materialize_direct_fold8(
                 slot += 4;
             }
         }
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3"))]
+        if super::ring_switch::direct_mul_fold8_enabled() {
+            super::ring_switch::fold_slots_scaled_assign(
+                first_claim.eq_hi[block],
+                &first_claim.eq_lo,
+                first_table,
+                b_out,
+            );
+            return direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out);
+        }
         super::ring_switch::compose_fold_byte_table_into(
             first_claim.eq_hi[block],
             first_table,
@@ -11738,6 +11781,16 @@ fn materialize_direct_fold8(
         debug_assert!(!has_ordinary);
         let (first_claim, rest_claims) = claims.split_first().unwrap();
         let (first_table, rest_tables) = direct_tables.split_first().unwrap();
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3"))]
+        if super::ring_switch::direct_mul_fold8_enabled() {
+            super::ring_switch::fold_slots_scaled_assign(
+                first_claim.eq_hi[block],
+                &first_claim.eq_lo,
+                first_table,
+                b_out,
+            );
+            return direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out);
+        }
         super::ring_switch::compose_fold_byte_table_into(
             first_claim.eq_hi[block],
             first_table,

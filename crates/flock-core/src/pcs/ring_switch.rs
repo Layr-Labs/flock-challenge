@@ -2424,6 +2424,130 @@ pub(crate) fn fold_slots_add_assign(eq_lo: &[F128], tables: &[F128], out: &mut [
     }
 }
 
+/// Kill switch for the direct prepared-multiply fold8 (kshitij-hash, 4d746b8c):
+/// instead of composing a fresh 64 KiB byte table per block and claim
+/// (`compose_fold_byte_table_into`), each slot evaluates
+/// `fold_one_slot(eq_lo[slot] * e_hi, base)` against the claim's shared base
+/// table. Same value by the identity documented on
+/// [`compose_fold_byte_table_into`]; `FLOCK_NO_DIRECT_MUL_FOLD8` (any value)
+/// restores the per-block table builds.
+#[inline]
+pub(crate) fn direct_mul_fold8_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_DIRECT_MUL_FOLD8").is_none())
+}
+
+/// A fixed field multiplier `e_hi` prepared once for the five-PMULL constant
+/// multiply (`const_prep` / `mul_const_prep`: fully reduced, exact products).
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3"))]
+#[derive(Clone, Copy)]
+pub(crate) struct PreparedMulF128(crate::field::gf2_128::aarch64::ConstPrep);
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3"))]
+impl PreparedMulF128 {
+    #[inline(always)]
+    pub(crate) fn new(t: F128) -> Self {
+        use core::arch::aarch64::uint64x2_t;
+        // SAFETY: `aes` is enabled; `F128` is `#[repr(C, align(16))]` `(lo, hi)`.
+        unsafe {
+            Self(crate::field::gf2_128::aarch64::const_prep(
+                core::mem::transmute::<F128, uint64x2_t>(t),
+            ))
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn mul(&self, v: F128) -> F128 {
+        use core::arch::aarch64::uint64x2_t;
+        // SAFETY: as in `new`.
+        unsafe {
+            core::mem::transmute::<uint64x2_t, F128>(crate::field::gf2_128::aarch64::mul_const_prep(
+                self.0,
+                core::mem::transmute::<F128, uint64x2_t>(v),
+            ))
+        }
+    }
+}
+
+/// `out[i] = fold_one_slot(eq_lo[i] * e_hi, base_tables)`: the
+/// [`fold_slots_assign`] result over `compose_fold_byte_table_into(e_hi, base)`
+/// without building the composed table.
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3"))]
+#[inline]
+pub(crate) fn fold_slots_scaled_assign(
+    e_hi: F128,
+    eq_lo: &[F128],
+    base_tables: &[F128],
+    out: &mut [F128],
+) {
+    use core::arch::aarch64::{veorq_u64, vst1q_u64};
+    assert_eq!(eq_lo.len(), out.len());
+    assert_eq!(base_tables.len(), FOLD_TABLE_LEN);
+    let prep = PreparedMulF128::new(e_hi);
+    let n = out.len();
+    let eq_ptr = eq_lo.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let banks = table_bank_ptrs(base_tables);
+    let mut i = 0usize;
+    // SAFETY: `eq_lo.len() == out.len() == n` and `base_tables.len() == FOLD_TABLE_LEN`
+    // asserted above; `F128` is `#[repr(C, align(16))]` matching `uint64x2_t`.
+    unsafe {
+        while i + 1 < n {
+            let (u0a, u1a) = fold_one_slot_halves_banks(prep.mul(*eq_ptr.add(i)), &banks);
+            let (u0b, u1b) = fold_one_slot_halves_banks(prep.mul(*eq_ptr.add(i + 1)), &banks);
+            vst1q_u64(out_ptr.add(i).cast::<u64>(), veorq_u64(u0a, u1a));
+            vst1q_u64(out_ptr.add(i + 1).cast::<u64>(), veorq_u64(u0b, u1b));
+            i += 2;
+        }
+        if i < n {
+            let (u0, u1) = fold_one_slot_halves_banks(prep.mul(*eq_ptr.add(i)), &banks);
+            vst1q_u64(out_ptr.add(i).cast::<u64>(), veorq_u64(u0, u1));
+        }
+    }
+}
+
+/// `out[i] += fold_one_slot(eq_lo[i] * e_hi, base_tables)`: the
+/// [`fold_slots_add_assign`] result over `compose_fold_byte_table_into(e_hi, base)`
+/// without building the composed table.
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3"))]
+#[inline]
+pub(crate) fn fold_slots_scaled_add_assign(
+    e_hi: F128,
+    eq_lo: &[F128],
+    base_tables: &[F128],
+    out: &mut [F128],
+) {
+    use core::arch::aarch64::{veor3q_u64, vld1q_u64, vst1q_u64};
+    assert_eq!(eq_lo.len(), out.len());
+    assert_eq!(base_tables.len(), FOLD_TABLE_LEN);
+    let prep = PreparedMulF128::new(e_hi);
+    let n = out.len();
+    let eq_ptr = eq_lo.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let banks = table_bank_ptrs(base_tables);
+    let mut i = 0usize;
+    // SAFETY: as in `fold_slots_scaled_assign`.
+    unsafe {
+        while i + 1 < n {
+            let p0 = out_ptr.add(i).cast::<u64>();
+            let p1 = out_ptr.add(i + 1).cast::<u64>();
+            let prev0 = vld1q_u64(p0);
+            let prev1 = vld1q_u64(p1);
+            let (u0a, u1a) = fold_one_slot_halves_banks(prep.mul(*eq_ptr.add(i)), &banks);
+            let (u0b, u1b) = fold_one_slot_halves_banks(prep.mul(*eq_ptr.add(i + 1)), &banks);
+            vst1q_u64(p0, veor3q_u64(u0a, u1a, prev0));
+            vst1q_u64(p1, veor3q_u64(u0b, u1b, prev1));
+            i += 2;
+        }
+        if i < n {
+            let p = out_ptr.add(i).cast::<u64>();
+            let prev = vld1q_u64(p);
+            let (u0, u1) = fold_one_slot_halves_banks(prep.mul(*eq_ptr.add(i)), &banks);
+            vst1q_u64(p, veor3q_u64(u0, u1, prev));
+        }
+    }
+}
+
 /// Total length of a fold byte table (`build_fold_byte_table` output).
 pub(crate) const FOLD_TABLE_LEN: usize = FOLD_N_BYTES * FOLD_TABLE_SIZE;
 

@@ -1446,14 +1446,37 @@ fn sumcheck_round_eval_par(c: &[F128], z: &[F128], par_min: usize) -> (F128, F12
         .reduce(|| (F128::ZERO, F128::ZERO), |a, b| (a.0 + b.0, a.1 + b.1))
 }
 
+/// Prepare the single challenge shared by all lanes of a top-bit bind.
+#[inline]
+fn lincheck_bind_at(r: F128) -> impl Fn(F128, F128) -> F128 + Sync {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    {
+        use crate::field::gf2_128::aarch64::{const_prep, mul_const_prep_xor};
+        use core::arch::aarch64::{uint64x2_t, veorq_u64};
+        use core::mem::transmute;
+        // SAFETY: AES is enabled and F128 has two repr(C) u64 limbs in lane order.
+        let prep = unsafe { const_prep(transmute::<F128, uint64x2_t>(r)) };
+        move |lo, hi| unsafe {
+            let lo = transmute::<F128, uint64x2_t>(lo);
+            let hi = transmute::<F128, uint64x2_t>(hi);
+            transmute::<uint64x2_t, F128>(mul_const_prep_xor(prep, veorq_u64(lo, hi), lo))
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+    {
+        move |lo, hi| lo + r * (lo + hi)
+    }
+}
+
 /// Bind the top remaining variable of `v` at challenge `r`: `v[i] ← v[i] +
 /// r·(v[i+half] + v[i])` for `i ∈ [0, half)`, then truncate to `half`. In-place.
 fn sumcheck_bind_top_in_place_par(v: &mut Vec<F128>, r: F128, par_min: usize) {
     use rayon::prelude::*;
     let half = v.len() / 2;
     if half < par_min {
+        let bind = lincheck_bind_at(r);
         for i in 0..half {
-            v[i] = v[i] + r * (v[i + half] + v[i]);
+            v[i] = bind(v[i], v[i + half]);
         }
     } else {
         let (lo, hi) = v.split_at_mut(half);
@@ -1516,11 +1539,12 @@ fn sumcheck_bind_both_and_eval_next(
     let (e1, einf) = if par_min == usize::MAX {
         let mut e1 = crate::field::F256Unreduced::ZERO;
         let mut einf = crate::field::F256Unreduced::ZERO;
+        let bind = lincheck_bind_at(r);
         for i in 0..half2 {
-            let lo = cq0[i] + r * (cq2[i] + cq0[i]);
-            let hi = cq1[i] + r * (cq3[i] + cq1[i]);
-            let zlo = zq0[i] + r * (zq2[i] + zq0[i]);
-            let zhi = zq1[i] + r * (zq3[i] + zq1[i]);
+            let lo = bind(cq0[i], cq2[i]);
+            let hi = bind(cq1[i], cq3[i]);
+            let zlo = bind(zq0[i], zq2[i]);
+            let zhi = bind(zq1[i], zq3[i]);
             cq0[i] = lo;
             cq1[i] = hi;
             zq0[i] = zlo;
@@ -1668,6 +1692,7 @@ fn sumcheck_bind_both_eval_next_caller_first(
     };
     let n_chunks = half2.div_ceil(LC_SC_CF_CHUNK);
     let parts: Vec<std::sync::OnceLock<_>> = (0..n_chunks).map(|_| std::sync::OnceLock::new()).collect();
+    let bind = lincheck_bind_at(r);
     crate::epool::run_caller_first_chunks(n_chunks, &|ci: usize| {
         let lo = ci * LC_SC_CF_CHUNK;
         let hi = (lo + LC_SC_CF_CHUNK).min(half2);
@@ -1680,10 +1705,10 @@ fn sumcheck_bind_both_eval_next_caller_first(
             // and no chunk writes a lane at or past `half` (the only other
             // lanes read). With `z_dst`, writes go to the other buffer.
             unsafe {
-                let lo_v = *c.add(i) + r * (*c.add(i + half) + *c.add(i));
-                let hi_v = *c.add(i + half2) + r * (*c.add(i + half + half2) + *c.add(i + half2));
-                let zlo = *zs.add(i) + r * (*zs.add(i + half) + *zs.add(i));
-                let zhi = *zs.add(i + half2) + r * (*zs.add(i + half + half2) + *zs.add(i + half2));
+                let lo_v = bind(*c.add(i), *c.add(i + half));
+                let hi_v = bind(*c.add(i + half2), *c.add(i + half + half2));
+                let zlo = bind(*zs.add(i), *zs.add(i + half));
+                let zhi = bind(*zs.add(i + half2), *zs.add(i + half + half2));
                 *c.add(i) = lo_v;
                 *c.add(i + half2) = hi_v;
                 *zd.add(i) = zlo;
@@ -1725,11 +1750,12 @@ fn sumcheck_bind_both_into_and_eval_next_serial(
 
     let mut e1 = crate::field::F256Unreduced::ZERO;
     let mut einf = crate::field::F256Unreduced::ZERO;
+    let bind = lincheck_bind_at(r);
     for i in 0..half2 {
-        let lo = cq0[i] + r * (cq2[i] + cq0[i]);
-        let hi = cq1[i] + r * (cq3[i] + cq1[i]);
-        let zlo = zq0[i] + r * (zq2[i] + zq0[i]);
-        let zhi = zq1[i] + r * (zq3[i] + zq1[i]);
+        let lo = bind(cq0[i], cq2[i]);
+        let hi = bind(cq1[i], cq3[i]);
+        let zlo = bind(zq0[i], zq2[i]);
+        let zhi = bind(zq1[i], zq3[i]);
         cq0[i] = lo;
         cq1[i] = hi;
         zd0[i] = zlo;
@@ -2487,6 +2513,28 @@ mod tests {
             let got = build_quirky_eq_table(z_skip, &x_inner_rest, k_skip);
             assert_eq!(got.len(), want.len(), "k_skip={k_skip} rest={rest}");
             assert!(got == want, "k_skip={k_skip} rest={rest}");
+        }
+    }
+
+    #[test]
+    fn cut2_prepared_lincheck_binds_match_incumbent() {
+        let mut rng = Rng::new(0x45ab_c812);
+        for n in [0, 1, 2, 3, 64, 383, 384, 385, 1024, 8192] {
+            let lows = rng.f128_vec(n);
+            let highs = rng.f128_vec(n);
+            for r in [F128::ZERO, F128::ONE, F128::new(0, 1 << 63), rng.f128()] {
+                let bind = lincheck_bind_at(r);
+                for (&lo, &hi) in lows.iter().zip(&highs) {
+                    assert_eq!(bind(lo, hi), lo + r * (hi + lo));
+                    assert_eq!(bind(lo, lo), lo);
+                }
+                let mut table = [lows.as_slice(), highs.as_slice()].concat();
+                sumcheck_bind_top_in_place_par(&mut table, r, usize::MAX);
+                let expected: Vec<_> = lows.iter().zip(&highs)
+                    .map(|(&lo, &hi)| lo + r * (hi + lo))
+                    .collect();
+                assert_eq!(table, expected);
+            }
         }
     }
 
