@@ -12379,6 +12379,7 @@ fn materialize_direct_fold8(
                             block_len,
                             zfold_env_usize("FLOCK_ZF_GPU_BLOCKS", n_blocks),
                             zfold_env_usize("FLOCK_ZF_CHUNK", zfold_default_chunk()),
+                            odd_slot_live,
                         ));
                         zf_launch_ns.store(
                             tl.elapsed().as_nanos() as u64,
