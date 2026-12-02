@@ -27,6 +27,7 @@ use super::*;
 use crate::gpu_commit::zc_t56::{self, BANKS, CONSTS, IN_A, IN_B, OUT, SLOTS};
 
 const ZC_T56_MSL_SOURCE: &str = r#"
+#pragma METAL internals : enable
 #include <metal_stdlib>
 using namespace metal;
 
@@ -39,16 +40,15 @@ static inline uint clmul16_m3_u16(ushort a0, ushort a1, ushort a2, ushort b0, us
 }
 
 static inline uint2 clmul32_u16(uint a, uint b) {
-    const ushort m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
-    ushort al = ushort(a), ah = ushort(a >> 16);
-    ushort bl = ushort(b), bh = ushort(b >> 16);
-    ushort al0 = al & m0, al1 = al & m1, al2 = al & m2;
-    ushort ah0 = ah & m0, ah1 = ah & m1, ah2 = ah & m2;
-    ushort bl0 = bl & m0, bl1 = bl & m1, bl2 = bl & m2;
-    ushort bh0 = bh & m0, bh1 = bh & m1, bh2 = bh & m2;
-    uint lo = clmul16_m3_u16(al0, al1, al2, bl0, bl1, bl2);
-    uint hi = clmul16_m3_u16(ah0, ah1, ah2, bh0, bh1, bh2);
-    uint mid = clmul16_m3_u16(al0 ^ ah0, al1 ^ ah1, al2 ^ ah2, bl0 ^ bh0, bl1 ^ bh1, bl2 ^ bh2) ^ lo ^ hi;
+    ushort2 a0 = as_type<ushort2>(a & 0x92499249u);
+    ushort2 a1 = as_type<ushort2>(a & 0x24922492u);
+    ushort2 a2 = as_type<ushort2>(a & 0x49244924u);
+    ushort2 b0 = as_type<ushort2>(b & 0x92499249u);
+    ushort2 b1 = as_type<ushort2>(b & 0x24922492u);
+    ushort2 b2 = as_type<ushort2>(b & 0x49244924u);
+    uint lo = clmul16_m3_u16(a0.x, a1.x, a2.x, b0.x, b1.x, b2.x);
+    uint hi = clmul16_m3_u16(a0.y, a1.y, a2.y, b0.y, b1.y, b2.y);
+    uint mid = clmul16_m3_u16(a0.x ^ a0.y, a1.x ^ a1.y, a2.x ^ a2.y, b0.x ^ b0.y, b1.x ^ b1.y, b2.x ^ b2.y) ^ lo ^ hi;
     return uint2(lo ^ (mid << 16), hi ^ (mid >> 16));
 }
 
@@ -164,10 +164,29 @@ kernel void zc_t56_fold(
     device const uint4* consts [[buffer(4)]],
     device ulong4*      banks  [[buffer(5)]],
     constant T56Params& p      [[buffer(6)]],
-    device const uint*  cut    [[buffer(7)]],
+    volatile coherent(system) device const uint* cut [[buffer(7)]],
     uint tg_rel [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]])
 {
+#ifdef T56_TAB_16K
+    // 16,384 B exact (2 TG/core occupancy on Apple Silicon): 512 uint4s for
+    // rho_a byte-16 Horner + 512 uint4s for rho_b byte-16 Horner; cut_tg
+    // staged through tab[0].x before table build so total TG SRAM stays <= 16 KiB.
+    threadgroup uint4 tab[1024];
+    const uint tg = p.tg_base + tg_rel;
+    if (lid == 0u) { tab[0].x = cut[0]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((tg >> 2) >= tab[0].x) { return; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        const uint lo = lid & 15u;
+        const uint hi = lid >> 4u;
+        tab[lid]        = consts[lo] ^ consts[16u + hi];
+        tab[256u + lid] = consts[32u + lo] ^ consts[48u + hi];
+        tab[512u + lid] = consts[512u + lo] ^ consts[528u + hi];
+        tab[768u + lid] = consts[544u + lo] ^ consts[560u + hi];
+    }
+#else
     // 24 KiB total: 1024 uint4s for rho_a word-32 Horner + 512 uint4s for rho_b
     // byte-16 Horner; aliased as red[256] (8 KiB) after the fold loop finishes.
     threadgroup uint4 tab[1536];
@@ -186,6 +205,7 @@ kernel void zc_t56_fold(
         tab[1024u + lid] = consts[512u + lo] ^ consts[528u + hi];
         tab[1280u + lid] = consts[544u + lo] ^ consts[560u + hi];
     }
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint chunk = tg >> 2;
@@ -231,12 +251,21 @@ kernel void zc_t56_fold(
             b0 = bi[q]; b1 = bi[q + 1u]; b2 = bi[q + 2u];
             if (hsel != 0u && l == 6u) { b3 = one; } else { b3 = bi[q + 3u]; }
         }
+#ifdef T56_TAB_16K
+        const uint4 fa0 = a0 ^ mul_rho16b(a0 ^ a1, tab);
+        const uint4 fa1 = a2 ^ mul_rho16b(a2 ^ a3, tab);
+        const uint4 fa = fa0 ^ mul_rho16b(fa0 ^ fa1, tab + 512);
+        const uint4 fb0 = b0 ^ mul_rho16b(b0 ^ b1, tab);
+        const uint4 fb1 = b2 ^ mul_rho16b(b2 ^ b3, tab);
+        const uint4 fb = fb0 ^ mul_rho16b(fb0 ^ fb1, tab + 512);
+#else
         const uint4 fa0 = a0 ^ mul_rho32(a0 ^ a1, tab);
         const uint4 fa1 = a2 ^ mul_rho32(a2 ^ a3, tab);
         const uint4 fa = fa0 ^ mul_rho16b(fa0 ^ fa1, tab + 1024);
         const uint4 fb0 = b0 ^ mul_rho32(b0 ^ b1, tab);
         const uint4 fb1 = b2 ^ mul_rho32(b2 ^ b3, tab);
         const uint4 fb = fb0 ^ mul_rho16b(fb0 ^ fb1, tab + 1024);
+#endif
         ao[o] = fa;
         bo[o] = fb;
         const uint4 wa = gf_reduce(clmul128(eq_odd[y], fa));
@@ -291,7 +320,12 @@ unsafe fn zc_t56_build_pso(gpu: &Gpu) -> Result<Id, String> {
     unsafe {
         let pool = gpu.pool_push();
         let built = (|| -> Result<Id, String> {
-            let src = gpu.api.nsstring(ZC_T56_MSL_SOURCE)?;
+            let msl = if !super::super::env_is_one("FLOCK_NO_T56_16K") {
+                std::borrow::Cow::Owned(format!("#define T56_TAB_16K 1\n{ZC_T56_MSL_SOURCE}"))
+            } else {
+                std::borrow::Cow::Borrowed(ZC_T56_MSL_SOURCE)
+            };
+            let src = gpu.api.nsstring(&msl)?;
             let mut err: Id = NIL;
             let library: Id = send!(
                 gpu.api,

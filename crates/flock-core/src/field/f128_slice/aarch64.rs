@@ -245,12 +245,6 @@ unsafe fn pmull(a: u64, b: u64) -> uint64x2_t {
     unsafe { transmute::<u128, uint64x2_t>(vmull_p64(a, b)) }
 }
 
-#[inline]
-fn pcs_w5c_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_W5C").is_none())
-}
-
 /// Prepared fixed-multiplier products in the fused sumcheck folds;
 /// `FLOCK_NO_FOLD_CONST_PREP=1` restores the Karatsuba constant kernels.
 #[inline]
@@ -1709,57 +1703,20 @@ unsafe fn fold_two_and_msg_impl<const PREP: bool>(
             let mut bp = b.as_ptr().add(2 * base);
             let mut nfp = nf.as_mut_ptr();
             let mut nbp = nb.as_mut_ptr();
-            if pcs_w5c_enabled() && nf.len().is_multiple_of(4) {
-                let mut rem = nf.len() / 4;
-                while rem != 0 {
-                    let (f_e0, f_o0) = load_pair_post(&mut fp);
-                    let (f_e1, f_o1) = load_pair_post(&mut fp);
-                    let (f_e2, f_o2) = load_pair_post(&mut fp);
-                    let (f_e3, f_o3) = load_pair_post(&mut fp);
-                    let f0 = mul_const_prep_xor(r_prep, veorq_u64(f_e0, f_o0), f_e0);
-                    let f1 = mul_const_prep_xor(r_prep, veorq_u64(f_e1, f_o1), f_e1);
-                    let f2 = mul_const_prep_xor(r_prep, veorq_u64(f_e2, f_o2), f_e2);
-                    let f3 = mul_const_prep_xor(r_prep, veorq_u64(f_e3, f_o3), f_e3);
-                    store_pair_post(&mut nfp, f0, f1);
-                    store_pair_post(&mut nfp, f2, f3);
-                    let (b_e0, b_o0) = load_pair_post(&mut bp);
-                    let (b_e1, b_o1) = load_pair_post(&mut bp);
-                    let (b_e2, b_o2) = load_pair_post(&mut bp);
-                    let (b_e3, b_o3) = load_pair_post(&mut bp);
-                    let b0 = mul_const_prep_xor(r_prep, veorq_u64(b_e0, b_o0), b_e0);
-                    let b1 = mul_const_prep_xor(r_prep, veorq_u64(b_e1, b_o1), b_e1);
-                    let b2 = mul_const_prep_xor(r_prep, veorq_u64(b_e2, b_o2), b_e2);
-                    let b3 = mul_const_prep_xor(r_prep, veorq_u64(b_e3, b_o3), b_e3);
-                    store_pair_post(&mut nbp, b0, b1);
-                    store_pair_post(&mut nbp, b2, b3);
-                    let b02_lo = vuzp1q_u64(b0, b2);
-                    let b02_hi = vuzp2q_u64(b0, b2);
-                    let b02_mid = veorq_u64(b02_lo, b02_hi);
-                    kara_acc_two_banks(&mut u0, f0, f2, b02_lo, b02_hi, b02_mid);
-                    let s01 = veorq_u64(b0, b1);
-                    let s23 = veorq_u64(b2, b3);
-                    let s_lo = vuzp1q_u64(s01, s23);
-                    let s_hi = vuzp2q_u64(s01, s23);
-                    let s_mid = veorq_u64(s_lo, s_hi);
-                    kara_acc_two_banks(&mut u2, veorq_u64(f0, f1), veorq_u64(f2, f3), s_lo, s_hi, s_mid);
-                    rem -= 1;
-                }
-            } else {
-                let mut rem = nf.len() / 2;
-                while rem != 0 {
-                    let (f_even0, f_odd0) = load_pair_post(&mut fp);
-                    let (f_even1, f_odd1) = load_pair_post(&mut fp);
-                    let (b_even0, b_odd0) = load_pair_post(&mut bp);
-                    let (b_even1, b_odd1) = load_pair_post(&mut bp);
-                    let f0 = mul_const_prep_xor(r_prep, veorq_u64(f_even0, f_odd0), f_even0);
-                    let f1 = mul_const_prep_xor(r_prep, veorq_u64(f_even1, f_odd1), f_even1);
-                    let b0 = mul_const_prep_xor(r_prep, veorq_u64(b_even0, b_odd0), b_even0);
-                    let b1 = mul_const_prep_xor(r_prep, veorq_u64(b_even1, b_odd1), b_even1);
-                    store_pair_post(&mut nfp, f0, f1);
-                    store_pair_post(&mut nbp, b0, b1);
-                    kara_acc_pair(&mut u0, &mut u2, f0, b0, veorq_u64(f0, f1), veorq_u64(b0, b1));
-                    rem -= 1;
-                }
+            let mut rem = nf.len() / 2;
+            while rem != 0 {
+                let (f_even0, f_odd0) = load_pair_post(&mut fp);
+                let (f_even1, f_odd1) = load_pair_post(&mut fp);
+                let (b_even0, b_odd0) = load_pair_post(&mut bp);
+                let (b_even1, b_odd1) = load_pair_post(&mut bp);
+                let f0 = mul_const_prep_xor(r_prep, veorq_u64(f_even0, f_odd0), f_even0);
+                let f1 = mul_const_prep_xor(r_prep, veorq_u64(f_even1, f_odd1), f_even1);
+                let b0 = mul_const_prep_xor(r_prep, veorq_u64(b_even0, b_odd0), b_even0);
+                let b1 = mul_const_prep_xor(r_prep, veorq_u64(b_even1, b_odd1), b_even1);
+                store_pair_post(&mut nfp, f0, f1);
+                store_pair_post(&mut nbp, b0, b1);
+                kara_acc_pair(&mut u0, &mut u2, f0, b0, veorq_u64(f0, f1), veorq_u64(b0, b1));
+                rem -= 1;
             }
             let reduced = reduce_wide_pair(kara_to_wide(u0), kara_to_wide(u2));
             return (
@@ -1869,64 +1826,20 @@ unsafe fn fold_two_and_msg_in_place_impl<const PREP: bool>(
             let mut bp: *const F128 = b_ptr;
             let mut nfp = f_ptr;
             let mut nbp = b_ptr;
-            if pcs_w5c_enabled() && half.is_multiple_of(4) {
-                let mut rem = half / 4;
-                while rem != 0 {
-                    let (f_e0, f_o0) = load_pair_post(&mut fp);
-                    let (f_e1, f_o1) = load_pair_post(&mut fp);
-                    let (f_e2, f_o2) = load_pair_post(&mut fp);
-                    let (f_e3, f_o3) = load_pair_post(&mut fp);
-                    let f0 = mul_const_prep_xor(r_prep, veorq_u64(f_e0, f_o0), f_e0);
-                    let f1 = mul_const_prep_xor(r_prep, veorq_u64(f_e1, f_o1), f_e1);
-                    let f2 = mul_const_prep_xor(r_prep, veorq_u64(f_e2, f_o2), f_e2);
-                    let f3 = mul_const_prep_xor(r_prep, veorq_u64(f_e3, f_o3), f_e3);
-                    store_pair_post(&mut nfp, f0, f1);
-                    store_pair_post(&mut nfp, f2, f3);
-                    let (b_e0, b_o0) = load_pair_post(&mut bp);
-                    let (b_e1, b_o1) = load_pair_post(&mut bp);
-                    let (b_e2, b_o2) = load_pair_post(&mut bp);
-                    let (b_e3, b_o3) = load_pair_post(&mut bp);
-                    let b0 = mul_const_prep_xor(r_prep, veorq_u64(b_e0, b_o0), b_e0);
-                    let b1 = mul_const_prep_xor(r_prep, veorq_u64(b_e1, b_o1), b_e1);
-                    let b2 = mul_const_prep_xor(r_prep, veorq_u64(b_e2, b_o2), b_e2);
-                    let b3 = mul_const_prep_xor(r_prep, veorq_u64(b_e3, b_o3), b_e3);
-                    store_pair_post(&mut nbp, b0, b1);
-                    store_pair_post(&mut nbp, b2, b3);
-                    let b02_lo = vuzp1q_u64(b0, b2);
-                    let b02_hi = vuzp2q_u64(b0, b2);
-                    let b02_mid = veorq_u64(b02_lo, b02_hi);
-                    kara_acc_two_banks(&mut u0, f0, f2, b02_lo, b02_hi, b02_mid);
-                    let s01 = veorq_u64(b0, b1);
-                    let s23 = veorq_u64(b2, b3);
-                    let s_lo = vuzp1q_u64(s01, s23);
-                    let s_hi = vuzp2q_u64(s01, s23);
-                    let s_mid = veorq_u64(s_lo, s_hi);
-                    kara_acc_two_banks(
-                        &mut u2,
-                        veorq_u64(f0, f1),
-                        veorq_u64(f2, f3),
-                        s_lo,
-                        s_hi,
-                        s_mid,
-                    );
-                    rem -= 1;
-                }
-            } else {
-                let mut rem = half / 2;
-                while rem != 0 {
-                    let (f_even0, f_odd0) = load_pair_post(&mut fp);
-                    let (f_even1, f_odd1) = load_pair_post(&mut fp);
-                    let (b_even0, b_odd0) = load_pair_post(&mut bp);
-                    let (b_even1, b_odd1) = load_pair_post(&mut bp);
-                    let f0 = mul_const_prep_xor(r_prep, veorq_u64(f_even0, f_odd0), f_even0);
-                    let f1 = mul_const_prep_xor(r_prep, veorq_u64(f_even1, f_odd1), f_even1);
-                    let b0 = mul_const_prep_xor(r_prep, veorq_u64(b_even0, b_odd0), b_even0);
-                    let b1 = mul_const_prep_xor(r_prep, veorq_u64(b_even1, b_odd1), b_even1);
-                    store_pair_post(&mut nfp, f0, f1);
-                    store_pair_post(&mut nbp, b0, b1);
-                    kara_acc_pair(&mut u0, &mut u2, f0, b0, veorq_u64(f0, f1), veorq_u64(b0, b1));
-                    rem -= 1;
-                }
+            let mut rem = half / 2;
+            while rem != 0 {
+                let (f_even0, f_odd0) = load_pair_post(&mut fp);
+                let (f_even1, f_odd1) = load_pair_post(&mut fp);
+                let (b_even0, b_odd0) = load_pair_post(&mut bp);
+                let (b_even1, b_odd1) = load_pair_post(&mut bp);
+                let f0 = mul_const_prep_xor(r_prep, veorq_u64(f_even0, f_odd0), f_even0);
+                let f1 = mul_const_prep_xor(r_prep, veorq_u64(f_even1, f_odd1), f_even1);
+                let b0 = mul_const_prep_xor(r_prep, veorq_u64(b_even0, b_odd0), b_even0);
+                let b1 = mul_const_prep_xor(r_prep, veorq_u64(b_even1, b_odd1), b_even1);
+                store_pair_post(&mut nfp, f0, f1);
+                store_pair_post(&mut nbp, b0, b1);
+                kara_acc_pair(&mut u0, &mut u2, f0, b0, veorq_u64(f0, f1), veorq_u64(b0, b1));
+                rem -= 1;
             }
             let reduced = reduce_wide_pair(kara_to_wide(u0), kara_to_wide(u2));
             return (
@@ -2046,96 +1959,33 @@ unsafe fn fold_two_and_msg_with_scaled_basis_addend_impl<const PREP: bool>(
             let mut ap = basis_addend.as_ptr();
             let mut nfp = nf.as_mut_ptr();
             let mut nbp = nb.as_mut_ptr();
-            if pcs_w5c_enabled() && nf.len().is_multiple_of(4) {
-                let mut rem = nf.len() / 4;
-                while rem != 0 {
-                    let (f_e0, f_o0) = load_pair_post(&mut fp);
-                    let (f_e1, f_o1) = load_pair_post(&mut fp);
-                    let (f_e2, f_o2) = load_pair_post(&mut fp);
-                    let (f_e3, f_o3) = load_pair_post(&mut fp);
-                    let f0 = mul_const_prep_xor(r_prep, veorq_u64(f_e0, f_o0), f_e0);
-                    let f1 = mul_const_prep_xor(r_prep, veorq_u64(f_e1, f_o1), f_e1);
-                    let f2 = mul_const_prep_xor(r_prep, veorq_u64(f_e2, f_o2), f_e2);
-                    let f3 = mul_const_prep_xor(r_prep, veorq_u64(f_e3, f_o3), f_e3);
-                    store_pair_post(&mut nfp, f0, f1);
-                    store_pair_post(&mut nfp, f2, f3);
-                    let (b_e0, b_o0) = load_pair_post(&mut bp);
-                    let (b_e1, b_o1) = load_pair_post(&mut bp);
-                    let (a0, a1) = load_pair_post(&mut ap);
-                    let b0 = mul_two_const_sum_prep_xor(
-                        r_prep,
-                        veorq_u64(b_e0, b_o0),
-                        scale_prep,
-                        a0,
-                        b_e0,
-                    );
-                    let b1 = mul_two_const_sum_prep_xor(
-                        r_prep,
-                        veorq_u64(b_e1, b_o1),
-                        scale_prep,
-                        a1,
-                        b_e1,
-                    );
-                    let (b_e2, b_o2) = load_pair_post(&mut bp);
-                    let (b_e3, b_o3) = load_pair_post(&mut bp);
-                    let (a2, a3) = load_pair_post(&mut ap);
-                    let b2 = mul_two_const_sum_prep_xor(
-                        r_prep,
-                        veorq_u64(b_e2, b_o2),
-                        scale_prep,
-                        a2,
-                        b_e2,
-                    );
-                    let b3 = mul_two_const_sum_prep_xor(
-                        r_prep,
-                        veorq_u64(b_e3, b_o3),
-                        scale_prep,
-                        a3,
-                        b_e3,
-                    );
-                    store_pair_post(&mut nbp, b0, b1);
-                    store_pair_post(&mut nbp, b2, b3);
-                    let b02_lo = vuzp1q_u64(b0, b2);
-                    let b02_hi = vuzp2q_u64(b0, b2);
-                    let b02_mid = veorq_u64(b02_lo, b02_hi);
-                    kara_acc_two_banks(&mut u0, f0, f2, b02_lo, b02_hi, b02_mid);
-                    let s01 = veorq_u64(b0, b1);
-                    let s23 = veorq_u64(b2, b3);
-                    let s_lo = vuzp1q_u64(s01, s23);
-                    let s_hi = vuzp2q_u64(s01, s23);
-                    let s_mid = veorq_u64(s_lo, s_hi);
-                    kara_acc_two_banks(&mut u2, veorq_u64(f0, f1), veorq_u64(f2, f3), s_lo, s_hi, s_mid);
-                    rem -= 1;
-                }
-            } else {
-                let mut rem = nf.len() / 2;
-                while rem != 0 {
-                    let (f_even0, f_odd0) = load_pair_post(&mut fp);
-                    let (f_even1, f_odd1) = load_pair_post(&mut fp);
-                    let f0 = mul_const_prep_xor(r_prep, veorq_u64(f_even0, f_odd0), f_even0);
-                    let f1 = mul_const_prep_xor(r_prep, veorq_u64(f_even1, f_odd1), f_even1);
-                    let (b_even0, b_odd0) = load_pair_post(&mut bp);
-                    let (b_even1, b_odd1) = load_pair_post(&mut bp);
-                    let (addend0, addend1) = load_pair_post(&mut ap);
-                    let b0 = mul_two_const_sum_prep_xor(
-                        r_prep,
-                        veorq_u64(b_even0, b_odd0),
-                        scale_prep,
-                        addend0,
-                        b_even0,
-                    );
-                    let b1 = mul_two_const_sum_prep_xor(
-                        r_prep,
-                        veorq_u64(b_even1, b_odd1),
-                        scale_prep,
-                        addend1,
-                        b_even1,
-                    );
-                    store_pair_post(&mut nfp, f0, f1);
-                    store_pair_post(&mut nbp, b0, b1);
-                    kara_acc_pair(&mut u0, &mut u2, f0, b0, veorq_u64(f0, f1), veorq_u64(b0, b1));
-                    rem -= 1;
-                }
+            let mut rem = nf.len() / 2;
+            while rem != 0 {
+                let (f_even0, f_odd0) = load_pair_post(&mut fp);
+                let (f_even1, f_odd1) = load_pair_post(&mut fp);
+                let f0 = mul_const_prep_xor(r_prep, veorq_u64(f_even0, f_odd0), f_even0);
+                let f1 = mul_const_prep_xor(r_prep, veorq_u64(f_even1, f_odd1), f_even1);
+                let (b_even0, b_odd0) = load_pair_post(&mut bp);
+                let (b_even1, b_odd1) = load_pair_post(&mut bp);
+                let (addend0, addend1) = load_pair_post(&mut ap);
+                let b0 = mul_two_const_sum_prep_xor(
+                    r_prep,
+                    veorq_u64(b_even0, b_odd0),
+                    scale_prep,
+                    addend0,
+                    b_even0,
+                );
+                let b1 = mul_two_const_sum_prep_xor(
+                    r_prep,
+                    veorq_u64(b_even1, b_odd1),
+                    scale_prep,
+                    addend1,
+                    b_even1,
+                );
+                store_pair_post(&mut nfp, f0, f1);
+                store_pair_post(&mut nbp, b0, b1);
+                kara_acc_pair(&mut u0, &mut u2, f0, b0, veorq_u64(f0, f1), veorq_u64(b0, b1));
+                rem -= 1;
             }
             let reduced = reduce_wide_pair(kara_to_wide(u0), kara_to_wide(u2));
             return (
