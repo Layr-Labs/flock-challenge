@@ -418,8 +418,9 @@ impl DeferredAb<'_> {
     }
 
     /// Write the z rows of quad `q` (compressions `4q..4q + 4`) into `zs` in
-    /// untransposed word-major SOA layout (`zs[4*w + j]` = u32 word `w` of
-    /// compression `4q + j`, `w = 0..484`; words `484..512` left unwritten).
+    /// pair-interleaved word-major SOA layout
+    /// (`zs[8*(w/2) + 2*j + (w%2)]` = u32 word `w` of compression `4q + j`,
+    /// `w = 0..484`; words `484..512` left unwritten).
     ///
     /// # Safety
     /// `zs` is valid for `4 * (K / 32)` u32 writes.
@@ -2595,6 +2596,7 @@ pub(crate) mod witgen_simd {
         pending: V4,
         stage: *mut V4, // 512 block-lane words for this buffer's quad
         paired: bool,
+        interleaved: bool,
         even: V4,
         direct_wide: bool,
         dz: *mut u32,
@@ -2614,11 +2616,22 @@ pub(crate) mod witgen_simd {
                 pending,
                 stage,
                 paired,
+                interleaved: false,
                 even: z,
                 direct_wide: false,
                 dz: core::ptr::null_mut(),
                 qz: [z; 3],
             }
+        }
+
+        #[inline(always)]
+        unsafe fn at_interleaved(z: *mut u32, pending: V4) -> Self {
+            const { assert!((GS_BASE / 32).is_multiple_of(2)); }
+            let stage = unsafe { z.cast::<V4>().add(GS_BASE / 32) };
+            let mut writer = Self::at_paired(stage, pending, true);
+            writer.interleaved = true;
+            writer.dz = z;
+            writer
         }
 
         #[inline(always)]
@@ -2628,6 +2641,7 @@ pub(crate) mod witgen_simd {
                 pending,
                 stage: core::ptr::null_mut(),
                 paired: false,
+                interleaved: false,
                 even: z,
                 direct_wide: true,
                 dz,
@@ -2655,6 +2669,10 @@ pub(crate) mod witgen_simd {
                 } else if self.paired {
                     if WORD % 2 == 0 {
                         self.even = v;
+                    } else if self.interleaved {
+                        debug_assert_eq!(self.stage, self.dz.cast::<V4>().add(WORD - 1));
+                        vst2q_u32(self.stage.cast(), uint32x4x2_t(self.even, v));
+                        self.stage = self.stage.add(2);
                     } else {
                         // STP offsets address one 64-vector window. The window
                         // base is shared across adjacent pairs; no per-pair ADD.
@@ -3934,9 +3952,10 @@ pub(crate) mod witgen_simd {
         }
     }
 
-    /// Zero-transpose word-major SOA z-row builder: writes words `0..484`
-    /// straight into `zs` as sequential `uint32x4_t` pairs (`stp q, q`) with
-    /// zero `trn`/`zip` transpose shuffles and zero drain pass.
+    /// Zero-transpose pair-interleaved SOA z-row builder: writes words
+    /// `0..484` straight into `zs`, each even/odd word pair as one `st2`
+    /// (32 bytes, `zs[8*(w/2) + 2*j + (w%2)]`), with no `trn`/`zip` shuffles
+    /// and no drain pass.
     #[inline(never)]
     pub(crate) unsafe fn build_quad_z_rows_soa(inputs: QuadInput<'_>, zs: *mut u32) {
         unsafe {
@@ -3957,16 +3976,7 @@ pub(crate) mod witgen_simd {
             assert!(WORD.is_multiple_of(2));
             assert!(WORD + 2 <= U32_PER_BLOCK);
         }
-        unsafe {
-            core::arch::asm!(
-                "stp {x:q}, {y:q}, [{p}, #{off}]",
-                x = in(vreg) a,
-                y = in(vreg) b,
-                p = in(reg) stage.add((WORD / 64) * 64),
-                off = const (WORD & 62) * 16,
-                options(nostack, preserves_flags),
-            );
-        }
+        unsafe { vst2q_u32(stage.add(WORD).cast(), uint32x4x2_t(a, b)) };
     }
 
     pub(crate) unsafe fn build_quad_z_rows_plain(inputs: QuadInput<'_>, zs: *mut u32) {
@@ -4191,8 +4201,8 @@ pub(crate) mod witgen_simd {
             ];
             let zplain_direct = WZ && ZPLAIN && WIDE_STORES;
             if Z_SOA {
-                // Zero-transpose SOA form: write cv_v[0..8] and shifted
-                // chain[0..20] straight into `z` as sequential V4 pairs, never
+                // Pair-interleaved SOA form: write cv_v[0..8] and shifted
+                // chain[0..20] straight into `z` as `st2` word pairs, never
                 // touching `za`/`bs` or running any `trn`/`zip` shuffles.
                 let z_soa = z.cast::<V4>();
                 store_v4_pair::<0>(z_soa, cv_v[0], cv_v[1]);
@@ -4278,7 +4288,7 @@ pub(crate) mod witgen_simd {
             // ---- G stream ----
             let pending_bit = vshrq_n_u32::<31>(flags);
             let mut wz = if Z_SOA {
-                W32::at_paired(z.cast::<V4>(), pending_bit, true)
+                W32::at_interleaved(z, pending_bit)
             } else if zplain_direct {
                 W32::at_direct_wide(z, pending_bit)
             } else {
@@ -4462,7 +4472,7 @@ pub(crate) mod witgen_simd {
 
             // ---- drain ----
             if Z_SOA {
-                // Already written straight into `z` in word-major SOA form.
+                // Already written straight into `z` in pair-interleaved form.
             } else if zplain_direct {
                 // Words 480..483 were written by `wz.finish()`; zero words 484..488 directly.
                 store_group_rows::<484>(z, zero, zero, zero, zero);
@@ -7894,7 +7904,7 @@ mod tests {
                     for w in 0..484usize {
                         for r in 0..4usize {
                             assert_eq!(
-                                soa[w * 4 + r],
+                                soa[(w / 2) * 8 + 2 * r + w % 2],
                                 truth[q * U32S + r * ROW + w],
                                 "SOA rebuilt z word (case {case} spec {spec_init:?} ilp {gen_ilp} in-place {seed_in_place} q {q} r {r} w {w})"
                             );

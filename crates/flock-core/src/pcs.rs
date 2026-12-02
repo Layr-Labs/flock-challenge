@@ -910,8 +910,9 @@ pub(crate) struct OpenZRebuild {
     n_quads: usize,
     /// Lifetime erased: reachable only while the registering scope lives.
     produce: &'static ZProduceFn,
-    /// Optional zero-transpose SOA producer: writes 484 `uint32x4_t` vectors
-    /// (`word[w][j]` = u32 word `w` of compression `4q + j`, `w = 0..484`).
+    /// Optional zero-transpose SOA producer: writes words `0..484` of a quad's
+    /// four compressions in pair-interleaved word-major form
+    /// (`zs[8*(w/2) + 2*j + (w%2)]` = u32 word `w` of compression `4q + j`).
     produce_soa: Option<&'static ZProduceFn>,
     id: u64,
 }
@@ -940,9 +941,9 @@ impl OpenZRebuild {
         (self.produce)(q, zs.cast::<u32>())
     }
 
-    /// Write quad `q`'s four z compressions in untransposed word-major SOA
-    /// form into `zs` (`zs[w]` as `uint32x4_t` holds u32 word `w` for
-    /// compressions `4q..4q+4`, `w = 0..484`).
+    /// Write quad `q`'s four z compressions into `zs` in pair-interleaved
+    /// word-major SOA form (`zs[8*(w/2) + 2*j + (w%2)]` = u32 word `w` of
+    /// compression `4q + j`, `w = 0..484`).
     ///
     /// # Safety
     /// `self.has_soa()` is true, `zs` is valid for 512 `F128` writes, and the
@@ -950,11 +951,7 @@ impl OpenZRebuild {
     #[inline(always)]
     pub(crate) unsafe fn produce_quad_soa(&self, q: usize, zs: *mut F128) {
         debug_assert!(q < self.n_quads);
-        if let Some(p) = self.produce_soa {
-            p(q, zs.cast::<u32>());
-        } else {
-            (self.produce)(q, zs.cast::<u32>());
-        }
+        self.produce_soa.expect("registered SoA producer")(q, zs.cast::<u32>());
     }
 }
 
@@ -1012,7 +1009,9 @@ pub unsafe fn open_z_rebuild_scope<'a>(
 /// # Safety
 /// Same lifetime and buffer-immutability contract as [`open_z_rebuild_scope`],
 /// plus `producer_soa(q, zs)` writes words `0..484` of compressions `4q..4q+4`
-/// in word-major `uint32x4_t` layout into `zs` (512 `F128`s = 512 `uint32x4_t`).
+/// in pair-interleaved word-major layout
+/// (`zs[8*(w/2) + 2*j + (w%2)]` = u32 word `w` of compression `4q + j`)
+/// into `zs` (512 `F128`s).
 pub unsafe fn open_z_rebuild_scope_with_soa<'a>(
     z: *const F128,
     len: usize,
