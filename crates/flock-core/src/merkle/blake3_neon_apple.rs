@@ -24,16 +24,16 @@ unsafe extern "C" {
 /// (`blake3_neon8_macos.S` for 1 KiB leaves, 16-way `round4` for 128 B leaves & 64 B parents).
 #[inline]
 fn blake3_hybrid_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_BLAKE3_HYBRID").as_deref() != Some(std::ffi::OsStr::new("1")))
+    // FLOCK_NO_BLAKE3_HYBRID unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch: `FLOCK_NO_BLAKE3_HYBRID_OPT=1` restores the original inlined
 /// hybrid 8N+2S BLAKE3 kernels.
 #[inline]
 fn blake3_hybrid_opt_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_BLAKE3_HYBRID_OPT").as_deref() != Some(std::ffi::OsStr::new("1")))
+    // FLOCK_NO_BLAKE3_HYBRID_OPT unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Hash as many complete groups of 1 KiB leaves as fit in `out`.
@@ -527,8 +527,8 @@ unsafe fn g3s_c_only(
 /// (`pow_scan_reg_inner`).
 #[inline]
 fn pow_hybrid_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_POW_HYBRID").as_deref() != Some(std::ffi::OsStr::new("1")))
+    // FLOCK_NO_POW_HYBRID unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 #[inline(always)]

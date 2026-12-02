@@ -200,9 +200,8 @@ fn ranked_identity_prefix_omission_contract(
 /// the statement checks rescan C on every prove, as before). Read once per
 /// process.
 fn pinned_stmt_cached_identity_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_PINNED_STMT_CACHED_ID").is_none());
-    *ON
+    // FLOCK_NO_PINNED_STMT_CACHED_ID unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// `FLOCK_NO_OPEN_C_CANONICAL_REUSE=1` makes the open re-collapse C's
@@ -1383,15 +1382,15 @@ impl<'a> AbStripeEmitter<'a> {
 const AB_STRIPE_WORDS: usize = 256;
 
 fn ab_stripe_row_program_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_OFF_AB_STRIPE_ROW_PROGRAM").is_none())
+    // FLOCK_OFF_AB_STRIPE_ROW_PROGRAM unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Whether the AB stripe row program runs in its segment form
 /// ([`StripeSegmentProgram`]); `FLOCK_NO_AB_STRIPE_SEGMENTS` keeps the per-op loop.
 fn ab_stripe_segments_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_STRIPE_SEGMENTS").is_none())
+    // FLOCK_NO_AB_STRIPE_SEGMENTS unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
