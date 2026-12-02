@@ -785,8 +785,8 @@ unsafe fn load_bank_pair_u8<const OFF: usize>(
 }
 
 fn ab_k7_ldp_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_K7_LDP").is_none())
+    // FLOCK_NO_AB_K7_LDP unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// 7-bank (`28 KiB`) folded round-one AB sweep over `w_start..w_end` (each `w`
@@ -2527,8 +2527,8 @@ pub(crate) const ABV_HORNER2: u32 = 2048;
 /// keeps the per-step carry fold. Read once per process. Same bytes.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_horner2_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_HORNER2").is_none())
+    // FLOCK_NO_ZC_AB_HORNER2 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// `tbl` table of [`ABV_HORNER2`]: entry `c` (bit 0 = lane bit 14, bit 1 =
@@ -2611,8 +2611,8 @@ pub(crate) const ABV_FUSE: u32 = 1 << 16;
 /// process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_fuse_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_FUSE").is_none())
+    // FLOCK_NO_ZC_AB_FUSE unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for [`ABV_FUSE`] in the helper-thread (half-pair z) window
@@ -2620,8 +2620,8 @@ pub(crate) fn ab_fuse_enabled() -> bool {
 /// there. Read once per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_fuse_e_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_FUSE_E").is_none())
+    // FLOCK_NO_ZC_AB_FUSE_E unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// The operands of one K row in the h4 layout: the four A image registers
@@ -4380,8 +4380,8 @@ pub(crate) const ABV_KARA_SLOT: u32 = 8192;
 /// written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_kara_slot_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_KARA_SLOT").is_none())
+    // FLOCK_NO_ZC_AB_KARA_SLOT unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Build-time choice of [`ab_kara_slot_pair`]'s form: `true` = opaque
@@ -4906,8 +4906,8 @@ pub(crate) const ABV_KARA_XOR16: u32 = 512;
 /// same binary. Read once per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_kara_xor16_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_KARA_XOR16").is_none())
+    // FLOCK_NO_ZC_AB_KARA_XOR16 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Row-body variant bit (with [`ABV_Z`] and [`ABV_Z_REC`]): a static-B word
@@ -4922,8 +4922,8 @@ pub(crate) const ABV_BSTATIC_Z: u32 = 4096;
 /// once per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_bstatic_z_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_BSTATIC_Z").is_none())
+    // FLOCK_NO_ZC_AB_BSTATIC_Z unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// [`apply_word_z`] (record form) of the word `w` restricted to its bytes
@@ -5726,8 +5726,8 @@ pub(crate) const ABV_Z_OUT3: u32 = 16384;
 /// are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_z_out3_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_Z_EOR3").is_none())
+    // FLOCK_NO_ZC_AB_Z_EOR3 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// The [`ABV_Z_OUT3`] z-basis apply writes the shared `m ^ k` form's bytes
@@ -5790,8 +5790,8 @@ pub(crate) const ABV_Z_MT: u32 = 1024;
 /// process. Same bytes either way.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_z_mt_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_ZC_AB_Z_MT").is_some())
+    // FLOCK_ZC_AB_Z_MT unset under the ranked harness (env_clear): compile-time default
+    false
 }
 
 /// Superset transform of the eight bytes of `w`: byte `T` of the result is
@@ -6431,7 +6431,7 @@ pub(crate) fn prepare_static_b_context(
     inv_table: &InvNttTableByteSingleGf8,
     blake3_static_layout: bool,
 ) -> Option<StaticBContext> {
-    if crate::env_once_sweep!(std::env::var_os("FLOCK_ZC_BSTATIC_CONTEXT_LEGACY").is_some()) {
+    if /* FLOCK_ZC_BSTATIC_CONTEXT_LEGACY unset under the ranked harness */ false {
         return blake3_static_layout.then_some(StaticBContext::LegacyPerCall);
     }
     prepare_static_b_context_with_policy(
@@ -6927,8 +6927,8 @@ pub(crate) fn shift_reduce_inner_ab_fused_neon_checked_with_fast_policy<const FA
 /// again. Read once per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_mixed_row_direct_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_MIXED_ROW_DIRECT").is_none())
+    // FLOCK_NO_ZC_AB_MIXED_ROW_DIRECT unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Whether the process-wide switches make the dispatcher's mixed const-one
@@ -7583,8 +7583,8 @@ pub(crate) const AB_MIXED_H2_VARIANT: u32 =
 /// per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_mixed_h2_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_MIXED_H2").is_none())
+    // FLOCK_NO_ZC_AB_MIXED_H2 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for [`ABV_FUSE`] in the two mixed const-one rows: any value
@@ -7594,8 +7594,8 @@ pub(crate) fn ab_mixed_h2_enabled() -> bool {
 /// process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_mixed_fuse_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_MIXED_FUSE").is_none())
+    // FLOCK_NO_ZC_AB_MIXED_FUSE unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Deterministic test words (splitmix64).

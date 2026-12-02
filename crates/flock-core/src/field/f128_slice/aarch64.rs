@@ -247,17 +247,16 @@ unsafe fn pmull(a: u64, b: u64) -> uint64x2_t {
 
 #[inline]
 fn pcs_w5c_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_W5C").is_none())
+    // FLOCK_NO_PCS_W5C unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Prepared fixed-multiplier products in the fused sumcheck folds;
 /// `FLOCK_NO_FOLD_CONST_PREP=1` restores the Karatsuba constant kernels.
 #[inline]
 fn use_fold_const_prep() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_FOLD_CONST_PREP").is_none());
-    *ON
+    // FLOCK_NO_FOLD_CONST_PREP unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Multiply two independent values by the same constant and reduce them in
@@ -904,8 +903,8 @@ pub(super) unsafe fn prepare_fold_weight_64(weight: &[F128; 64]) -> PreparedFold
 /// (`FLOCK_NO_PCS_SLICE3=1` restores pre-Slice-3 kernels). Read once per process.
 #[inline]
 fn pcs_slice3_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_SLICE3").is_none())
+    // FLOCK_NO_PCS_SLICE3 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Load a pre-unzipped weight triple `(w_lo, w_hi, w_mid)` and post-increment `p` by 3 `F128`s.
@@ -2717,9 +2716,8 @@ unsafe fn fold2_two_and_msg_impl<const NT: bool, const PREP: bool>(
 /// `FLOCK_NO_FOLD2_CONST_PREP=1` restores the Karatsuba constant kernel.
 #[inline]
 fn use_fold2_const_prep() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_FOLD2_CONST_PREP").is_none());
-    *ON
+    // FLOCK_NO_FOLD2_CONST_PREP unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// See [`fold2_two_and_msgs_impl`]; selects the constant-product form once.

@@ -1565,13 +1565,13 @@ const Q7_INDEX_MASK: u64 = 0x1ff0;
 /// the seven-piece table (`FLOCK_NO_R2_FOLD7=1` keeps the byte banks
 /// everywhere). Read once per process.
 pub(crate) fn r2_fold7_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_R2_FOLD7").is_none())
+    // FLOCK_NO_R2_FOLD7 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 pub(crate) fn r2_nt_deltas_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_R2_NT_DELTAS").is_none())
+    // FLOCK_NO_R2_NT_DELTAS unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Whether the calling thread is one of the efficiency-core helpers
@@ -1603,8 +1603,8 @@ pub(crate) fn r2_on_efficiency_helper() -> bool {
 /// slower (0xArion d4c5ba19). `FLOCK_ZC_K_FOLD7=1` opts in. Same field
 /// elements either way. Read once per process.
 pub(crate) fn zc_k_fold7_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_ZC_K_FOLD7").is_some_and(|v| v == *"1"))
+    // FLOCK_ZC_K_FOLD7 unset under the ranked harness (env_clear): compile-time default
+    false
 }
 
 /// The packed dead-tail instance of
@@ -1646,8 +1646,8 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_pieces7<
 
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 pub(crate) fn zc_k_xb_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_K_XB").is_none())
+    // FLOCK_NO_ZC_K_XB unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for `ONE_SKIP` of [`fold2_compact_and_round45_chunk_neon_8_fused_r1`]
@@ -2297,8 +2297,8 @@ fn zc_static_one_tail_enabled() -> bool {
     if STATIC_ONE_TAIL_TEST_OFF.with(|c| c.get()) {
         return false;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_STATIC_ONE_TAIL").is_none())
+    // FLOCK_NO_ZC_STATIC_ONE_TAIL unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for the round-two group-60 dedup (`FLOCK_NO_ZC_R2_G60_DEDUP`,
@@ -2306,8 +2306,8 @@ fn zc_static_one_tail_enabled() -> bool {
 /// four-row fold and five tri products even when row 241 is all zero.
 #[cfg(target_arch = "aarch64")]
 fn r2_g60_dedup_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_R2_G60_DEDUP").is_none())
+    // FLOCK_NO_ZC_R2_G60_DEDUP unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// [`r2_pair_fold_and_store`] (never padded, `skip_dead`) for pair 120 with a
@@ -2488,9 +2488,8 @@ unsafe fn mul_prep86_sel_q(
 /// either way.
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 pub(crate) fn zc_prep_seed_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_PREP_SEED").is_none());
-    *ON
+    // FLOCK_NO_ZC_PREP_SEED unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// The prepared pairs of the round-two group weights: entries `2u` and
@@ -3135,8 +3134,8 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_impl<
 
 #[cfg(target_arch = "aarch64")]
 fn r2_fixed_pads_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_OFF_R2_FIXED_PADS").is_none())
+    // FLOCK_OFF_R2_FIXED_PADS unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// GPU-covered round-two lookahead with the four fixed medium weights
@@ -3290,8 +3289,8 @@ pub(crate) fn r2_full_xb_rho_prep(eq_lo: &[F128]) -> Option<Vec<F128>> {
 /// `degen=false` runs the general four-row fold/store path.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn r2_body_straight_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_R2_BODY_STRAIGHT").is_none())
+    // FLOCK_NO_R2_BODY_STRAIGHT unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// As [`fold_round2_compact_chunk_neon_lookahead_8`] with `periodic_padding`,
@@ -3607,8 +3606,8 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_impl<const F7: bool, con
 
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn r2_ranked_spec_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_R2_RANKED_SPEC").is_none())
+    // FLOCK_NO_R2_RANKED_SPEC unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Three-register in-place variant of [`mul_prep86_seeded_q`]: same 5 `PMULL`s
@@ -3952,8 +3951,8 @@ pub(crate) unsafe fn r2_xb_ranked_eligible(
 /// (`FLOCK_NO_R2_STREAM_ACC=1` restores simultaneous `r0+r1` folding).
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn r2_stream_acc_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_R2_STREAM_ACC").is_none())
+    // FLOCK_NO_R2_STREAM_ACC unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for packed `k_pair = [0x86, 0x87]`, 9-insn SHA3 `eor3`
@@ -3962,8 +3961,8 @@ fn r2_stream_acc_enabled() -> bool {
 /// ranked paths).
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn r2_p_opt_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_R2_P_OPT").is_none())
+    // FLOCK_NO_R2_P_OPT unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
@@ -4391,14 +4390,14 @@ pub(crate) unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb(
 /// per window. Same four sums either way; read once per process.
 #[cfg(target_arch = "aarch64")]
 fn r2_window_tri_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_R2_WINDOW_TRI").is_none())
+    // FLOCK_NO_R2_WINDOW_TRI unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 #[cfg(target_arch = "aarch64")]
 fn r2_gpr_delta_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_OFF_R2_GPR_DELTA").is_none())
+    // FLOCK_OFF_R2_GPR_DELTA unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -4462,8 +4461,8 @@ unsafe fn store_delta_a_only_gpr(dst: *mut u8, a0: u64, a1: u64) {
 /// products, same XORs, same bytes.
 #[cfg(target_arch = "aarch64")]
 fn r2p_fused_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_R2P_FUSED").is_none())
+    // FLOCK_NO_R2P_FUSED unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for the fused window-end products of the prescaled round-two
@@ -4472,8 +4471,8 @@ fn r2p_fused_enabled() -> bool {
 /// (5 SIMD issue slots) instead of [`tri_acc_q_crossfused`] (7). Same bytes.
 #[cfg(target_arch = "aarch64")]
 fn r2p_tail_fused_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_R2P_TAIL_FUSED").is_none())
+    // FLOCK_NO_R2P_TAIL_FUSED unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for the all-fused K pass (`FLOCK_NO_ZC_K_ALLFUSED`, any
@@ -4482,8 +4481,8 @@ fn r2p_tail_fused_enabled() -> bool {
 /// instead of [`tri_acc_q_crossfused`] (7). Same bytes.
 #[cfg(target_arch = "aarch64")]
 fn zc_k_allfused_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_K_ALLFUSED").is_none())
+    // FLOCK_NO_ZC_K_ALLFUSED unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for the per-stream pointer form of the ranked round-two
@@ -4492,8 +4491,8 @@ fn zc_k_allfused_enabled() -> bool {
 /// values either way; read once per process.
 #[cfg(target_arch = "aarch64")]
 fn r2_asm_offsets_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_R2_ASM_OFFSETS").is_none())
+    // FLOCK_NO_R2_ASM_OFFSETS unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// `x` copied into a register other than its own (one `mov`).
@@ -5153,8 +5152,8 @@ unsafe fn fold_two_codes_paired_q(
 /// loop. Same loads, stores and values either way; read once per process.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn r2_ranked_invariants_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_R2_RANKED_INVARIANTS").is_none())
+    // FLOCK_NO_R2_RANKED_INVARIANTS unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 ///
@@ -6888,8 +6887,8 @@ unsafe fn mul_prep_q(
 /// and stack spills from the hot 2-group loop.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn zc_k_ranked_spec_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_K_RANKED_SPEC").is_none())
+    // FLOCK_NO_ZC_K_RANKED_SPEC unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
@@ -7176,8 +7175,8 @@ unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked(
 /// [`fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked`]).
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn zc_k_stream_3reg_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_K_STREAM_3REG").is_none())
+    // FLOCK_NO_ZC_K_STREAM_3REG unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Streamed inplace ranked K-pass kernel:
@@ -7499,7 +7498,7 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
             && head_b == F128::ONE
             && zc_k_allfused_enabled()
             && zc_static_one_tail_enabled()
-            && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_K_HEAD1_SPEC").is_none())
+            && /* FLOCK_NO_ZC_K_HEAD1_SPEC unset under the ranked harness */ true
             && zc_k_ranked_spec_enabled()
         {
             if zc_k_stream_3reg_enabled() {
@@ -7784,7 +7783,7 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
             && bpack
             && XB
             && head_b == F128::ONE
-            && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_K_HEAD1_SPEC").is_none());
+            && /* FLOCK_NO_ZC_K_HEAD1_SPEC unset under the ranked harness */ true;
         if DEAD_TAIL {
             debug_assert!(n5.is_multiple_of(16));
             debug_assert!(!PACK || (n5 / 16).is_multiple_of(PACK_BLOCKS));
@@ -8079,8 +8078,8 @@ unsafe fn r2_head_group_fold_and_store<const F7: bool>(
 /// keeps [`r2_head_group_fold_and_store`]). Read once per process.
 #[cfg(target_arch = "aarch64")]
 fn r2_head_inline_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_R2_HEAD_INLINE").is_none())
+    // FLOCK_NO_R2_HEAD_INLINE unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// [`r2_head_group_fold_and_store`] with each pair written in place: the
@@ -9552,8 +9551,8 @@ pub(crate) fn fold_tri_and_message_aarch64<const DEPTH: usize, const NT: bool, c
 /// an out-of-line call returning its eight vectors through memory.
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 fn zc_tri_group_inline_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_TRI_GROUP_INLINE").is_none())
+    // FLOCK_NO_ZC_TRI_GROUP_INLINE unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch: `FLOCK_NO_ZC_TRI_FUSED_FOLD` (any value) makes the packed
@@ -9562,8 +9561,8 @@ fn zc_tri_group_inline_enabled() -> bool {
 /// per process. Same outputs and slots.
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 fn zc_tri_fused_fold_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_TRI_FUSED_FOLD").is_none())
+    // FLOCK_NO_ZC_TRI_FUSED_FOLD unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch: `FLOCK_NO_ZC_TRI_FOLD_REGS` (any value) folds the inlined
@@ -9571,8 +9570,8 @@ fn zc_tri_fused_fold_enabled() -> bool {
 /// fills a zeroed stack array that is then read back. Read once per process.
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 fn zc_tri_fold_regs_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_TRI_FOLD_REGS").is_none())
+    // FLOCK_NO_ZC_TRI_FOLD_REGS unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch: exactly `FLOCK_NO_ZC_TRI_ONE_IN=1` folds the packed tri

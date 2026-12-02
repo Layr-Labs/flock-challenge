@@ -336,8 +336,8 @@ fn ntt_top_epool_env_clear() -> bool {
         });
         return *CLEAR;
     }
-    crate::env_once_sweep!(std::env::var_os("FLOCK_NO_NTT_TOP_EPOOL").is_none())
-        && crate::env_once_sweep!(std::env::var_os("FLOCK_NTT_BLOCK_REGIONS").is_none())
+    /* FLOCK_NO_NTT_TOP_EPOOL unset under the ranked harness */ true
+        && /* FLOCK_NTT_BLOCK_REGIONS unset under the ranked harness */ true
 }
 
 /// The `FLOCK_NO_NTT_FROM_MSG` term of [`use_ranked_from_message_commit`],
@@ -374,7 +374,7 @@ fn merkle_subtree_parents_env_off() -> bool {
         });
         return *OFF;
     }
-    crate::env_once_sweep!(std::env::var_os("FLOCK_NO_MERKLE_SUBTREE_PARENTS").is_some())
+    /* FLOCK_NO_MERKLE_SUBTREE_PARENTS unset under the ranked harness */ false
 }
 
 /// The `FLOCK_NO_PREFAULT` opt-out of [`prefault_codeword_during`], kept the

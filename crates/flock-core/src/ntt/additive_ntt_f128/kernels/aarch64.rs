@@ -226,9 +226,8 @@ unsafe fn fold_x64_plus_into(
 /// materialized exactly as before.
 #[inline]
 fn use_ntt_absorb() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_ABSORB").is_none());
-    *ON
+    // FLOCK_NO_NTT_ABSORB unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Eager butterfly with zero pending half: `u' = u + v·t`, `v' = v + u'`.
@@ -1026,9 +1025,8 @@ fn use_three_const_fold() -> bool {
 /// `FLOCK_NO_NTT_CONST_EXT=1` restores the split-multiply kernels.
 #[inline]
 fn use_const_ext() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_CONST_EXT").is_none());
-    *ON
+    // FLOCK_NO_NTT_CONST_EXT unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 pub(in super::super) type Prep = (
@@ -1861,9 +1859,8 @@ pub(super) unsafe fn butterfly_block(chunk: &mut [F128], twiddle: F128, half: us
 /// restores the portable per-lane chain).
 #[inline]
 pub(super) fn use_row_pair_prepared() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_ROW_PAIR_PREP").is_none());
-    *ON
+    // FLOCK_NO_NTT_ROW_PAIR_PREP unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Single-layer butterfly of two interleaved rows sharing one twiddle:

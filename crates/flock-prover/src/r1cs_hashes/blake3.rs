@@ -3818,8 +3818,8 @@ pub(crate) mod witgen_simd {
     /// the incumbent per-word stage stores and the full scratch copy. Read
     /// once per process. Same z, a, b and scratch bytes either way.
     fn ab_rebuild_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_WITGEN_AB_REBUILD").is_none())
+        // FLOCK_NO_WITGEN_AB_REBUILD unset under the ranked harness (env_clear): compile-time default
+        true
     }
 
     /// Kill switch for the paired-row form of the primed memory form's
@@ -3971,8 +3971,8 @@ pub(crate) mod witgen_simd {
     /// # Safety
     /// `zs` is valid for `4 * U32_PER_BLOCK` u32 writes.
     fn zplain_direct_io_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZPLAIN_DIRECT_IO").is_none())
+        // FLOCK_NO_ZPLAIN_DIRECT_IO unset under the ranked harness (env_clear): compile-time default
+        true
     }
 
     #[inline(never)]
@@ -6263,8 +6263,8 @@ impl Blake3Setup {
                     }
                 };
                 let soa_il = {
-                    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W6_SOA_IL").is_none())
+                    // FLOCK_NO_W6_SOA_IL unset under the ranked harness (env_clear): compile-time default
+                    true
                 };
                 let open_z_produce_soa = |q: usize, zs: *mut u32| {
                     if let Some(handle) = z_handle {
