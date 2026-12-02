@@ -230,12 +230,18 @@ pub(crate) fn fold_banked_slots4_whole_into<const BANKS: usize>(
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-pub(crate) use aarch64::PreparedFoldWeight64;
+pub(crate) use aarch64::{PreparedFoldWeight64, PreparedFoldWeight64Soa};
 
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 #[inline]
 pub(crate) fn prepare_fold_weight_64(weight: &[F128; 64]) -> PreparedFoldWeight64 {
     unsafe { aarch64::prepare_fold_weight_64(weight) }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+#[inline]
+pub(crate) fn prepare_fold_weight_64_soa(weight: &[F128; 64]) -> PreparedFoldWeight64Soa {
+    unsafe { aarch64::prepare_fold_weight_64_soa(weight) }
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
@@ -247,6 +253,17 @@ pub(crate) fn fold_banked_slots4_prep64_into<const ODD_LIVE: usize, const ODD_LO
 ) {
     assert!(input.len() >= 4 * 64 && out.len() >= 4);
     unsafe { aarch64::fold_banked_slots4_prep64_into::<ODD_LIVE, ODD_LO_TAIL>(prep, input, out) }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+#[inline(always)]
+pub(crate) fn fold_banked_slots8_soa_prep64_into<const ODD_LIVE: usize, const ODD_LO_TAIL: bool>(
+    prep: &PreparedFoldWeight64Soa,
+    soa: &[F128],
+    out: &mut [F128],
+) {
+    assert!(soa.len() >= 512 && out.len() >= 8);
+    unsafe { aarch64::fold_banked_slots8_soa_prep64_into::<ODD_LIVE, ODD_LO_TAIL>(prep, soa, out) }
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]

@@ -1738,9 +1738,113 @@ pub fn tensor_algebra_transpose(s_hat_v: &[F128]) -> Vec<F128> {
     out.to_vec()
 }
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn transpose_16x16_u8_neon(m: &mut [core::arch::aarch64::uint8x16_t; 16]) {
+    use core::arch::aarch64::*;
+    unsafe {
+        let mut s1 = [vdupq_n_u8(0); 16];
+        for i in 0..8 {
+            s1[2 * i] = vtrn1q_u8(m[2 * i], m[2 * i + 1]);
+            s1[2 * i + 1] = vtrn2q_u8(m[2 * i], m[2 * i + 1]);
+        }
+        let mut s2 = [vdupq_n_u8(0); 16];
+        for g in 0..4 {
+            for k in 0..2 {
+                let a = vreinterpretq_u16_u8(s1[4 * g + k]);
+                let b = vreinterpretq_u16_u8(s1[4 * g + 2 + k]);
+                s2[4 * g + k] = vreinterpretq_u8_u16(vtrn1q_u16(a, b));
+                s2[4 * g + 2 + k] = vreinterpretq_u8_u16(vtrn2q_u16(a, b));
+            }
+        }
+        let mut s3 = [vdupq_n_u8(0); 16];
+        for g in 0..2 {
+            for k in 0..4 {
+                let a = vreinterpretq_u32_u8(s2[8 * g + k]);
+                let b = vreinterpretq_u32_u8(s2[8 * g + 4 + k]);
+                s3[8 * g + k] = vreinterpretq_u8_u32(vtrn1q_u32(a, b));
+                s3[8 * g + 4 + k] = vreinterpretq_u8_u32(vtrn2q_u32(a, b));
+            }
+        }
+        for k in 0..8 {
+            let a = vreinterpretq_u64_u8(s3[k]);
+            let b = vreinterpretq_u64_u8(s3[8 + k]);
+            m[k] = vreinterpretq_u8_u64(vtrn1q_u64(a, b));
+            m[8 + k] = vreinterpretq_u8_u64(vtrn2q_u64(a, b));
+        }
+    }
+}
+
+/// Pure-NEON 128×128 bit-matrix transpose storing output element `bit` at
+/// `dst_base.add(bit * stride)` (stride 1 for contiguous output, stride 64 for
+/// direct bit-major `a_state` scatter without a 2 KiB stack bounce buffer).
+///
+/// # Safety
+/// `s_hat_v.len() == 128`, and `dst_base.add(bit * stride)` must be valid for
+/// writing an `F128` for every `bit in 0..128`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline]
+unsafe fn tensor_algebra_transpose_into_neon(
+    s_hat_v: &[F128],
+    dst_base: *mut F128,
+    stride: usize,
+) {
+    use core::arch::aarch64::*;
+    debug_assert_eq!(s_hat_v.len(), 1 << LOG_PACKING);
+    unsafe {
+        let mut lo_tiles = [[vdupq_n_u8(0); 16]; 4];
+        let mut hi_tiles = [[vdupq_n_u8(0); 16]; 4];
+        let sp = s_hat_v.as_ptr();
+        for rg in 0..16 {
+            let p = sp.add(rg * 8);
+            let d0 = vld2q_u64(p.cast());
+            let d1 = vld2q_u64(p.add(2).cast());
+            let d2 = vld2q_u64(p.add(4).cast());
+            let d3 = vld2q_u64(p.add(6).cast());
+            let lr = crate::bits::transpose_8_row_pairs_to_regs(
+                vreinterpretq_u8_u64(d0.0),
+                vreinterpretq_u8_u64(d1.0),
+                vreinterpretq_u8_u64(d2.0),
+                vreinterpretq_u8_u64(d3.0),
+            );
+            let hr = crate::bits::transpose_8_row_pairs_to_regs(
+                vreinterpretq_u8_u64(d0.1),
+                vreinterpretq_u8_u64(d1.1),
+                vreinterpretq_u8_u64(d2.1),
+                vreinterpretq_u8_u64(d3.1),
+            );
+            for q in 0..4 {
+                lo_tiles[q][rg] = lr[q];
+                hi_tiles[q][rg] = hr[q];
+            }
+        }
+        for q in 0..4 {
+            transpose_16x16_u8_neon(&mut lo_tiles[q]);
+            for k in 0..16 {
+                vst1q_u8(dst_base.add((q * 16 + k) * stride).cast(), lo_tiles[q][k]);
+            }
+        }
+        for q in 0..4 {
+            transpose_16x16_u8_neon(&mut hi_tiles[q]);
+            for k in 0..16 {
+                vst1q_u8(
+                    dst_base.add((64 + q * 16 + k) * stride).cast(),
+                    hi_tiles[q][k],
+                );
+            }
+        }
+    }
+}
+
 #[inline]
 fn tensor_algebra_transpose_into(s_hat_v: &[F128], out: &mut [F128; 1 << LOG_PACKING]) {
     assert_eq!(s_hat_v.len(), 1 << LOG_PACKING);
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if super::ligerito::pcs_slice3_enabled() {
+        // SAFETY: `s_hat_v.len() == 128` and `out` has 128 contiguous `F128` slots.
+        unsafe { tensor_algebra_transpose_into_neon(s_hat_v, out.as_mut_ptr(), 1) };
+        return;
+    }
     let mut out_bytes = [[0u8; 16]; 1 << LOG_PACKING];
     for row_group in 0..16 {
         let rows = &s_hat_v[row_group * 8..row_group * 8 + 8];
@@ -1928,39 +2032,95 @@ const FOLD_TABLE_SIZE: usize = 256;
 pub(crate) fn build_fold_byte_table(eq_r_dprime: &[F128]) -> Vec<F128> {
     assert_eq!(eq_r_dprime.len(), 1 << LOG_PACKING);
     let mut tables = crate::alloc_uninit_f128_vec(FOLD_N_BYTES * FOLD_TABLE_SIZE);
+    let nibble_join = compose_nibble_join_enabled() && rs_dual_eor3_enabled();
     for byte_idx in 0..FOLD_N_BYTES {
         let bit_base = byte_idx * 8;
         let table = &mut tables[byte_idx * FOLD_TABLE_SIZE..(byte_idx + 1) * FOLD_TABLE_SIZE];
-        table[0] = F128::ZERO;
-        for (bit_in_byte, &generator) in eq_r_dprime[bit_base..bit_base + 8].iter().enumerate() {
-            let half = 1usize << bit_in_byte;
-            for value in 0..half {
-                table[value + half] = table[value] + generator;
+        if nibble_join {
+            fill_composed_byte_bank(&eq_r_dprime[bit_base..bit_base + 8], table);
+        } else {
+            table[0] = F128::ZERO;
+            for (bit_in_byte, &generator) in eq_r_dprime[bit_base..bit_base + 8].iter().enumerate() {
+                let half = 1usize << bit_in_byte;
+                for value in 0..half {
+                    table[value + half] = table[value] + generator;
+                }
             }
         }
     }
     tables
 }
 
-/// One folded output slot: `Σ_{k=0..16} tables[k·256 + byte_k(elem)]`, where
-/// `byte_k` are the 16 little-endian bytes of `elem`. `tables` MUST be a
-/// `build_fold_byte_table` output (length `16·256`).
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 #[inline(always)]
-pub(crate) fn fold_one_slot(elem: F128, tables: &[F128]) -> F128 {
-    use core::arch::aarch64::{uint64x2_t, veor3q_u64, veorq_u64, vld1q_u64};
-    debug_assert_eq!(tables.len(), FOLD_N_BYTES * FOLD_TABLE_SIZE);
+unsafe fn opaque_bank_ptr<const BANK: usize>(base: *const F128) -> *const F128 {
+    let out: *const F128;
+    // SAFETY: pure pointer arithmetic (`BANK * 4096` is a valid shifted 12-bit
+    // AArch64 immediate for `1..=15`); opaque to LLVM GEP reassociation.
+    unsafe {
+        core::arch::asm!(
+            "add {out}, {base}, #{off}",
+            out = lateout(reg) out,
+            base = in(reg) base,
+            off = const BANK * FOLD_TABLE_SIZE * core::mem::size_of::<F128>(),
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    out
+}
+
+/// Precomputed per-bank base pointers for a 16×256 fold byte table.
+/// Opaque per-bank pointers prevent LLVM from reassociating `bank * 4096`
+/// back into `[base + (byte << 4) + #bank*0x1000]`, reducing each table
+/// lookup from 3 instructions (`lsr` + `add uxtb #4` + `ldr [x, #off]`) to
+/// 2 (`ubfx` + `ldr [b_k, idx, lsl #4]`).
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+pub(crate) fn table_bank_ptrs(tables: &[F128]) -> [*const F128; FOLD_N_BYTES] {
+    assert_eq!(tables.len(), FOLD_TABLE_LEN);
+    let base = tables.as_ptr();
+    // SAFETY: `tables.len() == 16 * 256`, so `base.add(k * 256)` is in-bounds
+    // for every `k in 0..16`.
+    unsafe {
+        [
+            base,
+            opaque_bank_ptr::<1>(base),
+            opaque_bank_ptr::<2>(base),
+            opaque_bank_ptr::<3>(base),
+            opaque_bank_ptr::<4>(base),
+            opaque_bank_ptr::<5>(base),
+            opaque_bank_ptr::<6>(base),
+            opaque_bank_ptr::<7>(base),
+            opaque_bank_ptr::<8>(base),
+            opaque_bank_ptr::<9>(base),
+            opaque_bank_ptr::<10>(base),
+            opaque_bank_ptr::<11>(base),
+            opaque_bank_ptr::<12>(base),
+            opaque_bank_ptr::<13>(base),
+            opaque_bank_ptr::<14>(base),
+            opaque_bank_ptr::<15>(base),
+        ]
+    }
+}
+
+/// Core 16-bank reduction into `(u0, u1)` via precomputed per-bank pointers
+/// (7 `veor3q_u64` ops, depth 3, 2-insn `ubfx`+`ldr` per byte).
+///
+/// # Safety
+/// Every `banks[k]` must point to 256 valid `F128` entries.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn fold_one_slot_halves_banks(
+    elem: F128,
+    banks: &[*const F128; FOLD_N_BYTES],
+) -> (core::arch::aarch64::uint64x2_t, core::arch::aarch64::uint64x2_t) {
+    use core::arch::aarch64::{uint64x2_t, veor3q_u64, vld1q_u64};
     let lo = elem.lo as usize;
     let hi = elem.hi as usize;
-    let ptr = tables.as_ptr();
-    // SAFETY: each index is `bank * 256 + byte` with `bank ∈ 0..16`, `byte ∈ 0..256`,
-    // max offset `4095 = 16·256 - 1`, in-bounds for `tables`. `F128` is
-    // `#[repr(C, align(16))]` with `(lo: u64, hi: u64)`, matching `uint64x2_t`.
     unsafe {
         let load = |bank: usize, byte: usize| -> uint64x2_t {
-            vld1q_u64(ptr.add(bank * FOLD_TABLE_SIZE + byte).cast::<u64>())
+            vld1q_u64(banks[bank].add(byte).cast::<u64>())
         };
-        // Optimal 16-input reduction tree: 7 EOR3 + 1 EOR (depth 3).
         let t0 = veor3q_u64(
             load(0, lo & 0xff),
             load(1, (lo >> 8) & 0xff),
@@ -1988,7 +2148,105 @@ pub(crate) fn fold_one_slot(elem: F128, tables: &[F128]) -> F128 {
             load(14, (hi >> 48) & 0xff),
         );
         let u1 = veor3q_u64(t3, t4, load(15, hi >> 56));
+        (u0, u1)
+    }
+}
+
+/// One folded output slot via precomputed per-bank pointers.
+///
+/// # Safety
+/// Every `banks[k]` must point to 256 valid `F128` entries (from [`table_bank_ptrs`]).
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+pub(crate) unsafe fn fold_one_slot_banks(
+    elem: F128,
+    banks: &[*const F128; FOLD_N_BYTES],
+) -> F128 {
+    use core::arch::aarch64::{uint64x2_t, veorq_u64};
+    unsafe {
+        let (u0, u1) = fold_one_slot_halves_banks(elem, banks);
         core::mem::transmute::<uint64x2_t, F128>(veorq_u64(u0, u1))
+    }
+}
+
+/// Core 16-bank reduction into `(u0, u1)` where the slot value is `u0 ^ u1`
+/// (7 `veor3q_u64` ops, depth 3). Callers either finish with `veorq_u64(u0, u1)`
+/// for assign or `veor3q_u64(u0, u1, acc)` (8th EOR3) for add-assign.
+///
+/// # Safety
+/// `ptr` must point to `FOLD_N_BYTES * FOLD_TABLE_SIZE` valid `F128` entries.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn fold_one_slot_halves(
+    elem: F128,
+    ptr: *const F128,
+) -> (core::arch::aarch64::uint64x2_t, core::arch::aarch64::uint64x2_t) {
+    use core::arch::aarch64::{uint64x2_t, veor3q_u64, vld1q_u64};
+    let lo = elem.lo as usize;
+    let hi = elem.hi as usize;
+    unsafe {
+        let load = |bank: usize, byte: usize| -> uint64x2_t {
+            vld1q_u64(ptr.add(bank * FOLD_TABLE_SIZE + byte).cast::<u64>())
+        };
+        let t0 = veor3q_u64(
+            load(0, lo & 0xff),
+            load(1, (lo >> 8) & 0xff),
+            load(2, (lo >> 16) & 0xff),
+        );
+        let t1 = veor3q_u64(
+            load(3, (lo >> 24) & 0xff),
+            load(4, (lo >> 32) & 0xff),
+            load(5, (lo >> 40) & 0xff),
+        );
+        let t2 = veor3q_u64(
+            load(6, (lo >> 48) & 0xff),
+            load(7, lo >> 56),
+            load(8, hi & 0xff),
+        );
+        let u0 = veor3q_u64(t0, t1, t2);
+        let t3 = veor3q_u64(
+            load(9, (hi >> 8) & 0xff),
+            load(10, (hi >> 16) & 0xff),
+            load(11, (hi >> 24) & 0xff),
+        );
+        let t4 = veor3q_u64(
+            load(12, (hi >> 32) & 0xff),
+            load(13, (hi >> 40) & 0xff),
+            load(14, (hi >> 48) & 0xff),
+        );
+        let u1 = veor3q_u64(t3, t4, load(15, hi >> 56));
+        (u0, u1)
+    }
+}
+
+/// One folded output slot: `Σ_{k=0..16} tables[k·256 + byte_k(elem)]`, where
+/// `byte_k` are the 16 little-endian bytes of `elem`. `tables` MUST be a
+/// `build_fold_byte_table` output (length `16·256`).
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+pub(crate) fn fold_one_slot(elem: F128, tables: &[F128]) -> F128 {
+    use core::arch::aarch64::{uint64x2_t, veorq_u64};
+    debug_assert_eq!(tables.len(), FOLD_N_BYTES * FOLD_TABLE_SIZE);
+    // SAFETY: `tables` has `16 * 256` entries.
+    unsafe {
+        let (u0, u1) = fold_one_slot_halves(elem, tables.as_ptr());
+        core::mem::transmute::<uint64x2_t, F128>(veorq_u64(u0, u1))
+    }
+}
+
+/// Fused 8-EOR3 slot fold-and-accumulate: `acc + fold_one_slot(elem, tables)`
+/// using 8 `veor3q_u64` ops (fusing final `u0 ^ u1` with `^ acc`).
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn fold_one_slot_xor(elem: F128, tables: &[F128], acc: F128) -> F128 {
+    use core::arch::aarch64::{uint64x2_t, veor3q_u64};
+    debug_assert_eq!(tables.len(), FOLD_N_BYTES * FOLD_TABLE_SIZE);
+    // SAFETY: `tables` has `16 * 256` entries and `F128` matches `uint64x2_t`.
+    unsafe {
+        let (u0, u1) = fold_one_slot_halves(elem, tables.as_ptr());
+        let acc_v = core::mem::transmute::<F128, uint64x2_t>(acc);
+        core::mem::transmute::<uint64x2_t, F128>(veor3q_u64(u0, u1, acc_v))
     }
 }
 
@@ -2034,6 +2292,136 @@ pub(crate) fn fold_one_slot(elem: F128, tables: &[F128]) -> F128 {
     let q1 = p3 + (p4 + p5);
     let q2 = p6 + p7;
     q0 + (q1 + q2)
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "sha3")))]
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn fold_one_slot_xor(elem: F128, tables: &[F128], acc: F128) -> F128 {
+    acc + fold_one_slot(elem, tables)
+}
+
+/// Kill switch for Slice 1 (paired-`stp` byte-bank fill, nibble-join table
+/// builders, and unchecked dual-slot 8-EOR3 direct-fold8 loops).
+#[inline]
+pub(crate) fn rs_dual_eor3_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_RS_DUAL_EOR3").is_none())
+}
+
+/// Fold `eq_lo` into `out` via `tables` (assign). When `FLOCK_NO_RS_DUAL_EOR3`
+/// is unset, uses precomputed per-bank pointers (`ubfx`+`ldr`), unchecked raw
+/// pointers, and dual-slot NEON vector stores.
+#[inline]
+pub(crate) fn fold_slots_assign(eq_lo: &[F128], tables: &[F128], out: &mut [F128]) {
+    assert_eq!(eq_lo.len(), out.len());
+    assert_eq!(tables.len(), FOLD_TABLE_LEN);
+    if !rs_dual_eor3_enabled() {
+        for (dst, &elem) in out.iter_mut().zip(eq_lo.iter()) {
+            *dst = fold_one_slot(elem, tables);
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+    {
+        use core::arch::aarch64::{veorq_u64, vst1q_u64};
+        let n = out.len();
+        let eq_ptr = eq_lo.as_ptr();
+        let out_ptr = out.as_mut_ptr();
+        let banks = table_bank_ptrs(tables);
+        let mut i = 0usize;
+        // SAFETY: `eq_lo.len() == out.len() == n` and `tables.len() == FOLD_TABLE_LEN`
+        // asserted above; `F128` is `#[repr(C, align(16))]` matching `uint64x2_t`.
+        unsafe {
+            while i + 1 < n {
+                let (u0a, u1a) = fold_one_slot_halves_banks(*eq_ptr.add(i), &banks);
+                let (u0b, u1b) = fold_one_slot_halves_banks(*eq_ptr.add(i + 1), &banks);
+                vst1q_u64(out_ptr.add(i).cast::<u64>(), veorq_u64(u0a, u1a));
+                vst1q_u64(out_ptr.add(i + 1).cast::<u64>(), veorq_u64(u0b, u1b));
+                i += 2;
+            }
+            if i < n {
+                let (u0, u1) = fold_one_slot_halves_banks(*eq_ptr.add(i), &banks);
+                vst1q_u64(out_ptr.add(i).cast::<u64>(), veorq_u64(u0, u1));
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "sha3")))]
+    {
+        let n = out.len();
+        let mut i = 0usize;
+        while i + 1 < n {
+            let v0 = fold_one_slot(eq_lo[i], tables);
+            let v1 = fold_one_slot(eq_lo[i + 1], tables);
+            out[i] = v0;
+            out[i + 1] = v1;
+            i += 2;
+        }
+        if i < n {
+            out[i] = fold_one_slot(eq_lo[i], tables);
+        }
+    }
+}
+
+/// Fold `eq_lo` into `out` via `tables` (XOR add-assign). When
+/// `FLOCK_NO_RS_DUAL_EOR3` is unset, fuses the final XOR + `+= prev` into an
+/// 8th `veor3q_u64` per slot over unchecked dual-slot pointers with
+/// precomputed per-bank pointers.
+#[inline]
+pub(crate) fn fold_slots_add_assign(eq_lo: &[F128], tables: &[F128], out: &mut [F128]) {
+    assert_eq!(eq_lo.len(), out.len());
+    assert_eq!(tables.len(), FOLD_TABLE_LEN);
+    if !rs_dual_eor3_enabled() {
+        for (dst, &elem) in out.iter_mut().zip(eq_lo.iter()) {
+            *dst += fold_one_slot(elem, tables);
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+    {
+        use core::arch::aarch64::{veor3q_u64, vld1q_u64, vst1q_u64};
+        let n = out.len();
+        let eq_ptr = eq_lo.as_ptr();
+        let out_ptr = out.as_mut_ptr();
+        let banks = table_bank_ptrs(tables);
+        let mut i = 0usize;
+        // SAFETY: `eq_lo.len() == out.len() == n` and `tables.len() == FOLD_TABLE_LEN`
+        // asserted above; `F128` is `#[repr(C, align(16))]` matching `uint64x2_t`.
+        unsafe {
+            while i + 1 < n {
+                let p0 = out_ptr.add(i).cast::<u64>();
+                let p1 = out_ptr.add(i + 1).cast::<u64>();
+                let prev0 = vld1q_u64(p0);
+                let prev1 = vld1q_u64(p1);
+                let (u0a, u1a) = fold_one_slot_halves_banks(*eq_ptr.add(i), &banks);
+                let (u0b, u1b) = fold_one_slot_halves_banks(*eq_ptr.add(i + 1), &banks);
+                vst1q_u64(p0, veor3q_u64(u0a, u1a, prev0));
+                vst1q_u64(p1, veor3q_u64(u0b, u1b, prev1));
+                i += 2;
+            }
+            if i < n {
+                let p = out_ptr.add(i).cast::<u64>();
+                let prev = vld1q_u64(p);
+                let (u0, u1) = fold_one_slot_halves_banks(*eq_ptr.add(i), &banks);
+                vst1q_u64(p, veor3q_u64(u0, u1, prev));
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "sha3")))]
+    {
+        let n = out.len();
+        let mut i = 0usize;
+        while i + 1 < n {
+            let v0 = fold_one_slot(eq_lo[i], tables);
+            let v1 = fold_one_slot(eq_lo[i + 1], tables);
+            out[i] += v0;
+            out[i + 1] += v1;
+            i += 2;
+        }
+        if i < n {
+            out[i] += fold_one_slot(eq_lo[i], tables);
+        }
+    }
 }
 
 /// Total length of a fold byte table (`build_fold_byte_table` output).
@@ -2167,11 +2555,47 @@ fn compose_fold_byte_table_into_mode(e_hi: F128, base: &[F128], out: &mut [F128]
         // matching fold_one_slot's byte decomposition). Each next product is
         // obtained by multiplying the previous one by x via one exact
         // shift-and-fold.
-        let mut basis_product = e_hi;
-        g[0] = fold_one_slot(basis_product, base);
-        for gb in &mut g[1..] {
-            basis_product = mul_by_x(basis_product);
-            *gb = fold_one_slot(basis_product, base);
+        #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+        if rs_dual_eor3_enabled() {
+            let banks = table_bank_ptrs(base);
+            // SAFETY: `banks` points to the 16 valid 256-entry banks of `base`.
+            if super::ligerito::pcs_slice3_enabled() {
+                let mut bp = e_hi;
+                unsafe {
+                    for pair in g.chunks_exact_mut(2) {
+                        let bp0 = bp;
+                        let bp1 = mul_by_x(bp0);
+                        pair[0] = fold_one_slot_banks(bp0, &banks);
+                        pair[1] = fold_one_slot_banks(bp1, &banks);
+                        bp = mul_by_x(bp1);
+                    }
+                }
+            } else {
+                let mut basis_product = e_hi;
+                unsafe {
+                    g[0] = fold_one_slot_banks(basis_product, &banks);
+                    for gb in &mut g[1..] {
+                        basis_product = mul_by_x(basis_product);
+                        *gb = fold_one_slot_banks(basis_product, &banks);
+                    }
+                }
+            }
+        } else {
+            let mut basis_product = e_hi;
+            g[0] = fold_one_slot(basis_product, base);
+            for gb in &mut g[1..] {
+                basis_product = mul_by_x(basis_product);
+                *gb = fold_one_slot(basis_product, base);
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha3")))]
+        {
+            let mut basis_product = e_hi;
+            g[0] = fold_one_slot(basis_product, base);
+            for gb in &mut g[1..] {
+                basis_product = mul_by_x(basis_product);
+                *gb = fold_one_slot(basis_product, base);
+            }
         }
     } else {
         // Strict benchmark rollback: construct every monomial independently,
@@ -2288,13 +2712,18 @@ pub(crate) fn build_direct_fold8_table_from_generators(generators: &[F128]) -> V
     assert_eq!(generators.len(), 1 << LOG_PACKING);
 
     let mut out = crate::alloc_uninit_f128_vec(FOLD_TABLE_LEN);
+    let nibble_join = compose_nibble_join_enabled() && rs_dual_eor3_enabled();
     for byte in 0..FOLD_N_BYTES {
         let table = &mut out[byte * FOLD_TABLE_SIZE..(byte + 1) * FOLD_TABLE_SIZE];
-        table[0] = F128::ZERO;
-        for (bit, &generator) in generators[byte * 8..byte * 8 + 8].iter().enumerate() {
-            let half = 1usize << bit;
-            for value in 0..half {
-                table[value + half] = table[value] + generator;
+        if nibble_join {
+            fill_composed_byte_bank(&generators[byte * 8..byte * 8 + 8], table);
+        } else {
+            table[0] = F128::ZERO;
+            for (bit, &generator) in generators[byte * 8..byte * 8 + 8].iter().enumerate() {
+                let half = 1usize << bit;
+                for value in 0..half {
+                    table[value + half] = table[value] + generator;
+                }
             }
         }
     }
@@ -3467,8 +3896,20 @@ pub(crate) fn prove_batched_padded_with_owned_canonical_fold8<Ch: Challenger>(
             .zip(gammas_rs.par_iter())
             .enumerate()
             .map(|(i, (mut w, &g))| {
-                let scaled_eq_r_dprime: Vec<F128> =
-                    w.eq_r_dprime.iter().map(|value| g * *value).collect();
+                let scaled_eq_r_dprime: Vec<F128> = {
+                    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+                    if super::ligerito::pcs_c2_neon_enabled() {
+                        let mut out = crate::alloc_uninit_f128_vec(w.eq_r_dprime.len());
+                        crate::field::f128_slice::scale_slice_into(&mut out, &w.eq_r_dprime, g);
+                        out
+                    } else {
+                        w.eq_r_dprime.iter().map(|value| g * *value).collect()
+                    }
+                    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+                    {
+                        w.eq_r_dprime.iter().map(|value| g * *value).collect()
+                    }
+                };
                 let table = build_fold_byte_table(&scaled_eq_r_dprime);
                 let direct_fold2 = match (kinds[i], w.s_hat_v_quad.as_deref()) {
                     (Kind::Dense(d), Some(quad)) if use_split && dense_suffixes[d].len() >= 2 => {
@@ -3565,6 +4006,20 @@ pub(crate) fn prove_batched_padded_with_owned_canonical_fold8<Ch: Challenger>(
                             rayon::join(
                                 || {
                                     (0..64usize).into_par_iter().with_min_len(8).for_each(|e| {
+                                        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                                        if super::ligerito::pcs_slice3_enabled() {
+                                            // SAFETY: `fold8[e*128..(e+1)*128]` has 128 elements;
+                                            // `a_base.ptr().add(e).add(bit * 64)` writes disjoint
+                                            // slots `bit * 64 + e < 64 * 128` owned by task `e`.
+                                            unsafe {
+                                                tensor_algebra_transpose_into_neon(
+                                                    &fold8[e * n_packed..(e + 1) * n_packed],
+                                                    a_base.ptr().add(e),
+                                                    64,
+                                                );
+                                            }
+                                            return;
+                                        }
                                         let mut transposed = [F128::ZERO; 1 << LOG_PACKING];
                                         tensor_algebra_transpose_into(
                                             &fold8[e * n_packed..(e + 1) * n_packed],
@@ -3585,6 +4040,48 @@ pub(crate) fn prove_batched_padded_with_owned_canonical_fold8<Ch: Challenger>(
                                             let mut basis_product = low_eq[d_low];
                                             // SAFETY: as above, with `d_low`
                                             // owned by exactly one task.
+                                            #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+                                            if rs_dual_eor3_enabled() {
+                                                let banks = table_bank_ptrs(table);
+                                                if super::ligerito::pcs_slice3_enabled()
+                                                    && n_packed % 2 == 0
+                                                {
+                                                    let mut bp = basis_product;
+                                                    let mut bit = 0usize;
+                                                    unsafe {
+                                                        while bit < n_packed {
+                                                            let bp0 = bp;
+                                                            let bp1 = mul_by_x(bp0);
+                                                            let v0 = fold_one_slot_banks(bp0, &banks);
+                                                            let v1 = fold_one_slot_banks(bp1, &banks);
+                                                            w_base
+                                                                .ptr()
+                                                                .add(bit * 64 + d_low)
+                                                                .write(v0);
+                                                            w_base
+                                                                .ptr()
+                                                                .add((bit + 1) * 64 + d_low)
+                                                                .write(v1);
+                                                            bp = mul_by_x(bp1);
+                                                            bit += 2;
+                                                        }
+                                                    }
+                                                } else {
+                                                    unsafe {
+                                                        w_base
+                                                            .ptr()
+                                                            .add(d_low)
+                                                            .write(fold_one_slot_banks(basis_product, &banks));
+                                                        for bit in 1..n_packed {
+                                                            basis_product = mul_by_x(basis_product);
+                                                            w_base.ptr().add(bit * 64 + d_low).write(
+                                                                fold_one_slot_banks(basis_product, &banks),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                return;
+                                            }
                                             unsafe {
                                                 w_base
                                                     .ptr()

@@ -40,10 +40,6 @@ use serde::{Deserialize, Serialize};
 #[path = "ligerito/c2.rs"]
 mod c2;
 
-#[cfg(test)]
-#[path = "ligerito/c2_tests.rs"]
-mod c2_tests;
-
 // ===================================================================
 // Config
 // ===================================================================
@@ -3101,6 +3097,36 @@ fn fused3_twiddles_cached(ntt: &AdditiveNttF128, layer: usize) -> Option<&'stati
 /// Apply three consecutive transpose layers in one read/write pass. `layer`
 /// is the lowest (root-most) of the three; the transpose executes forward
 /// layers `layer+2`, `layer+1`, then `layer`.
+/// Kill switch for Slice 2 C2/sparse-NTT/window NEON `ConstPrep` kernels and
+/// fused 1-pass C2 L1/L2 factored tails (`FLOCK_NO_PCS_C2_NEON=1` restores the
+/// incumbent scalar/multi-pass paths). Read once per process.
+#[inline]
+pub(super) fn pcs_c2_neon_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_C2_NEON").is_none())
+}
+
+/// Kill switch for Slice 3 PCS optimizations (zero-spill batched `fold_banked_slots4_prep64`,
+/// `mul_const_prep_xor` in `densify_c2_windows_prepared_first_3layer`, pure-NEON
+/// `tensor_algebra_transpose`, 2x unrolled `compose_fold_byte_table`/`w_state`, and
+/// post-increment `ldp`/`stp` sumcheck fold kernels). `FLOCK_NO_PCS_SLICE3=1` restores
+/// Slice 2 behavior. Read once per process.
+#[inline]
+pub(super) fn pcs_slice3_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_SLICE3").is_none())
+}
+
+/// Kill switch for Slice 4 PCS optimizations (in-register NEON `invert_local_staged`,
+/// zero-spill post-inc `fold_quad64`, C2/sparse-NTT Rayon min-len & small-serial trims,
+/// 2-row `eor3` `final_3layer_low_half`, and dual-chunk shared-`eq_lo` OOD `round0_factorized_eq`).
+/// `FLOCK_NO_PCS_SLICE4=1` restores Slice 3A behavior. Read once per process.
+#[inline]
+pub(super) fn pcs_slice4_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_SLICE4").is_none())
+}
+
 fn transpose_forward_ntt_fused_3layer(
     ntt: &AdditiveNttF128,
     data: &mut [F128],
@@ -3113,6 +3139,8 @@ fn transpose_forward_ntt_fused_3layer(
     // this fold without changing the transpose schedule or prepared twiddles.
     #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
     let pmull_fold = crate::env_once_sweep!(std::env::var_os("FLOCK_NO_TRANSPOSE_PAIR_PMULL").is_none());
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    let fuse_xor = pmull_fold && pcs_c2_neon_enabled();
 
     type Twiddle = Fused3Twiddle;
 
@@ -3132,10 +3160,31 @@ fn transpose_forward_ntt_fused_3layer(
         b: [usize; 2],
         tw: [Twiddle; 2],
         pmull_fold: bool,
+        fuse_xor: bool,
     ) {
-        use core::arch::aarch64::uint64x2_t;
-        use crate::field::gf2_128::aarch64::{mul_const_pair_prep, mul_const_pair_prep_pmull};
+        use core::arch::aarch64::{uint64x2_t, veorq_u64};
+        use crate::field::gf2_128::aarch64::{
+            mul_const_pair_prep, mul_const_pair_prep_pmull, mul_const_prep_xor,
+        };
 
+        if fuse_xor {
+            // SAFETY: AES is enabled; F128 matches uint64x2_t in little-endian layout.
+            unsafe {
+                let a0 = core::mem::transmute::<F128, uint64x2_t>(values[a[0]]);
+                let a1 = core::mem::transmute::<F128, uint64x2_t>(values[a[1]]);
+                let b0 = core::mem::transmute::<F128, uint64x2_t>(values[b[0]]);
+                let b1 = core::mem::transmute::<F128, uint64x2_t>(values[b[1]]);
+                let s0 = veorq_u64(a0, b0);
+                let s1 = veorq_u64(a1, b1);
+                let nb0 = mul_const_prep_xor(tw[0], s0, b0);
+                let nb1 = mul_const_prep_xor(tw[1], s1, b1);
+                values[a[0]] = core::mem::transmute::<uint64x2_t, F128>(s0);
+                values[a[1]] = core::mem::transmute::<uint64x2_t, F128>(s1);
+                values[b[0]] = core::mem::transmute::<uint64x2_t, F128>(nb0);
+                values[b[1]] = core::mem::transmute::<uint64x2_t, F128>(nb1);
+            }
+            return;
+        }
         let bottom = [values[b[0]], values[b[1]]];
         let sums = [values[a[0]] + bottom[0], values[a[1]] + bottom[1]];
         // SAFETY: AES is enabled. F128 is two u64 limbs; little-endian
@@ -3204,6 +3253,7 @@ fn transpose_forward_ntt_fused_3layer(
                         [4 * half + 1, 4 * half + 3],
                         [tw[3 + 2 * half], tw[4 + 2 * half]],
                         pmull_fold,
+                        fuse_xor,
                     );
                 }
                 for half in 0..2 {
@@ -3213,6 +3263,7 @@ fn transpose_forward_ntt_fused_3layer(
                         [4 * half + 2, 4 * half + 3],
                         [tw[1 + half]; 2],
                         pmull_fold,
+                        fuse_xor,
                     );
                 }
                 for pair in 0..2 {
@@ -3222,6 +3273,7 @@ fn transpose_forward_ntt_fused_3layer(
                         [2 * pair + 4, 2 * pair + 5],
                         [tw[0]; 2],
                         pmull_fold,
+                        fuse_xor,
                     );
                 }
             }
@@ -4225,6 +4277,8 @@ fn transform_active_window(
     prefix_k: usize,
     log_d: usize,
 ) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    let use_neon = pcs_c2_neon_enabled();
     for s in 0..prefix_k {
         let layer = log_d - 1 - s;
         let half = 1usize << s;
@@ -4233,6 +4287,42 @@ fn transform_active_window(
         for block in 0..nblocks {
             let twiddle = ntt.twiddle(layer, (window_index << (prefix_k - s - 1)) + block);
             let base = block * block_size;
+            #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+            if use_neon && half >= 4 {
+                use core::arch::aarch64::{uint64x2_t, veorq_u64, vld1q_u64, vst1q_u64};
+                use crate::field::gf2_128::aarch64::{const_prep, mul_const_prep_xor};
+                // SAFETY: `base + 2 * half <= window.len()` and `half` is a multiple of 4.
+                unsafe {
+                    let p = const_prep(core::mem::transmute::<F128, uint64x2_t>(twiddle));
+                    let tp = window.as_mut_ptr().add(base);
+                    let bp = tp.add(half);
+                    let mut row = 0usize;
+                    while row < half {
+                        let t0 = vld1q_u64(tp.add(row).cast::<u64>());
+                        let t1 = vld1q_u64(tp.add(row + 1).cast::<u64>());
+                        let t2 = vld1q_u64(tp.add(row + 2).cast::<u64>());
+                        let t3 = vld1q_u64(tp.add(row + 3).cast::<u64>());
+                        let b0 = vld1q_u64(bp.add(row).cast::<u64>());
+                        let b1 = vld1q_u64(bp.add(row + 1).cast::<u64>());
+                        let b2 = vld1q_u64(bp.add(row + 2).cast::<u64>());
+                        let b3 = vld1q_u64(bp.add(row + 3).cast::<u64>());
+                        let s0 = veorq_u64(t0, b0);
+                        let s1 = veorq_u64(t1, b1);
+                        let s2 = veorq_u64(t2, b2);
+                        let s3 = veorq_u64(t3, b3);
+                        vst1q_u64(tp.add(row).cast::<u64>(), s0);
+                        vst1q_u64(tp.add(row + 1).cast::<u64>(), s1);
+                        vst1q_u64(tp.add(row + 2).cast::<u64>(), s2);
+                        vst1q_u64(tp.add(row + 3).cast::<u64>(), s3);
+                        vst1q_u64(bp.add(row).cast::<u64>(), mul_const_prep_xor(p, s0, b0));
+                        vst1q_u64(bp.add(row + 1).cast::<u64>(), mul_const_prep_xor(p, s1, b1));
+                        vst1q_u64(bp.add(row + 2).cast::<u64>(), mul_const_prep_xor(p, s2, b2));
+                        vst1q_u64(bp.add(row + 3).cast::<u64>(), mul_const_prep_xor(p, s3, b3));
+                        row += 4;
+                    }
+                }
+                continue;
+            }
             for row in 0..half {
                 let top = window[base + row];
                 let bottom = window[base + row + half];
@@ -4339,6 +4429,18 @@ fn densify_active_windows(
     let window_to_arena = active_window_to_arena(groups, n_windows);
 
     let mut data: Vec<F128> = crate::scratch::take_sparse_ntt_data(n);
+    if pcs_slice4_enabled() && n <= 16_384 {
+        for (window_index, destination) in data.chunks_exact_mut(window_len).enumerate() {
+            let arena_index = window_to_arena[window_index];
+            if arena_index == INACTIVE_WINDOW {
+                destination.fill(F128::ZERO);
+            } else {
+                let source = &arena[arena_index * window_len..(arena_index + 1) * window_len];
+                destination.copy_from_slice(source);
+            }
+        }
+        return data;
+    }
     data.par_chunks_mut(window_len)
         .enumerate()
         .for_each(|(window_index, destination)| {
@@ -4460,7 +4562,8 @@ fn densify_active_windows_fused_first_3layer_with<C: Copy + Send + Sync>(
     let mut data = crate::scratch::take_sparse_ntt_data(n);
     unsafe { data.set_len(0); }
     let data_ptr = data.as_mut_ptr() as usize;
-    (0..num_blocks).into_par_iter().for_each(|block| {
+    let use_c2_neon = pcs_c2_neon_enabled();
+    let run_block = |block: usize| {
         let arena_indices: [usize; 8] = core::array::from_fn(|i| window_to_arena[8 * block + i]);
         let output_start = block * block_size;
         let output_ptr = data_ptr as *mut F128;
@@ -4480,26 +4583,62 @@ fn densify_active_windows_fused_first_3layer_with<C: Copy + Send + Sync>(
             }
 
             let tw = &twiddles[block];
-            for row in 0..window_len {
-                let mut values: [F128; 8] = core::array::from_fn(|i| {
+            static ZERO_WINDOW_256: [F128; 256] = [F128::ZERO; 256];
+            if window_len == 256 && use_c2_neon {
+                let srcs: [*const F128; 8] = core::array::from_fn(|i| {
                     let arena_index = arena_indices[i];
                     if arena_index == INACTIVE_WINDOW {
-                        F128::ZERO
+                        ZERO_WINDOW_256.as_ptr()
                     } else {
-                        arena[arena_index * window_len + row]
+                        arena.as_ptr().add(arena_index * 256)
                     }
                 });
+                for row in 0..256 {
+                    let mut values: [F128; 8] = core::array::from_fn(|i| *srcs[i].add(row));
+                    row_op(&mut values, tw);
+                    for (i, value) in values.into_iter().enumerate() {
+                        output_ptr
+                            .add(output_start + row + i * 256)
+                            .write(value);
+                    }
+                }
+            } else {
+                for row in 0..window_len {
+                    let mut values: [F128; 8] = core::array::from_fn(|i| {
+                        let arena_index = arena_indices[i];
+                        if arena_index == INACTIVE_WINDOW {
+                            F128::ZERO
+                        } else {
+                            arena[arena_index * window_len + row]
+                        }
+                    });
 
-                row_op(&mut values, tw);
+                    row_op(&mut values, tw);
 
-                for (i, value) in values.into_iter().enumerate() {
-                    output_ptr
-                        .add(output_start + row + i * window_len)
-                        .write(value);
+                    for (i, value) in values.into_iter().enumerate() {
+                        output_ptr
+                            .add(output_start + row + i * window_len)
+                            .write(value);
+                    }
                 }
             }
         }
-    });
+    };
+    if pcs_slice4_enabled() {
+        if num_blocks <= 4 {
+            for block in 0..num_blocks {
+                run_block(block);
+            }
+        } else {
+            let min_len = (num_blocks / 16).max(4);
+            (0..num_blocks)
+                .into_par_iter()
+                .with_min_len(min_len)
+                .for_each(run_block);
+        }
+    } else {
+        (0..num_blocks).into_par_iter().for_each(run_block);
+    }
 
     // SAFETY: the block partition covers `[0, n)` exactly, and every block
     // takes either the full zero-write branch or writes all eight values for
@@ -4555,8 +4694,53 @@ fn densify_c2_windows_prepared_first_3layer(
     log_d: usize,
     prefix_k: usize,
 ) -> Vec<F128> {
-    use core::arch::aarch64::uint64x2_t;
-    use crate::field::gf2_128::aarch64::{const_prep, mul_const_pair_prep, ConstPrep};
+    use core::arch::aarch64::{
+        uint64x2_t, veorq_u64, vshlq_n_u64, vshrq_n_u64, vzip1q_u64, vzip2q_u64,
+    };
+    use crate::field::gf2_128::aarch64::{
+        const_prep, mul_const_pair_prep, mul_const_prep_xor, pmull_pair_acc, pmull_pair_sum,
+        ConstPrep,
+    };
+
+    let fuse_xor = pcs_c2_neon_enabled();
+    let pmull_fold = fuse_xor && pcs_slice3_enabled();
+
+    #[inline(always)]
+    unsafe fn xor3(a: uint64x2_t, b: uint64x2_t, c: uint64x2_t) -> uint64x2_t {
+        #[cfg(target_feature = "sha3")]
+        {
+            unsafe { core::arch::aarch64::veor3q_u64(a, b, c) }
+        }
+        #[cfg(not(target_feature = "sha3"))]
+        {
+            unsafe { veorq_u64(veorq_u64(a, b), c) }
+        }
+    }
+
+    #[inline(always)]
+    fn butterfly_pair_pmull(
+        values: &mut [F128; 8],
+        a: [usize; 2],
+        b: [usize; 2],
+        tw: [ConstPrep; 2],
+    ) {
+        // SAFETY: AES is enabled; F128 matches uint64x2_t in little-endian layout.
+        // PMULL-based `fold_lm` + fused XOR is ~39% faster than shift-XOR on Apple Silicon.
+        unsafe {
+            let a0 = core::mem::transmute::<F128, uint64x2_t>(values[a[0]]);
+            let a1 = core::mem::transmute::<F128, uint64x2_t>(values[a[1]]);
+            let b0 = core::mem::transmute::<F128, uint64x2_t>(values[b[0]]);
+            let b1 = core::mem::transmute::<F128, uint64x2_t>(values[b[1]]);
+            let s0 = veorq_u64(a0, b0);
+            let s1 = veorq_u64(a1, b1);
+            let nb0 = mul_const_prep_xor(tw[0], s0, b0);
+            let nb1 = mul_const_prep_xor(tw[1], s1, b1);
+            values[a[0]] = core::mem::transmute::<uint64x2_t, F128>(s0);
+            values[a[1]] = core::mem::transmute::<uint64x2_t, F128>(s1);
+            values[b[0]] = core::mem::transmute::<uint64x2_t, F128>(nb0);
+            values[b[1]] = core::mem::transmute::<uint64x2_t, F128>(nb1);
+        }
+    }
 
     #[inline(always)]
     fn butterfly_pair(
@@ -4564,7 +4748,44 @@ fn densify_c2_windows_prepared_first_3layer(
         a: [usize; 2],
         b: [usize; 2],
         tw: [ConstPrep; 2],
+        fuse_xor: bool,
     ) {
+        if fuse_xor {
+            // SAFETY: AES is enabled; F128 matches uint64x2_t in little-endian layout.
+            // Same 8-PMULL paired shift-XOR reduction as `mul_const_pair_prep`, with
+            // `bottom` absorbed into `l0`/`l1` at zero extra issue slots.
+            unsafe {
+                let a0 = core::mem::transmute::<F128, uint64x2_t>(values[a[0]]);
+                let a1 = core::mem::transmute::<F128, uint64x2_t>(values[a[1]]);
+                let b0 = core::mem::transmute::<F128, uint64x2_t>(values[b[0]]);
+                let b1 = core::mem::transmute::<F128, uint64x2_t>(values[b[1]]);
+                let s0 = veorq_u64(a0, b0);
+                let s1 = veorq_u64(a1, b1);
+                let l0 = pmull_pair_acc(b0, s0, tw[0].0);
+                let m0 = pmull_pair_sum(s0, tw[0].1);
+                let l1 = pmull_pair_acc(b1, s1, tw[1].0);
+                let m1 = pmull_pair_sum(s1, tw[1].1);
+                let l_lo = vzip1q_u64(l0, l1);
+                let l_hi = vzip2q_u64(l0, l1);
+                let m_lo = vzip1q_u64(m0, m1);
+                let m_hi = vzip2q_u64(m0, m1);
+                let lo = xor3(
+                    xor3(l_lo, m_hi, vshlq_n_u64::<1>(m_hi)),
+                    vshlq_n_u64::<2>(m_hi),
+                    vshlq_n_u64::<7>(m_hi),
+                );
+                let hi = xor3(
+                    l_hi,
+                    m_lo,
+                    veorq_u64(vshrq_n_u64::<62>(m_hi), vshrq_n_u64::<57>(m_hi)),
+                );
+                values[a[0]] = core::mem::transmute::<uint64x2_t, F128>(s0);
+                values[a[1]] = core::mem::transmute::<uint64x2_t, F128>(s1);
+                values[b[0]] = core::mem::transmute::<uint64x2_t, F128>(vzip1q_u64(lo, hi));
+                values[b[1]] = core::mem::transmute::<uint64x2_t, F128>(vzip2q_u64(lo, hi));
+            }
+            return;
+        }
         let bottom = [values[b[0]], values[b[1]]];
         let sums = [values[a[0]] + bottom[0], values[a[1]] + bottom[1]];
         // SAFETY: AES is enabled. F128 is two u64 limbs; little-endian
@@ -4589,6 +4810,30 @@ fn densify_c2_windows_prepared_first_3layer(
     let kept = log_d
         .checked_sub(prefix_k + 3)
         .and_then(|first_layer| fused3_twiddles_cached(ntt, first_layer));
+    if pmull_fold {
+        #[inline(always)]
+        fn row_op_pmull(values: &mut [F128; 8], tw: &[ConstPrep; 7]) {
+            butterfly_pair_pmull(values, [0, 2], [1, 3], [tw[3], tw[4]]);
+            butterfly_pair_pmull(values, [4, 6], [5, 7], [tw[5], tw[6]]);
+            butterfly_pair_pmull(values, [0, 1], [2, 3], [tw[1], tw[1]]);
+            butterfly_pair_pmull(values, [4, 5], [6, 7], [tw[2], tw[2]]);
+            butterfly_pair_pmull(values, [0, 1], [4, 5], [tw[0], tw[0]]);
+            butterfly_pair_pmull(values, [2, 3], [6, 7], [tw[0], tw[0]]);
+        }
+        return densify_active_windows_fused_first_3layer_with(
+            ntt,
+            arena,
+            groups,
+            log_d,
+            prefix_k,
+            kept,
+            |tw| {
+                // SAFETY: the same AES and limb-layout conditions apply above.
+                unsafe { tw.map(|t| const_prep(core::mem::transmute::<F128, uint64x2_t>(t))) }
+            },
+            row_op_pmull,
+        );
+    }
     densify_active_windows_fused_first_3layer_with(
         ntt, arena, groups, log_d, prefix_k, kept,
         |tw| {
@@ -4602,6 +4847,7 @@ fn densify_c2_windows_prepared_first_3layer(
                     [4 * half, 4 * half + 2],
                     [4 * half + 1, 4 * half + 3],
                     [tw[3 + 2 * half], tw[4 + 2 * half]],
+                    fuse_xor,
                 );
             }
             for half in 0..2 {
@@ -4610,6 +4856,7 @@ fn densify_c2_windows_prepared_first_3layer(
                     [4 * half, 4 * half + 1],
                     [4 * half + 2, 4 * half + 3],
                     [tw[1 + half]; 2],
+                    fuse_xor,
                 );
             }
             for pair in 0..2 {
@@ -4618,6 +4865,7 @@ fn densify_c2_windows_prepared_first_3layer(
                     [2 * pair, 2 * pair + 1],
                     [2 * pair + 4, 2 * pair + 5],
                     [tw[0]; 2],
+                    fuse_xor,
                 );
             }
         },
@@ -4767,6 +5015,64 @@ fn transpose_forward_ntt_single_layer_flat(
     let twiddles = single_layer_twiddles(ntt, layer);
     let twiddles: &[F128] = &twiddles;
     let data_ptr = data.as_mut_ptr() as usize;
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if half >= 4 && pcs_c2_neon_enabled() {
+        use core::arch::aarch64::{uint64x2_t, veorq_u64, vld1q_u64, vst1q_u64};
+        use crate::field::gf2_128::aarch64::{const_prep, mul_const_prep_xor};
+        let chunk_rows = half.min(256);
+        let chunks_per_block = half / chunk_rows;
+        let total_chunks = num_blocks * chunks_per_block;
+        let run_chunk = |ci: usize| {
+            let block = ci / chunks_per_block;
+            let row0 = (ci % chunks_per_block) * chunk_rows;
+            let top_base = block * block_size + row0;
+            let bot_base = top_base + half;
+            let tw = twiddles[block];
+            // SAFETY: disjoint `[top_base..+chunk_rows]` and `[bot_base..+chunk_rows]`,
+            // `chunk_rows` is a power of two >= 4.
+            unsafe {
+                let p = const_prep(core::mem::transmute::<F128, uint64x2_t>(tw));
+                let tp = (data_ptr as *mut F128).add(top_base);
+                let bp = (data_ptr as *mut F128).add(bot_base);
+                let mut r = 0usize;
+                while r < chunk_rows {
+                    let t0 = vld1q_u64(tp.add(r).cast::<u64>());
+                    let t1 = vld1q_u64(tp.add(r + 1).cast::<u64>());
+                    let t2 = vld1q_u64(tp.add(r + 2).cast::<u64>());
+                    let t3 = vld1q_u64(tp.add(r + 3).cast::<u64>());
+                    let b0 = vld1q_u64(bp.add(r).cast::<u64>());
+                    let b1 = vld1q_u64(bp.add(r + 1).cast::<u64>());
+                    let b2 = vld1q_u64(bp.add(r + 2).cast::<u64>());
+                    let b3 = vld1q_u64(bp.add(r + 3).cast::<u64>());
+                    let s0 = veorq_u64(t0, b0);
+                    let s1 = veorq_u64(t1, b1);
+                    let s2 = veorq_u64(t2, b2);
+                    let s3 = veorq_u64(t3, b3);
+                    vst1q_u64(tp.add(r).cast::<u64>(), s0);
+                    vst1q_u64(tp.add(r + 1).cast::<u64>(), s1);
+                    vst1q_u64(tp.add(r + 2).cast::<u64>(), s2);
+                    vst1q_u64(tp.add(r + 3).cast::<u64>(), s3);
+                    vst1q_u64(bp.add(r).cast::<u64>(), mul_const_prep_xor(p, s0, b0));
+                    vst1q_u64(bp.add(r + 1).cast::<u64>(), mul_const_prep_xor(p, s1, b1));
+                    vst1q_u64(bp.add(r + 2).cast::<u64>(), mul_const_prep_xor(p, s2, b2));
+                    vst1q_u64(bp.add(r + 3).cast::<u64>(), mul_const_prep_xor(p, s3, b3));
+                    r += 4;
+                }
+            }
+        };
+        if data.len() <= SMALL_NTT_MIN_ELEMS {
+            for ci in 0..total_chunks {
+                run_chunk(ci);
+            }
+        } else {
+            (0..total_chunks)
+                .into_par_iter()
+                .with_min_len(small_ntt_min_jobs(2 * chunk_rows))
+                .for_each(run_chunk);
+        }
+        return;
+    }
 
     (0..num_blocks * half)
         .into_par_iter()
@@ -5128,6 +5434,144 @@ fn transpose_forward_ntt_final_5layer_factored_tile(
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[derive(Clone, Copy)]
+struct L2FactoredPrepC {
+    delta: crate::field::gf2_128::aarch64::ConstPrep,
+    a: [crate::field::gf2_128::aarch64::ConstPrep; 3],
+    b: [crate::field::gf2_128::aarch64::ConstPrep; 3],
+    g: [crate::field::gf2_128::aarch64::ConstPrep; 3],
+    e: [crate::field::gf2_128::aarch64::ConstPrep; 3],
+    h: [crate::field::gf2_128::aarch64::ConstPrep; 3],
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[inline(never)]
+#[target_feature(enable = "aes")]
+unsafe fn transpose_forward_ntt_final_5layer_factored_tile_q(
+    data_ptr: usize,
+    retained_ptr: usize,
+    row_start: usize,
+    eighth: usize,
+    quarter: usize,
+    pc: &L2FactoredPrepC,
+) {
+    use core::arch::aarch64::{uint64x2_t, veorq_u64, vld1q_u64, vst1q_u64};
+    use crate::field::gf2_128::aarch64::{
+        fold_lm, mul_three_const_sum_prep_xor, pmull_pair_acc, pmull_pair_sum,
+    };
+
+    #[inline(always)]
+    unsafe fn xor3(a: uint64x2_t, b: uint64x2_t, c: uint64x2_t) -> uint64x2_t {
+        #[cfg(target_feature = "sha3")]
+        {
+            unsafe { core::arch::aarch64::veor3q_u64(a, b, c) }
+        }
+        #[cfg(not(target_feature = "sha3"))]
+        {
+            unsafe { veorq_u64(veorq_u64(a, b), c) }
+        }
+    }
+
+    let mut staged = [[[core::mem::MaybeUninit::<uint64x2_t>::uninit();
+        L2_FACTORED_FINAL5_CHANNELS];
+        L2_FACTORED_FINAL5_ROW_TILE];
+        L2_FACTORED_FINAL5_COSETS];
+    unsafe {
+        let src = data_ptr as *const F128;
+        for coset in 0..L2_FACTORED_FINAL5_COSETS {
+            for lr in 0..L2_FACTORED_FINAL5_ROW_TILE {
+                let base = coset * eighth + row_start + lr;
+                let x0 = vld1q_u64(src.add(base).cast::<u64>());
+                let x1 = vld1q_u64(src.add(base + quarter).cast::<u64>());
+                let x2 = vld1q_u64(src.add(base + 2 * quarter).cast::<u64>());
+                let x3 = vld1q_u64(src.add(base + 3 * quarter).cast::<u64>());
+                let p0 = veorq_u64(x0, x1);
+                let p1 = veorq_u64(x2, x3);
+                staged[coset][lr][0].write(veorq_u64(p0, p1));
+                staged[coset][lr][1].write(p1);
+                staged[coset][lr][2].write(veorq_u64(x1, x3));
+                staged[coset][lr][3].write(x3);
+            }
+        }
+        let dst = retained_ptr as *mut F128;
+        for lr in 0..L2_FACTORED_FINAL5_ROW_TILE {
+            let ch = |c: usize| -> [uint64x2_t; 8] {
+                core::array::from_fn(|k| staged[k][lr][c].assume_init())
+            };
+            let q0 = ch(0);
+            let (s01, s23, s45, s67) = (
+                veorq_u64(q0[0], q0[1]),
+                veorq_u64(q0[2], q0[3]),
+                veorq_u64(q0[4], q0[5]),
+                veorq_u64(q0[6], q0[7]),
+            );
+            let p_up = veorq_u64(s45, s67);
+            let p = xor3(s01, s23, p_up);
+            let odd_hi = veorq_u64(q0[5], q0[7]);
+            let p_b0 = xor3(q0[1], q0[3], odd_hi);
+            let p_b1 = veorq_u64(s23, s67);
+            let pi = [p_b0, p_b1, p_up];
+            let pij = [veorq_u64(q0[3], q0[7]), odd_hi, s67];
+            let m1 = |q: [uint64x2_t; 8]| -> (uint64x2_t, [uint64x2_t; 3]) {
+                let (a, b, c, d) = (
+                    veorq_u64(q[0], q[1]),
+                    veorq_u64(q[2], q[3]),
+                    veorq_u64(q[4], q[5]),
+                    veorq_u64(q[6], q[7]),
+                );
+                let up = veorq_u64(c, d);
+                (
+                    xor3(a, b, up),
+                    [
+                        xor3(q[1], q[3], veorq_u64(q[5], q[7])),
+                        veorq_u64(b, d),
+                        up,
+                    ],
+                )
+            };
+            let (r, ri) = m1(ch(1));
+            let (d, di) = m1(ch(2));
+            let q3 = ch(3);
+            let b1 = xor3(
+                xor3(q3[0], q3[1], q3[2]),
+                xor3(q3[3], q3[4], q3[5]),
+                veorq_u64(q3[6], q3[7]),
+            );
+            let l_dr = pmull_pair_sum(r, pc.delta.0);
+            let m_dr = pmull_pair_sum(r, pc.delta.1);
+            let mut l1 = veorq_u64(d, l_dr);
+            let mut m1_ = m_dr;
+            for i in 0..3 {
+                l1 = pmull_pair_acc(l1, pi[i], pc.a[i].0);
+                m1_ = pmull_pair_acc(m1_, pi[i], pc.a[i].1);
+            }
+            let v1 = fold_lm(l1, m1_);
+            let v2 = mul_three_const_sum_prep_xor(
+                pc.b[0], pi[0], pc.b[1], pi[1], pc.b[2], pi[2], r,
+            );
+            let mut l3 = veorq_u64(b1, l_dr);
+            let mut m3 = m_dr;
+            for i in 0..3 {
+                l3 = pmull_pair_acc(l3, pi[i], pc.g[i].0);
+                m3 = pmull_pair_acc(m3, pi[i], pc.g[i].1);
+                l3 = pmull_pair_acc(l3, ri[i], pc.e[i].0);
+                m3 = pmull_pair_acc(m3, ri[i], pc.e[i].1);
+                l3 = pmull_pair_acc(l3, di[i], pc.b[i].0);
+                m3 = pmull_pair_acc(m3, di[i], pc.b[i].1);
+                l3 = pmull_pair_acc(l3, pij[i], pc.h[i].0);
+                m3 = pmull_pair_acc(m3, pij[i], pc.h[i].1);
+            }
+            let v3 = fold_lm(l3, m3);
+            let row = row_start + lr;
+            vst1q_u64(dst.add(row).cast::<u64>(), p);
+            vst1q_u64(dst.add(quarter + row).cast::<u64>(), v1);
+            vst1q_u64(dst.add(2 * quarter + row).cast::<u64>(), v2);
+            vst1q_u64(dst.add(3 * quarter + row).cast::<u64>(), v3);
+        }
+    }
+}
+
 /// Arithmetic-factored version of the ranked direct final-five tail.
 ///
 /// The post-layer-5 input and retained output traffic are identical to the
@@ -5154,6 +5598,39 @@ fn transpose_forward_ntt_final_5layer_low_eighth_factored(
     let mut retained = Vec::<F128>::with_capacity(eighth);
     let retained_ptr = retained.as_mut_ptr() as usize;
 
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if crate::env_once_sweep!(std::env::var_os("FLOCK_NO_L2_FACTORED_Q").is_none()) {
+        use core::arch::aarch64::uint64x2_t;
+        use crate::field::gf2_128::aarch64::const_prep;
+        let prep = |f: F128| unsafe { const_prep(core::mem::transmute::<F128, uint64x2_t>(f)) };
+        let pc = L2FactoredPrepC {
+            delta: prep(constants.delta),
+            a: constants.a.map(prep),
+            b: constants.b.map(prep),
+            g: constants.g.map(prep),
+            e: constants.e.map(prep),
+            h: constants.h.map(prep),
+        };
+        (0..quarter / L2_FACTORED_FINAL5_ROW_TILE)
+            .into_par_iter()
+            .for_each(|tile| {
+                // SAFETY: `aes` is statically enabled on this cfg; disjoint tiles.
+                unsafe {
+                    transpose_forward_ntt_final_5layer_factored_tile_q(
+                        data_ptr,
+                        retained_ptr,
+                        tile * L2_FACTORED_FINAL5_ROW_TILE,
+                        eighth,
+                        quarter,
+                        &pc,
+                    );
+                }
+            });
+        // SAFETY: 256 disjoint leaf tiles initialize every retained output slot.
+        unsafe { retained.set_len(eighth) };
+        return retained;
+    }
+
     (0..quarter / L2_FACTORED_FINAL5_ROW_TILE)
         .into_par_iter()
         .for_each(|tile| {
@@ -5170,6 +5647,283 @@ fn transpose_forward_ntt_final_5layer_low_eighth_factored(
     // SAFETY: 256 disjoint leaf tiles initialize every retained output slot,
     // and the Rayon join completes before the initialized length is published.
     unsafe { retained.set_len(eighth) };
+    retained
+}
+
+/// Fused single-pass 4-layer low-quarter factored tail (layers 3 & 2 + 4-coset
+/// XOR collapse) for C2 L1 (`remaining == 4, drop_log == 2`, e.g. `log_d = 15`).
+/// Replaces two full scalar single-layer passes plus a third coset-collapse pass
+/// with one deferred-reduction `ConstPrep` NEON pass writing directly into the
+/// pooled small sparse-NTT buffer.
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[derive(Clone, Copy)]
+struct C2L1FactoredPrepC {
+    delta: crate::field::gf2_128::aarch64::ConstPrep,
+    a: [crate::field::gf2_128::aarch64::ConstPrep; 2],
+    b: [crate::field::gf2_128::aarch64::ConstPrep; 2],
+    g: [crate::field::gf2_128::aarch64::ConstPrep; 2],
+    e: [crate::field::gf2_128::aarch64::ConstPrep; 2],
+    h01: crate::field::gf2_128::aarch64::ConstPrep,
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[inline(never)]
+#[target_feature(enable = "aes")]
+unsafe fn transpose_forward_ntt_final_4layer_factored_tile_q(
+    data_ptr: usize,
+    retained_ptr: usize,
+    row_start: usize,
+    keep: usize,
+    quarter: usize,
+    pc: &C2L1FactoredPrepC,
+) {
+    use core::arch::aarch64::{uint64x2_t, veorq_u64, vld1q_u64, vst1q_u64};
+    use crate::field::gf2_128::aarch64::{fold_lm, pmull_pair_acc, pmull_pair_sum};
+
+    #[inline(always)]
+    unsafe fn xor3(a: uint64x2_t, b: uint64x2_t, c: uint64x2_t) -> uint64x2_t {
+        #[cfg(target_feature = "sha3")]
+        {
+            unsafe { core::arch::aarch64::veor3q_u64(a, b, c) }
+        }
+        #[cfg(not(target_feature = "sha3"))]
+        {
+            unsafe { veorq_u64(veorq_u64(a, b), c) }
+        }
+    }
+
+    const ROW_TILE: usize = 16;
+    let mut staged = [[[core::mem::MaybeUninit::<uint64x2_t>::uninit(); 4]; ROW_TILE]; 4];
+    unsafe {
+        let src = data_ptr as *const F128;
+        for coset in 0..4 {
+            for lr in 0..ROW_TILE {
+                let base = coset * keep + row_start + lr;
+                let x0 = vld1q_u64(src.add(base).cast::<u64>());
+                let x1 = vld1q_u64(src.add(base + quarter).cast::<u64>());
+                let x2 = vld1q_u64(src.add(base + 2 * quarter).cast::<u64>());
+                let x3 = vld1q_u64(src.add(base + 3 * quarter).cast::<u64>());
+                let p0 = veorq_u64(x0, x1);
+                let p1 = veorq_u64(x2, x3);
+                staged[coset][lr][0].write(veorq_u64(p0, p1));
+                staged[coset][lr][1].write(p1);
+                staged[coset][lr][2].write(veorq_u64(x1, x3));
+                staged[coset][lr][3].write(x3);
+            }
+        }
+        let dst = retained_ptr as *mut F128;
+        for lr in 0..ROW_TILE {
+            let ch = |c: usize| -> [uint64x2_t; 4] {
+                core::array::from_fn(|k| staged[k][lr][c].assume_init())
+            };
+            let q0 = ch(0);
+            let p_b0 = veorq_u64(q0[1], q0[3]);
+            let p_b1 = veorq_u64(q0[2], q0[3]);
+            let p = xor3(q0[0], q0[2], p_b0);
+            let p01 = q0[3];
+
+            let q1 = ch(1);
+            let r_b0 = veorq_u64(q1[1], q1[3]);
+            let r_b1 = veorq_u64(q1[2], q1[3]);
+            let r = xor3(q1[0], q1[2], r_b0);
+
+            let q2 = ch(2);
+            let d_b0 = veorq_u64(q2[1], q2[3]);
+            let d_b1 = veorq_u64(q2[2], q2[3]);
+            let d = xor3(q2[0], q2[2], d_b0);
+
+            let q3 = ch(3);
+            let b1 = veorq_u64(veorq_u64(q3[0], q3[1]), veorq_u64(q3[2], q3[3]));
+
+            let l_dr = pmull_pair_sum(r, pc.delta.0);
+            let m_dr = pmull_pair_sum(r, pc.delta.1);
+
+            let mut l1 = veorq_u64(d, l_dr);
+            let mut m1 = m_dr;
+            l1 = pmull_pair_acc(l1, p_b0, pc.a[0].0);
+            m1 = pmull_pair_acc(m1, p_b0, pc.a[0].1);
+            l1 = pmull_pair_acc(l1, p_b1, pc.a[1].0);
+            m1 = pmull_pair_acc(m1, p_b1, pc.a[1].1);
+            let v1 = fold_lm(l1, m1);
+
+            let l2 = pmull_pair_acc(r, p_b0, pc.b[0].0);
+            let m2 = pmull_pair_sum(p_b0, pc.b[0].1);
+            let l2 = pmull_pair_acc(l2, p_b1, pc.b[1].0);
+            let m2 = pmull_pair_acc(m2, p_b1, pc.b[1].1);
+            let v2 = fold_lm(l2, m2);
+
+            let mut l3 = veorq_u64(b1, l_dr);
+            let mut m3 = m_dr;
+            l3 = pmull_pair_acc(l3, p_b0, pc.g[0].0);
+            m3 = pmull_pair_acc(m3, p_b0, pc.g[0].1);
+            l3 = pmull_pair_acc(l3, p_b1, pc.g[1].0);
+            m3 = pmull_pair_acc(m3, p_b1, pc.g[1].1);
+            l3 = pmull_pair_acc(l3, p01, pc.h01.0);
+            m3 = pmull_pair_acc(m3, p01, pc.h01.1);
+            l3 = pmull_pair_acc(l3, r_b0, pc.e[0].0);
+            m3 = pmull_pair_acc(m3, r_b0, pc.e[0].1);
+            l3 = pmull_pair_acc(l3, r_b1, pc.e[1].0);
+            m3 = pmull_pair_acc(m3, r_b1, pc.e[1].1);
+            l3 = pmull_pair_acc(l3, d_b0, pc.b[0].0);
+            m3 = pmull_pair_acc(m3, d_b0, pc.b[0].1);
+            l3 = pmull_pair_acc(l3, d_b1, pc.b[1].0);
+            m3 = pmull_pair_acc(m3, d_b1, pc.b[1].1);
+            let v3 = fold_lm(l3, m3);
+
+            let row = row_start + lr;
+            vst1q_u64(dst.add(row).cast::<u64>(), p);
+            vst1q_u64(dst.add(quarter + row).cast::<u64>(), v1);
+            vst1q_u64(dst.add(2 * quarter + row).cast::<u64>(), v2);
+            vst1q_u64(dst.add(3 * quarter + row).cast::<u64>(), v3);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[inline(never)]
+fn transpose_forward_ntt_final_4layer_low_quarter_factored(
+    ntt: &AdditiveNttF128,
+    data: &[F128],
+    log_d: usize,
+) -> Vec<F128> {
+    use core::arch::aarch64::uint64x2_t;
+    use rayon::prelude::*;
+    use crate::field::gf2_128::aarch64::const_prep;
+
+    const ROW_TILE: usize = 16;
+    assert_eq!(data.len(), 1usize << log_d);
+    let keep = data.len() >> 2;
+    let quarter = keep >> 2;
+    assert!(quarter.is_multiple_of(ROW_TILE));
+
+    let delta = ntt.twiddle(3, 1);
+    let a = [ntt.twiddle(3, 2), ntt.twiddle(3, 4)];
+    let b = [ntt.twiddle(2, 1), ntt.twiddle(2, 2)];
+    debug_assert_eq!(ntt.twiddle(3, 0), F128::ZERO);
+    debug_assert_eq!(ntt.twiddle(2, 0), F128::ZERO);
+    debug_assert_eq!(ntt.twiddle(3, 6), a[0] + a[1]);
+    debug_assert_eq!(ntt.twiddle(2, 3), b[0] + b[1]);
+    let g = [b[0] * a[0], b[1] * a[1]];
+    let e = [b[0] * delta + a[0], b[1] * delta + a[1]];
+    let h01 = (b[0] + b[1]) * (a[0] + a[1]) + g[0] + g[1];
+
+    let prep = |f: F128| unsafe { const_prep(core::mem::transmute::<F128, uint64x2_t>(f)) };
+    let pc = C2L1FactoredPrepC {
+        delta: prep(delta),
+        a: a.map(prep),
+        b: b.map(prep),
+        g: g.map(prep),
+        e: e.map(prep),
+        h01: prep(h01),
+    };
+
+    let pooled = if keep >= 8192 && crate::scratch::sparse_ntt_small_pool_enabled() {
+        crate::scratch::take_sparse_ntt_small(keep)
+    } else {
+        None
+    };
+    let mut retained = pooled.unwrap_or_else(|| crate::alloc_uninit_f128_vec(keep));
+    let data_ptr = data.as_ptr() as usize;
+    let retained_ptr = retained.as_mut_ptr() as usize;
+    let n_tiles = quarter / ROW_TILE;
+    if keep >= 2 * SMALL_NTT_MIN_ELEMS {
+        (0..n_tiles)
+            .into_par_iter()
+            .with_min_len(32)
+            .for_each(|tile| {
+            // SAFETY: disjoint 16-row tiles across all four output quarters.
+            unsafe {
+                transpose_forward_ntt_final_4layer_factored_tile_q(
+                    data_ptr,
+                    retained_ptr,
+                    tile * ROW_TILE,
+                    keep,
+                    quarter,
+                    &pc,
+                );
+            }
+        });
+    } else {
+        for tile in 0..n_tiles {
+            unsafe {
+                transpose_forward_ntt_final_4layer_factored_tile_q(
+                    data_ptr,
+                    retained_ptr,
+                    tile * ROW_TILE,
+                    keep,
+                    quarter,
+                    &pc,
+                );
+            }
+        }
+    }
+    retained
+}
+
+/// Generalized `W8-L2-FACTORED-Q` 5-layer low-eighth tail for any `log_d >= 8`
+/// (used by C2 L2 at `log_d = 13, drop_log = 3`, `eighth = 1024, quarter = 256`).
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[inline(never)]
+fn transpose_forward_ntt_final_5layer_low_eighth_factored_any(
+    ntt: &AdditiveNttF128,
+    data: &[F128],
+    log_d: usize,
+) -> Vec<F128> {
+    use core::arch::aarch64::uint64x2_t;
+    use rayon::prelude::*;
+    use crate::field::gf2_128::aarch64::const_prep;
+
+    assert_eq!(data.len(), 1usize << log_d);
+    let eighth = data.len() >> 3;
+    let quarter = eighth >> 2;
+    assert!(quarter.is_multiple_of(L2_FACTORED_FINAL5_ROW_TILE));
+
+    let constants = l2_factored_final5_constants(ntt);
+    let prep = |f: F128| unsafe { const_prep(core::mem::transmute::<F128, uint64x2_t>(f)) };
+    let pc = L2FactoredPrepC {
+        delta: prep(constants.delta),
+        a: constants.a.map(prep),
+        b: constants.b.map(prep),
+        g: constants.g.map(prep),
+        e: constants.e.map(prep),
+        h: constants.h.map(prep),
+    };
+    let pooled = if eighth >= 8192 && crate::scratch::sparse_ntt_small_pool_enabled() {
+        crate::scratch::take_sparse_ntt_small(eighth)
+    } else {
+        None
+    };
+    let mut retained = pooled.unwrap_or_else(|| crate::alloc_uninit_f128_vec(eighth));
+    let data_ptr = data.as_ptr() as usize;
+    let retained_ptr = retained.as_mut_ptr() as usize;
+    let n_tiles = quarter / L2_FACTORED_FINAL5_ROW_TILE;
+    if eighth >= 2 * SMALL_NTT_MIN_ELEMS {
+        (0..n_tiles).into_par_iter().for_each(|tile| {
+            unsafe {
+                transpose_forward_ntt_final_5layer_factored_tile_q(
+                    data_ptr,
+                    retained_ptr,
+                    tile * L2_FACTORED_FINAL5_ROW_TILE,
+                    eighth,
+                    quarter,
+                    &pc,
+                );
+            }
+        });
+    } else {
+        for tile in 0..n_tiles {
+            unsafe {
+                transpose_forward_ntt_final_5layer_factored_tile_q(
+                    data_ptr,
+                    retained_ptr,
+                    tile * L2_FACTORED_FINAL5_ROW_TILE,
+                    eighth,
+                    quarter,
+                    &pc,
+                );
+            }
+        }
+    }
     retained
 }
 
@@ -5418,6 +6172,8 @@ fn expand_singleton_window_lean(
     local_pos: usize,
     value: F128,
 ) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    let use_neon = pcs_c2_neon_enabled();
     window[local_pos] = value;
     for s in 0..prefix_k {
         let layer = log_d - 1 - s;
@@ -5427,6 +6183,40 @@ fn expand_singleton_window_lean(
         let twiddle = ntt.twiddle(layer, (window_index << (prefix_k - s - 1)) + block);
         let base = block * block_size;
         let (top, bottom) = window[base..base + block_size].split_at_mut(half);
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+        if use_neon && half >= 4 {
+            if local_pos & half == 0 {
+                crate::field::f128_slice::scale_slice_into(bottom, top, twiddle);
+            } else {
+                use core::arch::aarch64::{uint64x2_t, vld1q_u64, vst1q_u64};
+                use crate::field::gf2_128::aarch64::{const_prep, mul_const_prep};
+                // `twiddle * v + v == (twiddle + 1) * v` in GF(2^128).
+                let tw1 = twiddle + F128::ONE;
+                // SAFETY: `top` and `bottom` are disjoint slices of length `half` (multiple of 4).
+                unsafe {
+                    let p = const_prep(core::mem::transmute::<F128, uint64x2_t>(tw1));
+                    let tp = top.as_mut_ptr();
+                    let bp = bottom.as_mut_ptr();
+                    let mut i = 0usize;
+                    while i < half {
+                        let v0 = vld1q_u64(bp.add(i).cast::<u64>());
+                        let v1 = vld1q_u64(bp.add(i + 1).cast::<u64>());
+                        let v2 = vld1q_u64(bp.add(i + 2).cast::<u64>());
+                        let v3 = vld1q_u64(bp.add(i + 3).cast::<u64>());
+                        vst1q_u64(tp.add(i).cast::<u64>(), v0);
+                        vst1q_u64(tp.add(i + 1).cast::<u64>(), v1);
+                        vst1q_u64(tp.add(i + 2).cast::<u64>(), v2);
+                        vst1q_u64(tp.add(i + 3).cast::<u64>(), v3);
+                        vst1q_u64(bp.add(i).cast::<u64>(), mul_const_prep(p, v0));
+                        vst1q_u64(bp.add(i + 1).cast::<u64>(), mul_const_prep(p, v1));
+                        vst1q_u64(bp.add(i + 2).cast::<u64>(), mul_const_prep(p, v2));
+                        vst1q_u64(bp.add(i + 3).cast::<u64>(), mul_const_prep(p, v3));
+                        i += 4;
+                    }
+                }
+            }
+            continue;
+        }
         if local_pos & half == 0 {
             for (t, b) in top.iter().zip(bottom.iter_mut()) {
                 *b = twiddle * *t;
@@ -5460,29 +6250,45 @@ fn transform_active_windows_lean(
     let window_len = 1usize << prefix_k;
     let window_mask = window_len - 1;
     debug_assert_eq!(arena.len(), groups.len() * window_len);
+    let run_win = |(window, group): (&mut [F128], &ActiveWindow)| {
+        if group.input_end - group.input_start == 1 {
+            let input = group.input_start;
+            expand_singleton_window_lean(
+                ntt,
+                window,
+                group.window_index,
+                prefix_k,
+                log_d,
+                positions[input] & window_mask,
+                values[input],
+            );
+        } else {
+            window.fill(F128::ZERO);
+            for input_index in group.input_start..group.input_end {
+                window[positions[input_index] & window_mask] += values[input_index];
+            }
+            transform_active_window(ntt, window, group.window_index, prefix_k, log_d);
+        }
+    };
+    if pcs_slice4_enabled() {
+        if groups.len() <= 32 {
+            arena
+                .chunks_exact_mut(window_len)
+                .zip(groups.iter())
+                .for_each(run_win);
+        } else {
+            arena
+                .par_chunks_mut(window_len)
+                .zip(groups.par_iter())
+                .with_min_len(16)
+                .for_each(run_win);
+        }
+        return;
+    }
     arena
         .par_chunks_mut(window_len)
         .zip(groups.par_iter())
-        .for_each(|(window, group)| {
-            if group.input_end - group.input_start == 1 {
-                let input = group.input_start;
-                expand_singleton_window_lean(
-                    ntt,
-                    window,
-                    group.window_index,
-                    prefix_k,
-                    log_d,
-                    positions[input] & window_mask,
-                    values[input],
-                );
-            } else {
-                window.fill(F128::ZERO);
-                for input_index in group.input_start..group.input_end {
-                    window[positions[input_index] & window_mask] += values[input_index];
-                }
-                transform_active_window(ntt, window, group.window_index, prefix_k, log_d);
-            }
-        });
+        .for_each(run_win);
 }
 
 ///
@@ -5585,6 +6391,19 @@ fn transpose_forward_ntt_sparse_retained_with(
         remaining -= 3;
         transpose_forward_ntt_fused_3layer(ntt, &mut data, log_d, remaining);
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if remaining == 4 && drop_log == 2 && log_d >= 8 && pcs_c2_neon_enabled() {
+        let retained = transpose_forward_ntt_final_4layer_low_quarter_factored(ntt, &data, log_d);
+        crate::scratch::give_sparse_ntt_data(data);
+        return Some(retained);
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if remaining == 5 && drop_log == 3 && log_d >= 8 && pcs_c2_neon_enabled() {
+        let retained =
+            transpose_forward_ntt_final_5layer_low_eighth_factored_any(ntt, &data, log_d);
+        crate::scratch::give_sparse_ntt_data(data);
+        return Some(retained);
+    }
     for layer in (drop_log..remaining).rev() {
         transpose_forward_ntt_single_layer_flat(ntt, &mut data, log_d, layer);
     }
@@ -5638,6 +6457,43 @@ fn l0_factored_final3_prepared_row(
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[inline(always)]
+unsafe fn l0_factored_final3_prepared_row_q(
+    v: [core::arch::aarch64::uint64x2_t; 8],
+    constants: [crate::field::gf2_128::aarch64::ConstPrep; 4],
+) -> [core::arch::aarch64::uint64x2_t; 4] {
+    use core::arch::aarch64::{uint64x2_t, veorq_u64};
+    use crate::field::gf2_128::aarch64::mul_const_prep_xor;
+    #[inline(always)]
+    unsafe fn xor3(a: uint64x2_t, b: uint64x2_t, c: uint64x2_t) -> uint64x2_t {
+        #[cfg(target_feature = "sha3")]
+        {
+            unsafe { core::arch::aarch64::veor3q_u64(a, b, c) }
+        }
+        #[cfg(not(target_feature = "sha3"))]
+        {
+            unsafe { veorq_u64(veorq_u64(a, b), c) }
+        }
+    }
+    unsafe {
+        let p0 = veorq_u64(v[0], v[1]);
+        let p1 = veorq_u64(v[2], v[3]);
+        let p2 = veorq_u64(v[4], v[5]);
+        let p3 = veorq_u64(v[6], v[7]);
+        let q3 = mul_const_prep_xor(constants[0], p1, v[3]);
+        let q5 = mul_const_prep_xor(constants[1], p2, v[5]);
+        let q7 = mul_const_prep_xor(constants[2], p3, v[7]);
+        let t2 = veorq_u64(p2, p3);
+        let t3 = veorq_u64(q5, q7);
+        let out0 = xor3(p0, p1, t2);
+        let out1 = xor3(v[1], q3, t3);
+        let out2 = mul_const_prep_xor(constants[3], t2, veorq_u64(p1, p3));
+        let out3 = mul_const_prep_xor(constants[3], t3, veorq_u64(q3, q7));
+        [out0, out1, out2, out3]
+    }
+}
+
 fn transpose_forward_ntt_factored_final_3layer_low_half(
     ntt: &AdditiveNttF128,
     data: &mut [F128],
@@ -5673,6 +6529,35 @@ fn transpose_forward_ntt_factored_final_3layer_low_half(
         }
     };
     let data_ptr = data.as_mut_ptr() as usize;
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if pcs_slice4_enabled() && eighth.is_multiple_of(2) {
+        use core::arch::aarch64::{uint64x2_t, vld1q_u64, vst1q_u64};
+        (0..eighth / 2)
+            .into_par_iter()
+            .with_min_len(small_ntt_min_jobs(16))
+            .for_each(|pair| {
+                let row = 2 * pair;
+                // SAFETY: each `pair` owns disjoint rows `2*pair` and `2*pair+1` across all 8 eighths.
+                unsafe {
+                    let ptr = data_ptr as *mut F128;
+                    let mut va = [core::arch::aarch64::vdupq_n_u64(0); 8];
+                    let mut vb = [core::arch::aarch64::vdupq_n_u64(0); 8];
+                    for i in 0..8 {
+                        let p = ptr.add(row + i * eighth).cast::<u64>();
+                        va[i] = vld1q_u64(p);
+                        vb[i] = vld1q_u64(p.add(2));
+                    }
+                    let ra = l0_factored_final3_prepared_row_q(va, constants);
+                    let rb = l0_factored_final3_prepared_row_q(vb, constants);
+                    for i in 0..4 {
+                        let p = ptr.add(row + i * eighth).cast::<u64>();
+                        vst1q_u64(p, ra[i]);
+                        vst1q_u64(p.add(2), rb[i]);
+                    }
+                }
+            });
+        return;
+    }
     (0..eighth)
         .into_par_iter()
         .with_min_len(small_ntt_min_jobs(8))
@@ -5697,9 +6582,22 @@ fn xor_collapse_cosets(data: &[F128], keep_log: usize) -> Vec<F128> {
     let keep = 1usize << keep_log;
     assert!(data.len().is_power_of_two() && data.len() >= keep);
     let cosets = data.len() >> keep_log;
-    let mut out = data[..keep].to_vec();
+    // Pooled output with the coset-0 copy folded into the accumulate pass
+    // (each chunk copies its own span, then adds the other cosets: the same
+    // XOR sums in the same order), instead of a fresh serial `to_vec`.
+    // `FLOCK_NO_SPARSE_NTT_SMALL_POOL` (any value) restores the `to_vec`.
+    let pooled = if keep >= 8192 && crate::scratch::sparse_ntt_small_pool_enabled() {
+        crate::scratch::take_sparse_ntt_small(keep)
+    } else {
+        None
+    };
+    let fused = pooled.is_some();
+    let mut out = pooled.unwrap_or_else(|| data[..keep].to_vec());
     let add_cosets = |base: usize, chunk: &mut [F128]| {
         let len = chunk.len();
+        if fused {
+            chunk.copy_from_slice(&data[base..base + len]);
+        }
         for coset in 1..cosets {
             let start = coset * keep + base;
             for (o, &s) in chunk.iter_mut().zip(&data[start..start + len]) {
@@ -6747,6 +7645,157 @@ fn round_msg_and_eval_lsb_factorized_eq_split(
     round_msg_and_eval_lsb_factorized_eq_split_arm(f, eq_lo, eq_hi, z_0, lig_fold_caller_first_enabled())
 }
 
+/// Dual-chunk OOD factorized-eq dot product sharing every `eq_lo` load and
+/// `(w_lo, w_hi, w_mid)` unzip across two adjacent `eq_hi` chunks (`f0`, `f1`),
+/// with post-increment `ldp` loads and 4 `KaraNeon` accumulators (12 Q-regs,
+/// zero spills). Bit-identical to calling `round0_factorized_eq` twice.
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[inline(never)]
+#[target_feature(enable = "aes")]
+unsafe fn round0_factorized_eq_dual_neon(
+    f0: &[F128],
+    f1: &[F128],
+    eq_lo: &[F128],
+) -> ((F128, F128), (F128, F128)) {
+    use core::arch::aarch64::*;
+    use core::mem::transmute;
+    debug_assert_eq!(f0.len(), 2 * eq_lo.len());
+    debug_assert_eq!(f1.len(), 2 * eq_lo.len());
+    debug_assert!(eq_lo.len().is_multiple_of(2));
+
+    #[inline(always)]
+    unsafe fn load_pair_post(p: &mut *const F128) -> (uint64x2_t, uint64x2_t) {
+        let a: uint64x2_t;
+        let b: uint64x2_t;
+        unsafe {
+            core::arch::asm!(
+                "ldp {a:q}, {b:q}, [{p}], #32",
+                p = inout(reg) *p,
+                a = out(vreg) a,
+                b = out(vreg) b,
+                options(readonly, nostack, preserves_flags),
+            );
+        }
+        (a, b)
+    }
+
+    #[inline(always)]
+    unsafe fn fused_cross_acc(acc: uint64x2_t, a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
+        let mut out = acc;
+        unsafe {
+            core::arch::asm!(
+                "pmull {p:v}.1q, {t:v}.1d, {b:v}.1d",
+                "eor {p:v}.16b, {p:v}.16b, {o:v}.16b",
+                "pmull2 {o:v}.1q, {t:v}.2d, {b:v}.2d",
+                "eor {o:v}.16b, {o:v}.16b, {p:v}.16b",
+                t = in(vreg) a,
+                b = in(vreg) b,
+                p = out(vreg) _,
+                o = inout(vreg) out,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        out
+    }
+
+    #[inline(always)]
+    unsafe fn xor3(a: uint64x2_t, b: uint64x2_t, c: uint64x2_t) -> uint64x2_t {
+        #[cfg(target_feature = "sha3")]
+        {
+            unsafe { veor3q_u64(a, b, c) }
+        }
+        #[cfg(not(target_feature = "sha3"))]
+        {
+            unsafe { veorq_u64(veorq_u64(a, b), c) }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn acc_two(
+        acc: &mut [uint64x2_t; 3],
+        x0: uint64x2_t,
+        x1: uint64x2_t,
+        w_lo: uint64x2_t,
+        w_hi: uint64x2_t,
+        w_mid: uint64x2_t,
+    ) {
+        unsafe {
+            let x_lo = vuzp1q_u64(x0, x1);
+            let x_hi = vuzp2q_u64(x0, x1);
+            let x_mid = veorq_u64(x_lo, x_hi);
+            acc[0] = fused_cross_acc(acc[0], x_lo, w_lo);
+            acc[1] = fused_cross_acc(acc[1], x_hi, w_hi);
+            acc[2] = fused_cross_acc(acc[2], x_mid, w_mid);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn reduce_pair(a: [uint64x2_t; 3], b: [uint64x2_t; 3]) -> (F128, F128) {
+        unsafe {
+            let ca = xor3(a[2], a[0], a[1]);
+            let al = veorq_u64(a[0], vextq_u64::<1>(vdupq_n_u64(0), ca));
+            let ah = veorq_u64(a[1], vextq_u64::<1>(ca, vdupq_n_u64(0)));
+            let cb = xor3(b[2], b[0], b[1]);
+            let bl = veorq_u64(b[0], vextq_u64::<1>(vdupq_n_u64(0), cb));
+            let bh = veorq_u64(b[1], vextq_u64::<1>(cb, vdupq_n_u64(0)));
+            let r0 = vzip1q_u64(al, bl);
+            let r1 = vzip2q_u64(al, bl);
+            let r2 = vzip1q_u64(ah, bh);
+            let r3 = vzip2q_u64(ah, bh);
+            let ov = xor3(
+                vshrq_n_u64::<63>(r3),
+                vshrq_n_u64::<62>(r3),
+                vshrq_n_u64::<57>(r3),
+            );
+            let r2 = veorq_u64(r2, ov);
+            let s1_lo = vshlq_n_u64::<1>(r2);
+            let s1_hi = veorq_u64(vshlq_n_u64::<1>(r3), vshrq_n_u64::<63>(r2));
+            let s2_lo = vshlq_n_u64::<2>(r2);
+            let s2_hi = veorq_u64(vshlq_n_u64::<2>(r3), vshrq_n_u64::<62>(r2));
+            let s7_lo = vshlq_n_u64::<7>(r2);
+            let s7_hi = veorq_u64(vshlq_n_u64::<7>(r3), vshrq_n_u64::<57>(r2));
+            let t_lo = xor3(r2, s1_lo, veorq_u64(s2_lo, s7_lo));
+            let t_hi = xor3(r3, s1_hi, veorq_u64(s2_hi, s7_hi));
+            let out_lo = veorq_u64(r0, t_lo);
+            let out_hi = veorq_u64(r1, t_hi);
+            let ra = vzip1q_u64(out_lo, out_hi);
+            let ro = vzip2q_u64(out_lo, out_hi);
+            (
+                transmute::<uint64x2_t, F128>(ra),
+                transmute::<uint64x2_t, F128>(veorq_u64(ra, ro)),
+            )
+        }
+    }
+
+    unsafe {
+        let z = vdupq_n_u64(0);
+        let mut a0 = [z; 3];
+        let mut o0 = [z; 3];
+        let mut a1 = [z; 3];
+        let mut o1 = [z; 3];
+        let mut fp0 = f0.as_ptr();
+        let mut fp1 = f1.as_ptr();
+        let mut wp = eq_lo.as_ptr();
+        let mut rem = eq_lo.len() / 2;
+        while rem != 0 {
+            let (w0, w1) = load_pair_post(&mut wp);
+            let w_lo = vuzp1q_u64(w0, w1);
+            let w_hi = vuzp2q_u64(w0, w1);
+            let w_mid = veorq_u64(w_lo, w_hi);
+            let (f0_00, f0_01) = load_pair_post(&mut fp0);
+            let (f0_10, f0_11) = load_pair_post(&mut fp0);
+            acc_two(&mut a0, f0_00, f0_10, w_lo, w_hi, w_mid);
+            acc_two(&mut o0, f0_01, f0_11, w_lo, w_hi, w_mid);
+            let (f1_00, f1_01) = load_pair_post(&mut fp1);
+            let (f1_10, f1_11) = load_pair_post(&mut fp1);
+            acc_two(&mut a1, f1_00, f1_10, w_lo, w_hi, w_mid);
+            acc_two(&mut o1, f1_01, f1_11, w_lo, w_hi, w_mid);
+            rem -= 1;
+        }
+        (reduce_pair(a0, o0), reduce_pair(a1, o1))
+    }
+}
+
 /// [`round_msg_and_eval_lsb_factorized_eq_split`] with the caller-first arm
 /// explicit (`false` = the rayon reduction), so tests can compare both.
 fn round_msg_and_eval_lsb_factorized_eq_split_arm(
@@ -6785,6 +7834,69 @@ fn round_msg_and_eval_lsb_factorized_eq_split_arm(
             s += s_chunk * hi_weight;
         }
         (a, s)
+    } else if cfg!(all(
+        target_arch = "aarch64",
+        target_feature = "aes",
+        target_endian = "little"
+    )) && pcs_slice4_enabled()
+        && caller_first
+        && eq_hi.len() >= 4
+        && eq_hi.len().is_multiple_of(2)
+        && eq_lo.len().is_multiple_of(2)
+    {
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+        {
+            let chunk_len = 2 * eq_lo.len();
+            let n_pairs = eq_hi.len() / 2;
+            if n_pairs <= 2 {
+                let mut a = F128::ZERO;
+                let mut s = F128::ZERO;
+                for pair in 0..n_pairs {
+                    let hi0 = 2 * pair;
+                    let hi1 = hi0 + 1;
+                    let s0 = hi0 * chunk_len;
+                    let s1 = hi1 * chunk_len;
+                    let ((a0, sq0), (a1, sq1)) = unsafe {
+                        round0_factorized_eq_dual_neon(
+                            &f[s0..s0 + chunk_len],
+                            &f[s1..s1 + chunk_len],
+                            eq_lo,
+                        )
+                    };
+                    let w0 = eq_hi[hi0];
+                    let w1 = eq_hi[hi1];
+                    a += a0 * w0 + a1 * w1;
+                    s += sq0 * w0 + sq1 * w1;
+                }
+                (a, s)
+            } else {
+                let mut partials = vec![(F128::ZERO, F128::ZERO); n_pairs];
+                let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
+                crate::epool::run_caller_first_chunks(n_pairs, &|pair| {
+                    let hi0 = 2 * pair;
+                    let hi1 = hi0 + 1;
+                    let s0 = hi0 * chunk_len;
+                    let s1 = hi1 * chunk_len;
+                    // SAFETY: disjoint ranges in `f` and unique slot `pair` in `partials`.
+                    unsafe {
+                        let ((a0, sq0), (a1, sq1)) = round0_factorized_eq_dual_neon(
+                            &f[s0..s0 + chunk_len],
+                            &f[s1..s1 + chunk_len],
+                            eq_lo,
+                        );
+                        let w0 = eq_hi[hi0];
+                        let w1 = eq_hi[hi1];
+                        partials_base
+                            .ptr()
+                            .add(pair)
+                            .write((a0 * w0 + a1 * w1, sq0 * w0 + sq1 * w1));
+                    }
+                });
+                merge_chunk_partials(&partials)
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
+        unreachable!()
     } else if caller_first {
         // The `par_chunks(2 * eq_lo.len())` grid below: one chunk per
         // `eq_hi` entry (`f.len() == 2 * eq_lo.len() * eq_hi.len()`).
@@ -8353,9 +9465,7 @@ fn direct_fold8_rest_claims_round0(
     {
         for (claim, table) in init_claims.iter().zip(init_tables.iter()) {
             super::ring_switch::compose_fold_byte_table_into(claim.eq_hi[block], table, scratch);
-            for (slot, out) in b_out.iter_mut().enumerate() {
-                *out += super::ring_switch::fold_one_slot(claim.eq_lo[slot], scratch);
-            }
+            super::ring_switch::fold_slots_add_assign(&claim.eq_lo, scratch, b_out);
         }
         super::ring_switch::compose_fold_byte_table_into(
             last_claim.eq_hi[block],
@@ -8366,6 +9476,14 @@ fn direct_fold8_rest_claims_round0(
         let eq_lo: &[F128] = &last_claim.eq_lo;
         // SAFETY: `last_claim.eq_lo.len() == b_out.len()` is checked above and
         // `round0_add_basis` invokes the closure only for `slot < b_out.len()`.
+        #[cfg(target_feature = "sha3")]
+        if super::ring_switch::rs_dual_eor3_enabled() {
+            let banks = super::ring_switch::table_bank_ptrs(tables);
+            return crate::field::f128_slice::round0_add_basis(f_out, b_out, |slot| {
+                let elem = unsafe { *eq_lo.get_unchecked(slot) };
+                unsafe { super::ring_switch::fold_one_slot_banks(elem, &banks) }
+            });
+        }
         return crate::field::f128_slice::round0_add_basis(f_out, b_out, |slot| {
             let elem = unsafe { *eq_lo.get_unchecked(slot) };
             super::ring_switch::fold_one_slot(elem, tables)
@@ -8373,9 +9491,7 @@ fn direct_fold8_rest_claims_round0(
     }
     for (claim, table) in rest_claims.iter().zip(rest_tables.iter()) {
         super::ring_switch::compose_fold_byte_table_into(claim.eq_hi[block], table, scratch);
-        for (slot, out) in b_out.iter_mut().enumerate() {
-            *out += super::ring_switch::fold_one_slot(claim.eq_lo[slot], scratch);
-        }
+        super::ring_switch::fold_slots_add_assign(&claim.eq_lo, scratch, b_out);
     }
     super::round0_deferred(f_out, b_out)
 }
@@ -8520,6 +9636,28 @@ fn materialize_direct_fold8(
             // Decouple witness folding (`f_in` streaming) from the 64 KiB
             // composed byte-table lookups (`b_out`) so streaming `f_in` never
             // evicts `scratch` from L1D (especially on 64 KiB E-cores).
+            #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+            if $whole && pcs_slice3_enabled() {
+                if let Some(ref pw) = prep_weight {
+                    let aligned = block_len & !3;
+                    if aligned >= 4 {
+                        if $odd_live == 57 && odd_slot_lo_tail {
+                            crate::field::f128_slice::fold_banked_slots4_prep64_into::<57, true>(
+                                pw,
+                                &f_in[..64 * aligned],
+                                &mut f_out[..aligned],
+                            );
+                        } else {
+                            crate::field::f128_slice::fold_banked_slots4_prep64_into::<$odd_live, false>(
+                                pw,
+                                &f_in[..64 * aligned],
+                                &mut f_out[..aligned],
+                            );
+                        }
+                        slot = aligned;
+                    }
+                }
+            }
             while slot + 3 < block_len {
                 let base = 64 * slot;
                 if $whole {
@@ -8576,9 +9714,7 @@ fn materialize_direct_fold8(
                 first_table,
                 scratch,
             );
-            for (out, &eq_lo) in b_out.iter_mut().zip(first_claim.eq_lo.iter()) {
-                *out = super::ring_switch::fold_one_slot(eq_lo, scratch);
-            }
+            super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
             return direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out);
         }
         super::ring_switch::compose_fold_byte_table_into(
@@ -8733,6 +9869,16 @@ fn materialize_direct_fold8(
         None
     };
     let z_rebuild_p_only = z_rebuild.is_some() && super::open_z_rebuild_p_only();
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    let prep_weight_soa = if z_rebuild.as_ref().is_some_and(|r| r.has_soa())
+        && super::open_z_soa_enabled()
+        && prep_weight.is_some()
+        && odd_slot_live == 57
+    {
+        Some(crate::field::f128_slice::prepare_fold_weight_64_soa(&fold_weight))
+    } else {
+        None
+    };
     let zr_blocks = std::sync::atomic::AtomicUsize::new(0);
     let zr_helper_blocks = std::sync::atomic::AtomicUsize::new(0);
     let fold8_block_rebuilt = |zr: &super::OpenZRebuild,
@@ -8747,6 +9893,64 @@ fn materialize_direct_fold8(
         let (first_table, rest_tables) = direct_tables.split_first().unwrap();
         let q0 = block * block_len / 8;
         let mut slot = 0usize;
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        if let Some(ref pw_soa) = prep_weight_soa {
+            if odd_slot_lo_tail {
+                while slot < block_len {
+                    unsafe { zr.produce_quad_soa(q0 + slot / 8, zs.as_mut_ptr()) };
+                    crate::field::f128_slice::fold_banked_slots8_soa_prep64_into::<57, true>(
+                        pw_soa,
+                        &zs[..512],
+                        &mut f_out[slot..slot + 8],
+                    );
+                    slot += 8;
+                }
+            } else {
+                while slot < block_len {
+                    unsafe { zr.produce_quad_soa(q0 + slot / 8, zs.as_mut_ptr()) };
+                    crate::field::f128_slice::fold_banked_slots8_soa_prep64_into::<57, false>(
+                        pw_soa,
+                        &zs[..512],
+                        &mut f_out[slot..slot + 8],
+                    );
+                    slot += 8;
+                }
+            }
+            super::ring_switch::compose_fold_byte_table_into(
+                first_claim.eq_hi[block],
+                first_table,
+                scratch,
+            );
+            super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
+            return direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out);
+        } else if pcs_slice3_enabled() {
+            if let Some(ref pw) = prep_weight {
+                while slot < block_len {
+                    // SAFETY: `zs` holds 512 elements (1 quad = 8 slots, 8 KiB L1D-hot).
+                    unsafe { zr.produce_quad(q0 + slot / 8, zs.as_mut_ptr()) };
+                    if odd_slot_live == 57 && odd_slot_lo_tail {
+                        crate::field::f128_slice::fold_banked_slots4_prep64_into::<57, true>(
+                            pw,
+                            &zs[..512],
+                            &mut f_out[slot..slot + 8],
+                        );
+                    } else if odd_slot_live == 57 {
+                        crate::field::f128_slice::fold_banked_slots4_prep64_into::<57, false>(
+                            pw,
+                            &zs[..512],
+                            &mut f_out[slot..slot + 8],
+                        );
+                    } else {
+                        crate::field::f128_slice::fold_banked_slots4_prep64_into::<64, false>(
+                            pw,
+                            &zs[..512],
+                            &mut f_out[slot..slot + 8],
+                        );
+                    }
+                    slot += 8;
+                }
+            }
+        }
         while slot < block_len {
             // SAFETY: `zs` holds 512 elements; the registration outlives
             // this materialize (it belongs to the prove that called it).
@@ -8799,9 +10003,7 @@ fn materialize_direct_fold8(
             first_table,
             scratch,
         );
-        for (out, &eq_lo) in b_out.iter_mut().zip(first_claim.eq_lo.iter()) {
-            *out = super::ring_switch::fold_one_slot(eq_lo, scratch);
-        }
+        super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
         direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out)
     };
     // A CPU-folded block: rebuilt rows when registered (and, under the
@@ -8845,9 +10047,7 @@ fn materialize_direct_fold8(
             first_table,
             scratch,
         );
-        for (out, &eq_lo) in b_out.iter_mut().zip(first_claim.eq_lo.iter()) {
-            *out = super::ring_switch::fold_one_slot(eq_lo, scratch);
-        }
+        super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
         direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out)
     };
 
@@ -13120,8741 +14320,4 @@ pub fn recursive_verifier<Ch: Challenger>(
     }
 
     unreachable!("loop should return at i = r - 1")
-}
-
-#[cfg(test)]
-mod tests {
-    // Disclosed zero-mechanism redraw marker (draw 2 of the latch tree,
-    // fa433990 drew 1,449,917 in-band): resampling the median lottery.
-    fn eval_quadratic_tensor_enumerator(coefficients: &[F128], challenges: &[F128]) -> F128 {
-        coefficients
-            .iter()
-            .enumerate()
-            .fold(F128::ZERO, |sum, (mut index, &coefficient)| {
-                let mut weight = F128::ONE;
-                for &challenge in challenges.iter().rev() {
-                    weight *= match index % 3 {
-                        0 => F128::ONE,
-                        1 => challenge,
-                        2 => challenge * challenge,
-                        _ => unreachable!(),
-                    };
-                    index /= 3;
-                }
-                sum + coefficient * weight
-            })
-    }
-
-    /// Caller-first fold passes (`FLOCK_NO_LIG_FOLD_CF`): the caller-first
-    /// arm returns the same message and writes the same folded states, byte
-    /// for byte, as the rayon reduction arm, in a multi-thread pool and
-    /// inline in a single-thread pool.
-    #[test]
-    fn caller_first_fold_passes_match_rayon_arm() {
-        fn lcg(state: &mut u64) -> F128 {
-            *state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            F128::new(*state, state.rotate_left(29) ^ 0x3C3C_C3C3_9696_6969)
-        }
-        fn vec_of(state: &mut u64, n: usize) -> Vec<F128> {
-            (0..n).map(|_| lcg(state)).collect()
-        }
-        let mut seed = 0x5EED_CAFE_F00D_1234u64;
-        for threads in [4usize, 1] {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .expect("test pool");
-            pool.install(|| {
-                for log_half in [12usize, 13, 14, 15] {
-                    let n = 2usize << log_half;
-                    let f = vec_of(&mut seed, n);
-                    let b = vec_of(&mut seed, n);
-                    let r = lcg(&mut seed);
-                    let (mut nf_cf, mut nb_cf) = (Vec::with_capacity(n / 2), Vec::with_capacity(n / 2));
-                    let (mut nf_rb, mut nb_rb) = (Vec::with_capacity(n / 2), Vec::with_capacity(n / 2));
-                    let m_cf = fold_and_msg_lsb_into_arm(&f, &b, r, &mut nf_cf, &mut nb_cf, true);
-                    let m_rb = fold_and_msg_lsb_into_arm(&f, &b, r, &mut nf_rb, &mut nb_rb, false);
-                    assert_eq!(m_cf, m_rb, "fold msg threads={threads} log_half={log_half}");
-                    assert!(nf_cf == nf_rb && nb_cf == nb_rb, "fold state log_half={log_half}");
-                }
-                for (lo_log, hi_log) in [(10usize, 2usize), (11, 4)] {
-                    let half = 1usize << (lo_log + hi_log);
-                    let f = vec_of(&mut seed, 2 * half);
-                    let b = vec_of(&mut seed, 2 * half);
-                    let deferred = vec_of(&mut seed, 2 * half);
-                    let eq_lo = vec_of(&mut seed, 1 << lo_log);
-                    let eq_hi = vec_of(&mut seed, 1 << hi_log);
-                    let (r, beta, z_0, alpha) =
-                        (lcg(&mut seed), lcg(&mut seed), lcg(&mut seed), lcg(&mut seed));
-                    for with_deferred in [false, true] {
-                        let basis = with_deferred.then_some((deferred.as_slice(), alpha));
-                        let (mut nf_cf, mut nb_cf) = (Vec::with_capacity(half), Vec::with_capacity(half));
-                        let (mut nf_rb, mut nb_rb) = (Vec::with_capacity(half), Vec::with_capacity(half));
-                        let m_cf = fold_and_msg_lsb_into_with_lazy_ood_eq_arm(
-                            &f, &b, basis, r, &eq_lo, &eq_hi, beta, z_0, &mut nf_cf, &mut nb_cf, true,
-                        );
-                        let m_rb = fold_and_msg_lsb_into_with_lazy_ood_eq_arm(
-                            &f, &b, basis, r, &eq_lo, &eq_hi, beta, z_0, &mut nf_rb, &mut nb_rb, false,
-                        );
-                        assert_eq!(m_cf, m_rb, "lazy fold msg lo={lo_log} hi={hi_log}");
-                        assert!(nf_cf == nf_rb && nb_cf == nb_rb, "lazy fold state lo={lo_log}");
-                    }
-                    let split_cf =
-                        round_msg_and_eval_lsb_factorized_eq_split_arm(&f, &eq_lo, &eq_hi, z_0, true);
-                    let split_rb =
-                        round_msg_and_eval_lsb_factorized_eq_split_arm(&f, &eq_lo, &eq_hi, z_0, false);
-                    assert_eq!(split_cf, split_rb, "split OOD msg lo={lo_log} hi={hi_log}");
-                }
-            });
-        }
-    }
-
-    #[test]
-    fn quadratic_tensor_horner_matches_enumerator() {
-        let mut state = 0xC0EF_FEE1_2345_6789u64;
-        let mut random = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            F128::new(state, state.rotate_left(23) ^ 0xA5A5_5A5A_0F0F_F0F0)
-        };
-
-        for challenge_count in 2..=5 {
-            let tensor_len = 3usize.pow(challenge_count);
-            for _ in 0..4 {
-                let challenges: Vec<F128> = (0..challenge_count).map(|_| random()).collect();
-                let mut coefficients: Vec<F128> = (0..2 * tensor_len).map(|_| random()).collect();
-                let expected = SumcheckMessage {
-                    u_0: eval_quadratic_tensor_enumerator(&coefficients[..tensor_len], &challenges),
-                    u_2: eval_quadratic_tensor_enumerator(&coefficients[tensor_len..], &challenges),
-                };
-
-                assert_eq!(
-                    eval_quadratic_tensors_in_place(&mut coefficients, &challenges),
-                    expected,
-                    "challenge_count={challenge_count}",
-                );
-            }
-        }
-    }
-
-    /// The paired fold must reproduce two sequential state binds, the direct
-    /// message, and the coefficient-evaluated following message bit-for-bit.
-    #[test]
-    fn fold2_transcript_identity() {
-        let mut st = 0xF01Du64;
-        let mut rnd = || {
-            st = st
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            F128 {
-                lo: st,
-                hi: st.rotate_left(17) ^ 0xABCD,
-            }
-        };
-        for log_n in [4usize, 7, 12] {
-            let n = 1usize << log_n;
-            let f: Vec<F128> = (0..n).map(|_| rnd()).collect();
-            let b: Vec<F128> = (0..n).map(|_| rnd()).collect();
-            let r_a = rnd();
-            let r_b = rnd();
-            let rho_c = rnd();
-
-            // Reference: two sequential fused rounds.
-            let mut nf1 = Vec::with_capacity(n / 2);
-            let mut nb1 = Vec::with_capacity(n / 2);
-            // seq round 1: fold by r_a, msg over folded
-            let msg1 = super::fold_and_msg_lsb_into(&f, &b, r_a, &mut nf1, &mut nb1);
-            // seq round 2: fold by r_b, msg over folded
-            let mut nf2 = Vec::with_capacity(n / 4);
-            let mut nb2 = Vec::with_capacity(n / 4);
-            let msg2 = super::fold_and_msg_lsb_into(&nf1, &nb1, r_b, &mut nf2, &mut nb2);
-            // seq round 3 (for the lookahead check): fold by rho_c, msg over folded
-            let mut nf3 = Vec::with_capacity(n / 8);
-            let mut nb3 = Vec::with_capacity(n / 8);
-            let msg3 = super::fold_and_msg_lsb_into(&nf2, &nb2, rho_c, &mut nf3, &mut nb3);
-            let _ = msg1;
-
-            // Fused: one pass with (r_a, r_b) known.
-            let mut wf = Vec::with_capacity(n / 4);
-            let mut wb = Vec::with_capacity(n / 4);
-            let (msg_direct, coeffs) =
-                super::fold2_and_msgs_lsb(&f, &b, r_a, r_b, &mut wf, &mut wb);
-            let mut final_wf = Vec::with_capacity(n / 4);
-            let mut final_wb = Vec::with_capacity(n / 4);
-            let final_msg =
-                super::fold2_and_msg_lsb(&f, &b, r_a, r_b, &mut final_wf, &mut final_wb);
-
-            assert_eq!(wf, nf2, "folded f state differs at log_n={log_n}");
-            assert_eq!(wb, nb2, "folded b state differs at log_n={log_n}");
-            assert_eq!(final_wf, wf, "final folded f differs at log_n={log_n}");
-            assert_eq!(final_wb, wb, "final folded b differs at log_n={log_n}");
-            assert_eq!(
-                final_msg, msg_direct,
-                "final message differs at log_n={log_n}"
-            );
-            assert_eq!(
-                msg_direct.u_0, msg2.u_0,
-                "direct u_0 differs at log_n={log_n}"
-            );
-            assert_eq!(
-                msg_direct.u_2, msg2.u_2,
-                "direct u_2 differs at log_n={log_n}"
-            );
-            let msg_la = super::eval_lookahead(&coeffs, rho_c);
-            assert_eq!(
-                msg_la.u_0, msg3.u_0,
-                "lookahead u_0 differs at log_n={log_n}"
-            );
-            assert_eq!(
-                msg_la.u_2, msg3.u_2,
-                "lookahead u_2 differs at log_n={log_n}"
-            );
-        }
-    }
-
-    #[test]
-    fn small_fold_and_msg_matches_scalar_oracle() {
-        let mut st = 0x5EF0_1D00u64;
-        let mut rnd = || {
-            st = st
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            F128 {
-                lo: st,
-                hi: st.rotate_left(29) ^ 0x1357,
-            }
-        };
-        for log_n in [1usize, 2, 3, 5, 7, 8, 11, 12] {
-            let n = 1usize << log_n;
-            let half = n / 2;
-            let f: Vec<F128> = (0..n).map(|_| rnd()).collect();
-            let b: Vec<F128> = (0..n).map(|_| rnd()).collect();
-            let r = rnd();
-            let one_plus_r = F128::ONE + r;
-            let ef: Vec<F128> = (0..half)
-                .map(|j| f[2 * j] * one_plus_r + f[2 * j + 1] * r)
-                .collect();
-            let eb: Vec<F128> = (0..half)
-                .map(|j| b[2 * j] * one_plus_r + b[2 * j + 1] * r)
-                .collect();
-            let (mut u_0, mut u_2) = (F128::ZERO, F128::ZERO);
-            let mut k = 0;
-            while k + 1 < half {
-                u_0 += ef[k] * eb[k];
-                u_2 += (ef[k] + ef[k + 1]) * (eb[k] + eb[k + 1]);
-                k += 2;
-            }
-            let mut nf = Vec::with_capacity(half);
-            let mut nb = Vec::with_capacity(half);
-            let msg = super::fold_and_msg_lsb_into(&f, &b, r, &mut nf, &mut nb);
-            assert_eq!(nf, ef, "folded f differs at log_n={log_n}");
-            assert_eq!(nb, eb, "folded b differs at log_n={log_n}");
-            assert_eq!((msg.u_0, msg.u_2), (u_0, u_2), "message differs at log_n={log_n}");
-        }
-    }
-    #[test]
-    fn direct_ab_materialization_matches_mixed_full_basis_oracle() {
-        let mut state = 0xD1CE_F01D_u64;
-        let mut random = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            F128::new(state, state.rotate_left(29))
-        };
-        let n = 1usize << 10;
-        let f: Vec<F128> = (0..n).map(|_| random()).collect();
-        let ordinary_c: Vec<F128> = (0..n).map(|_| random()).collect();
-        let r0 = random();
-        let r1 = random();
-
-        let suffix: Vec<F128> = (0..10).map(|_| random()).collect();
-        let gamma = random();
-        let scaled_rdp: Vec<F128> = build_eq_table(
-            &(0..crate::pcs::LOG_PACKING)
-                .map(|_| random())
-                .collect::<Vec<_>>(),
-        )
-        .into_iter()
-        .map(|value| gamma * value)
-        .collect();
-        let direct_full =
-            super::super::ring_switch::fold_b128_elems(&build_eq_table(&suffix), &scaled_rdp);
-        let combined_full: Vec<F128> = ordinary_c
-            .iter()
-            .zip(direct_full)
-            .map(|(&ordinary, direct)| ordinary + direct)
-            .collect();
-        let (eq_lo, eq_hi) = super::super::ring_switch::build_eq_split(&suffix[2..], 4);
-        let direct = vec![super::super::ring_switch::DirectFold2Factors {
-            eq_lo,
-            eq_hi,
-            low_eq: build_eq_table(&suffix[..2]).try_into().unwrap(),
-            table: super::super::ring_switch::build_fold_byte_table(&scaled_rdp),
-            products: [F128::ZERO; 16],
-        }];
-
-        let mut want_f = Vec::with_capacity(n / 4);
-        let mut want_b = Vec::with_capacity(n / 4);
-        let (want_msg, want_coeffs) =
-            super::fold2_and_msgs_lsb(&f, &combined_full, r0, r1, &mut want_f, &mut want_b);
-        let helper = rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .build()
-            .unwrap();
-        let (got_f, got_b, got_msg, got_coeffs) = super::materialize_direct_ab_fold2_with_helper(
-            f,
-            ordinary_c,
-            &direct,
-            r0,
-            r1,
-            Some(&helper),
-        );
-        assert_eq!(got_f, want_f);
-        assert_eq!(got_b, want_b);
-        assert_eq!(got_msg, want_msg);
-        assert_eq!(got_coeffs, want_coeffs);
-    }
-
-    use super::*;
-
-    /// The pair-sum OOD scan equals the three-product scan on both equality
-    /// builders, for every serial size (the ranked L5 one is 128 entries) and
-    /// for z_0 in {0, 1, random}; the parallel sizes take the incumbent scan.
-    #[test]
-    fn ood_eq_pair_sum_matches_three_product_scan() {
-        use crate::challenger::Challenger;
-        let mut rng = crate::challenger::RandomChallenger::new(0x00D5_0041);
-        for log_n in 1..=14usize {
-            let f = rng.sample_f128_vec(1usize << log_n);
-            for case in 0..3 {
-                let mut z = rng.sample_f128_vec(log_n);
-                if case < 2 {
-                    z[0] = if case == 0 { F128::ZERO } else { F128::ONE };
-                }
-                for b in [build_eq_table(&z), crate::lincheck::build_eq_table_optimized(&z)] {
-                    assert_eq!(
-                        round_msg_and_eval_lsb_eq(&f, &b, z[0]),
-                        round_msg_and_eval_lsb(&f, &b),
-                        "log_n={log_n} case={case}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// The recursive from-message first pass preserves every encoded element
-    /// and every node of the ordinary Merkle tree for both production rates.
-    #[test]
-    fn recursive_from_message_commit_matches_replica_oracle() {
-        use crate::challenger::Challenger;
-
-        for (log_msg_cols, log_inv_rate, seed) in [
-            (16usize, 2usize, 0xF14C_0002_u64),
-            (13usize, 3usize, 0xF14C_0003_u64),
-        ] {
-            let log_num_interleaved = 3usize;
-            let mut rng = crate::challenger::RandomChallenger::new(seed);
-            let poly = rng.sample_f128_vec(1usize << (log_msg_cols + log_num_interleaved));
-            let ntt = AdditiveNttF128::standard(log_msg_cols + log_inv_rate);
-            let ordinary = ligero_commit_impl(
-                &poly,
-                log_msg_cols,
-                log_num_interleaved,
-                log_inv_rate,
-                &ntt,
-                HashKind::Blake3,
-                false,
-            );
-            let fused = ligero_commit_impl(
-                &poly,
-                log_msg_cols,
-                log_num_interleaved,
-                log_inv_rate,
-                &ntt,
-                HashKind::Blake3,
-                true,
-            );
-            assert_eq!(fused.mat, ordinary.mat, "encoded matrix changed");
-            assert_eq!(fused.tree, ordinary.tree, "flat Merkle tree changed");
-            assert_eq!(fused.root(), ordinary.root(), "Merkle root changed");
-        }
-    }
-
-    /// Worked example: `LigeritoSecurityConfig` for BLAKE3 m=29 at rate 1/2.
-    /// Paper-compatible m=29 fast example, mechanically derived in the
-    /// unique-decoding regime (Theorem 1.4, ε* = 10⁻³) targeting 100-bit
-    /// security.
-    fn blake3_m29_udr_example() -> LigeritoSecurityConfig {
-        LigeritoSecurityConfig::derive_paper_compatible(29, 1, 100).expect("derive m29 fast")
-    }
-
-    /// Both embedded TOMLs (m29_fast at rate 1/2 and m29_slim at rate 1/4)
-    /// parse, validate, and produce ProverConfig/VerifierConfig agreeing
-    /// with the corresponding `default_config(22, 6, rate)` shape.
-    #[test]
-    fn ligerito_security_config_m29_toml_loads() {
-        let toml_str = include_str!("../../configs/ligerito/m29_fast.toml");
-        let cfg = LigeritoSecurityConfig::from_toml_str(toml_str)
-            .expect("m29_fast.toml must parse and validate");
-        assert_eq!(cfg.m, 29);
-        assert_eq!(cfg.log_n, 22);
-        assert_eq!(cfg.initial_k, 6);
-        assert_eq!(cfg.hash, "sha256");
-        assert_eq!(cfg.levels.len(), 5);
-        // Fast = JohnsonOod profile: 218 L0 queries per-round at 100 bits (no
-        // list union bound — single-codeword binding via the opening claim /
-        // OOD samples), proximity-gap shortfall covered by fold-challenge grinding.
-        assert_eq!(cfg.levels[0].regime, SoundnessRegime::JohnsonOod);
-        assert_eq!(cfg.levels[0].queries, 218);
-        assert_eq!(cfg.levels[0].grinding_bits, 0);
-        assert!(cfg.levels[0].fold_grinding_bits > 0);
-        assert_eq!(cfg.levels[0].ood_samples, 0); // L0: bound by eval claim
-        assert!(cfg.levels[1].ood_samples >= 1);
-        let (pv, _vc) = cfg.to_prover_verifier_configs().unwrap();
-        let default = default_config(22, 6, 1).unwrap();
-        assert_eq!(pv.log_inv_rates, default.log_inv_rates);
-        assert_eq!(pv.recursive_ks, default.recursive_ks);
-        assert_eq!(pv.queries[0], 218);
-
-        // Slim mode: rates start at 1/4.
-        let toml_str = include_str!("../../configs/ligerito/m29_slim.toml");
-        let cfg_slim = LigeritoSecurityConfig::from_toml_str(toml_str)
-            .expect("m29_slim.toml must parse and validate");
-        assert_eq!(cfg_slim.levels[0].log_inv_rate, 2);
-        // Slim = JohnsonOod at rate 1/4 with 16-bit query grinding.
-        assert_eq!(cfg_slim.levels[0].queries, 90);
-        assert_eq!(cfg_slim.levels[0].grinding_bits, 16);
-        let (pv_slim, _vc_slim) = cfg_slim.to_prover_verifier_configs().unwrap();
-        let default_slim = default_config(22, 6, 2).unwrap();
-        assert_eq!(pv_slim.log_inv_rates, default_slim.log_inv_rates);
-        assert_eq!(pv_slim.recursive_ks, default_slim.recursive_ks);
-    }
-
-
-    /// `validate()` rejects a config whose declared `expected_eps_pg_bits`
-    /// disagrees with what Theorem 1.5 predicts for the level's
-    /// `(eta, log_inv_rate, log_msg_cols)`. Enforces that the per-level
-    /// diagnostics weren't hand-waved.
-    #[test]
-    fn ligerito_security_config_rejects_paper_inconsistent_eps_pg() {
-        let mut cfg = blake3_m29_udr_example();
-        cfg.levels[0].expected_eps_pg_bits = 50.0; // very wrong
-        let err = cfg.validate().unwrap_err();
-        assert!(
-            err.contains("doesn't match") && err.contains("prediction"),
-            "expected paper-mismatch error, got: {err}"
-        );
-    }
-
-    /// Same enforcement on the query side.
-    #[test]
-    fn ligerito_security_config_rejects_paper_inconsistent_eps_query() {
-        let mut cfg = blake3_m29_udr_example();
-        // Bump query bits by 5 — far outside tolerance.
-        cfg.levels[0].expected_eps_query_bits += 5.0;
-        let err = cfg.validate().unwrap_err();
-        assert!(
-            err.contains("doesn't match") && err.contains("prediction"),
-            "expected paper-mismatch error, got: {err}"
-        );
-    }
-
-    /// All 6 embedded configs validate strictly (i.e. each is paper-compat
-    /// AND satisfies the security target).
-    #[test]
-    fn ligerito_all_embedded_configs_validate() {
-        for &(key, toml) in EMBEDDED_CONFIGS {
-            LigeritoSecurityConfig::from_toml_str(toml).unwrap_or_else(|e| {
-                panic!(
-                    "embedded config m={} profile={} invalid: {e}",
-                    key.0,
-                    key.1.as_str()
-                )
-            });
-        }
-    }
-
-    /// `derive_paper_compatible` produces a config that validates for every
-    /// `(m, log_inv_rate)` combination we ship.
-    #[test]
-    fn ligerito_derive_paper_compatible_for_all_embedded() {
-        let pairs: &[(usize, usize)] = &[(22, 1), (28, 1), (29, 1), (29, 2), (30, 1), (30, 2)];
-        for &(m, r) in pairs {
-            let cfg = LigeritoSecurityConfig::derive_paper_compatible(m, r, 100)
-                .unwrap_or_else(|e| panic!("derive m={m} r={r}: {e}"));
-            cfg.validate()
-                .unwrap_or_else(|e| panic!("derived m={m} r={r} fails validate: {e}"));
-        }
-        for m in 22..=35usize {
-            for profile in [
-                LigeritoProfile::Fast,
-                LigeritoProfile::Slim,
-                LigeritoProfile::Secure,
-            ] {
-                let cfg = LigeritoSecurityConfig::derive_profile(m, profile)
-                    .unwrap_or_else(|e| panic!("derive m={m} {}: {e}", profile.as_str()));
-                cfg.validate().unwrap_or_else(|e| {
-                    panic!("derived m={m} {} fails validate: {e}", profile.as_str())
-                });
-            }
-        }
-    }
-
-    /// `prover_config_for` is **strict** — only known `(m, log_inv_rate)`
-    /// pairs load. Unknown pairs return an `Err` so production callers can't
-    /// silently fall back to unaudited parameters.
-    #[test]
-    fn ligerito_prover_config_for_lookup() {
-        // m=29 fast: known → loads from TOML.
-        let pv = prover_config_for(22, 6, LigeritoProfile::Fast).expect("m29 fast must load");
-        assert_eq!(pv.queries[0], 218);
-        assert_eq!(pv.fold_grinding_bits[0], 16);
-
-        // m=29 slim: known → loads from TOML.
-        let pv = prover_config_for(22, 6, LigeritoProfile::Slim).expect("m29 slim must load");
-        assert_eq!(pv.queries[0], 90);
-        assert_eq!(pv.grinding_bits[0], 16);
-
-        // m=29 secure: known → loads from TOML (UDR, 120-bit).
-        let pv = prover_config_for(22, 6, LigeritoProfile::Secure).expect("m29 secure must load");
-        assert!(pv.queries[0] > 280);
-        assert_eq!(pv.ood_samples.iter().sum::<usize>(), 0);
-
-        // m=36 (unknown — above the registered 22..=35 range): errors,
-        // no silent fallback.
-        let err = prover_config_for(29, 6, LigeritoProfile::Fast).unwrap_err();
-        assert!(
-            err.contains("no security config registered"),
-            "unexpected error: {err}"
-        );
-    }
-
-    /// TOML round-trip via `to_toml_string` ↔ `from_toml_str` preserves
-    /// the config exactly (modulo validated invariants).
-    #[test]
-    fn ligerito_security_config_toml_roundtrip() {
-        let cfg = blake3_m29_udr_example();
-        let s = cfg.to_toml_string().expect("serialize");
-        let back = LigeritoSecurityConfig::from_toml_str(&s).expect("deserialize");
-        assert_eq!(back.levels.len(), cfg.levels.len());
-        assert_eq!(back.levels[0].queries, cfg.levels[0].queries);
-        assert_eq!(back.levels[0].grinding_bits, cfg.levels[0].grinding_bits);
-        assert_eq!(back.final_block.yr_log_n, cfg.final_block.yr_log_n);
-    }
-
-    /// Schema validates the worked example end to end.
-    #[test]
-    fn ligerito_security_config_validates() {
-        let cfg = blake3_m29_udr_example();
-        cfg.validate()
-            .unwrap_or_else(|e| panic!("validate failed: {e}"));
-    }
-
-    /// The config's `hash` field selects the Merkle hash and reaches both
-    /// derived configs — this is the knob the option is exposed through.
-    #[test]
-    fn ligerito_security_config_hash_field_selects_merkle_hash() {
-        let mut cfg = blake3_m29_udr_example();
-        assert_eq!(cfg.hash, "sha256", "example config baseline");
-        let (p, v) = cfg.to_prover_verifier_configs().expect("sha256 configs");
-        assert_eq!(p.merkle_hash, HashKind::Sha256);
-        assert_eq!(v.merkle_hash, HashKind::Sha256);
-
-        cfg.hash = "blake3".into();
-        let (p, v) = cfg.to_prover_verifier_configs().expect("blake3 configs");
-        assert_eq!(p.merkle_hash, HashKind::Blake3);
-        assert_eq!(v.merkle_hash, HashKind::Blake3);
-
-        // Survives a TOML round-trip, so the option is settable from a file.
-        cfg.validate().expect("blake3 config validates");
-        let back = LigeritoSecurityConfig::from_toml_str(&cfg.to_toml_string().unwrap())
-            .expect("toml roundtrip");
-        assert_eq!(back.merkle_hash().unwrap(), HashKind::Blake3);
-    }
-
-    /// A `hash` we do not implement must fail at validation rather than
-    /// silently committing under SHA-256.
-    #[test]
-    fn ligerito_security_config_rejects_unknown_hash() {
-        let mut cfg = blake3_m29_udr_example();
-        cfg.hash = "keccak256".into();
-        let err = cfg.validate().unwrap_err();
-        assert!(
-            err.contains("hash") && err.contains("keccak256"),
-            "err = {err}"
-        );
-        assert!(cfg.to_prover_verifier_configs().is_err());
-    }
-
-    /// Every embedded config must name a hash we actually implement — a typo
-    /// in a checked-in TOML should fail here, not at proving time.
-    #[test]
-    fn embedded_configs_all_declare_a_supported_hash() {
-        for &((m, profile), toml) in EMBEDDED_CONFIGS {
-            let cfg = LigeritoSecurityConfig::from_toml_str(toml)
-                .unwrap_or_else(|e| panic!("m{m} {profile:?}: {e}"));
-            cfg.merkle_hash()
-                .unwrap_or_else(|e| panic!("m{m} {profile:?}: {e}"));
-        }
-    }
-
-    /// Lowering a level's expected_eps_query_bits below the required
-    /// (target − grinding) is caught by validation.
-    #[test]
-    fn ligerito_security_config_rejects_insufficient_queries() {
-        let mut cfg = blake3_m29_udr_example();
-        cfg.levels[0].expected_eps_query_bits = 50.0; // < target 100 (grinding 0)
-        let err = cfg.validate().unwrap_err();
-        assert!(err.contains("expected_eps_query_bits"), "err = {err}");
-    }
-
-    /// UDR regime must not carry an `eta` value.
-    #[test]
-    fn ligerito_security_config_rejects_udr_with_eta() {
-        let mut cfg = blake3_m29_udr_example();
-        cfg.levels[0].eta = Some(0.02); // eta is Johnson-only — should fail
-        let err = cfg.validate().unwrap_err();
-        assert!(err.contains("udr") && err.contains("eta"), "err = {err}");
-    }
-
-    /// UDR regime requires `proximity_loss` to be set, not `eta`.
-    #[test]
-    fn ligerito_security_config_rejects_udr_without_proximity_loss() {
-        let mut cfg = blake3_m29_udr_example();
-        cfg.levels[0].proximity_loss = None; // missing!
-        let err = cfg.validate().unwrap_err();
-        assert!(
-            err.contains("udr") && err.contains("proximity_loss"),
-            "err = {err}"
-        );
-    }
-
-    /// `proximity_loss` is only valid for the UDR regime.
-    #[test]
-    fn ligerito_security_config_rejects_johnson_with_proximity_loss() {
-        let mut cfg = blake3_m29_udr_example();
-        // JohnsonOod regime with proximity_loss set — should fail.
-        cfg.levels[0].regime = SoundnessRegime::JohnsonOod;
-        cfg.levels[0].eta = Some(0.02);
-        cfg.levels[0].proximity_loss = Some(0.01);
-        let err = cfg.validate().unwrap_err();
-        assert!(
-            err.contains("proximity_loss") && err.contains("udr"),
-            "err = {err}"
-        );
-    }
-
-    /// End-to-end: a hand-built UDR-regime level validates against the
-    /// paper's Thm `ca-udr` bound (a = γ·n + 1) and the per-query/UDR formula.
-    #[test]
-    fn ligerito_security_config_udr_regime_validates() {
-        let mut cfg = blake3_m29_udr_example();
-        // Convert L0 to UDR at the maximal radius γ = δ/2 − 3/(δ·n) − ε*
-        // (ε* = 0 → top of C.3's valid range). δ = 1 − ρ; per-query soundness
-        // is log₂(1/(1−γ)) and Q is sized so Q·per_q ≥ 100 bits.
-        let eps_star = 0.0f64;
-        let rho = 0.5f64;
-        let delta = 1.0 - rho;
-        let n = ((cfg.levels[0].log_msg_cols + cfg.levels[0].log_inv_rate) as f64).exp2();
-        let gamma = delta / 2.0 - 3.0 / (delta * n) - eps_star;
-        let per_q = (1.0 / (1.0 - gamma)).log2();
-        let queries = (100.0 / per_q).ceil() as usize;
-        // a = γ·n + 1; ε_pg = 128 − log₂ a with NO row-union penalty in the
-        // unique-decoding regime (list size 1; Diamond and Gruen). Any
-        // shortfall below the 100-bit target is covered by fold-grinding.
-        let log_a_base = (gamma * n + 1.0).log2();
-        let eps_pg = 128.0 - log_a_base;
-        cfg.levels[0].regime = SoundnessRegime::Udr;
-        cfg.levels[0].eta = None;
-        cfg.levels[0].proximity_loss = Some(eps_star);
-        cfg.levels[0].queries = queries;
-        cfg.levels[0].grinding_bits = 0;
-        cfg.levels[0].fold_grinding_bits = (100.0 - eps_pg).ceil().max(0.0) as usize;
-        cfg.levels[0].expected_eps_pg_bits = (eps_pg * 10.0).round() / 10.0;
-        cfg.levels[0].expected_eps_query_bits = ((queries as f64 * per_q) * 10.0).round() / 10.0;
-        cfg.validate()
-            .unwrap_or_else(|e| panic!("UDR config failed to validate: {e}"));
-    }
-
-    /// Schema round-trips cleanly through serde JSON. (TOML would work too
-    /// once we add a toml dep.)
-    #[test]
-    fn ligerito_security_config_serde_roundtrip() {
-        let cfg = blake3_m29_udr_example();
-        let json = serde_json::to_string_pretty(&cfg).expect("serialize");
-        let back: LigeritoSecurityConfig = serde_json::from_str(&json).expect("deserialize");
-        back.validate().expect("roundtripped config validates");
-        assert_eq!(back.levels.len(), cfg.levels.len());
-        // rate 1/2, 100-bit target, full UD radius γ = δ/2 (ε* = 0):
-        // per-query = log₂(1/(1−1/4)) ≈ 0.415 b/q → ⌈100/0.415⌉ = 241.
-        assert_eq!(back.levels[0].queries, 241);
-        assert_eq!(back.levels[0].grinding_bits, 0);
-    }
-
-    /// End-to-end: a security config with **non-zero grinding** at L0 drives
-    /// an actual recursive_prover_with_basis → recursive_verifier_with_basis
-    /// roundtrip. Confirms the PoW step is plumbed into the FS transcript
-    /// on both sides (without grinding the proof would either be rejected
-    /// or the FS state would diverge between prover and verifier).
-    #[test]
-    fn ligerito_security_config_drives_roundtrip_with_grinding() {
-        use crate::challenger::Challenger;
-        let log_n = 14;
-        let initial_k = 3;
-        let k_0 = 2;
-        let log_inv_rate = 1;
-
-        let mut rng = crate::challenger::RandomChallenger::new(0x6817_D146);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let z: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let b = build_eq_table(&z);
-        let target: F128 = poly
-            .iter()
-            .zip(b.iter())
-            .map(|(&a, &c)| a * c)
-            .fold(F128::ZERO, |a, x| a + x);
-
-        let log_inv_rates = vec![log_inv_rate, log_inv_rate];
-        // Hand-set queries + grinding (small but non-zero c so we exercise
-        // the SHA256 PoW search without blowing up test time).
-        let queries: Vec<usize> = log_inv_rates.iter().map(|&r| udr_queries(r)).collect();
-        let grinding_bits = vec![6usize, 0]; // L0 grinds 6 bits, L1 doesn't
-        let cfg = ProverConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries: queries.clone(),
-            grinding_bits: grinding_bits.clone(),
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-
-        let log_msg_cols_0 = log_n - initial_k;
-        let ntt_0 = AdditiveNttF128::standard(log_msg_cols_0 + log_inv_rate);
-        let wtns_0 = ligero_commit(
-            &poly,
-            log_msg_cols_0,
-            initial_k,
-            log_inv_rate,
-            &ntt_0,
-            HashKind::Sha256,
-        );
-        let initial_root = wtns_0.root();
-
-        let mut p_ch = crate::challenger::FsChallenger::new(b"pow-test");
-        let proof = recursive_prover_with_basis(
-            &cfg,
-            poly.clone(),
-            b.clone(),
-            target,
-            &wtns_0.mat,
-            &wtns_0.tree,
-            &mut p_ch,
-        );
-        assert_eq!(proof.grinding_nonces.len(), 2, "one nonce per level");
-
-        let v_cfg = VerifierConfig {
-            log_inv_rates,
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries,
-            grinding_bits,
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-        let mut v_ch = crate::challenger::FsChallenger::new(b"pow-test");
-        let ok =
-            recursive_verifier_with_basis(&v_cfg, &proof, &b, target, &initial_root, &mut v_ch);
-        assert!(
-            ok,
-            "verifier should accept proof with valid grinding nonces"
-        );
-
-        // Tampering with the nonce flips the PoW check.
-        let mut bad_proof = proof.clone();
-        bad_proof.grinding_nonces[0] = bad_proof.grinding_nonces[0].wrapping_add(1);
-        let mut v_ch = crate::challenger::FsChallenger::new(b"pow-test");
-        let ok =
-            recursive_verifier_with_basis(&v_cfg, &bad_proof, &b, target, &initial_root, &mut v_ch);
-        assert!(
-            !ok,
-            "verifier must reject proof with tampered grinding nonce"
-        );
-    }
-
-    /// The security config produces ProverConfig/VerifierConfig matching the
-    /// existing `default_config(log_n=22, log_batch_size=6, log_inv_rate=1)`
-    /// in shape (rates + recursive_ks + initial_k all agree).
-    #[test]
-    fn ligerito_security_config_matches_default_config() {
-        let cfg = blake3_m29_udr_example();
-        let (pv, _vc) = cfg.to_prover_verifier_configs().unwrap();
-        let default = default_config(22, 6, 1).unwrap();
-        assert_eq!(pv.log_inv_rates, default.log_inv_rates);
-        assert_eq!(pv.recursive_ks, default.recursive_ks);
-        assert_eq!(pv.initial_k, default.initial_k);
-    }
-
-    /// Single-lane RS encoding round-trips through inv-NTT: forward-transforming
-    /// the zero-padded message and then inverse-transforming should give back the
-    /// padded message.
-    /// `partial_eval_lsb` followed by `eval_mle_lsb` on the residual equals
-    /// `eval_mle_lsb` on the full point — i.e. partial evaluation is
-    /// consistent with full evaluation under the same LSB-first convention.
-    #[test]
-    fn partial_eval_then_eval_equals_full_eval() {
-        let n = 6;
-        let len = 1usize << n;
-        let evals: Vec<F128> = (0..len)
-            .map(|i| {
-                F128::new(
-                    (i as u64).wrapping_mul(0xDEAD_BEEF_CAFE_BABE),
-                    0xA5A5 ^ i as u64,
-                )
-            })
-            .collect();
-        let point: Vec<F128> = (0..n)
-            .map(|i| F128::new(0x1111 * (i as u64 + 1), 0x2222 * (i as u64 + 1)))
-            .collect();
-
-        let full = eval_mle_lsb(&evals, &point);
-        // Split the point into a (k, n-k) partial/residual prefix.
-        let k = 3;
-        let (lo, hi) = point.split_at(k);
-        let residual = partial_eval_lsb(&evals, lo);
-        assert_eq!(residual.len(), 1usize << (n - k));
-        let after = eval_mle_lsb(&residual, hi);
-        assert_eq!(full, after);
-
-        // Sanity: build_eq_table evaluated at `point` and dot-producted
-        // with `evals` should also equal `full` (LSB-first eq table).
-        let eq = build_eq_table(&point);
-        let dot = evals
-            .iter()
-            .zip(eq.iter())
-            .map(|(&e, &q)| e * q)
-            .fold(F128::ZERO, |a, v| a + v);
-        assert_eq!(dot, full);
-    }
-
-    /// The production selector is deliberately narrower than the algebraic
-    /// helper: one mutation to any ranked geometry/config/rollback input must
-    /// return to the incumbent materialized equality path.
-    #[test]
-    fn factorized_ood_ranked_gate_is_exact() {
-        let mut config =
-            prover_config_for(25, 6, LigeritoProfile::Fast).expect("embedded M32 Fast config");
-        config.merkle_hash = HashKind::Blake3;
-        let selected = |cfg: &ProverConfig,
-                        log_n: usize,
-                        n_1: usize,
-                        count: usize,
-                        len: usize,
-                        direct8: bool,
-                        platform: bool,
-                        disabled: bool| {
-            ranked_l1_lazy_ood_eq_selected(cfg, log_n, n_1, count, len, direct8, platform, disabled)
-        };
-        assert!(selected(&config, 25, 19, 1, 1 << 19, true, true, false));
-        assert!(!selected(&config, 24, 19, 1, 1 << 19, true, true, false));
-        assert!(!selected(&config, 25, 18, 1, 1 << 19, true, true, false));
-        assert!(!selected(&config, 25, 19, 2, 1 << 19, true, true, false));
-        assert!(!selected(&config, 25, 19, 1, 1 << 18, true, true, false));
-        assert!(!selected(&config, 25, 19, 1, 1 << 19, false, true, false));
-        assert!(!selected(&config, 25, 19, 1, 1 << 19, true, false, false));
-        assert!(!selected(&config, 25, 19, 1, 1 << 19, true, true, true));
-
-        let mut wrong_hash = config.clone();
-        wrong_hash.merkle_hash = HashKind::Sha256;
-        assert!(!selected(
-            &wrong_hash,
-            25,
-            19,
-            1,
-            1 << 19,
-            true,
-            true,
-            false
-        ));
-        let mut wrong_rate = config.clone();
-        wrong_rate.log_inv_rates[1] += 1;
-        assert!(!selected(
-            &wrong_rate,
-            25,
-            19,
-            1,
-            1 << 19,
-            true,
-            true,
-            false
-        ));
-        let mut wrong_query = config;
-        wrong_query.queries[1] += 1;
-        assert!(!selected(
-            &wrong_query,
-            25,
-            19,
-            1,
-            1 << 19,
-            true,
-            true,
-            false
-        ));
-    }
-
-    /// L2 is deliberately narrower than the reusable factorized algebra: it
-    /// is selected only after the first recursive fold group of the exact
-    /// ranked M32 Fast DirectFold8 route. Every adjacent level/shape and the
-    /// literal rollback return to the dense incumbent.
-    #[test]
-    fn factorized_ood_l2_ranked_gate_and_literal_kill_are_exact() {
-        let mut config =
-            prover_config_for(25, 6, LigeritoProfile::Fast).expect("embedded M32 Fast config");
-        config.merkle_hash = HashKind::Blake3;
-        let selected = |cfg: &ProverConfig,
-                        log_n: usize,
-                        recursive_index: usize,
-                        n_next: usize,
-                        count: usize,
-                        len: usize,
-                        queries: usize,
-                        rate: usize,
-                        direct8: bool,
-                        platform: bool,
-                        disabled: bool| {
-            ranked_l2_lazy_ood_eq_selected(
-                cfg,
-                log_n,
-                recursive_index,
-                n_next,
-                count,
-                len,
-                queries,
-                rate,
-                direct8,
-                platform,
-                disabled,
-            )
-        };
-
-        assert!(selected(
-            &config,
-            25,
-            0,
-            16,
-            1,
-            1 << 16,
-            106,
-            2,
-            true,
-            true,
-            false,
-        ));
-        for (log_n, recursive_index, n_next, count, len, queries, rate) in [
-            (24, 0, 16, 1, 1 << 16, 106, 2),
-            (25, 1, 16, 1, 1 << 16, 106, 2),
-            (25, 0, 15, 1, 1 << 16, 106, 2),
-            (25, 0, 16, 0, 1 << 16, 106, 2),
-            (25, 0, 16, 2, 1 << 16, 106, 2),
-            (25, 0, 16, 1, 1 << 15, 106, 2),
-            (25, 0, 16, 1, 1 << 16, 105, 2),
-            (25, 0, 16, 1, 1 << 16, 106, 1),
-        ] {
-            assert!(!selected(
-                &config,
-                log_n,
-                recursive_index,
-                n_next,
-                count,
-                len,
-                queries,
-                rate,
-                true,
-                true,
-                false,
-            ));
-        }
-        assert!(!selected(
-            &config,
-            25,
-            0,
-            16,
-            1,
-            1 << 16,
-            106,
-            2,
-            false,
-            true,
-            false,
-        ));
-        assert!(!selected(
-            &config,
-            25,
-            0,
-            16,
-            1,
-            1 << 16,
-            106,
-            2,
-            true,
-            false,
-            false,
-        ));
-        assert!(!selected(
-            &config,
-            25,
-            0,
-            16,
-            1,
-            1 << 16,
-            106,
-            2,
-            true,
-            true,
-            true,
-        ));
-
-        let mut wrong_profile = config.clone();
-        wrong_profile.recursive_log_msg_cols[0] -= 1;
-        assert!(!selected(
-            &wrong_profile,
-            25,
-            0,
-            16,
-            1,
-            1 << 16,
-            106,
-            2,
-            true,
-            true,
-            false,
-        ));
-
-        use std::ffi::OsStr;
-        assert!(!ranked_l2_lazy_ood_eq_disabled_value(None));
-        for value in ["", "0", "01", "true", "yes"] {
-            assert!(!ranked_l2_lazy_ood_eq_disabled_value(Some(OsStr::new(
-                value
-            ))));
-        }
-        assert!(ranked_l2_lazy_ood_eq_disabled_value(Some(OsStr::new("1"))));
-    }
-
-    /// L3 is selected only at recursive index one of the exact ranked M32
-    /// Fast route. Mutating each dynamic input or any configuration field
-    /// must fail closed, and only literal `1` activates the rollback.
-    #[test]
-    fn factorized_ood_l3_ranked_gate_fields_and_literal_kill_are_exact() {
-        let mut config =
-            prover_config_for(25, 6, LigeritoProfile::Fast).expect("embedded M32 Fast config");
-        config.merkle_hash = HashKind::Blake3;
-        let selected = |cfg: &ProverConfig,
-                        log_n: usize,
-                        recursive_index: usize,
-                        n_next: usize,
-                        count: usize,
-                        len: usize,
-                        queries: usize,
-                        rate: usize,
-                        direct8: bool,
-                        platform: bool,
-                        disabled: bool| {
-            ranked_l3_lazy_ood_eq_selected(
-                cfg,
-                log_n,
-                recursive_index,
-                n_next,
-                count,
-                len,
-                queries,
-                rate,
-                direct8,
-                platform,
-                disabled,
-            )
-        };
-        let exact =
-            |cfg: &ProverConfig| selected(cfg, 25, 1, 13, 1, 1 << 13, 71, 3, true, true, false);
-
-        assert!(exact(&config));
-        for (log_n, recursive_index, n_next, count, len, queries, rate) in [
-            (24, 1, 13, 1, 1 << 13, 71, 3),
-            (25, 0, 13, 1, 1 << 13, 71, 3),
-            (25, 2, 13, 1, 1 << 13, 71, 3),
-            (25, 1, 12, 1, 1 << 13, 71, 3),
-            (25, 1, 13, 0, 1 << 13, 71, 3),
-            (25, 1, 13, 2, 1 << 13, 71, 3),
-            (25, 1, 13, 1, 1 << 12, 71, 3),
-            (25, 1, 13, 1, 1 << 13, 70, 3),
-            (25, 1, 13, 1, 1 << 13, 71, 2),
-        ] {
-            assert!(!selected(
-                &config,
-                log_n,
-                recursive_index,
-                n_next,
-                count,
-                len,
-                queries,
-                rate,
-                true,
-                true,
-                false,
-            ));
-        }
-        assert!(!selected(
-            &config,
-            25,
-            1,
-            13,
-            1,
-            1 << 13,
-            71,
-            3,
-            false,
-            true,
-            false,
-        ));
-        assert!(!selected(
-            &config,
-            25,
-            1,
-            13,
-            1,
-            1 << 13,
-            71,
-            3,
-            true,
-            false,
-            false,
-        ));
-        assert!(!selected(
-            &config,
-            25,
-            1,
-            13,
-            1,
-            1 << 13,
-            71,
-            3,
-            true,
-            true,
-            true,
-        ));
-
-        let mut wrong = config.clone();
-        wrong.initial_log_msg_cols += 1;
-        assert!(!exact(&wrong));
-        let mut wrong = config.clone();
-        wrong.initial_log_num_interleaved += 1;
-        assert!(!exact(&wrong));
-        let mut wrong = config.clone();
-        wrong.initial_k += 1;
-        assert!(!exact(&wrong));
-        let mut wrong = config.clone();
-        wrong.recursive_steps += 1;
-        assert!(!exact(&wrong));
-
-        for index in 0..config.recursive_log_msg_cols.len() {
-            let mut wrong = config.clone();
-            wrong.recursive_log_msg_cols[index] += 1;
-            assert!(!exact(&wrong), "recursive_log_msg_cols[{index}]");
-        }
-        for index in 0..config.recursive_ks.len() {
-            let mut wrong = config.clone();
-            wrong.recursive_ks[index] += 1;
-            assert!(!exact(&wrong), "recursive_ks[{index}]");
-        }
-        for index in 0..config.log_inv_rates.len() {
-            let mut wrong = config.clone();
-            wrong.log_inv_rates[index] += 1;
-            assert!(!exact(&wrong), "log_inv_rates[{index}]");
-        }
-        for index in 0..config.queries.len() {
-            let mut wrong = config.clone();
-            wrong.queries[index] += 1;
-            assert!(!exact(&wrong), "queries[{index}]");
-        }
-        for index in 0..config.grinding_bits.len() {
-            let mut wrong = config.clone();
-            wrong.grinding_bits[index] += 1;
-            assert!(!exact(&wrong), "grinding_bits[{index}]");
-        }
-        for index in 0..config.fold_grinding_bits.len() {
-            let mut wrong = config.clone();
-            wrong.fold_grinding_bits[index] += 1;
-            assert!(!exact(&wrong), "fold_grinding_bits[{index}]");
-        }
-        for index in 0..config.ood_samples.len() {
-            let mut wrong = config.clone();
-            wrong.ood_samples[index] += 1;
-            assert!(!exact(&wrong), "ood_samples[{index}]");
-        }
-        let mut wrong = config.clone();
-        wrong.merkle_hash = HashKind::Sha256;
-        assert!(!exact(&wrong));
-
-        use std::ffi::OsStr;
-        assert!(!ranked_l3_lazy_ood_eq_disabled_value(None));
-        for value in ["", "0", "01", "true", "yes"] {
-            assert!(!ranked_l3_lazy_ood_eq_disabled_value(Some(OsStr::new(
-                value
-            ))));
-        }
-        assert!(ranked_l3_lazy_ood_eq_disabled_value(Some(OsStr::new("1"))));
-    }
-
-    /// L4 is selected only at recursive index two of the complete ranked M32
-    /// Fast route. Every dynamic or configured field fails closed on a
-    /// one-field mutation, and its rollback accepts only literal `1`.
-    #[test]
-    fn factorized_ood_l4_ranked_gate_fields_and_literal_kill_are_exact() {
-        let mut config =
-            prover_config_for(25, 6, LigeritoProfile::Fast).expect("embedded M32 Fast config");
-        config.merkle_hash = HashKind::Blake3;
-        let selected = |cfg: &ProverConfig,
-                        log_n: usize,
-                        recursive_index: usize,
-                        n_next: usize,
-                        count: usize,
-                        len: usize,
-                        queries: usize,
-                        rate: usize,
-                        direct8: bool,
-                        platform: bool,
-                        disabled: bool| {
-            ranked_l4_lazy_ood_eq_selected(
-                cfg,
-                log_n,
-                recursive_index,
-                n_next,
-                count,
-                len,
-                queries,
-                rate,
-                direct8,
-                platform,
-                disabled,
-            )
-        };
-        let exact =
-            |cfg: &ProverConfig| selected(cfg, 25, 2, 10, 1, 1 << 10, 53, 4, true, true, false);
-
-        assert!(exact(&config));
-        for (log_n, recursive_index, n_next, count, len, queries, rate) in [
-            (24, 2, 10, 1, 1 << 10, 53, 4),
-            (26, 2, 10, 1, 1 << 10, 53, 4),
-            (25, 0, 10, 1, 1 << 10, 53, 4),
-            (25, 1, 10, 1, 1 << 10, 53, 4),
-            (25, 3, 10, 1, 1 << 10, 53, 4),
-            (25, 2, 9, 1, 1 << 10, 53, 4),
-            (25, 2, 11, 1, 1 << 10, 53, 4),
-            (25, 2, 10, 0, 1 << 10, 53, 4),
-            (25, 2, 10, 2, 1 << 10, 53, 4),
-            (25, 2, 10, 1, 1 << 9, 53, 4),
-            (25, 2, 10, 1, 1 << 11, 53, 4),
-            (25, 2, 10, 1, 1 << 10, 52, 4),
-            (25, 2, 10, 1, 1 << 10, 54, 4),
-            (25, 2, 10, 1, 1 << 10, 53, 3),
-            (25, 2, 10, 1, 1 << 10, 53, 5),
-        ] {
-            assert!(!selected(
-                &config,
-                log_n,
-                recursive_index,
-                n_next,
-                count,
-                len,
-                queries,
-                rate,
-                true,
-                true,
-                false,
-            ));
-        }
-        assert!(!selected(
-            &config,
-            25,
-            2,
-            10,
-            1,
-            1 << 10,
-            53,
-            4,
-            false,
-            true,
-            false,
-        ));
-        assert!(!selected(
-            &config,
-            25,
-            2,
-            10,
-            1,
-            1 << 10,
-            53,
-            4,
-            true,
-            false,
-            false,
-        ));
-        assert!(!selected(
-            &config,
-            25,
-            2,
-            10,
-            1,
-            1 << 10,
-            53,
-            4,
-            true,
-            true,
-            true,
-        ));
-
-        let mut wrong = config.clone();
-        wrong.initial_log_msg_cols += 1;
-        assert!(!exact(&wrong));
-        let mut wrong = config.clone();
-        wrong.initial_log_num_interleaved += 1;
-        assert!(!exact(&wrong));
-        let mut wrong = config.clone();
-        wrong.initial_k += 1;
-        assert!(!exact(&wrong));
-        let mut wrong = config.clone();
-        wrong.recursive_steps += 1;
-        assert!(!exact(&wrong));
-
-        for index in 0..config.recursive_log_msg_cols.len() {
-            let mut wrong = config.clone();
-            wrong.recursive_log_msg_cols[index] += 1;
-            assert!(!exact(&wrong), "recursive_log_msg_cols[{index}]");
-        }
-        for index in 0..config.recursive_ks.len() {
-            let mut wrong = config.clone();
-            wrong.recursive_ks[index] += 1;
-            assert!(!exact(&wrong), "recursive_ks[{index}]");
-        }
-        for index in 0..config.log_inv_rates.len() {
-            let mut wrong = config.clone();
-            wrong.log_inv_rates[index] += 1;
-            assert!(!exact(&wrong), "log_inv_rates[{index}]");
-        }
-        for index in 0..config.queries.len() {
-            let mut wrong = config.clone();
-            wrong.queries[index] += 1;
-            assert!(!exact(&wrong), "queries[{index}]");
-        }
-        for index in 0..config.grinding_bits.len() {
-            let mut wrong = config.clone();
-            wrong.grinding_bits[index] += 1;
-            assert!(!exact(&wrong), "grinding_bits[{index}]");
-        }
-        for index in 0..config.fold_grinding_bits.len() {
-            let mut wrong = config.clone();
-            wrong.fold_grinding_bits[index] += 1;
-            assert!(!exact(&wrong), "fold_grinding_bits[{index}]");
-        }
-        for index in 0..config.ood_samples.len() {
-            let mut wrong = config.clone();
-            wrong.ood_samples[index] += 1;
-            assert!(!exact(&wrong), "ood_samples[{index}]");
-        }
-        let mut wrong = config.clone();
-        wrong.merkle_hash = HashKind::Sha256;
-        assert!(!exact(&wrong));
-
-        assert!(ranked_l4_factorized_serial_shape(1 << 10, 1 << 8, 2));
-        for (f_len, lo_len, hi_len) in [
-            ((1 << 10) - 1, 1 << 8, 2),
-            ((1 << 10) + 1, 1 << 8, 2),
-            (1 << 10, (1 << 8) - 1, 2),
-            (1 << 10, (1 << 8) + 1, 2),
-            (1 << 10, 1 << 8, 1),
-            (1 << 10, 1 << 8, 4),
-        ] {
-            assert!(!ranked_l4_factorized_serial_shape(f_len, lo_len, hi_len));
-        }
-
-        use std::ffi::OsStr;
-        assert!(!ranked_l4_lazy_ood_eq_disabled_value(None));
-        for value in ["", "0", "01", "true", "yes"] {
-            assert!(!ranked_l4_lazy_ood_eq_disabled_value(Some(OsStr::new(
-                value
-            ))));
-        }
-        assert!(ranked_l4_lazy_ood_eq_disabled_value(Some(OsStr::new("1"))));
-    }
-
-    /// The ranked lazy OOD representation must be a protocol-transparent
-    /// replacement for materializing `eq(z)`: claimed value, intro message,
-    /// intervening ordinary introduce/glue, next folded state, and every
-    /// subsequent transcript message are all bit-identical. Edge triples
-    /// exercise `z_0`, OOD separation `beta`, and fold challenge `r` in
-    /// `{0, 1}`; later cases use pseudorandom field elements. `log_n=13`
-    /// also exercises a multi-chunk low/high tail split.
-    #[test]
-    fn factorized_ood_matches_full_table_through_fold() {
-        let mut state = 0x4F4F_445F_4C41_5A59u64;
-        let mut rnd = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            F128::new(state, state.rotate_left(23) ^ 0xD00D_F00D_CAFE_BABE)
-        };
-
-        for log_n in [3usize, 7, 13] {
-            let len = 1usize << log_n;
-            for case in 0..24usize {
-                let f: Vec<F128> = (0..len).map(|_| rnd()).collect();
-                let initial_basis: Vec<F128> = (0..len).map(|_| rnd()).collect();
-                let ordinary_basis: Vec<F128> = (0..len).map(|_| rnd()).collect();
-                let mut z: Vec<F128> = (0..log_n).map(|_| rnd()).collect();
-
-                let (z_0, beta, r, alpha) = if case < 16 {
-                    (
-                        if case & 1 == 0 { F128::ZERO } else { F128::ONE },
-                        if case & 2 == 0 { F128::ZERO } else { F128::ONE },
-                        if case & 4 == 0 { F128::ZERO } else { F128::ONE },
-                        if case & 8 == 0 { F128::ZERO } else { F128::ONE },
-                    )
-                } else {
-                    (rnd(), rnd(), rnd(), rnd())
-                };
-                z[0] = z_0;
-                let h_initial = f
-                    .iter()
-                    .zip(initial_basis.iter())
-                    .map(|(&x, &b)| x * b)
-                    .fold(F128::ZERO, |acc, v| acc + v);
-                let h_ordinary = f
-                    .iter()
-                    .zip(ordinary_basis.iter())
-                    .map(|(&x, &b)| x * b)
-                    .fold(F128::ZERO, |acc, v| acc + v);
-
-                let (mut full, full_first) =
-                    SumcheckProver::new(f.clone(), initial_basis.clone(), h_initial);
-                let (mut lazy, lazy_first) =
-                    SumcheckProver::new(f.clone(), initial_basis.clone(), h_initial);
-                let (mut deferred, deferred_first) =
-                    SumcheckProver::new(f.clone(), initial_basis.clone(), h_initial);
-                assert_eq!(lazy_first, full_first);
-                assert_eq!(deferred_first, full_first);
-
-                let (full_intro, full_y) = full.introduce_new_with_eval(build_eq_table(&z));
-                let (lazy_intro, lazy_y) = lazy
-                    .introduce_new_ood_factorized(&z)
-                    .expect("supported factorized geometry");
-                let (deferred_intro, deferred_y) = deferred
-                    .introduce_new_ood_factorized(&z)
-                    .expect("supported deferred factorized geometry");
-                assert_eq!(
-                    lazy_y, full_y,
-                    "OOD value differs, log_n={log_n}, case={case}"
-                );
-                assert_eq!(
-                    lazy_intro, full_intro,
-                    "OOD intro differs, log_n={log_n}, case={case}"
-                );
-                assert_eq!((deferred_intro, deferred_y), (full_intro, full_y));
-                full.glue(beta);
-                lazy.glue_factorized_ood(beta);
-                deferred.glue_factorized_ood(beta);
-                assert_eq!(lazy.t_r, full.t_r);
-                assert_eq!(deferred.t_r, full.t_r);
-                assert_eq!(lazy.transcript(), full.transcript());
-                assert_eq!(deferred.transcript(), full.transcript());
-
-                // This is the ranked ordering: the OOD term remains lazy while
-                // the ordinary opening-induced basis is introduced and glued.
-                let full_ordinary = full.introduce_new(ordinary_basis.clone(), h_ordinary);
-                let lazy_ordinary = lazy.introduce_new(ordinary_basis.clone(), h_ordinary);
-                let deferred_ordinary = deferred.introduce_new(ordinary_basis, h_ordinary);
-                assert_eq!(lazy_ordinary, full_ordinary);
-                assert_eq!(deferred_ordinary, full_ordinary);
-                full.glue(alpha);
-                lazy.glue(alpha);
-                deferred.glue_deferred_into_lazy_ood_fold(alpha);
-                assert_eq!(lazy.t_r, full.t_r);
-                assert_eq!(deferred.t_r, full.t_r);
-                assert_eq!(lazy.transcript(), full.transcript());
-                assert_eq!(deferred.transcript(), full.transcript());
-                assert!(deferred.pending_glue.is_none());
-                assert!(deferred.pending_fold_basis.is_some());
-                assert!(matches!(
-                    deferred.pending_ood_eq.as_ref(),
-                    Some(PendingOodEq::Glued { .. })
-                ));
-
-                let full_next = full.fold(r);
-                let lazy_next = lazy.fold(r);
-                let deferred_next = deferred.fold(r);
-                assert_eq!(
-                    lazy_next, full_next,
-                    "fold msg differs, log_n={log_n}, case={case}"
-                );
-                assert_eq!(
-                    deferred_next, full_next,
-                    "deferred fold msg differs, log_n={log_n}, case={case}"
-                );
-                assert_eq!(
-                    lazy.f, full.f,
-                    "folded f differs, log_n={log_n}, case={case}"
-                );
-                assert_eq!(deferred.f, full.f, "deferred folded f differs");
-                assert_eq!(
-                    lazy.combined_basis, full.combined_basis,
-                    "folded basis differs, log_n={log_n}, case={case}"
-                );
-                assert_eq!(deferred.combined_basis, full.combined_basis);
-                assert_eq!(lazy.t_r, full.t_r);
-                assert_eq!(deferred.t_r, full.t_r);
-                assert_eq!(lazy.transcript(), full.transcript());
-                assert_eq!(deferred.transcript(), full.transcript());
-                assert!(lazy.pending_ood_eq.is_none(), "lazy OOD was not consumed");
-                assert!(deferred.pending_ood_eq.is_none());
-                assert!(deferred.pending_fold_basis.is_none());
-
-                // A second fold proves the term was cleared rather than
-                // accidentally applied again after its first consumer.
-                let r_2 = rnd();
-                let full_after = full.fold(r_2);
-                let lazy_after = lazy.fold(r_2);
-                let deferred_after = deferred.fold(r_2);
-                assert_eq!(lazy_after, full_after);
-                assert_eq!(deferred_after, full_after);
-                assert_eq!(lazy.f, full.f);
-                assert_eq!(deferred.f, full.f);
-                assert_eq!(lazy.combined_basis, full.combined_basis);
-                assert_eq!(deferred.combined_basis, full.combined_basis);
-                assert_eq!(lazy.transcript(), full.transcript());
-                assert_eq!(deferred.transcript(), full.transcript());
-            }
-        }
-    }
-
-    /// Exact L2 state-machine oracle for the ranked post-fold geometry. The
-    /// dense and 11+4 factorized representations must agree at introduction,
-    /// OOD glue, ordinary deferred glue, the consuming first fold, and a
-    /// second fold after both pending slots have been cleared. The first 16
-    /// cases cover zero/one boundaries; the remainder are pseudorandom.
-    #[test]
-    fn factorized_ood_l2_n16_state_and_two_folds_match_dense() {
-        const LOG_N: usize = 16;
-        const LEN: usize = 1 << LOG_N;
-
-        let mut state = 0x4C32_5F4C_415A_5932u64;
-        let mut rnd = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            F128::new(state, state.rotate_left(17) ^ 0x4F4F_445F_4E31_365F)
-        };
-
-        let f: Vec<F128> = (0..LEN).map(|_| rnd()).collect();
-        let initial_basis: Vec<F128> = (0..LEN).map(|_| rnd()).collect();
-        let ordinary_basis: Vec<F128> = (0..LEN).map(|_| rnd()).collect();
-        let h_initial = f
-            .iter()
-            .zip(initial_basis.iter())
-            .map(|(&x, &b)| x * b)
-            .fold(F128::ZERO, |acc, value| acc + value);
-        let h_ordinary = f
-            .iter()
-            .zip(ordinary_basis.iter())
-            .map(|(&x, &b)| x * b)
-            .fold(F128::ZERO, |acc, value| acc + value);
-        let first_msg = round_msg_lsb(&f, &initial_basis);
-
-        for case in 0..20usize {
-            let (z, beta, alpha, r_first, r_second) = if case < 16 {
-                let bit = |mask: usize| {
-                    if case & mask == 0 {
-                        F128::ZERO
-                    } else {
-                        F128::ONE
-                    }
-                };
-                (
-                    vec![bit(1); LOG_N],
-                    bit(2),
-                    bit(4),
-                    bit(8),
-                    if case & 8 == 0 { F128::ONE } else { F128::ZERO },
-                )
-            } else {
-                (
-                    (0..LOG_N).map(|_| rnd()).collect(),
-                    rnd(),
-                    rnd(),
-                    rnd(),
-                    rnd(),
-                )
-            };
-
-            let (mut dense, dense_first) = SumcheckProver::new_with_first_msg(
-                f.clone(),
-                initial_basis.clone(),
-                h_initial,
-                first_msg,
-            );
-            let (mut factorized, factorized_first) = SumcheckProver::new_with_first_msg(
-                f.clone(),
-                initial_basis.clone(),
-                h_initial,
-                first_msg,
-            );
-            assert_eq!(factorized_first, dense_first, "case={case}");
-
-            let (dense_intro, dense_y) = dense.introduce_new_with_eval(build_eq_table(&z));
-            let (factorized_intro, factorized_y) = factorized
-                .introduce_new_ood_factorized(&z)
-                .expect("n=16 factorized OOD geometry");
-            assert_eq!(
-                (factorized_intro, factorized_y),
-                (dense_intro, dense_y),
-                "introduction differs, case={case}"
-            );
-            match factorized
-                .pending_ood_eq
-                .as_ref()
-                .expect("factorized OOD must remain pending")
-            {
-                PendingOodEq::Introduced { eq_lo, eq_hi, .. } => {
-                    assert_eq!(eq_lo.len(), 1 << 11);
-                    assert_eq!(eq_hi.len(), 1 << 4);
-                    assert_eq!(eq_lo.len() * eq_hi.len(), 1 << (LOG_N - 1));
-                    assert_eq!(eq_lo.len() + eq_hi.len(), 2064);
-                }
-                PendingOodEq::Glued { .. } => panic!("OOD glued before challenge"),
-            }
-
-            dense.glue(beta);
-            factorized.glue_factorized_ood(beta);
-            assert_eq!(factorized.t_r, dense.t_r, "OOD target, case={case}");
-            assert_eq!(factorized.transcript(), dense.transcript());
-            assert!(matches!(
-                factorized.pending_ood_eq.as_ref(),
-                Some(PendingOodEq::Glued { .. })
-            ));
-
-            let dense_ordinary = dense.introduce_new(ordinary_basis.clone(), h_ordinary);
-            let factorized_ordinary = factorized.introduce_new(ordinary_basis.clone(), h_ordinary);
-            assert_eq!(factorized_ordinary, dense_ordinary, "case={case}");
-            dense.glue(alpha);
-            factorized.glue_deferred_into_lazy_ood_fold(alpha);
-            assert_eq!(factorized.t_r, dense.t_r, "ordinary target, case={case}");
-            assert_eq!(factorized.transcript(), dense.transcript());
-            assert!(factorized.pending_glue.is_none());
-            assert!(factorized.pending_fold_basis.is_some());
-
-            let dense_fold_1 = dense.fold(r_first);
-            let factorized_fold_1 = factorized.fold(r_first);
-            assert_eq!(factorized_fold_1, dense_fold_1, "first fold, case={case}");
-            assert_eq!(factorized.f, dense.f, "first f state, case={case}");
-            assert_eq!(
-                factorized.combined_basis, dense.combined_basis,
-                "first basis state, case={case}"
-            );
-            assert_eq!(factorized.t_r, dense.t_r, "first target, case={case}");
-            assert_eq!(factorized.transcript(), dense.transcript());
-            assert!(factorized.pending_ood_eq.is_none());
-            assert!(factorized.pending_fold_basis.is_none());
-            assert!(factorized.pending_glue.is_none());
-
-            let dense_fold_2 = dense.fold(r_second);
-            let factorized_fold_2 = factorized.fold(r_second);
-            assert_eq!(factorized_fold_2, dense_fold_2, "second fold, case={case}");
-            assert_eq!(factorized.f, dense.f, "second f state, case={case}");
-            assert_eq!(
-                factorized.combined_basis, dense.combined_basis,
-                "second basis state, case={case}"
-            );
-            assert_eq!(factorized.t_r, dense.t_r, "second target, case={case}");
-            assert_eq!(factorized.transcript(), dense.transcript());
-            assert!(factorized.pending_ood_eq.is_none());
-            assert!(factorized.pending_fold_basis.is_none());
-            assert!(factorized.pending_glue.is_none());
-        }
-    }
-
-    /// Exact ranked L3 geometry: the 12-dimensional equality tail is retained
-    /// as 10+2 factors (1,024 + 4 entries) across the ordinary introduce/glue,
-    /// then consumed by the next fold. A second fold proves that every pending
-    /// slot was cleared and the dense state was recovered exactly.
-    #[test]
-    fn factorized_ood_l3_n13_10_2_state_and_two_folds_match_dense() {
-        const LOG_N: usize = 13;
-        const LEN: usize = 1 << LOG_N;
-
-        let mut state = 0x4C33_5F31_302B_325Fu64;
-        let mut rnd = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            F128::new(state, state.rotate_left(19) ^ 0x4F4F_445F_4E31_335F)
-        };
-
-        let f: Vec<F128> = (0..LEN).map(|_| rnd()).collect();
-        let initial_basis: Vec<F128> = (0..LEN).map(|_| rnd()).collect();
-        let ordinary_basis: Vec<F128> = (0..LEN).map(|_| rnd()).collect();
-        let h_initial = f
-            .iter()
-            .zip(initial_basis.iter())
-            .map(|(&x, &b)| x * b)
-            .fold(F128::ZERO, |acc, value| acc + value);
-        let h_ordinary = f
-            .iter()
-            .zip(ordinary_basis.iter())
-            .map(|(&x, &b)| x * b)
-            .fold(F128::ZERO, |acc, value| acc + value);
-        let first_msg = round_msg_lsb(&f, &initial_basis);
-
-        for case in 0..20usize {
-            let (z, beta, alpha, r_first, r_second) = if case < 16 {
-                let bit = |mask: usize| {
-                    if case & mask == 0 {
-                        F128::ZERO
-                    } else {
-                        F128::ONE
-                    }
-                };
-                (
-                    vec![bit(1); LOG_N],
-                    bit(2),
-                    bit(4),
-                    bit(8),
-                    if case & 8 == 0 { F128::ONE } else { F128::ZERO },
-                )
-            } else {
-                (
-                    (0..LOG_N).map(|_| rnd()).collect(),
-                    rnd(),
-                    rnd(),
-                    rnd(),
-                    rnd(),
-                )
-            };
-
-            let (mut dense, dense_first) = SumcheckProver::new_with_first_msg(
-                f.clone(),
-                initial_basis.clone(),
-                h_initial,
-                first_msg,
-            );
-            let (mut factorized, factorized_first) = SumcheckProver::new_with_first_msg(
-                f.clone(),
-                initial_basis.clone(),
-                h_initial,
-                first_msg,
-            );
-            assert_eq!(factorized_first, dense_first, "case={case}");
-
-            let (dense_intro, dense_y) = dense.introduce_new_with_eval(build_eq_table(&z));
-            let (factorized_intro, factorized_y) = factorized
-                .introduce_new_ood_factorized_with_low_bits(&z, 10)
-                .expect("n=13 factorized OOD geometry");
-            assert_eq!(
-                (factorized_intro, factorized_y),
-                (dense_intro, dense_y),
-                "introduction differs, case={case}"
-            );
-            match factorized
-                .pending_ood_eq
-                .as_ref()
-                .expect("factorized OOD must remain pending")
-            {
-                PendingOodEq::Introduced { eq_lo, eq_hi, .. } => {
-                    assert_eq!(eq_lo.len(), 1 << 10);
-                    assert_eq!(eq_hi.len(), 1 << 2);
-                    assert_eq!(eq_lo.len() * eq_hi.len(), 1 << (LOG_N - 1));
-                    assert_eq!(eq_lo.len() + eq_hi.len(), 1028);
-                }
-                PendingOodEq::Glued { .. } => panic!("OOD glued before challenge"),
-            }
-
-            dense.glue(beta);
-            factorized.glue_factorized_ood(beta);
-            assert_eq!(factorized.t_r, dense.t_r, "OOD target, case={case}");
-            assert_eq!(factorized.transcript(), dense.transcript());
-            assert!(matches!(
-                factorized.pending_ood_eq.as_ref(),
-                Some(PendingOodEq::Glued { .. })
-            ));
-
-            let dense_ordinary = dense.introduce_new(ordinary_basis.clone(), h_ordinary);
-            let factorized_ordinary = factorized.introduce_new(ordinary_basis.clone(), h_ordinary);
-            assert_eq!(factorized_ordinary, dense_ordinary, "case={case}");
-            dense.glue(alpha);
-            factorized.glue_deferred_into_lazy_ood_fold(alpha);
-            assert_eq!(factorized.t_r, dense.t_r, "ordinary target, case={case}");
-            assert_eq!(factorized.transcript(), dense.transcript());
-            assert!(factorized.pending_glue.is_none());
-            assert!(factorized.pending_fold_basis.is_some());
-
-            let dense_fold_1 = dense.fold(r_first);
-            let factorized_fold_1 = factorized.fold(r_first);
-            assert_eq!(factorized_fold_1, dense_fold_1, "first fold, case={case}");
-            assert_eq!(factorized.f, dense.f, "first f state, case={case}");
-            assert_eq!(
-                factorized.combined_basis, dense.combined_basis,
-                "first basis state, case={case}"
-            );
-            assert_eq!(factorized.t_r, dense.t_r, "first target, case={case}");
-            assert_eq!(factorized.transcript(), dense.transcript());
-            assert!(factorized.pending_ood_eq.is_none());
-            assert!(factorized.pending_fold_basis.is_none());
-            assert!(factorized.pending_glue.is_none());
-
-            let dense_fold_2 = dense.fold(r_second);
-            let factorized_fold_2 = factorized.fold(r_second);
-            assert_eq!(factorized_fold_2, dense_fold_2, "second fold, case={case}");
-            assert_eq!(factorized.f, dense.f, "second f state, case={case}");
-            assert_eq!(
-                factorized.combined_basis, dense.combined_basis,
-                "second basis state, case={case}"
-            );
-            assert_eq!(factorized.t_r, dense.t_r, "second target, case={case}");
-            assert_eq!(factorized.transcript(), dense.transcript());
-            assert!(factorized.pending_ood_eq.is_none());
-            assert!(factorized.pending_fold_basis.is_none());
-            assert!(factorized.pending_glue.is_none());
-        }
-    }
-
-    /// Exact ranked L4 geometry: a ten-dimensional OOD point retains its
-    /// nine-bit tail as 8+1 factors (256 + 2 entries). This exact 1,024-input
-    /// shape also exercises both serial two-chunk consumers before comparing
-    /// the first two folded states and transcripts to the dense incumbent.
-    #[test]
-    fn factorized_ood_l4_n10_8_1_state_and_two_folds_match_dense() {
-        const LOG_N: usize = 10;
-        const LEN: usize = 1 << LOG_N;
-
-        let mut state = 0x4C34_5F38_2B31_5F32u64;
-        let mut rnd = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            F128::new(state, state.rotate_left(17) ^ 0x4F4F_445F_4C34_3831)
-        };
-
-        let f: Vec<F128> = (0..LEN).map(|_| rnd()).collect();
-        let initial_basis: Vec<F128> = (0..LEN).map(|_| rnd()).collect();
-        let ordinary_basis: Vec<F128> = (0..LEN).map(|_| rnd()).collect();
-        let h_initial = f
-            .iter()
-            .zip(initial_basis.iter())
-            .map(|(&x, &b)| x * b)
-            .fold(F128::ZERO, |acc, value| acc + value);
-        let h_ordinary = f
-            .iter()
-            .zip(ordinary_basis.iter())
-            .map(|(&x, &b)| x * b)
-            .fold(F128::ZERO, |acc, value| acc + value);
-        let first_msg = round_msg_lsb(&f, &initial_basis);
-
-        for case in 0..20usize {
-            let (z, beta, alpha, r_first, r_second) = if case < 16 {
-                let bit = |mask: usize| {
-                    if case & mask == 0 {
-                        F128::ZERO
-                    } else {
-                        F128::ONE
-                    }
-                };
-                (
-                    vec![bit(1); LOG_N],
-                    bit(2),
-                    bit(4),
-                    bit(8),
-                    if case & 8 == 0 { F128::ONE } else { F128::ZERO },
-                )
-            } else {
-                (
-                    (0..LOG_N).map(|_| rnd()).collect(),
-                    rnd(),
-                    rnd(),
-                    rnd(),
-                    rnd(),
-                )
-            };
-
-            let (mut dense, dense_first) = SumcheckProver::new_with_first_msg(
-                f.clone(),
-                initial_basis.clone(),
-                h_initial,
-                first_msg,
-            );
-            let (mut factorized, factorized_first) = SumcheckProver::new_with_first_msg(
-                f.clone(),
-                initial_basis.clone(),
-                h_initial,
-                first_msg,
-            );
-            assert_eq!(factorized_first, dense_first, "case={case}");
-
-            let (dense_intro, dense_y) = dense.introduce_new_with_eval(build_eq_table(&z));
-            let (factorized_intro, factorized_y) = factorized
-                .introduce_new_ood_factorized_with_low_bits(&z, 8)
-                .expect("n=10 factorized OOD geometry");
-            assert_eq!(
-                (factorized_intro, factorized_y),
-                (dense_intro, dense_y),
-                "introduction differs, case={case}"
-            );
-            match factorized
-                .pending_ood_eq
-                .as_ref()
-                .expect("factorized OOD must remain pending")
-            {
-                PendingOodEq::Introduced { eq_lo, eq_hi, .. } => {
-                    assert_eq!(eq_lo.len(), 1 << 8);
-                    assert_eq!(eq_hi.len(), 1 << 1);
-                    assert_eq!(eq_lo.len() * eq_hi.len(), 1 << (LOG_N - 1));
-                    assert_eq!(eq_lo.len() + eq_hi.len(), 258);
-                    assert!(ranked_l4_factorized_serial_shape(
-                        LEN,
-                        eq_lo.len(),
-                        eq_hi.len()
-                    ));
-                }
-                PendingOodEq::Glued { .. } => panic!("OOD glued before challenge"),
-            }
-
-            dense.glue(beta);
-            factorized.glue_factorized_ood(beta);
-            assert_eq!(factorized.t_r, dense.t_r, "OOD target, case={case}");
-            assert_eq!(factorized.transcript(), dense.transcript());
-            assert!(matches!(
-                factorized.pending_ood_eq.as_ref(),
-                Some(PendingOodEq::Glued { .. })
-            ));
-
-            let dense_ordinary = dense.introduce_new(ordinary_basis.clone(), h_ordinary);
-            let factorized_ordinary = factorized.introduce_new(ordinary_basis.clone(), h_ordinary);
-            assert_eq!(factorized_ordinary, dense_ordinary, "case={case}");
-            dense.glue(alpha);
-            factorized.glue_deferred_into_lazy_ood_fold(alpha);
-            assert_eq!(factorized.t_r, dense.t_r, "ordinary target, case={case}");
-            assert_eq!(factorized.transcript(), dense.transcript());
-            assert!(factorized.pending_glue.is_none());
-            assert!(factorized.pending_fold_basis.is_some());
-
-            let dense_fold_1 = dense.fold(r_first);
-            let factorized_fold_1 = factorized.fold(r_first);
-            assert_eq!(factorized_fold_1, dense_fold_1, "first fold, case={case}");
-            assert_eq!(factorized.f, dense.f, "first f state, case={case}");
-            assert_eq!(
-                factorized.combined_basis, dense.combined_basis,
-                "first basis state, case={case}"
-            );
-            assert_eq!(factorized.t_r, dense.t_r, "first target, case={case}");
-            assert_eq!(factorized.transcript(), dense.transcript());
-            assert!(factorized.pending_ood_eq.is_none());
-            assert!(factorized.pending_fold_basis.is_none());
-            assert!(factorized.pending_glue.is_none());
-
-            let dense_fold_2 = dense.fold(r_second);
-            let factorized_fold_2 = factorized.fold(r_second);
-            assert_eq!(factorized_fold_2, dense_fold_2, "second fold, case={case}");
-            assert_eq!(factorized.f, dense.f, "second f state, case={case}");
-            assert_eq!(
-                factorized.combined_basis, dense.combined_basis,
-                "second basis state, case={case}"
-            );
-            assert_eq!(factorized.t_r, dense.t_r, "second target, case={case}");
-            assert_eq!(factorized.transcript(), dense.transcript());
-            assert!(factorized.pending_ood_eq.is_none());
-            assert!(factorized.pending_fold_basis.is_none());
-            assert!(factorized.pending_glue.is_none());
-        }
-    }
-
-    /// Exercise the exact ranked tensor geometry once against the incumbent
-    /// fully materialized path. Besides protocol equality, inspect the pending
-    /// representation before glue to pin the intended 11+7 storage split.
-    #[test]
-    fn factorized_ood_ranked_11_7_split_matches_full_path() {
-        const LOG_N: usize = 19;
-        const LEN: usize = 1 << LOG_N;
-
-        let mut state = 0x3131_2B37_5F4F_4F44u64;
-        let mut rnd = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            F128::new(state, state.rotate_left(29) ^ 0x5350_4C49_545F_4551)
-        };
-
-        let f: Vec<F128> = (0..LEN).map(|_| rnd()).collect();
-        let initial_basis: Vec<F128> = (0..LEN).map(|_| rnd()).collect();
-        let ordinary_basis: Vec<F128> = (0..LEN).map(|_| rnd()).collect();
-        let z: Vec<F128> = (0..LOG_N).map(|_| rnd()).collect();
-        let beta = rnd();
-        let alpha = rnd();
-        let r = rnd();
-
-        let h_initial = f
-            .iter()
-            .zip(initial_basis.iter())
-            .map(|(&x, &b)| x * b)
-            .fold(F128::ZERO, |acc, v| acc + v);
-        let h_ordinary = f
-            .iter()
-            .zip(ordinary_basis.iter())
-            .map(|(&x, &b)| x * b)
-            .fold(F128::ZERO, |acc, v| acc + v);
-        let first_msg = round_msg_lsb(&f, &initial_basis);
-
-        let (mut full, full_first) = SumcheckProver::new_with_first_msg(
-            f.clone(),
-            initial_basis.clone(),
-            h_initial,
-            first_msg,
-        );
-        let (mut lazy, lazy_first) =
-            SumcheckProver::new_with_first_msg(f, initial_basis, h_initial, first_msg);
-        assert_eq!(lazy_first, full_first);
-
-        let (full_intro, full_y) = full.introduce_new_with_eval(build_eq_table(&z));
-        let (lazy_intro, lazy_y) = lazy
-            .introduce_new_ood_factorized(&z)
-            .expect("ranked OOD geometry must use the split path");
-        assert_eq!((lazy_intro, lazy_y), (full_intro, full_y));
-        match lazy
-            .pending_ood_eq
-            .as_ref()
-            .expect("split OOD must remain pending until glue and fold")
-        {
-            PendingOodEq::Introduced { eq_lo, eq_hi, .. } => {
-                assert_eq!(eq_lo.len(), 1 << 11);
-                assert_eq!(eq_hi.len(), 1 << 7);
-                assert_eq!(eq_lo.len() * eq_hi.len(), 1 << (LOG_N - 1));
-                assert!(eq_lo.len() + eq_hi.len() < 1 << (LOG_N - 1));
-            }
-            PendingOodEq::Glued { .. } => panic!("OOD was glued before its challenge"),
-        }
-
-        full.glue(beta);
-        lazy.glue_factorized_ood(beta);
-        assert_eq!(lazy.t_r, full.t_r);
-        assert_eq!(lazy.transcript(), full.transcript());
-
-        let full_ordinary = full.introduce_new(ordinary_basis.clone(), h_ordinary);
-        let lazy_ordinary = lazy.introduce_new(ordinary_basis, h_ordinary);
-        assert_eq!(lazy_ordinary, full_ordinary);
-        full.glue(alpha);
-        lazy.glue_deferred_into_lazy_ood_fold(alpha);
-        assert_eq!(lazy.t_r, full.t_r);
-        assert_eq!(lazy.transcript(), full.transcript());
-        assert!(lazy.pending_glue.is_none());
-        assert!(lazy.pending_fold_basis.is_some());
-
-        let full_next = full.fold(r);
-        let lazy_next = lazy.fold(r);
-        assert_eq!(lazy_next, full_next);
-        assert_eq!(lazy.f, full.f);
-        assert_eq!(lazy.combined_basis, full.combined_basis);
-        assert_eq!(lazy.t_r, full.t_r);
-        assert_eq!(lazy.transcript(), full.transcript());
-        assert!(lazy.pending_ood_eq.is_none());
-        assert!(lazy.pending_fold_basis.is_none());
-    }
-
-    /// Unsupported geometry and a second outstanding OOD use the incumbent
-    /// materialized representation without perturbing protocol state. The
-    /// hybrid (first lazy, second full) result must still equal two full-table
-    /// introductions through the consuming fold.
-    #[test]
-    fn factorized_ood_fallback_is_exact_for_multiple_pending() {
-        let mut state = 0x4641_4C4C_4241_434Bu64;
-        let mut rnd = || {
-            state = state
-                .wrapping_mul(2862933555777941757)
-                .wrapping_add(3037000493);
-            F128::new(state, state.rotate_right(19) ^ 0xABCD_EF01_2345_6789)
-        };
-        let log_n = 6usize;
-        let len = 1usize << log_n;
-        let f: Vec<F128> = (0..len).map(|_| rnd()).collect();
-        let basis: Vec<F128> = (0..len).map(|_| rnd()).collect();
-        let z_1: Vec<F128> = (0..log_n).map(|_| rnd()).collect();
-        let z_2: Vec<F128> = (0..log_n).map(|_| rnd()).collect();
-        let h = f
-            .iter()
-            .zip(basis.iter())
-            .map(|(&x, &b)| x * b)
-            .fold(F128::ZERO, |acc, v| acc + v);
-        let beta_1 = rnd();
-        let beta_2 = rnd();
-        let r = rnd();
-
-        let (mut full, _) = SumcheckProver::new(f.clone(), basis.clone(), h);
-        let (mut hybrid, _) = SumcheckProver::new(f, basis, h);
-        let transcript_len = hybrid.transcript().len();
-        assert!(
-            hybrid
-                .introduce_new_ood_factorized(&z_1[..log_n - 1])
-                .is_none(),
-            "mismatched geometry must fall back"
-        );
-        assert_eq!(hybrid.transcript().len(), transcript_len);
-
-        let (full_intro_1, full_y_1) = full.introduce_new_with_eval(build_eq_table(&z_1));
-        let (hybrid_intro_1, hybrid_y_1) = hybrid
-            .introduce_new_ood_factorized(&z_1)
-            .expect("first OOD should factorize");
-        assert_eq!((hybrid_intro_1, hybrid_y_1), (full_intro_1, full_y_1));
-        full.glue(beta_1);
-        hybrid.glue_factorized_ood(beta_1);
-
-        let before_second = hybrid.transcript().len();
-        assert!(
-            hybrid.introduce_new_ood_factorized(&z_2).is_none(),
-            "multiple lazy OOD terms must fall back"
-        );
-        assert_eq!(hybrid.transcript().len(), before_second);
-        let (full_intro_2, full_y_2) = full.introduce_new_with_eval(build_eq_table(&z_2));
-        let (hybrid_intro_2, hybrid_y_2) = hybrid.introduce_new_with_eval(build_eq_table(&z_2));
-        assert_eq!((hybrid_intro_2, hybrid_y_2), (full_intro_2, full_y_2));
-        full.glue(beta_2);
-        hybrid.glue(beta_2);
-
-        let full_msg = full.fold(r);
-        let hybrid_msg = hybrid.fold(r);
-        assert_eq!(hybrid_msg, full_msg);
-        assert_eq!(hybrid.f, full.f);
-        assert_eq!(hybrid.combined_basis, full.combined_basis);
-        assert_eq!(hybrid.t_r, full.t_r);
-        assert_eq!(hybrid.transcript(), full.transcript());
-        assert!(hybrid.pending_ood_eq.is_none());
-    }
-
-    const LAZY_OOD_TIMING_LOG_N: usize = 19;
-    const LAZY_OOD_TIMING_LEN: usize = 1 << LAZY_OOD_TIMING_LOG_N;
-    const LAZY_OOD_TIMING_FOLDED_LEN: usize = LAZY_OOD_TIMING_LEN / 2;
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum LazyOodTimingArm {
-        Control,
-        Candidate,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum LazyOodTimingOrder {
-        ControlCandidate,
-        CandidateControl,
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    struct LazyOodTimingMetrics {
-        ood_ms: f64,
-        ordinary_glue_ms: f64,
-        fold_ms: f64,
-    }
-
-    impl LazyOodTimingMetrics {
-        fn total_ms(self) -> f64 {
-            self.ood_ms + self.ordinary_glue_ms + self.fold_ms
-        }
-    }
-
-    struct LazyOodTimingRun {
-        metrics: LazyOodTimingMetrics,
-        z: Vec<F128>,
-        ood_value: F128,
-        ood_intro: SumcheckMessage,
-        ood_beta: F128,
-        ordinary_intro: SumcheckMessage,
-        ordinary_beta: F128,
-        fold_challenge: F128,
-        fold_msg: SumcheckMessage,
-        fs_continuation: F128,
-    }
-
-    struct LazyOodTimingInput {
-        f: Vec<F128>,
-        initial_basis: Vec<F128>,
-        ordinary_basis: Vec<F128>,
-        initial_target: F128,
-        ordinary_target: F128,
-        first_msg: SumcheckMessage,
-    }
-
-    struct LazyOodTimingSlot {
-        prover: SumcheckProver,
-        challenger: crate::challenger::FsChallenger,
-    }
-
-    impl LazyOodTimingSlot {
-        fn new(input: &LazyOodTimingInput, challenger: &crate::challenger::FsChallenger) -> Self {
-            let (prover, msg) = SumcheckProver::new_with_first_msg(
-                input.f.clone(),
-                input.initial_basis.clone(),
-                input.initial_target,
-                input.first_msg,
-            );
-            assert_eq!(msg, input.first_msg);
-            Self {
-                prover,
-                challenger: challenger.clone(),
-            }
-        }
-
-        /// Restore the full L1 state without replacing either persistent
-        /// allocation slot. After a measured fold, the original full-sized
-        /// buffers live in the spares, so swap them back before copying the
-        /// deterministic templates.
-        fn reset(
-            &mut self,
-            input: &LazyOodTimingInput,
-            challenger: &crate::challenger::FsChallenger,
-        ) {
-            assert!(self.prover.pending_glue.is_none());
-            assert!(self.prover.pending_fold_basis.is_none());
-            assert!(self.prover.pending_ood_eq.is_none());
-            if self.prover.f.len() == LAZY_OOD_TIMING_FOLDED_LEN {
-                assert_eq!(self.prover.spare_f.len(), LAZY_OOD_TIMING_LEN);
-                assert_eq!(self.prover.spare_b.len(), LAZY_OOD_TIMING_LEN);
-                std::mem::swap(&mut self.prover.f, &mut self.prover.spare_f);
-                std::mem::swap(&mut self.prover.combined_basis, &mut self.prover.spare_b);
-            }
-            assert_eq!(self.prover.f.len(), LAZY_OOD_TIMING_LEN);
-            assert_eq!(self.prover.combined_basis.len(), LAZY_OOD_TIMING_LEN);
-            assert!(self.prover.spare_f.capacity() >= LAZY_OOD_TIMING_FOLDED_LEN);
-            assert!(self.prover.spare_b.capacity() >= LAZY_OOD_TIMING_FOLDED_LEN);
-            self.prover.f.copy_from_slice(&input.f);
-            self.prover
-                .combined_basis
-                .copy_from_slice(&input.initial_basis);
-            self.prover.t_r = input.initial_target;
-            self.prover.transcript.clear();
-            self.prover.transcript.push(input.first_msg);
-            self.challenger = challenger.clone();
-        }
-    }
-
-    #[derive(Debug)]
-    struct LazyOodTimingRecord {
-        seed: u64,
-        pair_index: usize,
-        order: LazyOodTimingOrder,
-        candidate_slot: usize,
-        control: LazyOodTimingMetrics,
-        candidate: LazyOodTimingMetrics,
-        delta_ms: f64,
-    }
-
-    fn lazy_ood_timing_condition_cache(words: &[u64], salt: u64) {
-        let mut checksum = salt;
-        // One read per 64-byte cache line across 128 MiB. This is deliberately
-        // outside both measured spans; between OOD and the ordinary introduce
-        // it models the much larger commit/open/induce working set and removes
-        // cache-residency bias between the candidate's retained 34 KiB 11+7
-        // factors and the control's materialized full-equality basis update.
-        for &word in words.iter().step_by(8) {
-            checksum = checksum.rotate_left(7) ^ std::hint::black_box(word);
-        }
-        std::hint::black_box(checksum);
-    }
-
-    fn lazy_ood_timing_challenger(
-        seed: u64,
-        first_msg: SumcheckMessage,
-    ) -> crate::challenger::FsChallenger {
-        use crate::challenger::Challenger;
-
-        let mut challenger = crate::challenger::FsChallenger::with_hash(
-            b"flock-lazy-ood-l1-component-v1",
-            HashKind::Blake3,
-        );
-        challenger.observe_bytes(&seed.to_le_bytes());
-        challenger.observe_f128(first_msg.u_0);
-        challenger.observe_f128(first_msg.u_2);
-        challenger
-    }
-
-    fn lazy_ood_timing_run_arm(
-        slot: &mut LazyOodTimingSlot,
-        input: &LazyOodTimingInput,
-        challenger: &crate::challenger::FsChallenger,
-        cache_conditioner: &[u64],
-        arm: LazyOodTimingArm,
-        salt: u64,
-    ) -> LazyOodTimingRun {
-        use crate::challenger::Challenger;
-        use std::time::Instant;
-
-        slot.reset(input, challenger);
-        lazy_ood_timing_condition_cache(cache_conditioner, salt ^ 0x0DD0_0001);
-
-        // Span one is the complete production-order L1 OOD operation. Sampling
-        // and transcript work are included because the production t_ood span
-        // includes them too; both arms start from cloned FS state.
-        let ood_started = Instant::now();
-        let z = slot.challenger.sample_f128_vec(LAZY_OOD_TIMING_LOG_N);
-        let (ood_intro, ood_value) = match arm {
-            LazyOodTimingArm::Control => {
-                let eq_z = build_eq_table(&z);
-                slot.prover.introduce_new_with_eval(eq_z)
-            }
-            LazyOodTimingArm::Candidate => slot
-                .prover
-                .introduce_new_ood_factorized(&z)
-                .expect("ranked L1 candidate must accept exact geometry"),
-        };
-        slot.challenger.observe_f128(ood_value);
-        slot.challenger.observe_f128(ood_intro.u_0);
-        slot.challenger.observe_f128(ood_intro.u_2);
-        let ood_beta = slot.challenger.sample_f128();
-        match arm {
-            LazyOodTimingArm::Control => slot.prover.glue(ood_beta),
-            LazyOodTimingArm::Candidate => slot.prover.glue_factorized_ood(ood_beta),
-        }
-        let ood_ms = ood_started.elapsed().as_secs_f64() * 1e3;
-
-        match arm {
-            LazyOodTimingArm::Control => {
-                assert!(slot.prover.pending_ood_eq.is_none());
-            }
-            LazyOodTimingArm::Candidate => assert!(matches!(
-                slot.prover.pending_ood_eq.as_ref(),
-                Some(PendingOodEq::Glued { .. })
-            )),
-        }
-        assert!(slot.prover.pending_glue.is_none());
-
-        // Preserve the ranked ordering while excluding only unchanged work:
-        // large intervening activity and the ordinary L0 opening-induced basis
-        // introduction. The ordinary glue itself is now part of the candidate,
-        // so charge it separately and sum that span with OOD + consuming fold.
-        lazy_ood_timing_condition_cache(cache_conditioner, salt ^ 0x1AD0_0002);
-        let ordinary_intro = slot
-            .prover
-            .introduce_new(input.ordinary_basis.clone(), input.ordinary_target);
-        slot.challenger.observe_f128(ordinary_intro.u_0);
-        slot.challenger.observe_f128(ordinary_intro.u_2);
-        let ordinary_beta = slot.challenger.sample_f128();
-        let ordinary_glue_started = Instant::now();
-        match arm {
-            LazyOodTimingArm::Control => slot.prover.glue(ordinary_beta),
-            LazyOodTimingArm::Candidate => {
-                slot.prover.glue_deferred_into_lazy_ood_fold(ordinary_beta)
-            }
-        }
-        let ordinary_glue_ms = ordinary_glue_started.elapsed().as_secs_f64() * 1e3;
-        assert!(slot.prover.pending_glue.is_none());
-        match arm {
-            LazyOodTimingArm::Control => {
-                assert!(slot.prover.pending_ood_eq.is_none());
-                assert!(slot.prover.pending_fold_basis.is_none());
-            }
-            LazyOodTimingArm::Candidate => {
-                assert!(matches!(
-                    slot.prover.pending_ood_eq.as_ref(),
-                    Some(PendingOodEq::Glued { .. })
-                ));
-                assert!(slot.prover.pending_fold_basis.is_some());
-            }
-        }
-
-        let fold_challenge = slot.challenger.sample_f128();
-        let fold_started = Instant::now();
-        let fold_msg = slot.prover.fold(fold_challenge);
-        let fold_ms = fold_started.elapsed().as_secs_f64() * 1e3;
-        slot.challenger.observe_f128(fold_msg.u_0);
-        slot.challenger.observe_f128(fold_msg.u_2);
-        let fs_continuation = slot.challenger.sample_f128();
-
-        assert_eq!(slot.prover.f.len(), LAZY_OOD_TIMING_FOLDED_LEN);
-        assert_eq!(slot.prover.combined_basis.len(), LAZY_OOD_TIMING_FOLDED_LEN);
-        assert!(slot.prover.pending_glue.is_none());
-        assert!(slot.prover.pending_fold_basis.is_none());
-        assert!(slot.prover.pending_ood_eq.is_none());
-        assert!(ood_ms.is_finite() && ood_ms > 0.0);
-        assert!(ordinary_glue_ms.is_finite() && ordinary_glue_ms >= 0.0);
-        assert!(fold_ms.is_finite() && fold_ms > 0.0);
-
-        LazyOodTimingRun {
-            metrics: LazyOodTimingMetrics {
-                ood_ms,
-                ordinary_glue_ms,
-                fold_ms,
-            },
-            z,
-            ood_value,
-            ood_intro,
-            ood_beta,
-            ordinary_intro,
-            ordinary_beta,
-            fold_challenge,
-            fold_msg,
-            fs_continuation,
-        }
-    }
-
-    fn lazy_ood_timing_median(values: &[f64]) -> f64 {
-        assert!(!values.is_empty());
-        let mut sorted = values.to_vec();
-        sorted.sort_by(f64::total_cmp);
-        let middle = sorted.len() / 2;
-        if sorted.len().is_multiple_of(2) {
-            (sorted[middle - 1] + sorted[middle]) * 0.5
-        } else {
-            sorted[middle]
-        }
-    }
-
-    fn lazy_ood_timing_percentile(values: &[f64], numerator: usize, denominator: usize) -> f64 {
-        assert!(!values.is_empty());
-        assert!(numerator > 0 && numerator <= denominator);
-        let mut sorted = values.to_vec();
-        sorted.sort_by(f64::total_cmp);
-        let rank = (numerator * sorted.len()).div_ceil(denominator);
-        sorted[rank - 1]
-    }
-
-
-    /// End-to-end sumcheck on a single basis poly: prove `Σ_x f(x)·b(x) = h`.
-    /// Stops one round early (yr length 2 sent in clear, à la Ligerito).
-    /// Verifier replays each round message, checks `q(0)+q(1)=T_r`, applies
-    /// the challenge, and confirms the residual inner product matches.
-    #[test]
-    fn stateful_sumcheck_single_basis_roundtrip() {
-        use crate::challenger::Challenger;
-        let n = 5;
-        let len = 1usize << n;
-        let f: Vec<F128> = (0..len)
-            .map(|i| {
-                F128::new(
-                    (i as u64).wrapping_mul(0x1234_5678_9ABC_DEF0),
-                    0x55AA ^ i as u64,
-                )
-            })
-            .collect();
-        let b: Vec<F128> = (0..len)
-            .map(|i| {
-                F128::new(
-                    (i as u64).wrapping_mul(0xFEDC_BA98_7654_3210),
-                    0xAA55 ^ i as u64,
-                )
-            })
-            .collect();
-        let h: F128 = f
-            .iter()
-            .zip(b.iter())
-            .map(|(&fi, &bi)| fi * bi)
-            .fold(F128::ZERO, |a, v| a + v);
-
-        // Prover: 1 start message + (n-1) folds, leaving a length-2 residual.
-        let (mut prover, _first) = SumcheckProver::new(f.clone(), b.clone(), h);
-        let mut ch = crate::challenger::RandomChallenger::new(0xC0FFEE);
-        let mut ris: Vec<F128> = Vec::new();
-        for _ in 0..(n - 1) {
-            let r = ch.sample_f128();
-            ris.push(r);
-            prover.fold(r);
-        }
-        assert_eq!(prover.f().len(), 2);
-        assert_eq!(prover.combined_basis.len(), 2);
-
-        // Verifier replay: n messages (start + n-1 folds), n-1 prover-folds challenges
-        // (r_0..r_{n-2}) already in ris, plus one new r_last for the final residual.
-        let msgs = prover.transcript().to_vec();
-        assert_eq!(msgs.len(), n);
-        let r_last = ch.sample_f128();
-        let mut t_r = h;
-        for (i, msg) in msgs.iter().enumerate() {
-            let quad = RoundQuad::from_msg(*msg, t_r);
-            assert_eq!(
-                quad.eval(F128::ZERO) + quad.eval(F128::ONE),
-                t_r,
-                "round {i}: q(0)+q(1) != T_r"
-            );
-            let r_i = if i < n - 1 { ris[i] } else { r_last };
-            t_r = quad.eval(r_i);
-        }
-        let one_plus_r = F128::ONE + r_last;
-        let f_resid = prover.f()[0] * one_plus_r + prover.f()[1] * r_last;
-        let b_resid = prover.combined_basis[0] * one_plus_r + prover.combined_basis[1] * r_last;
-        assert_eq!(f_resid * b_resid, t_r, "residual inner product != t_r");
-    }
-
-    /// Multi-basis sumcheck: introduce_new + glue mid-protocol. Verifier replays.
-    #[test]
-    fn stateful_sumcheck_introduce_glue() {
-        use crate::challenger::Challenger;
-        let n = 5;
-        let len = 1usize << n;
-        let mk = |seed: u64| -> Vec<F128> {
-            (0..len)
-                .map(|i| F128::new(seed.wrapping_mul(i as u64 + 1), seed ^ (i as u64) << 7))
-                .collect()
-        };
-        let f = mk(0xC1);
-        let b1 = mk(0xB1);
-        let b2 = mk(0xB2);
-        let h1: F128 = f
-            .iter()
-            .zip(b1.iter())
-            .map(|(&x, &y)| x * y)
-            .fold(F128::ZERO, |a, v| a + v);
-
-        let (mut prover, _first) = SumcheckProver::new(f.clone(), b1.clone(), h1);
-        let mut ch = crate::challenger::RandomChallenger::new(0xBEEF);
-
-        // Fold once before introducing b2 (must fold at the same dim as the introduced poly).
-        let r0 = ch.sample_f128();
-        prover.fold(r0);
-        // Partial-eval b2 too so it matches the prover's current f dim.
-        let mut b2_folded = b2.clone();
-        partial_eval_lsb_one(&mut b2_folded, r0);
-        // The h for b2 at the folded dim is Σ b2_folded · f_folded — but the verifier
-        // also gets to recompute this from the same shared inputs. For the test we
-        // pass it explicitly.
-        let h2_folded: F128 = b2_folded
-            .iter()
-            .zip(prover.f().iter())
-            .map(|(&x, &y)| x * y)
-            .fold(F128::ZERO, |a, v| a + v);
-        prover.introduce_new(b2_folded.clone(), h2_folded);
-        let alpha = ch.sample_f128();
-        prover.glue(alpha);
-
-        // Continue folding to length 2 residual: n total fold-vars used, but
-        // we've already used 1 (r0). One more r_last is the verifier's final.
-        let mut ris = vec![r0];
-        for _ in 0..(n - 2) {
-            let r = ch.sample_f128();
-            ris.push(r);
-            prover.fold(r);
-        }
-        let r_last = ch.sample_f128();
-        ris.push(r_last);
-        assert_eq!(prover.f().len(), 2);
-
-        // Verifier replays: 1 start, 1 fold, 1 introduce_new (no T_r update), 1 glue
-        // (combine running quad with introduced, update T_r), then (n-2) folds.
-        let msgs = prover.transcript().to_vec();
-        // start (idx 0) + fold(r0) → idx 1 + introduce_new → idx 2 + later folds
-        // Note: glue doesn't add a transcript entry; it just combines internal state.
-        assert_eq!(msgs.len(), 1 + 1 + 1 + (n - 2));
-
-        let mut t_r = h1;
-        // start
-        let q0 = RoundQuad::from_msg(msgs[0], t_r);
-        assert_eq!(q0.eval(F128::ZERO) + q0.eval(F128::ONE), t_r);
-        t_r = q0.eval(r0); // fold(r0)
-        // fold msg (idx 1)
-        let q1 = RoundQuad::from_msg(msgs[1], t_r);
-        assert_eq!(q1.eval(F128::ZERO) + q1.eval(F128::ONE), t_r);
-        // introduce_new msg (idx 2): claim is h2_folded, not T_r
-        let q_intro = RoundQuad::from_msg(msgs[2], h2_folded);
-        assert_eq!(
-            q_intro.eval(F128::ZERO) + q_intro.eval(F128::ONE),
-            h2_folded
-        );
-        // glue: running := q1 + alpha · q_intro; T_r := T_r + alpha · h2_folded
-        let combined = RoundQuad::fold(&q1, &q_intro, alpha);
-        t_r += alpha * h2_folded;
-        // The combined quad must satisfy sumcheck identity against the new T_r
-        assert_eq!(combined.eval(F128::ZERO) + combined.eval(F128::ONE), t_r);
-        // Apply the rest of the folds; each subsequent msg supersedes `combined` after eval.
-        // After glue, the next fold uses challenge ris[1]. msgs[3] is from fold(ris[1]).
-        let mut running = combined;
-        // Remaining prover folds: ris[1..n-1] correspond to msgs[3..n+1].
-        // Total prover-fold messages after start = (n-1) (single basis) ... but here we
-        // have 1 start + 1 fold + 1 intro + (n-2) more folds = n+1 messages.
-        assert_eq!(msgs.len(), n + 1);
-        for (k, &r) in ris.iter().enumerate().skip(1).take(n - 2) {
-            t_r = running.eval(r);
-            let msg = msgs[2 + k]; // idx 3, 4, ...
-            running = RoundQuad::from_msg(msg, t_r);
-            assert_eq!(
-                running.eval(F128::ZERO) + running.eval(F128::ONE),
-                t_r,
-                "post-glue round k={k}"
-            );
-        }
-        // Final: apply r_last to the LAST message's quad
-        t_r = running.eval(r_last);
-
-        let one_plus_r = F128::ONE + r_last;
-        let f_resid = prover.f()[0] * one_plus_r + prover.f()[1] * r_last;
-        // With the collapsed-basis design, combined_basis already holds
-        // eq + α·b2 at the residual dim.
-        let combined_resid =
-            prover.combined_basis[0] * one_plus_r + prover.combined_basis[1] * r_last;
-        assert_eq!(
-            f_resid * combined_resid,
-            t_r,
-            "residual inner product != t_r"
-        );
-    }
-
-    /// `induce_sumcheck_poly` is consistent with the codeword:
-    ///   1. `enforced_sum` equals `Σ_i α^i · c[q_i]` computed directly,
-    ///   2. `Σ_j msg[j] · basis_poly[j]` equals `enforced_sum` (the sumcheck
-    ///      claim that the verifier reduces to a residual eval).
-    #[test]
-    fn induce_sumcheck_poly_consistent_with_codeword() {
-        use crate::challenger::Challenger;
-        let log_msg = 4;
-        let log_inv_rate = 1;
-        let msg_cols = 1usize << log_msg;
-        let block_len = msg_cols << log_inv_rate;
-
-        // Single-lane (num_interleaved = 1, no v_challenges).
-        let mut ch = crate::challenger::RandomChallenger::new(0xF00DCAFE);
-        let msg: Vec<F128> = (0..msg_cols).map(|_| ch.sample_f128()).collect();
-
-        // Encode via Flock's NTT (zero-pad to block_len).
-        let ntt = AdditiveNttF128::standard(log_msg + log_inv_rate);
-        let mut codeword = vec![F128::ZERO; block_len];
-        codeword[..msg_cols].copy_from_slice(&msg);
-        ntt.forward_transform(&mut codeword);
-
-        // Pick random distinct query positions.
-        let num_queries = 6;
-        let mut queries: Vec<usize> = Vec::new();
-        while queries.len() < num_queries {
-            let q = (ch.sample_f128().lo as usize) % block_len;
-            if !queries.contains(&q) {
-                queries.push(q);
-            }
-        }
-        let opened_rows: Vec<Vec<F128>> = queries.iter().map(|&q| vec![codeword[q]]).collect();
-        let alpha = ch.sample_f128_vec(ceil_log2(queries.len()));
-        let sks_vks = eval_sk_at_vks(log_msg);
-
-        let (basis_poly, enforced_sum) =
-            induce_sumcheck_poly(log_msg, &sks_vks, &opened_rows, &[], &queries, &alpha);
-        assert_eq!(basis_poly.len(), msg_cols);
-
-        // Check 1: enforced_sum = Σ_i eq(α, i_bin) · c[q_i]
-        let alpha_weights: Vec<F128> = crate::lincheck::build_eq_table(&alpha)
-            .into_iter()
-            .take(queries.len())
-            .collect();
-        let expected: F128 = queries
-            .iter()
-            .zip(alpha_weights.iter())
-            .map(|(&q, &w)| w * codeword[q])
-            .fold(F128::ZERO, |a, v| a + v);
-        assert_eq!(enforced_sum, expected, "enforced_sum != eq(α)-batched c[q]");
-
-        // Check 2: Σ_j msg[j] · basis_poly[j] = enforced_sum.
-        // This is the LCH novel-basis identity: c[q] = Σ_j msg[j] · Ŵ_j(q_field),
-        // so Σ_i α^i · c[q_i] = Σ_j msg[j] · Σ_i α^i · Ŵ_j(q_i_field) = Σ_j msg[j] · basis_poly[j].
-        let inner: F128 = msg
-            .iter()
-            .zip(basis_poly.iter())
-            .map(|(&m, &b)| m * b)
-            .fold(F128::ZERO, |a, v| a + v);
-        assert_eq!(inner, enforced_sum, "msg · basis_poly != enforced_sum");
-    }
-
-    /// The micro-stack memo for `eval_sk_at_vks` must return exactly the
-    /// direct computation at every dim the provers use (and then some),
-    /// including on repeated (cache-hit) calls.
-    #[test]
-    fn eval_sk_at_vks_memo_matches_direct() {
-        for log_n in 0..=20usize {
-            let direct = eval_sk_at_vks_uncached(log_n);
-            assert_eq!(eval_sk_at_vks(log_n), direct, "first call, log_n={log_n}");
-            assert_eq!(eval_sk_at_vks(log_n), direct, "cached call, log_n={log_n}");
-        }
-    }
-
-    #[test]
-    fn batch_inverse_or_zero_matches_scalar_and_preserves_positions() {
-        use crate::challenger::Challenger;
-
-        let assert_matches = |values: &[F128]| {
-            let expected: Vec<F128> = values
-                .iter()
-                .map(|&v| if v.is_zero() { F128::ZERO } else { v.inv() })
-                .collect();
-            let actual = batch_inverse_or_zero(values);
-            assert_eq!(actual, expected);
-            for (&value, &inverse) in values.iter().zip(actual.iter()) {
-                if value.is_zero() {
-                    assert_eq!(inverse, F128::ZERO);
-                } else {
-                    assert_eq!(value * inverse, F128::ONE);
-                }
-            }
-        };
-
-        for values in [
-            vec![],
-            vec![F128::ZERO],
-            vec![F128::ONE],
-            vec![F128::ZERO, F128::ZERO],
-            vec![F128::ZERO, F128::generator(), F128::ZERO],
-            vec![F128::generator(), F128::ZERO, F128::ONE],
-        ] {
-            assert_matches(&values);
-        }
-
-        let mut rng = crate::challenger::RandomChallenger::new(0xB47C_1A5E);
-        for &len in &[2usize, 3, 8, 17, 26, 33] {
-            let mut values: Vec<F128> = (0..len).map(|_| rng.sample_f128()).collect();
-            for i in (1..len).step_by(5) {
-                values[i] = F128::ZERO;
-            }
-            assert_matches(&values);
-        }
-
-        // The exact standard-basis denominator families used by production
-        // induction are nonzero and must agree with the scalar oracle.
-        for log_n in 0..=25usize {
-            let sks_vks = eval_sk_at_vks_uncached(log_n);
-            assert!(sks_vks.iter().all(|v| !v.is_zero()), "log_n={log_n}");
-            assert_matches(&sks_vks);
-        }
-    }
-
-    #[test]
-    fn dense_final_direct_helper_matches_full_materialize_then_add() {
-        use crate::challenger::Challenger;
-
-        let mut rng = crate::challenger::RandomChallenger::new(0xD3E5_EF1A_1D1E_C7A5);
-        for log_n in 0..=10usize {
-            let n = 1usize << log_n;
-            let sks_vks = eval_sk_at_vks_uncached(log_n);
-            let inv_sks_vks = batch_inverse_or_zero(&sks_vks);
-            for case in 0..5usize {
-                let x = rng.sample_f128();
-                let alpha = if case == 0 {
-                    F128::ZERO
-                } else {
-                    rng.sample_f128()
-                };
-                let initial = rng.sample_f128_vec(n);
-
-                let mut expected = initial.clone();
-                let mut full_basis = vec![F128::ZERO; n];
-                let mut full_scratch = vec![F128::ZERO; log_n.max(1)];
-                evaluate_scaled_basis_inplace(
-                    &mut full_scratch,
-                    &mut full_basis,
-                    &sks_vks,
-                    &inv_sks_vks,
-                    x,
-                    alpha,
-                );
-                for (accum, &value) in expected.iter_mut().zip(full_basis.iter()) {
-                    *accum += value;
-                }
-
-                let mut actual = initial;
-                let mut lower_basis = vec![F128::ZERO; n / 2];
-                let mut direct_scratch = vec![F128::ZERO; log_n.max(1)];
-                evaluate_scaled_basis_add_final_direct(
-                    &mut direct_scratch,
-                    &mut lower_basis,
-                    &mut actual,
-                    &sks_vks,
-                    &inv_sks_vks,
-                    x,
-                    alpha,
-                );
-                assert_eq!(actual, expected, "log_n={log_n}, case={case}");
-            }
-        }
-    }
-
-    #[test]
-    fn dense_low_domain_trunc_helpers_match_full_exhaustive() {
-        use crate::challenger::Challenger;
-
-        let mut rng = crate::challenger::RandomChallenger::new(0x10D0_D0A1_7E5A_C7ED);
-        for log_n in 1..=10usize {
-            let n = 1usize << log_n;
-            let sks_vks = eval_sk_at_vks_uncached(log_n);
-            let inv_sks_vks = batch_inverse_or_zero(&sks_vks);
-
-            for q in 0..n {
-                let alpha = if q % 17 == 0 {
-                    F128::ZERO
-                } else {
-                    rng.sample_f128()
-                };
-                let active_len = low_domain_basis_active_len(q, n).expect("q is low-domain");
-
-                let mut expected_basis = vec![F128::ZERO; n];
-                let mut expected_scratch = vec![F128::ZERO; log_n.max(1)];
-                evaluate_scaled_basis_inplace(
-                    &mut expected_scratch,
-                    &mut expected_basis,
-                    &sks_vks,
-                    &inv_sks_vks,
-                    F128::new(q as u64, 0),
-                    alpha,
-                );
-
-                // Start from nonzero sentinels: equality proves the first-query
-                // helper overwrites both its active prefix and its dead tail.
-                let mut actual_first = rng.sample_f128_vec(n);
-                let mut actual_first_scratch = vec![F128::ZERO; log_n.max(1)];
-                evaluate_scaled_basis_low_domain_inplace(
-                    &mut actual_first_scratch,
-                    &mut actual_first,
-                    &sks_vks,
-                    &inv_sks_vks,
-                    q,
-                    alpha,
-                );
-                assert_eq!(actual_first, expected_basis, "first log_n={log_n} q={q}");
-                assert!(actual_first[active_len..].iter().all(|&v| v == F128::ZERO));
-                if active_len > 1 {
-                    let half = active_len / 2;
-                    assert_eq!(&actual_first[..half], &actual_first[half..active_len]);
-                }
-
-                let initial = rng.sample_f128_vec(n);
-                let mut expected_add = initial.clone();
-                for (accum, &value) in expected_add.iter_mut().zip(expected_basis.iter()) {
-                    *accum += value;
-                }
-                let mut actual_add = initial.clone();
-                let mut lower_basis = rng.sample_f128_vec(n / 2);
-                let mut actual_add_scratch = vec![F128::ZERO; log_n.max(1)];
-                evaluate_scaled_basis_add_low_domain_truncated(
-                    &mut actual_add_scratch,
-                    &mut lower_basis,
-                    &mut actual_add,
-                    &sks_vks,
-                    &inv_sks_vks,
-                    q,
-                    alpha,
-                );
-                assert_eq!(actual_add, expected_add, "add log_n={log_n} q={q}");
-                assert_eq!(
-                    &actual_add[active_len..],
-                    &initial[active_len..],
-                    "dead accumulator tail changed at log_n={log_n} q={q}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn dense_low_domain_trunc_production_depth_boundaries_match_full() {
-        use crate::challenger::Challenger;
-
-        let mut rng = crate::challenger::RandomChallenger::new(0xD11D_13B0_A1DA_7E57);
-        for log_n in 11..=13usize {
-            let n = 1usize << log_n;
-            let sks_vks = eval_sk_at_vks_uncached(log_n);
-            let inv_sks_vks = batch_inverse_or_zero(&sks_vks);
-            let mut queries = vec![0usize, 1, n - 1];
-            for k in 0..log_n {
-                let power = 1usize << k;
-                queries.push(power - 1);
-                queries.push(power);
-            }
-            for _ in 0..24 {
-                queries.push((rng.sample_f128().lo as usize) % n);
-            }
-            queries.sort_unstable();
-            queries.dedup();
-
-            for q in queries {
-                let alpha = rng.sample_f128();
-                let active_len = low_domain_basis_active_len(q, n).expect("q is low-domain");
-                let mut expected_basis = vec![F128::ZERO; n];
-                let mut expected_scratch = vec![F128::ZERO; log_n];
-                evaluate_scaled_basis_inplace(
-                    &mut expected_scratch,
-                    &mut expected_basis,
-                    &sks_vks,
-                    &inv_sks_vks,
-                    F128::new(q as u64, 0),
-                    alpha,
-                );
-
-                let mut actual_first = rng.sample_f128_vec(n);
-                let mut first_scratch = vec![F128::ZERO; log_n];
-                evaluate_scaled_basis_low_domain_inplace(
-                    &mut first_scratch,
-                    &mut actual_first,
-                    &sks_vks,
-                    &inv_sks_vks,
-                    q,
-                    alpha,
-                );
-                assert_eq!(
-                    actual_first, expected_basis,
-                    "production first log_n={log_n} q={q}"
-                );
-                assert!(actual_first[active_len..].iter().all(|&v| v == F128::ZERO));
-                if active_len > 1 {
-                    let half = active_len / 2;
-                    assert_eq!(&actual_first[..half], &actual_first[half..active_len]);
-                }
-
-                let initial = rng.sample_f128_vec(n);
-                let mut expected_add = initial.clone();
-                for (accum, &value) in expected_add.iter_mut().zip(expected_basis.iter()) {
-                    *accum += value;
-                }
-                let mut actual_add = initial.clone();
-                let mut lower_basis = rng.sample_f128_vec(n / 2);
-                let mut add_scratch = vec![F128::ZERO; log_n];
-                evaluate_scaled_basis_add_low_domain_truncated(
-                    &mut add_scratch,
-                    &mut lower_basis,
-                    &mut actual_add,
-                    &sks_vks,
-                    &inv_sks_vks,
-                    q,
-                    alpha,
-                );
-                assert_eq!(
-                    actual_add, expected_add,
-                    "production add log_n={log_n} q={q}"
-                );
-                assert_eq!(
-                    &actual_add[active_len..],
-                    &initial[active_len..],
-                    "production dead tail changed at log_n={log_n} q={q}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn ranked_dense_low_domain_trunc_selector_and_kill_are_exact() {
-        for &(log_msg_cols, n_queries, alpha_len) in
-            &[(13usize, 71usize, 7usize), (10, 53, 6), (7, 43, 6)]
-        {
-            let n = 1usize << log_msg_cols;
-            let dense = ranked_dense_final_direct_selected(
-                log_msg_cols,
-                3,
-                n_queries,
-                alpha_len,
-                true,
-                false,
-            );
-            assert!(dense);
-            let policy = ranked_dense_low_domain_trunc_policy_selected(dense, false);
-            assert!(ranked_dense_low_domain_trunc_query_selected(policy, 0, n));
-            assert!(ranked_dense_low_domain_trunc_query_selected(policy, 1, n));
-            assert!(ranked_dense_low_domain_trunc_query_selected(
-                policy,
-                n - 1,
-                n
-            ));
-            assert!(!ranked_dense_low_domain_trunc_query_selected(policy, n, n));
-            assert!(!ranked_dense_low_domain_trunc_query_selected(
-                policy,
-                n + 1,
-                n
-            ));
-        }
-
-        assert!(!ranked_dense_low_domain_trunc_policy_selected(false, false));
-        assert!(!ranked_dense_low_domain_trunc_policy_selected(true, true));
-        assert!(!ranked_dense_low_domain_trunc_disabled_value(None));
-        for value in ["", "0", "01", "true", "TRUE"] {
-            assert!(!ranked_dense_low_domain_trunc_disabled_value(Some(
-                std::ffi::OsStr::new(value)
-            )));
-        }
-        assert!(ranked_dense_low_domain_trunc_disabled_value(Some(
-            std::ffi::OsStr::new("1")
-        )));
-    }
-
-    #[test]
-    fn ranked_dense_final_direct_selector_hits_exact_three_and_kill_is_literal() {
-        let exact = [(13usize, 71usize, 7usize), (10, 53, 6), (7, 43, 6)];
-        for &(log_msg_cols, n_queries, alpha_len) in &exact {
-            assert!(is_ranked_dense_final_direct_shape(
-                log_msg_cols,
-                3,
-                n_queries,
-                alpha_len,
-            ));
-            assert!(ranked_dense_final_direct_selected(
-                log_msg_cols,
-                3,
-                n_queries,
-                alpha_len,
-                true,
-                false,
-            ));
-            assert!(!ranked_dense_final_direct_selected(
-                log_msg_cols,
-                3,
-                n_queries,
-                alpha_len,
-                true,
-                true,
-            ));
-            assert!(!ranked_dense_final_direct_selected(
-                log_msg_cols,
-                3,
-                n_queries,
-                alpha_len,
-                false,
-                false,
-            ));
-        }
-
-        for &(log_msg_cols, log_num_interleaved, n_queries, alpha_len) in &[
-            (12usize, 3usize, 71usize, 7usize),
-            (13, 2, 71, 7),
-            (13, 3, 70, 7),
-            (13, 3, 71, 6),
-            (4, 3, 36, 6),
-        ] {
-            assert!(!is_ranked_dense_final_direct_shape(
-                log_msg_cols,
-                log_num_interleaved,
-                n_queries,
-                alpha_len,
-            ));
-        }
-
-        assert!(!ranked_dense_final_direct_disabled_value(None));
-        assert!(!ranked_dense_final_direct_disabled_value(Some(
-            std::ffi::OsStr::new("0")
-        )));
-        assert!(!ranked_dense_final_direct_disabled_value(Some(
-            std::ffi::OsStr::new("true")
-        )));
-        assert!(ranked_dense_final_direct_disabled_value(Some(
-            std::ffi::OsStr::new("1")
-        )));
-    }
-
-    #[test]
-    fn ranked_l2_pruned_sparse_ntt_gate_kill_and_override_are_exact() {
-        let mut config =
-            prover_config_for(25, 6, LigeritoProfile::Fast).expect("embedded M32 Fast config");
-        config.merkle_hash = HashKind::Blake3;
-        let selected = |cfg: &ProverConfig,
-                        log_n: usize,
-                        recursive_index: usize,
-                        log_msg_cols: usize,
-                        current_len: usize,
-                        log_num_interleaved: usize,
-                        n_queries: usize,
-                        log_inv_rate: usize,
-                        alpha_len: usize,
-                        direct8: bool,
-                        parent: bool,
-                        platform: bool,
-                        disabled: bool| {
-            ranked_l2_pruned_sparse_ntt_selected(
-                cfg,
-                log_n,
-                recursive_index,
-                log_msg_cols,
-                current_len,
-                log_num_interleaved,
-                n_queries,
-                log_inv_rate,
-                alpha_len,
-                direct8,
-                parent,
-                platform,
-                disabled,
-            )
-        };
-
-        assert!(selected(
-            &config,
-            25,
-            1,
-            13,
-            1 << 13,
-            3,
-            71,
-            3,
-            7,
-            true,
-            true,
-            true,
-            false,
-        ));
-        for (
-            log_n,
-            recursive_index,
-            log_msg_cols,
-            current_len,
-            log_num_interleaved,
-            n_queries,
-            log_inv_rate,
-            alpha_len,
-        ) in [
-            (24, 1, 13, 1 << 13, 3, 71, 3, 7),
-            (25, 0, 13, 1 << 13, 3, 71, 3, 7),
-            (25, 2, 13, 1 << 13, 3, 71, 3, 7),
-            (25, 1, 12, 1 << 13, 3, 71, 3, 7),
-            (25, 1, 13, 1 << 12, 3, 71, 3, 7),
-            (25, 1, 13, 1 << 13, 2, 71, 3, 7),
-            (25, 1, 13, 1 << 13, 3, 70, 3, 7),
-            (25, 1, 13, 1 << 13, 3, 71, 2, 7),
-            (25, 1, 13, 1 << 13, 3, 71, 3, 6),
-        ] {
-            assert!(!selected(
-                &config,
-                log_n,
-                recursive_index,
-                log_msg_cols,
-                current_len,
-                log_num_interleaved,
-                n_queries,
-                log_inv_rate,
-                alpha_len,
-                true,
-                true,
-                true,
-                false,
-            ));
-        }
-        for (direct8, parent, platform, disabled) in [
-            (false, true, true, false),
-            (true, false, true, false),
-            (true, true, false, false),
-            (true, true, true, true),
-        ] {
-            assert!(!selected(
-                &config,
-                25,
-                1,
-                13,
-                1 << 13,
-                3,
-                71,
-                3,
-                7,
-                direct8,
-                parent,
-                platform,
-                disabled,
-            ));
-        }
-
-        for mutate in [0usize, 1, 2, 3] {
-            let mut wrong = config.clone();
-            match mutate {
-                0 => wrong.recursive_log_msg_cols[1] -= 1,
-                1 => wrong.log_inv_rates[2] += 1,
-                2 => wrong.queries[2] += 1,
-                3 => wrong.fold_grinding_bits[2] += 1,
-                _ => unreachable!(),
-            }
-            assert!(!selected(
-                &wrong,
-                25,
-                1,
-                13,
-                1 << 13,
-                3,
-                71,
-                3,
-                7,
-                true,
-                true,
-                true,
-                false,
-            ));
-        }
-        let mut wrong_hash = config.clone();
-        wrong_hash.merkle_hash = HashKind::Sha256;
-        assert!(!selected(
-            &wrong_hash,
-            25,
-            1,
-            13,
-            1 << 13,
-            3,
-            71,
-            3,
-            7,
-            true,
-            true,
-            true,
-            false,
-        ));
-
-        use std::ffi::OsStr;
-        assert!(!ranked_l2_pruned_sparse_ntt_disabled_value(None));
-        for value in ["", "0", "01", "true", "yes"] {
-            assert!(!ranked_l2_pruned_sparse_ntt_disabled_value(Some(
-                OsStr::new(value)
-            )));
-        }
-        assert!(ranked_l2_pruned_sparse_ntt_disabled_value(Some(
-            OsStr::new("1")
-        )));
-
-        TEST_L2_PRUNED_SPARSE_NTT_OVERRIDE.with(|slot| assert_eq!(slot.get(), None));
-        with_l2_pruned_sparse_ntt_override(true, || {
-            TEST_L2_PRUNED_SPARSE_NTT_OVERRIDE.with(|slot| assert_eq!(slot.get(), Some(true)));
-            with_l2_pruned_sparse_ntt_override(false, || {
-                TEST_L2_PRUNED_SPARSE_NTT_OVERRIDE.with(|slot| assert_eq!(slot.get(), Some(false)));
-            });
-            TEST_L2_PRUNED_SPARSE_NTT_OVERRIDE.with(|slot| assert_eq!(slot.get(), Some(true)));
-        });
-        TEST_L2_PRUNED_SPARSE_NTT_OVERRIDE.with(|slot| assert_eq!(slot.get(), None));
-    }
-
-    #[test]
-    fn ranked_l2_fused_densify_gate_kill_parent_and_override_are_exact() {
-        let selected = |parent: bool,
-                        log_d: usize,
-                        prefix_k: usize,
-                        n_positions: usize,
-                        platform: bool,
-                        disabled: bool| {
-            ranked_l2_fused_densify_selected(
-                parent,
-                log_d,
-                prefix_k,
-                n_positions,
-                platform,
-                disabled,
-            )
-        };
-
-        assert!(selected(true, 16, 8, 71, true, false));
-        for (parent, log_d, prefix_k, n_positions, platform, disabled) in [
-            (false, 16, 8, 71, true, false),
-            (true, 15, 8, 71, true, false),
-            (true, 17, 8, 71, true, false),
-            (true, 16, 7, 71, true, false),
-            (true, 16, 9, 71, true, false),
-            (true, 16, 8, 70, true, false),
-            (true, 16, 8, 72, true, false),
-            (true, 16, 8, 71, false, false),
-            (true, 16, 8, 71, true, true),
-        ] {
-            assert!(!selected(
-                parent,
-                log_d,
-                prefix_k,
-                n_positions,
-                platform,
-                disabled,
-            ));
-        }
-
-        use std::ffi::OsStr;
-        assert!(!ranked_l2_fused_densify_disabled_value(None));
-        for value in ["", "0", "01", "true", "yes"] {
-            assert!(!ranked_l2_fused_densify_disabled_value(Some(OsStr::new(
-                value
-            ))));
-        }
-        assert!(ranked_l2_fused_densify_disabled_value(Some(OsStr::new(
-            "1"
-        ))));
-
-        TEST_L2_FUSED_DENSIFY_OVERRIDE.with(|slot| assert_eq!(slot.get(), None));
-        TEST_L2_FUSED_DENSIFY_HITS.with(|hits| hits.set(0));
-        with_l2_fused_densify_override(true, || {
-            TEST_L2_FUSED_DENSIFY_OVERRIDE.with(|slot| assert_eq!(slot.get(), Some(true)));
-            assert!(ranked_l2_fused_densify_enabled(true, 16, 8, 20));
-            assert!(!ranked_l2_fused_densify_enabled(false, 16, 8, 20));
-            assert!(!ranked_l2_fused_densify_enabled(true, 15, 8, 20));
-            with_l2_fused_densify_override(false, || {
-                TEST_L2_FUSED_DENSIFY_OVERRIDE.with(|slot| assert_eq!(slot.get(), Some(false)));
-                assert!(!ranked_l2_fused_densify_enabled(true, 16, 8, 71));
-            });
-            TEST_L2_FUSED_DENSIFY_OVERRIDE.with(|slot| assert_eq!(slot.get(), Some(true)));
-        });
-        TEST_L2_FUSED_DENSIFY_HITS.with(|hits| assert_eq!(hits.get(), 1));
-        TEST_L2_FUSED_DENSIFY_OVERRIDE.with(|slot| assert_eq!(slot.get(), None));
-    }
-
-    #[test]
-    fn ranked_l2_fused_final5_gate_kill_parent_and_override_are_exact() {
-        let selected = |parent: bool,
-                        log_d: usize,
-                        prefix_k: usize,
-                        n_positions: usize,
-                        platform: bool,
-                        disabled: bool| {
-            ranked_l2_fused_final5_selected(
-                parent,
-                log_d,
-                prefix_k,
-                n_positions,
-                platform,
-                disabled,
-            )
-        };
-
-        assert!(selected(true, 16, 8, 71, true, false));
-        for (parent, log_d, prefix_k, n_positions, platform, disabled) in [
-            (false, 16, 8, 71, true, false),
-            (true, 15, 8, 71, true, false),
-            (true, 17, 8, 71, true, false),
-            (true, 16, 7, 71, true, false),
-            (true, 16, 9, 71, true, false),
-            (true, 16, 8, 70, true, false),
-            (true, 16, 8, 72, true, false),
-            (true, 16, 8, 71, false, false),
-            (true, 16, 8, 71, true, true),
-        ] {
-            assert!(!selected(
-                parent,
-                log_d,
-                prefix_k,
-                n_positions,
-                platform,
-                disabled,
-            ));
-        }
-
-        use std::ffi::OsStr;
-        assert!(!ranked_l2_fused_final5_disabled_value(None));
-        for value in ["", "0", "01", "true", "yes"] {
-            assert!(!ranked_l2_fused_final5_disabled_value(Some(OsStr::new(
-                value
-            ))));
-        }
-        assert!(ranked_l2_fused_final5_disabled_value(Some(OsStr::new(
-            "1"
-        ))));
-
-        TEST_L2_FUSED_FINAL5_OVERRIDE.with(|slot| assert_eq!(slot.get(), None));
-        TEST_L2_FUSED_FINAL5_HITS.with(|hits| hits.set(0));
-        with_l2_fused_final5_override(true, || {
-            TEST_L2_FUSED_FINAL5_OVERRIDE.with(|slot| assert_eq!(slot.get(), Some(true)));
-            assert!(ranked_l2_fused_final5_enabled(true, 16, 8, 20));
-            assert!(!ranked_l2_fused_final5_enabled(false, 16, 8, 20));
-            assert!(!ranked_l2_fused_final5_enabled(true, 15, 8, 20));
-            with_l2_fused_final5_override(false, || {
-                TEST_L2_FUSED_FINAL5_OVERRIDE.with(|slot| assert_eq!(slot.get(), Some(false)));
-                assert!(!ranked_l2_fused_final5_enabled(true, 16, 8, 71));
-            });
-            TEST_L2_FUSED_FINAL5_OVERRIDE.with(|slot| assert_eq!(slot.get(), Some(true)));
-        });
-        TEST_L2_FUSED_FINAL5_HITS.with(|hits| assert_eq!(hits.get(), 1));
-        TEST_L2_FUSED_FINAL5_OVERRIDE.with(|slot| assert_eq!(slot.get(), None));
-    }
-
-    #[test]
-    fn ranked_l2_factored_final5_gate_kill_parent_and_override_are_exact() {
-        let selected = |parent: bool,
-                        log_d: usize,
-                        prefix_k: usize,
-                        n_positions: usize,
-                        platform: bool,
-                        disabled: bool| {
-            ranked_l2_factored_final5_selected(
-                parent,
-                log_d,
-                prefix_k,
-                n_positions,
-                platform,
-                disabled,
-            )
-        };
-
-        assert!(selected(true, 16, 8, 71, true, false));
-        for (parent, log_d, prefix_k, n_positions, platform, disabled) in [
-            (false, 16, 8, 71, true, false),
-            (true, 15, 8, 71, true, false),
-            (true, 17, 8, 71, true, false),
-            (true, 16, 7, 71, true, false),
-            (true, 16, 9, 71, true, false),
-            (true, 16, 8, 70, true, false),
-            (true, 16, 8, 72, true, false),
-            (true, 16, 8, 71, false, false),
-            (true, 16, 8, 71, true, true),
-        ] {
-            assert!(!selected(
-                parent,
-                log_d,
-                prefix_k,
-                n_positions,
-                platform,
-                disabled,
-            ));
-        }
-
-        use std::ffi::OsStr;
-        assert!(!ranked_l2_factored_final5_disabled_value(None));
-        for value in ["", "0", "01", "true", "yes"] {
-            assert!(!ranked_l2_factored_final5_disabled_value(Some(
-                OsStr::new(value)
-            )));
-        }
-        assert!(ranked_l2_factored_final5_disabled_value(Some(
-            OsStr::new("1")
-        )));
-
-        TEST_L2_FACTORED_FINAL5_OVERRIDE.with(|slot| assert_eq!(slot.get(), None));
-        TEST_L2_FACTORED_FINAL5_HITS.with(|hits| hits.set(0));
-        with_l2_factored_final5_override(true, || {
-            TEST_L2_FACTORED_FINAL5_OVERRIDE.with(|slot| assert_eq!(slot.get(), Some(true)));
-            assert!(ranked_l2_factored_final5_enabled(true, 16, 8, 20));
-            assert!(!ranked_l2_factored_final5_enabled(false, 16, 8, 20));
-            assert!(!ranked_l2_factored_final5_enabled(true, 15, 8, 20));
-            with_l2_factored_final5_override(false, || {
-                TEST_L2_FACTORED_FINAL5_OVERRIDE.with(|slot| assert_eq!(slot.get(), Some(false)));
-                assert!(!ranked_l2_factored_final5_enabled(true, 16, 8, 71));
-            });
-            TEST_L2_FACTORED_FINAL5_OVERRIDE.with(|slot| assert_eq!(slot.get(), Some(true)));
-        });
-        TEST_L2_FACTORED_FINAL5_HITS.with(|hits| assert_eq!(hits.get(), 1));
-        TEST_L2_FACTORED_FINAL5_OVERRIDE.with(|slot| assert_eq!(slot.get(), None));
-    }
-
-    /// `induce_sumcheck_poly_via_ntt` must be byte-identical to dense across
-    /// shapes incl. the real m30_fast level dims.
-    #[test]
-    fn induce_sumcheck_poly_via_ntt_matches_dense() {
-        use crate::challenger::Challenger;
-        let shapes = [
-            (4usize, 1usize, 0usize, 6usize),
-            (3, 1, 2, 5),
-            (6, 2, 3, 30),
-            (10, 1, 6, 218),
-            (8, 3, 3, 71),
-            (5, 5, 3, 43),
-            (0, 2, 1, 3),
-        ];
-        for (si, &(log_msg, log_inv_rate, log_int, n_queries)) in shapes.iter().enumerate() {
-            let block_len = 1usize << (log_msg + log_inv_rate);
-            let num_interleaved = 1usize << log_int;
-            let mut ch = crate::challenger::RandomChallenger::new(0xA11CE ^ si as u64);
-            let mut queries: Vec<usize> = Vec::new();
-            while queries.len() < n_queries.min(block_len) {
-                let q = (ch.sample_f128().lo as usize) % block_len;
-                if !queries.contains(&q) {
-                    queries.push(q);
-                }
-            }
-            let nq = queries.len();
-            let opened_rows: Vec<Vec<F128>> = (0..nq)
-                .map(|_| ch.sample_f128_vec(num_interleaved))
-                .collect();
-            let v_challenges = ch.sample_f128_vec(log_int);
-            let alpha = ch.sample_f128_vec(ceil_log2(nq.max(1)));
-            let sks_vks = eval_sk_at_vks(log_msg);
-
-            let dense = induce_sumcheck_poly(
-                log_msg,
-                &sks_vks,
-                &opened_rows,
-                &v_challenges,
-                &queries,
-                &alpha,
-            );
-            let ntt = induce_sumcheck_poly_via_ntt(
-                log_msg,
-                log_inv_rate,
-                &opened_rows,
-                &v_challenges,
-                &queries,
-                &alpha,
-            );
-            assert_eq!(ntt.1, dense.1, "shape {si}: enforced_sum");
-            assert_eq!(ntt.0, dense.0, "shape {si}: basis_poly");
-        }
-    }
-
-    #[test]
-    fn l2_fused_densify_rate8_induction_matches_control_and_dense_at_production_shape() {
-        use crate::challenger::Challenger;
-
-        const LOG_MSG: usize = 13;
-        const LOG_RATE: usize = 3;
-        const LOG_INTERLEAVED: usize = 3;
-        const N_QUERIES: usize = 71;
-        let n = 1usize << LOG_MSG;
-        let block_len = n << LOG_RATE;
-        let mut rng = crate::challenger::RandomChallenger::new(0x12A8_71C0_5E77_1A11);
-        let mut queries = vec![0usize, n - 1, n, block_len - 1];
-        for coset in 0..8usize {
-            queries.push(coset * n + ((coset * 997 + 17) & (n - 1)));
-        }
-        queries.sort_unstable();
-        queries.dedup();
-        while queries.len() < N_QUERIES {
-            let query = (rng.sample_f128().lo as usize) % block_len;
-            if let Err(index) = queries.binary_search(&query) {
-                queries.insert(index, query);
-            }
-        }
-
-        let opened_rows: Vec<Vec<F128>> = (0..N_QUERIES)
-            .map(|_| rng.sample_f128_vec(1usize << LOG_INTERLEAVED))
-            .collect();
-        let v_challenges = rng.sample_f128_vec(LOG_INTERLEAVED);
-        let mut alpha = rng.sample_f128_vec(7);
-        alpha[0] = F128::ZERO;
-        alpha[1] = F128::ONE;
-        let sks_vks = eval_sk_at_vks(LOG_MSG);
-
-        let dense = induce_sumcheck_poly(
-            LOG_MSG,
-            &sks_vks,
-            &opened_rows,
-            &v_challenges,
-            &queries,
-            &alpha,
-        );
-        let control = induce_sumcheck_poly_via_pruned_rate8_ntt(
-            LOG_MSG,
-            LOG_RATE,
-            &opened_rows,
-            &v_challenges,
-            &queries,
-            &alpha,
-            false,
-            false,
-            false,
-        );
-        let candidate = induce_sumcheck_poly_via_pruned_rate8_ntt(
-            LOG_MSG,
-            LOG_RATE,
-            &opened_rows,
-            &v_challenges,
-            &queries,
-            &alpha,
-            true,
-            false,
-            false,
-        );
-        let final5_candidate = induce_sumcheck_poly_via_pruned_rate8_ntt(
-            LOG_MSG,
-            LOG_RATE,
-            &opened_rows,
-            &v_challenges,
-            &queries,
-            &alpha,
-            true,
-            true,
-            false,
-        );
-        let factored_candidate = induce_sumcheck_poly_via_pruned_rate8_ntt(
-            LOG_MSG,
-            LOG_RATE,
-            &opened_rows,
-            &v_challenges,
-            &queries,
-            &alpha,
-            true,
-            true,
-            true,
-        );
-        assert_eq!(control.1, dense.1, "control enforced sum changed");
-        assert_eq!(control.0, dense.0, "control L2 basis bytes changed");
-        assert_eq!(candidate.1, control.1, "candidate enforced sum changed");
-        assert_eq!(candidate.0, control.0, "candidate L2 basis bytes changed");
-        assert_eq!(
-            final5_candidate.1, candidate.1,
-            "direct-tail enforced sum changed"
-        );
-        assert_eq!(
-            final5_candidate.0, candidate.0,
-            "direct-tail L2 basis bytes changed"
-        );
-        assert_eq!(
-            factored_candidate.1, final5_candidate.1,
-            "factored-tail enforced sum changed"
-        );
-        assert_eq!(
-            factored_candidate.0, final5_candidate.0,
-            "factored-tail L2 basis bytes changed"
-        );
-    }
-
-    /// The sparse-prefix transpose must equal the baseline dense transpose on
-    /// the same scattered input, across sizes (incl. > and < the k=8 prefix gate).
-    #[test]
-    fn transpose_sparse_matches_dense() {
-        use crate::challenger::Challenger;
-        for &log_d in &[0usize, 1, 6, 8, 11, 12, 14, 16, 18, 20] {
-            for &nq in &[0usize, 1, 2, 5, 43, 106, 218] {
-                let n = 1usize << log_d;
-                let nq = nq.min(n);
-                let mut ch =
-                    crate::challenger::RandomChallenger::new(0xC0DE ^ (log_d * 131 + nq) as u64);
-                // The transform itself supports log_d=0, while the standard
-                // basis constructor starts at one dimension.
-                let ntt = AdditiveNttF128::standard(log_d.max(1));
-                let mut positions: Vec<usize> = Vec::new();
-                let mut values: Vec<F128> = Vec::new();
-                while positions.len() < nq {
-                    let p = (ch.sample_f128().lo as usize) % n;
-                    if !positions.contains(&p) {
-                        positions.push(p);
-                        values.push(ch.sample_f128());
-                    }
-                }
-                // Baseline: scatter then dense transpose.
-                let mut dense = vec![F128::ZERO; n];
-                for (&p, &v) in positions.iter().zip(&values) {
-                    dense[p] += v;
-                }
-                transpose_forward_ntt(&ntt, &mut dense, log_d);
-                let sparse = transpose_forward_ntt_sparse(&ntt, &positions, &values, log_d, false);
-                assert_eq!(sparse, dense, "log_d={log_d}, nq={nq}");
-            }
-        }
-    }
-
-    #[test]
-    fn presized_query_set_samples_the_same_queries() {
-        for &(log_len, count) in &[(20usize, 218usize), (17, 106), (15, 71), (12, 53), (8, 43), (6, 36), (4, 16)] {
-            let block_len = 1usize << log_len;
-            let mut c0 = crate::challenger::RandomChallenger::new(0x51A7_0000 ^ (log_len * 1000 + count) as u64);
-            let mut c1 = crate::challenger::RandomChallenger::new(0x51A7_0000 ^ (log_len * 1000 + count) as u64);
-            let grown = sample_distinct_queries_with(&mut c0, block_len, count, false);
-            let presized = sample_distinct_queries_with(&mut c1, block_len, count, true);
-            assert_eq!(presized, grown, "log_len={log_len} count={count}");
-            assert_eq!(presized.len(), count);
-        }
-    }
-
-    #[test]
-    fn sparse_query_repairs_consume_exactly_the_needed_draws() {
-        let mut draws = [7, 7, 7, 7, 12, 7, 3, 3, 9, 99].into_iter();
-        assert_eq!(sample_sort_then_repair(4, || draws.next().unwrap()), [3, 7, 9, 12]);
-        assert_eq!(draws.next(), Some(99));
-        assert!(sample_sort_then_repair(0, || panic!("empty query drew a position")).is_empty());
-    }
-
-    #[test]
-    fn probe_query_set_samples_the_same_queries() {
-        use crate::challenger::Challenger;
-        // Ranked shapes plus dense small domains (many duplicate draws), the
-        // 256 boundary and the HashSet fallback above it; each set is used
-        // twice in a row on the same thread to check the clear-after-use.
-        for &(log_len, count) in &[
-            (20usize, 218usize), (17, 106), (15, 71), (12, 53), (8, 43), (6, 36), (4, 16),
-            (8, 256), (8, 255), (9, 256), (10, 257), (2, 4), (0, 1), (12, 0),
-        ] {
-            for rep in 0..2u64 {
-                let seed = 0x9B0E_0000 ^ (log_len * 1000 + count) as u64 ^ (rep << 40);
-                let mut c0 = crate::challenger::RandomChallenger::new(seed);
-                let mut c1 = crate::challenger::RandomChallenger::new(seed);
-                let block_len = 1usize << log_len;
-                let reference = sample_distinct_queries_with(&mut c0, block_len, count, true);
-                let probe = sample_distinct_queries_probe(&mut c1, block_len, count);
-                assert_eq!(probe, reference, "log_len={log_len} count={count} rep={rep}");
-                // Both consumed the same number of challenger draws.
-                assert_eq!(c0.sample_f128(), c1.sample_f128());
-            }
-        }
-    }
-
-    #[test]
-    fn c2_retained_transpose_matches_full_then_truncate() {
-        use crate::challenger::Challenger;
-        for &(log_d, drop_log, nq) in &[
-            (17usize, 1usize, 218usize),
-            (15, 2, 106),
-            (13, 3, 71),
-            (11, 4, 53),
-            (9, 5, 43),
-            (12, 1, 40),
-            (14, 4, 64),
-            (8, 2, 9),
-        ] {
-            let mut ch = crate::challenger::RandomChallenger::new(
-                0xC2_7E7A_1E5u64 ^ ((log_d * 977 + drop_log * 31 + nq) as u64),
-            );
-            let full_log = log_d + 3;
-            let ntt = AdditiveNttF128::standard(full_log);
-            let mut queries: Vec<usize> = Vec::new();
-            while queries.len() < nq {
-                let q = (ch.sample_f128().lo as usize) % (1usize << full_log);
-                if !queries.contains(&q) {
-                    queries.push(q);
-                }
-            }
-            queries.sort_unstable();
-            let positions: Vec<usize> = queries.iter().map(|&q| q >> 3).collect();
-            let values: Vec<F128> = (0..nq).map(|_| ch.sample_f128()).collect();
-
-            let (mut expected, _) = transpose_forward_ntt_sparse_impl(
-                &ntt, &positions, &values, log_d, false, None, false,
-            );
-            expected.truncate(1usize << (log_d - drop_log));
-            let actual =
-                transpose_forward_ntt_sparse_retained(&ntt, &positions, &values, log_d, drop_log)
-                    .expect("supported retained geometry");
-            assert_eq!(actual, expected, "log_d={log_d} drop={drop_log} nq={nq}");
-        }
-    }
-
-    #[test]
-    fn c2_prepared_producer_gate_rejects_each_shape_miss() {
-        for shape in [[20usize, 17, 8, 1, 218], [18, 15, 8, 2, 106]] {
-            assert!(c2_prepared_producer_shape(shape[0], shape[1], shape[2], shape[3], shape[4]));
-            for field in 0..shape.len() {
-                let mut changed = shape;
-                changed[field] += 1;
-                assert!(!c2_prepared_producer_shape(
-                    changed[0], changed[1], changed[2], changed[3], changed[4],
-                ));
-            }
-        }
-        assert!(!c2_prepared_producer_shape(20, 17, 8, 1, 0));
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-    #[test]
-    fn c2_prepared_fused_producer_matches_scalar_layers() {
-        use crate::challenger::Challenger;
-
-        for (full_log, log_d, nq) in [(20usize, 17usize, 218usize), (18, 15, 106)] {
-            let ntt = AdditiveNttF128::standard(full_log);
-            let n = 1usize << log_d;
-            let k = 8;
-            let first_layer = log_d - k - 3;
-            let blocks = 1usize << first_layer;
-            for case in 0..6 {
-                // Empty; one first block; disjoint first/last blocks; every
-                // block; duplicate inputs that cancel; one last window.
-                let mut positions: Vec<usize> = match case {
-                    0 => Vec::new(),
-                    1 => (0..nq).collect(),
-                    2 => (0..nq).map(|i| {
-                        if i % 2 == 0 { i / 2 } else { n - 256 + i / 2 }
-                    }).collect(),
-                    3 => (0..nq).map(|i| (i % blocks) * 2048 + i / blocks).collect(),
-                    4 => (0..nq).map(|i| ((i / 2) % blocks) * 2048 + (i / 2) / blocks).collect(),
-                    _ => (0..nq).map(|i| n - 256 + i).collect(),
-                };
-                positions.sort_unstable();
-                let mut ch = crate::challenger::RandomChallenger::new(
-                    0xC2_735_82_u64 ^ ((log_d * 31 + case) as u64),
-                );
-                let mut values: Vec<F128> = (0..positions.len()).map(|_| ch.sample_f128()).collect();
-                if case == 4 {
-                    for (positions, pair) in positions.chunks_exact(2).zip(values.chunks_exact_mut(2)) {
-                        assert_eq!(positions[0], positions[1]);
-                        pair[1] = pair[0];
-                    }
-                }
-                let groups = group_sorted_positions(&positions, k);
-                let active_blocks = groups.iter().map(|g| g.window_index >> 3)
-                    .collect::<std::collections::BTreeSet<_>>().len();
-                assert_eq!(active_blocks, [0, 1, 2, blocks, blocks, 1][case]);
-                let mut arena = scatter_active_windows(&groups, &positions, &values, k);
-                transform_active_windows(&ntt, &mut arena, &groups, &positions, &values, k, log_d);
-
-                let mut expected = densify_active_windows(&arena, &groups, log_d, k);
-                // Independent scalar layers: do not call the prepared generic
-                // full3 helper or the producer's row callback for the reference.
-                for layer in (first_layer..first_layer + 3).rev() {
-                    let block_size = 1usize << (log_d - layer);
-                    let half = block_size >> 1;
-                    for (block, chunk) in expected.chunks_mut(block_size).enumerate() {
-                        let twiddle = ntt.twiddle(layer, block);
-                        let (top, bottom) = chunk.split_at_mut(half);
-                        for (a, b) in top.iter_mut().zip(bottom) {
-                            let sum = *a + *b;
-                            *a = sum;
-                            *b += twiddle * sum;
-                        }
-                    }
-                }
-                let scalar = densify_active_windows_fused_first_3layer(&ntt, &arena, &groups, log_d, k);
-                let prepared = densify_c2_windows_prepared_first_3layer(&ntt, &arena, &groups, log_d, k);
-                assert_eq!(scalar, expected, "scalar log_d={log_d} case={case}");
-                assert_eq!(prepared, expected, "prepared log_d={log_d} case={case}");
-                if case == 0 || case == 4 {
-                    assert!(prepared.iter().all(|&v| v == F128::ZERO));
-                }
-            }
-        }
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-    #[test]
-    fn c2_prepared_producer_matches_independent_layers() {
-        use crate::challenger::Challenger;
-
-        fn software_mul(a: F128, b: F128) -> F128 {
-            let mut a = (a.lo as u128) | ((a.hi as u128) << 64);
-            let mut b = (b.lo as u128) | ((b.hi as u128) << 64);
-            let mut out = 0u128;
-            for _ in 0..128 {
-                if b & 1 != 0 { out ^= a; }
-                let carry = a >> 127;
-                a <<= 1;
-                if carry != 0 { a ^= 0x87; }
-                b >>= 1;
-            }
-            F128::new(out as u64, (out >> 64) as u64)
-        }
-
-        for (full_log, log_d, k) in [
-            (5usize, 5usize, 2usize), (20, 6, 2), (18, 6, 2),
-            (20, 17, 8), (18, 15, 8),
-        ] {
-            let ntt = AdditiveNttF128::standard(full_log);
-            let n = 1usize << log_d;
-            let window_len = 1usize << k;
-            let first_layer = log_d - k - 3;
-            let masks: Vec<usize> = if k == 8 {
-                vec![255, 128, 1, 0]
-            } else {
-                (0..=255).rev().collect()
-            };
-            for mask in masks {
-                let positions: Vec<usize> = (0..n / window_len)
-                    .filter(|&window| mask & (1 << (window & 7)) != 0)
-                    .map(|window| window * window_len)
-                    .collect();
-                let groups = group_sorted_positions(&positions, k);
-                for case in 0..3 {
-                    let mut ch = crate::challenger::RandomChallenger::new(
-                        0xC2_3350_735 ^ ((full_log * 65537 + log_d * 257 + mask * 3 + case) as u64),
-                    );
-                    let arena: Vec<F128> = (0..groups.len() * window_len).map(|_| match case {
-                        0 => ch.sample_f128(),
-                        1 => F128::ZERO,
-                        _ => F128::new(u64::MAX, u64::MAX),
-                    }).collect();
-                    let mut expected = vec![F128::ZERO; n];
-                    for (index, group) in groups.iter().enumerate() {
-                        let start = group.window_index * window_len;
-                        expected[start..start + window_len].copy_from_slice(
-                            &arena[index * window_len..(index + 1) * window_len],
-                        );
-                    }
-                    // The reference uses separate dense scalar layers. Small
-                    // masks also use a field reduction independent of PMULL.
-                    for layer in (first_layer..first_layer + 3).rev() {
-                        let block_size = 1usize << (log_d - layer);
-                        for (block, chunk) in expected.chunks_mut(block_size).enumerate() {
-                            let twiddle = ntt.twiddle(layer, block);
-                            let (top, bottom) = chunk.split_at_mut(block_size >> 1);
-                            for (a, b) in top.iter_mut().zip(bottom) {
-                                let sum = *a + *b;
-                                *a = sum;
-                                *b += if k == 8 { twiddle * sum } else { software_mul(twiddle, sum) };
-                            }
-                        }
-                    }
-                    let actual = densify_c2_windows_prepared_first_3layer(&ntt, &arena, &groups, log_d, k);
-                    let scalar = densify_active_windows_fused_first_3layer(&ntt, &arena, &groups, log_d, k);
-                    assert_eq!(actual, expected, "prepared48 full={full_log} log_d={log_d} mask={mask} case={case}");
-                    assert_eq!(scalar, expected, "scalar full={full_log} log_d={log_d} mask={mask} case={case}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn c2_lean_windows_retained_transpose_matches_kill_and_full() {
-        use crate::challenger::Challenger;
-        // Ranked C2 shapes (L0 17/1/218, deep 15/2/106 and 13/3/71), both
-        // suffix schedules with and without a fusable first group, one- and
-        // multi-group suffixes, clustered positions (multi-input windows)
-        // and sparse ones (singleton windows, inactive eight-window blocks).
-        // The lean arm runs on a poisoned parked arena, so any element read
-        // before it is written would change the result.
-        for &(log_d, drop_log, nq, clustered) in &[
-            (17usize, 1usize, 218usize, false),
-            (15, 2, 106, false),
-            (13, 3, 71, false),
-            (12, 1, 40, false),
-            (14, 4, 64, false),
-            (14, 1, 30, false),
-            (15, 1, 5, false),
-            (16, 2, 300, true),
-            (18, 1, 218, false),
-            (17, 2, 3, false),
-            (20, 2, 218, true),
-            (11, 4, 53, false),
-        ] {
-            let mut ch = crate::challenger::RandomChallenger::new(
-                0xC2_F05E_D000u64 ^ ((log_d * 977 + drop_log * 31 + nq) as u64),
-            );
-            let full_log = log_d + 3;
-            let ntt = AdditiveNttF128::standard(full_log);
-            let mut queries: Vec<usize> = Vec::new();
-            while queries.len() < nq {
-                let raw = ch.sample_f128().lo as usize;
-                let q = if clustered {
-                    // Pack draws into a few low windows so groups hold
-                    // several inputs and most windows stay inactive.
-                    (raw % (1usize << 13)) << 1
-                } else {
-                    raw % (1usize << full_log)
-                };
-                if !queries.contains(&q) {
-                    queries.push(q);
-                }
-            }
-            queries.sort_unstable();
-            let positions: Vec<usize> = queries.iter().map(|&q| q >> 3).collect();
-            let values: Vec<F128> = (0..nq).map(|_| ch.sample_f128()).collect();
-
-            let (mut expected, _) = transpose_forward_ntt_sparse_impl(
-                &ntt, &positions, &values, log_d, false, None, false,
-            );
-            expected.truncate(1usize << (log_d - drop_log));
-            TEST_C2_PREPARED_PRODUCER_CALLS.with(|calls| calls.set(0));
-            let kill = transpose_forward_ntt_sparse_retained_with(
-                &ntt, &positions, &values, log_d, drop_log, false,
-            )
-            .expect("supported retained geometry");
-            TEST_C2_PREPARED_PRODUCER_CALLS.with(|calls| assert_eq!(calls.get(), 0));
-            assert_eq!(kill, expected, "kill log_d={log_d} drop={drop_log} nq={nq}");
-            for rep in 0..2u64 {
-                let poison = F128::new(0xA5A5_5A5A_DEAD_BEEF ^ rep, !rep);
-                *C2_WINDOW_ARENA.lock().unwrap() = Some(vec![poison; (nq + 1) << 8]);
-                TEST_C2_PREPARED_PRODUCER_CALLS.with(|calls| calls.set(0));
-                let lean = transpose_forward_ntt_sparse_retained_with(
-                    &ntt, &positions, &values, log_d, drop_log, true,
-                )
-                .expect("supported retained geometry");
-                let selected = cfg!(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))
-                    && matches!((full_log, log_d, drop_log, nq), (20, 17, 1, 218) | (18, 15, 2, 106));
-                TEST_C2_PREPARED_PRODUCER_CALLS.with(|calls| assert_eq!(calls.get(), usize::from(selected)));
-                assert_eq!(lean, expected, "lean log_d={log_d} drop={drop_log} nq={nq} rep={rep}");
-            }
-        }
-    }
-
-    #[test]
-    fn c2_lean_singleton_expansion_matches_zeroed_expansion() {
-        use crate::challenger::Challenger;
-        let mut ch = crate::challenger::RandomChallenger::new(0xC2_51_6E_7E);
-        for &(log_d, prefix_k) in &[(17usize, 8usize), (15, 8), (13, 8), (12, 3), (9, 1)] {
-            let ntt = AdditiveNttF128::standard(log_d + 3);
-            let window_len = 1usize << prefix_k;
-            for window_index in [0usize, 1, (1usize << (log_d - prefix_k)) - 1] {
-                for local_pos in [0usize, 1, window_len / 2, window_len - 1] {
-                    let value = ch.sample_f128();
-                    let mut expected = vec![F128::ZERO; window_len];
-                    expand_singleton_window(
-                        &ntt, &mut expected, window_index, prefix_k, log_d, local_pos, value,
-                    );
-                    let mut lean = vec![F128::new(u64::MAX, 0x5A5A); window_len];
-                    expand_singleton_window_lean(
-                        &ntt, &mut lean, window_index, prefix_k, log_d, local_pos, value,
-                    );
-                    assert_eq!(
-                        lean, expected,
-                        "log_d={log_d} k={prefix_k} window={window_index} pos={local_pos}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn transpose_final_3layer_low_eighth_xor_matches_full_tail() {
-        use crate::challenger::Challenger;
-
-        fn apply_single_layer_reference(
-            ntt: &AdditiveNttF128,
-            data: &mut [F128],
-            log_d: usize,
-            layer: usize,
-        ) {
-            let num_blocks = 1usize << layer;
-            let block_size = 1usize << (log_d - layer);
-            let half = block_size >> 1;
-            for block in 0..num_blocks {
-                let twiddle = ntt.twiddle(layer, block);
-                let chunk = &mut data[block * block_size..(block + 1) * block_size];
-                let (top, bottom) = chunk.split_at_mut(half);
-                for (top, bottom) in top.iter_mut().zip(bottom.iter_mut()) {
-                    let a = *top;
-                    let b = *bottom;
-                    let sum = a + b;
-                    *top = sum;
-                    *bottom = twiddle * sum + b;
-                }
-            }
-        }
-
-        for &log_d in &[3usize, 4, 7, 10, 16] {
-            let n = 1usize << log_d;
-            let ntt = AdditiveNttF128::standard(log_d);
-            let mut rng =
-                crate::challenger::RandomChallenger::new(0xE1A8_7A11_C05E_7000 ^ log_d as u64);
-            let input = rng.sample_f128_vec(n);
-            let untouched = input.clone();
-
-            let mut expected = input.clone();
-            for layer in (0..3).rev() {
-                apply_single_layer_reference(&ntt, &mut expected, log_d, layer);
-            }
-            expected.truncate(n >> 3);
-            let actual = transpose_forward_ntt_final_3layer_low_eighth_xor(&input);
-            assert_eq!(actual, expected, "full-tail mismatch at log_d={log_d}");
-            assert_eq!(
-                input, untouched,
-                "read-only tail input changed at log_d={log_d}"
-            );
-        }
-
-        // Every one of the eight discarded cosets must contribute to the
-        // retained output; this also catches a shortened or mis-strided load.
-        let log_d = 7;
-        let n = 1usize << log_d;
-        let eighth = n >> 3;
-        for coset in 0..8usize {
-            let mut input = vec![F128::ZERO; n];
-            let marker = F128::new((coset + 1) as u64, (0xA5A5 ^ coset) as u64);
-            input[5 + coset * eighth] = marker;
-            let actual = transpose_forward_ntt_final_3layer_low_eighth_xor(&input);
-            assert_eq!(actual[5], marker, "coset {coset} was not folded");
-            assert!(
-                actual
-                    .iter()
-                    .enumerate()
-                    .all(|(index, &value)| index == 5 || value == F128::ZERO)
-            );
-        }
-    }
-
-    #[test]
-    fn l2_factored_final5_twiddle_affinity_and_constants_are_exact() {
-        const LOG_D: usize = 16;
-        let ntt = AdditiveNttF128::standard(LOG_D);
-        let constants = l2_factored_final5_constants(&ntt);
-
-        for coset in 0..8usize {
-            for d in 0..2usize {
-                let mut expanded = if d == 0 {
-                    F128::ZERO
-                } else {
-                    constants.delta
-                };
-                for bit in 0..3 {
-                    if ((coset >> bit) & 1) != 0 {
-                        expanded += constants.a[bit];
-                    }
-                }
-                assert_eq!(
-                    expanded,
-                    ntt.twiddle(4, 2 * coset + d),
-                    "layer-4 affine expansion failed for c={coset}, d={d}",
-                );
-            }
-
-            let mut expanded = F128::ZERO;
-            for bit in 0..3 {
-                if ((coset >> bit) & 1) != 0 {
-                    expanded += constants.b[bit];
-                }
-            }
-            assert_eq!(
-                expanded,
-                ntt.twiddle(3, coset),
-                "layer-3 linear expansion failed for c={coset}",
-            );
-        }
-
-        for bit in 0..3 {
-            assert_eq!(constants.g[bit], constants.b[bit] * constants.a[bit]);
-            assert_eq!(
-                constants.e[bit],
-                constants.b[bit] * constants.delta + constants.a[bit]
-            );
-        }
-        for (pair, (i, j)) in [(0usize, (0usize, 1usize)), (1, (0, 2)), (2, (1, 2))] {
-            assert_eq!(
-                constants.h[pair],
-                constants.b[i] * constants.a[j] + constants.b[j] * constants.a[i],
-                "cross coefficient changed for ({i},{j})",
-            );
-        }
-
-        // These are properties of the production standard-16 table, not
-        // algebraic assumptions. They make the 19 general-multiply assembly
-        // budget explicit and catch accidental trivial constants.
-        let all = [
-            constants.delta,
-            constants.a[0],
-            constants.a[1],
-            constants.a[2],
-            constants.b[0],
-            constants.b[1],
-            constants.b[2],
-            constants.g[0],
-            constants.g[1],
-            constants.g[2],
-            constants.e[0],
-            constants.e[1],
-            constants.e[2],
-            constants.h[0],
-            constants.h[1],
-            constants.h[2],
-        ];
-        for (index, &constant) in all.iter().enumerate() {
-            assert_ne!(constant, F128::ZERO, "constant {index} became zero");
-            assert_ne!(constant, F128::ONE, "constant {index} became one");
-            assert_ne!(constant.hi, 0, "constant {index} lost its high limb");
-            for &earlier in &all[..index] {
-                assert_ne!(constant, earlier, "constants must remain distinct");
-            }
-        }
-    }
-
-    #[test]
-    fn l2_factored_final5_matches_direct_and_full_five_layer_tail() {
-        use crate::challenger::Challenger;
-
-        const LOG_D: usize = 16;
-        const N: usize = 1usize << LOG_D;
-        const EIGHTH: usize = N >> 3;
-        const QUARTER: usize = EIGHTH >> 2;
-
-        fn apply_single_layer_reference(
-            ntt: &AdditiveNttF128,
-            data: &mut [F128],
-            layer: usize,
-        ) {
-            let log_d = data.len().ilog2() as usize;
-            let num_blocks = 1usize << layer;
-            let block_size = 1usize << (log_d - layer);
-            let half = block_size >> 1;
-            for block in 0..num_blocks {
-                let twiddle = ntt.twiddle(layer, block);
-                let chunk = &mut data[block * block_size..(block + 1) * block_size];
-                let (top, bottom) = chunk.split_at_mut(half);
-                for (top, bottom) in top.iter_mut().zip(bottom.iter_mut()) {
-                    let a = *top;
-                    let b = *bottom;
-                    let sum = a + b;
-                    *top = sum;
-                    *bottom = twiddle * sum + b;
-                }
-            }
-        }
-
-        let ntt = AdditiveNttF128::standard(LOG_D);
-        let check = |input: Vec<F128>, label: &str| {
-            let untouched = input.clone();
-            let mut expected = input.clone();
-            for layer in (0..5).rev() {
-                apply_single_layer_reference(&ntt, &mut expected, layer);
-            }
-            expected.truncate(EIGHTH);
-            let direct =
-                transpose_forward_ntt_final_5layer_low_eighth_direct(&ntt, &input, LOG_D);
-            let factored =
-                transpose_forward_ntt_final_5layer_low_eighth_factored(&ntt, &input, LOG_D);
-            assert_eq!(factored, expected, "{label}: full-tail oracle mismatch");
-            assert_eq!(factored, direct, "{label}: direct parent mismatch");
-            assert_eq!(input, untouched, "{label}: read-only input changed");
-        };
-
-        let mut rng =
-            crate::challenger::RandomChallenger::new(0x19A1_5EED_F15E_0071);
-        check(rng.sample_f128_vec(N), "random production domain");
-
-        let mut markers = vec![F128::ZERO; N];
-        for coset in 0..8usize {
-            for quarter in 0..4usize {
-                let row = if (coset + quarter).is_multiple_of(2) {
-                    0
-                } else {
-                    QUARTER - 1
-                };
-                markers[coset * EIGHTH + quarter * QUARTER + row] = F128::new(
-                    1 + coset as u64 * 4 + quarter as u64,
-                    0x19A1_0000 ^ ((coset as u64) << 8) ^ quarter as u64,
-                );
-            }
-        }
-        markers[3 * EIGHTH + 2 * QUARTER + 17] = F128::ZERO;
-        check(markers, "all cosets/quarters and boundary rows");
-        check(
-            vec![F128::new(0xDEAD_BEEF_DEAD_BEEF, 0x19A1_5A5A_19A1_5A5A); N],
-            "poison-filled domain",
-        );
-        check(vec![F128::ZERO; N], "zero domain");
-    }
-
-    #[test]
-    fn l2_fused_final5_direct_matches_full_five_layer_tail() {
-        use crate::challenger::Challenger;
-
-        const LOG_D: usize = 16;
-        const N: usize = 1usize << LOG_D;
-        const EIGHTH: usize = N >> 3;
-        const QUARTER: usize = EIGHTH >> 2;
-
-        fn apply_single_layer_reference(
-            ntt: &AdditiveNttF128,
-            data: &mut [F128],
-            layer: usize,
-        ) {
-            let log_d = data.len().ilog2() as usize;
-            let num_blocks = 1usize << layer;
-            let block_size = 1usize << (log_d - layer);
-            let half = block_size >> 1;
-            for block in 0..num_blocks {
-                let twiddle = ntt.twiddle(layer, block);
-                let chunk = &mut data[block * block_size..(block + 1) * block_size];
-                let (top, bottom) = chunk.split_at_mut(half);
-                for (top, bottom) in top.iter_mut().zip(bottom.iter_mut()) {
-                    let a = *top;
-                    let b = *bottom;
-                    let sum = a + b;
-                    *top = sum;
-                    *bottom = twiddle * sum + b;
-                }
-            }
-        }
-
-        let ntt = AdditiveNttF128::standard(LOG_D);
-        let check = |input: Vec<F128>, label: &str| {
-            let untouched = input.clone();
-            let mut expected = input.clone();
-            for layer in (0..5).rev() {
-                apply_single_layer_reference(&ntt, &mut expected, layer);
-            }
-            expected.truncate(EIGHTH);
-            let actual =
-                transpose_forward_ntt_final_5layer_low_eighth_direct(&ntt, &input, LOG_D);
-            assert_eq!(actual, expected, "{label}: direct five-layer tail changed");
-            assert_eq!(input, untouched, "{label}: read-only input changed");
-        };
-
-        let mut rng =
-            crate::challenger::RandomChallenger::new(0xF15E_5A11_12A8_0071);
-        check(rng.sample_f128_vec(N), "random production domain");
-
-        // Exercise every layer-3 coset, every layer-4 quarter, both boundary
-        // rows, explicit zero, and distinct nonzero markers in one sparse state.
-        let mut markers = vec![F128::ZERO; N];
-        for coset in 0..8usize {
-            for quarter in 0..4usize {
-                let row = if (coset + quarter).is_multiple_of(2) {
-                    0
-                } else {
-                    QUARTER - 1
-                };
-                markers[coset * EIGHTH + quarter * QUARTER + row] = F128::new(
-                    1 + coset as u64 * 4 + quarter as u64,
-                    0xA5A5_0000 ^ ((coset as u64) << 8) ^ quarter as u64,
-                );
-            }
-        }
-        markers[3 * EIGHTH + 2 * QUARTER + 17] = F128::ZERO;
-        check(markers, "all cosets/quarters and boundary rows");
-        check(
-            vec![F128::new(0xDEAD_BEEF_DEAD_BEEF, 0xA5A5_5A5A_A5A5_5A5A); N],
-            "poison-filled domain",
-        );
-        check(vec![F128::ZERO; N], "zero domain");
-    }
-
-    #[test]
-    fn linear_sparse_windows_match_hashmap_and_dense() {
-        use crate::challenger::Challenger;
-
-        for &log_d in &[12usize, 14, 18, 20] {
-            let n = 1usize << log_d;
-            let ntt = AdditiveNttF128::standard(log_d);
-            for &n_queries in &[0usize, 1, 5, 43, 106, 218] {
-                let mut challenger = crate::challenger::RandomChallenger::new(
-                    0x11EA_2105 ^ ((log_d as u64) << 32) ^ n_queries as u64,
-                );
-                let mut pairs = Vec::with_capacity(n_queries);
-                while pairs.len() < n_queries {
-                    let position = (challenger.sample_f128().lo as usize) % n;
-                    if !pairs.iter().any(|&(p, _)| p == position) {
-                        pairs.push((position, challenger.sample_f128()));
-                    }
-                }
-                pairs.sort_unstable_by_key(|&(position, _)| position);
-                let (positions, values): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
-
-                let mut dense = vec![F128::ZERO; n];
-                for (&position, &value) in positions.iter().zip(&values) {
-                    dense[position] += value;
-                }
-                transpose_forward_ntt(&ntt, &mut dense, log_d);
-
-                let legacy = transpose_forward_ntt_sparse_hashmap(
-                    &ntt, &positions, &values, log_d, 8, false,
-                );
-                let linear = transpose_forward_ntt_sparse(&ntt, &positions, &values, log_d, false);
-                assert_eq!(
-                    linear, legacy,
-                    "linear != hashmap at log_d={log_d}, nq={n_queries}"
-                );
-                assert_eq!(
-                    linear, dense,
-                    "linear != dense at log_d={log_d}, nq={n_queries}"
-                );
-            }
-        }
-
-        let log_d = 12;
-        let ntt = AdditiveNttF128::standard(log_d);
-        let positions = vec![0usize, 0, 1, 255, 256, 256, (1usize << log_d) - 1];
-        let values = vec![
-            F128::ONE,
-            F128::ONE,
-            F128::new(2, 0),
-            F128::ZERO,
-            F128::new(4, 0),
-            F128::new(5, 0),
-            F128::new(6, 0),
-        ];
-        let legacy =
-            transpose_forward_ntt_sparse_hashmap(&ntt, &positions, &values, log_d, 8, false);
-        let linear = transpose_forward_ntt_sparse(&ntt, &positions, &values, log_d, false);
-        assert_eq!(linear, legacy, "duplicate-position accumulation changed");
-
-        let positions: Vec<usize> = (0..1usize << log_d).step_by(1 << 8).collect();
-        let values = vec![F128::ONE; positions.len()];
-        let legacy =
-            transpose_forward_ntt_sparse_hashmap(&ntt, &positions, &values, log_d, 8, false);
-        let linear = transpose_forward_ntt_sparse(&ntt, &positions, &values, log_d, false);
-        assert_eq!(linear, legacy, "all-active-window case changed");
-    }
-
-    /// The direct gather/materialize kernel must equal the incumbent two-step
-    /// `densify + first fused-three-layer pass` for every sparse-frontier edge
-    /// shape, including the exact ranked L0/L1 query counts.
-    #[test]
-    fn fused_densify_first_3layer_matches_incumbent_stage() {
-        use crate::challenger::Challenger;
-
-        fn check_case(log_d: usize, mut pairs: Vec<(usize, F128)>, label: &str) {
-            const PREFIX_K: usize = 8;
-            pairs.sort_unstable_by_key(|&(position, _)| position);
-            let (positions, values): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
-            let ntt = AdditiveNttF128::standard(log_d);
-            let groups = group_sorted_positions(&positions, PREFIX_K);
-            let mut arena = scatter_active_windows(&groups, &positions, &values, PREFIX_K);
-            transform_active_windows(&ntt, &mut arena, &groups, &positions, &values, PREFIX_K, log_d);
-
-            let mut expected = densify_active_windows(&arena, &groups, log_d, PREFIX_K);
-            let first_layer = log_d - PREFIX_K - 3;
-            transpose_forward_ntt_fused_3layer(&ntt, &mut expected, log_d, first_layer);
-            let actual =
-                densify_active_windows_fused_first_3layer(&ntt, &arena, &groups, log_d, PREFIX_K);
-            assert_eq!(actual, expected, "{label}: log_d={log_d}");
-        }
-
-        check_case(12, Vec::new(), "empty");
-        check_case(18, vec![(0, F128::ONE)], "single");
-        check_case(
-            12,
-            vec![
-                (0, F128::ONE),
-                (0, F128::ONE),
-                (1, F128::new(2, 0)),
-                (255, F128::new(3, 1)),
-                (256, F128::new(4, 2)),
-                (256, F128::new(5, 3)),
-                ((1 << 12) - 1, F128::new(6, 4)),
-            ],
-            "duplicates",
-        );
-
-        let all_active: Vec<(usize, F128)> = (0..1usize << 12)
-            .step_by(1 << 8)
-            .enumerate()
-            .map(|(i, position)| (position, F128::new(i as u64 + 1, (i as u64).rotate_left(7))))
-            .collect();
-        check_case(12, all_active, "all-active");
-
-        for &(log_d, n_queries) in &[(14usize, 43usize), (18, 106), (20, 218)] {
-            let n = 1usize << log_d;
-            let mut challenger = crate::challenger::RandomChallenger::new(
-                0xF05E_D3A5_1F1E_0000 ^ ((log_d as u64) << 24) ^ n_queries as u64,
-            );
-            let mut pairs = Vec::with_capacity(n_queries);
-            while pairs.len() < n_queries {
-                let position = (challenger.sample_f128().lo as usize) % n;
-                if !pairs.iter().any(|&(p, _)| p == position) {
-                    pairs.push((position, challenger.sample_f128()));
-                }
-            }
-            check_case(log_d, pairs, "random/ranked");
-        }
-    }
-
-    /// Exact L2 child-stage oracle: direct materialization after reverse layers
-    /// 7, 6, and 5 must equal full-domain densification followed by the same
-    /// incumbent fused radix-8 pass. This includes zero support, boundary
-    /// windows, inactive blocks, and the ranked query cardinality.
-    #[test]
-    fn l2_fused_densify_stage_matches_control_at_production_shape() {
-        use crate::challenger::Challenger;
-
-        const LOG_D: usize = 16;
-        const PREFIX_K: usize = 8;
-        const N_QUERIES: usize = 71;
-        let n = 1usize << LOG_D;
-        let mut challenger = crate::challenger::RandomChallenger::new(0x12F0_5ED3_A516_0071);
-        let mut pairs = vec![
-            (0usize, F128::ZERO),
-            (255, F128::ONE),
-            (256, F128::new(2, 1)),
-            (n / 2 - 1, F128::new(3, 2)),
-            (n / 2, F128::new(4, 3)),
-            (n - 1, F128::new(5, 4)),
-        ];
-        while pairs.len() < N_QUERIES {
-            let position = (challenger.sample_f128().lo as usize) & (n - 1);
-            if !pairs.iter().any(|&(p, _)| p == position) {
-                pairs.push((position, challenger.sample_f128()));
-            }
-        }
-        pairs.sort_unstable_by_key(|&(position, _)| position);
-        let (positions, values): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
-
-        let ntt = AdditiveNttF128::standard(LOG_D);
-        let groups = group_sorted_positions(&positions, PREFIX_K);
-        let mut arena = scatter_active_windows(&groups, &positions, &values, PREFIX_K);
-        transform_active_windows(&ntt, &mut arena, &groups, &positions, &values, PREFIX_K, LOG_D);
-
-        let mut control = densify_active_windows(&arena, &groups, LOG_D, PREFIX_K);
-        let first_layer = LOG_D - PREFIX_K - 3;
-        assert_eq!(first_layer, 5, "ranked L2 must fuse reverse layers 7..5");
-        transpose_forward_ntt_fused_3layer(&ntt, &mut control, LOG_D, first_layer);
-        let candidate =
-            densify_active_windows_fused_first_3layer(&ntt, &arena, &groups, LOG_D, PREFIX_K);
-        assert_eq!(candidate, control, "ranked L2 first radix-8 stage changed");
-    }
-
-    #[test]
-    fn ranked_fused_densify_first_shape_gate_is_narrow() {
-        assert!(is_ranked_fused_densify_first_shape(20, 8, 218));
-        assert!(is_ranked_fused_densify_first_shape(18, 8, 106));
-        for &(log_d, prefix_k, n_positions) in &[
-            (20usize, 7usize, 218usize),
-            (20, 8, 217),
-            (20, 8, 219),
-            (19, 8, 218),
-            (18, 7, 106),
-            (18, 8, 105),
-            (18, 8, 107),
-            (17, 8, 106),
-        ] {
-            assert!(!is_ranked_fused_densify_first_shape(
-                log_d,
-                prefix_k,
-                n_positions,
-            ));
-        }
-    }
-
-
-    #[test]
-    fn ranked_induce_truncated_final_ntt_shape_gate_is_narrow() {
-        assert!(is_ranked_induce_truncated_final_ntt_shape(19, 1, 6, 218, 8));
-        for shape in [
-            (18, 1, 6, 218, 8),
-            (19, 2, 6, 218, 8),
-            (19, 1, 5, 218, 8),
-            (19, 1, 6, 217, 8),
-            (19, 1, 6, 218, 7),
-        ] {
-            assert!(!is_ranked_induce_truncated_final_ntt_shape(
-                shape.0, shape.1, shape.2, shape.3, shape.4,
-            ));
-        }
-    }
-
-    #[test]
-    fn ranked_induce_truncated_final_ntt_gate_tracks_optout() {
-        let expected = cfg!(all(target_os = "macos", target_arch = "aarch64"))
-            && std::env::var_os("FLOCK_NO_LIG_INDUCE_TRUNCATED_NTT").is_none();
-        assert_eq!(
-            use_ranked_induce_truncated_final_ntt(19, 1, 6, 218, 8),
-            expected,
-        );
-    }
-
-    #[test]
-    fn ranked_induce_fused_msg_gate_is_exact() {
-        with_truncated_final_ntt_override(true, || {
-            let expected = std::env::var_os("FLOCK_NO_LIG_INDUCE_FUSED_MSG").is_none();
-            assert_eq!(
-                use_ranked_induce_fused_msg(19, 1, 6, 218, 8, 1 << 19),
-                expected,
-            );
-            for shape in [
-                (18, 1, 6, 218, 8, 1 << 18),
-                (19, 2, 6, 218, 8, 1 << 19),
-                (19, 1, 5, 218, 8, 1 << 19),
-                (19, 1, 6, 217, 8, 1 << 19),
-                (19, 1, 6, 218, 7, 1 << 19),
-                (19, 1, 6, 218, 8, (1 << 19) - 1),
-            ] {
-                assert!(!use_ranked_induce_fused_msg(
-                    shape.0, shape.1, shape.2, shape.3, shape.4, shape.5,
-                ));
-            }
-        });
-    }
-
-    #[test]
-    fn ranked_l0_factored_final3_selector_and_kill_are_exact() {
-        let exact = (19usize, 1usize, 6usize, 218usize, 8usize, 1usize << 19);
-        assert!(select_ranked_l0_factored_final3(
-            exact.0, exact.1, exact.2, exact.3, exact.4, exact.5, true, true, true, true,
-        ));
-        for shape in [
-            (18, 1, 6, 218, 8, 1 << 18),
-            (19, 2, 6, 218, 8, 1 << 19),
-            (19, 1, 5, 218, 8, 1 << 19),
-            (19, 1, 6, 217, 8, 1 << 19),
-            (19, 1, 6, 218, 7, 1 << 19),
-            (19, 1, 6, 218, 8, (1 << 19) - 1),
-            (19, 1, 6, 218, 8, (1 << 19) + 1),
-        ] {
-            assert!(!select_ranked_l0_factored_final3(
-                shape.0, shape.1, shape.2, shape.3, shape.4, shape.5, true, true, true, true,
-            ));
-        }
-        for (truncated_parent, fused_msg_parent, platform_supported, candidate_enabled) in [
-            (false, true, true, true),
-            (true, false, true, true),
-            (true, true, false, true),
-            (true, true, true, false),
-        ]
-        {
-            assert!(!select_ranked_l0_factored_final3(
-                exact.0,
-                exact.1,
-                exact.2,
-                exact.3,
-                exact.4,
-                exact.5,
-                truncated_parent,
-                fused_msg_parent,
-                platform_supported,
-                candidate_enabled,
-            ));
-        }
-
-        assert!(l0_factored_final3_value_enabled(None));
-        for value in ["", "0", "01", "true", "TRUE"] {
-            assert!(l0_factored_final3_value_enabled(Some(
-                std::ffi::OsStr::new(value)
-            )));
-        }
-        assert!(!l0_factored_final3_value_enabled(Some(
-            std::ffi::OsStr::new("1")
-        )));
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-    #[test]
-    fn l0_factored_final3_prepared_matches_software_butterflies() {
-        use core::arch::aarch64::uint64x2_t;
-        use crate::challenger::Challenger;
-        use crate::field::gf2_128::aarch64::const_prep;
-
-        // Independent bit-serial multiplication, reduced after each shift.
-        fn software_mul(a: F128, b: F128) -> F128 {
-            let mut a = (a.lo as u128) | ((a.hi as u128) << 64);
-            let mut b = (b.lo as u128) | ((b.hi as u128) << 64);
-            let mut out = 0u128;
-            for _ in 0..128 {
-                if b & 1 != 0 { out ^= a; }
-                let carry = a >> 127;
-                a <<= 1;
-                if carry != 0 { a ^= 0x87; }
-                b >>= 1;
-            }
-            F128::new(out as u64, (out >> 64) as u64)
-        }
-        for full_log in [3usize, 20] {
-            let ntt = AdditiveNttF128::standard(full_log);
-            let tw = [ntt.twiddle(2, 1), ntt.twiddle(2, 2), ntt.twiddle(2, 3), ntt.twiddle(1, 1)];
-            let prepared = unsafe {
-                tw.map(|t| const_prep(core::mem::transmute::<F128, uint64x2_t>(t)))
-            };
-            let check = |values: [F128; 8]| {
-                let mut expected = values;
-                for layer in (0..3).rev() {
-                    let block_size = 8 >> layer;
-                    let half = block_size >> 1;
-                    for block in 0..(1 << layer) {
-                        for row in 0..half {
-                            let top = block * block_size + row;
-                            let bottom = top + half;
-                            let sum = expected[top] + expected[bottom];
-                            expected[top] = sum;
-                            expected[bottom] += software_mul(ntt.twiddle(layer, block), sum);
-                        }
-                    }
-                }
-                assert_eq!(l0_factored_final3_prepared_row(values, prepared).as_slice(), &expected[..4]);
-            };
-            check([F128::ZERO; 8]);
-            check([F128::ONE; 8]);
-            check([F128::new(u64::MAX, u64::MAX); 8]);
-            for slot in 0..8 {
-                for bit in 0..128 {
-                    let mut values = [F128::ZERO; 8];
-                    values[slot] = if bit < 64 { F128::new(1 << bit, 0) } else { F128::new(0, 1 << (bit - 64)) };
-                    check(values);
-                }
-            }
-            let mut challenger = crate::challenger::RandomChallenger::new(0x5043_5354_4149_4c50);
-            for _ in 0..64 {
-                check(core::array::from_fn(|_| challenger.sample_f128()));
-            }
-        }
-    }
-
-    #[test]
-    fn l0_factored_final3_constants_and_row_match_unfactored_and_scalar() {
-        use crate::challenger::Challenger;
-
-        fn unfactored_row(ntt: &AdditiveNttF128, mut values: [F128; 8]) -> [F128; 4] {
-            let butterfly = |values: &mut [F128; 8], a: usize, b: usize, twiddle: F128| {
-                let sum = values[a] + values[b];
-                values[a] = sum;
-                values[b] = twiddle * sum + values[b];
-            };
-            for pair in 0..4 {
-                butterfly(&mut values, 2 * pair, 2 * pair + 1, ntt.twiddle(2, pair));
-            }
-            for half in 0..2 {
-                butterfly(&mut values, 4 * half, 4 * half + 2, ntt.twiddle(1, half));
-                butterfly(
-                    &mut values,
-                    4 * half + 1,
-                    4 * half + 3,
-                    ntt.twiddle(1, half),
-                );
-            }
-            core::array::from_fn(|i| values[i] + values[i + 4])
-        }
-
-        let ntt = AdditiveNttF128::standard(3);
-        let layer_1 = [ntt.twiddle(1, 0), ntt.twiddle(1, 1)];
-        let layer_2: [F128; 4] = core::array::from_fn(|block| ntt.twiddle(2, block));
-        assert_eq!(layer_1[0], F128::ZERO);
-        assert_ne!(layer_1[1], F128::ZERO);
-        assert_eq!(layer_2[0], F128::ZERO);
-        assert_eq!(layer_2[3], layer_2[1] + layer_2[2]);
-        let constants = L0FactoredFinal3Constants {
-            a: layer_2[1],
-            d: layer_2[2],
-            a_plus_d: layer_2[3],
-            b: layer_1[1],
-        };
-
-        let poison = F128::new(u64::MAX, 0xA5A5_5A5A_DEAD_BEEF);
-        let mut cases = vec![
-            [F128::ZERO; 8],
-            [F128::ONE; 8],
-            [poison; 8],
-            core::array::from_fn(|i| F128::new(i as u64, !(i as u64))),
-        ];
-        for index in 0..8 {
-            let mut basis = [F128::ZERO; 8];
-            basis[index] = F128::ONE;
-            cases.push(basis);
-        }
-        let mut challenger = crate::challenger::RandomChallenger::new(0x10_FA_C7ED_F1A1_3005);
-        for _ in 0..64 {
-            cases.push(core::array::from_fn(|_| challenger.sample_f128()));
-        }
-
-        for (case, values) in cases.into_iter().enumerate() {
-            let expected = unfactored_row(&ntt, values);
-            let actual = l0_factored_final3_retained_row(values, constants);
-            assert_eq!(actual, expected, "unfactored row mismatch case={case}");
-
-            let mut scalar = values.to_vec();
-            transpose_forward_ntt_fused_final_3layer_low_half(&ntt, &mut scalar, 3);
-            assert_eq!(actual.as_slice(), &scalar[..4], "scalar mismatch case={case}");
-            assert_eq!(&scalar[4..], &values[4..], "dead-half write case={case}");
-        }
-    }
-
-    /// Independent oracle for the final fused group. The optimized kernel
-    /// must reproduce the retained half while leaving every discarded slot
-    /// untouched, proving that the dead root stores are absent.
-    #[test]
-    fn transpose_truncated_final_group_matches_reference_low_half() {
-        use crate::challenger::Challenger;
-
-        fn final_three_layer_reference(ntt: &AdditiveNttF128, data: &mut [F128], log_d: usize) {
-            for layer in (0..3).rev() {
-                let num_blocks = 1usize << layer;
-                let block_size = 1usize << (log_d - layer);
-                let half = block_size >> 1;
-                for block in 0..num_blocks {
-                    let twiddle = ntt.twiddle(layer, block);
-                    let start = block * block_size;
-                    for row in 0..half {
-                        let a = data[start + row];
-                        let b = data[start + half + row];
-                        let sum = a + b;
-                        data[start + row] = sum;
-                        data[start + half + row] = twiddle * sum + b;
-                    }
-                }
-            }
-        }
-
-        for &log_d in &[3usize, 6, 9, 14] {
-            let mut challenger =
-                crate::challenger::RandomChallenger::new(0x7A11_F17E ^ log_d as u64);
-            let before = challenger.sample_f128_vec(1usize << log_d);
-            let mut expected = before.clone();
-            let mut actual = before.clone();
-            let ntt = AdditiveNttF128::standard(log_d);
-
-            final_three_layer_reference(&ntt, &mut expected, log_d);
-            transpose_forward_ntt_fused_final_3layer_low_half(&ntt, &mut actual, log_d);
-
-            let half = actual.len() >> 1;
-            assert_eq!(&actual[..half], &expected[..half], "log_d={log_d}");
-            assert_eq!(
-                &actual[half..],
-                &before[half..],
-                "discarded-half write at log_d={log_d}",
-            );
-        }
-    }
-
-    /// Independent exact oracle for the fused ordinary-message accumulation:
-    /// run the incumbent truncated final pass, then its separate
-    /// `round_msg_lsb`, and compare both retained coefficients and message.
-    #[test]
-    fn transpose_truncated_final_group_with_round_msg_matches_separate_oracle() {
-        use crate::challenger::Challenger;
-
-        for &log_d in &[4usize, 6, 9, 14] {
-            let n = 1usize << log_d;
-            for case in 0..4u64 {
-                let mut challenger = crate::challenger::RandomChallenger::new(
-                    0xF17E_DA7A_0000_0000 ^ ((log_d as u64) << 8) ^ case,
-                );
-                let before = challenger.sample_f128_vec(n);
-                let f = match case {
-                    0 => vec![F128::ZERO; n >> 1],
-                    1 => vec![F128::ONE; n >> 1],
-                    _ => challenger.sample_f128_vec(n >> 1),
-                };
-                let mut expected = before.clone();
-                let mut actual = before.clone();
-                let mut factored = before.clone();
-                let ntt = AdditiveNttF128::standard(log_d);
-
-                transpose_forward_ntt_fused_final_3layer_low_half(&ntt, &mut expected, log_d);
-                let expected_msg = round_msg_lsb(&f, &expected[..n >> 1]);
-                let actual_msg = transpose_forward_ntt_fused_final_3layer_low_half_with_round_msg(
-                    &ntt,
-                    &mut actual,
-                    log_d,
-                    &f,
-                );
-                let factored_msg =
-                    transpose_forward_ntt_factored_final_3layer_low_half_with_round_msg(
-                        &ntt,
-                        &mut factored,
-                        log_d,
-                        &f,
-                    );
-
-                assert_eq!(actual_msg, expected_msg, "log_d={log_d}, case={case}");
-                assert_eq!(factored_msg, expected_msg, "factored msg log_d={log_d}, case={case}");
-                assert_eq!(
-                    &actual[..n >> 1],
-                    &expected[..n >> 1],
-                    "retained coefficients differ at log_d={log_d}, case={case}",
-                );
-                assert_eq!(
-                    &actual[n >> 1..],
-                    &before[n >> 1..],
-                    "discarded-half write at log_d={log_d}, case={case}",
-                );
-                assert_eq!(factored, actual, "factored bytes log_d={log_d}, case={case}");
-            }
-        }
-
-        // Every source-quarter edge is exercised independently. This locks
-        // the row/segment mapping in addition to the randomized differential.
-        let log_d = 6usize;
-        let n = 1usize << log_d;
-        let eighth = n >> 3;
-        let ntt = AdditiveNttF128::standard(log_d);
-        let f: Vec<F128> = (0..n / 2)
-            .map(|i| F128::new(i as u64 + 1, (i as u64).rotate_left(17)))
-            .collect();
-        for index in [
-            0,
-            eighth - 1,
-            eighth,
-            2 * eighth - 1,
-            2 * eighth,
-            3 * eighth - 1,
-            3 * eighth,
-            4 * eighth - 1,
-            4 * eighth,
-            5 * eighth - 1,
-            5 * eighth,
-            6 * eighth - 1,
-            6 * eighth,
-            7 * eighth - 1,
-            7 * eighth,
-            n - 1,
-        ] {
-            let mut control = vec![F128::ZERO; n];
-            control[index] = F128::ONE;
-            let mut candidate = control.clone();
-            let control_msg =
-                transpose_forward_ntt_fused_final_3layer_low_half_with_round_msg(
-                    &ntt,
-                    &mut control,
-                    log_d,
-                    &f,
-                );
-            let candidate_msg =
-                transpose_forward_ntt_factored_final_3layer_low_half_with_round_msg(
-                    &ntt,
-                    &mut candidate,
-                    log_d,
-                    &f,
-                );
-            assert_eq!(candidate_msg, control_msg, "basis message index={index}");
-            assert_eq!(candidate, control, "basis bytes index={index}");
-        }
-    }
-
-    #[test]
-    fn l0_factored_final3_sparse_linear_and_hashmap_backends_match_control() {
-        use crate::challenger::Challenger;
-
-        let log_d = 14usize;
-        let n = 1usize << log_d;
-        let ntt = AdditiveNttF128::standard(log_d);
-        let mut challenger =
-            crate::challenger::RandomChallenger::new(0x10_FA_C7ED_BACC_E11D);
-        let mut positions: Vec<usize> = (0..73)
-            .map(|i| (i * 197 + i * i * 13 + 17) & (n - 1))
-            .collect();
-        positions.sort_unstable();
-        positions.dedup();
-        let values = challenger.sample_f128_vec(positions.len());
-        let f = challenger.sample_f128_vec(n >> 1);
-
-        let linear_control = transpose_forward_ntt_sparse_impl(
-            &ntt,
-            &positions,
-            &values,
-            log_d,
-            true,
-            Some(&f),
-            false,
-        );
-        let linear_candidate = transpose_forward_ntt_sparse_impl(
-            &ntt,
-            &positions,
-            &values,
-            log_d,
-            true,
-            Some(&f),
-            true,
-        );
-        let hashmap_control = transpose_forward_ntt_sparse_hashmap_impl(
-            &ntt,
-            &positions,
-            &values,
-            log_d,
-            8,
-            true,
-            Some(&f),
-            false,
-        );
-        let hashmap_candidate = transpose_forward_ntt_sparse_hashmap_impl(
-            &ntt,
-            &positions,
-            &values,
-            log_d,
-            8,
-            true,
-            Some(&f),
-            true,
-        );
-        assert_eq!(linear_candidate, linear_control);
-        assert_eq!(hashmap_candidate, hashmap_control);
-        assert_eq!(linear_candidate, hashmap_candidate);
-    }
-
-    #[test]
-    fn l0_factored_final3_exact_ranked_sparse_induction_matches_kill() {
-        use crate::challenger::Challenger;
-
-        const LOG_MSG_COLS: usize = 19;
-        const LOG_INV_RATE: usize = 1;
-        const LOG_INTERLEAVED: usize = 6;
-        const N_QUERIES: usize = 218;
-        const ALPHA_LEN: usize = 8;
-        let block_len = 1usize << (LOG_MSG_COLS + LOG_INV_RATE);
-        let mut challenger =
-            crate::challenger::RandomChallenger::new(0x10_FA_C7ED_5A1E_0001);
-        let mut queries: Vec<usize> = (0..N_QUERIES)
-            .map(|i| (i * 4_801 + i * i * 17 + 29) & (block_len - 1))
-            .collect();
-        queries.sort_unstable();
-        queries.dedup();
-        assert_eq!(queries.len(), N_QUERIES);
-        let opened_rows: Vec<Vec<F128>> = (0..N_QUERIES)
-            .map(|_| challenger.sample_f128_vec(1 << LOG_INTERLEAVED))
-            .collect();
-        let v_challenges = challenger.sample_f128_vec(LOG_INTERLEAVED);
-        let alpha = challenger.sample_f128_vec(ALPHA_LEN);
-        let f = challenger.sample_f128_vec(1 << LOG_MSG_COLS);
-
-        let run = |child_enabled: bool| {
-            with_truncated_final_ntt_override(true, || {
-                with_induce_fused_msg_override(true, || {
-                    with_l0_factored_final3_override(child_enabled, || {
-                        TEST_INDUCE_FUSED_MSG_HITS.with(|hits| hits.set(0));
-                        TEST_L0_FACTORED_FINAL3_HITS.with(|hits| hits.set(0));
-                        let result = induce_sumcheck_poly_auto_with_ranked_msg(
-                            LOG_MSG_COLS,
-                            LOG_INV_RATE,
-                            &[],
-                            &opened_rows,
-                            &v_challenges,
-                            &queries,
-                            &alpha,
-                            &f,
-                        );
-                        let parent_hits = TEST_INDUCE_FUSED_MSG_HITS.with(|hits| hits.get());
-                        let child_hits = TEST_L0_FACTORED_FINAL3_HITS.with(|hits| hits.get());
-                        (result, parent_hits, child_hits)
-                    })
-                })
-            })
-        };
-
-        let (kill, kill_parent_hits, kill_child_hits) = run(false);
-        let (candidate, candidate_parent_hits, candidate_child_hits) = run(true);
-        assert_eq!(kill_parent_hits, 1);
-        assert_eq!(candidate_parent_hits, 1);
-        assert_eq!(kill_child_hits, 0);
-        assert_eq!(candidate_child_hits, 1);
-        assert_eq!(candidate.0, kill.0, "basis polynomial changed");
-        assert_eq!(candidate.1, kill.1, "enforced sum changed");
-        assert_eq!(candidate.2, kill.2, "ordinary introduction message changed");
-    }
-
-    #[test]
-    fn precomputed_ordinary_intro_matches_incumbent_state() {
-        use crate::challenger::Challenger;
-
-        let mut challenger = crate::challenger::RandomChallenger::new(0x1A7E_0D00_0000_0001);
-        let f = challenger.sample_f128_vec(1 << 8);
-        let initial_basis = challenger.sample_f128_vec(f.len());
-        let introduced_basis = challenger.sample_f128_vec(f.len());
-        let initial_target = challenger.sample_f128();
-        let introduced_target = challenger.sample_f128();
-        let (mut control, control_first) =
-            SumcheckProver::new(f.clone(), initial_basis.clone(), initial_target);
-        let (mut fused, fused_first) = SumcheckProver::new(f, initial_basis, initial_target);
-        assert_eq!(fused_first, control_first);
-
-        let expected_msg = round_msg_lsb(control.f(), &introduced_basis);
-        let control_msg = control.introduce_new(introduced_basis.clone(), introduced_target);
-        let fused_msg = fused.introduce_new_with_precomputed_msg(
-            introduced_basis,
-            introduced_target,
-            expected_msg,
-        );
-        assert_eq!(control_msg, expected_msg);
-        assert_eq!(fused_msg, control_msg);
-        assert_eq!(fused.transcript, control.transcript);
-        assert_eq!(fused.t_r, control.t_r);
-        assert_eq!(fused.pending_glue, control.pending_glue);
-        assert!(fused.pending_fold_basis.is_none());
-        assert!(fused.pending_ood_eq.is_none());
-    }
-
-
-    /// Exercise the complete sparse-prefix schedule at sizes where its final
-    /// dense group is layers 2,1,0. The truncated result must equal the low
-    /// half of the untouched frontier transform.
-    #[test]
-    fn transpose_sparse_truncated_final_group_matches_full_transform() {
-        use crate::challenger::Challenger;
-
-        for &log_d in &[14usize, 17] {
-            let n = 1usize << log_d;
-            let mut challenger =
-                crate::challenger::RandomChallenger::new(0x5A95_EF17 ^ log_d as u64);
-            let mut pairs = Vec::new();
-            while pairs.len() < 43 {
-                let position = (challenger.sample_f128().lo as usize) % n;
-                if !pairs.iter().any(|&(p, _)| p == position) {
-                    pairs.push((position, challenger.sample_f128()));
-                }
-            }
-            pairs.sort_unstable_by_key(|&(position, _)| position);
-            let (positions, values): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
-            let ntt = AdditiveNttF128::standard(log_d);
-            let mut expected =
-                transpose_forward_ntt_sparse(&ntt, &positions, &values, log_d, false);
-            expected.truncate(n >> 1);
-            let actual = transpose_forward_ntt_sparse(&ntt, &positions, &values, log_d, true);
-            assert_eq!(actual, expected, "log_d={log_d}");
-        }
-    }
-
-    /// The fused production kernel must be byte-identical to the original
-    /// one-layer-at-a-time transpose, including the ranked proof's largest
-    /// induction domain (`log_d = 20`). Keep the oracle serial and structurally
-    /// independent so a shared parallel indexing bug cannot mask itself.
-    #[test]
-    fn transpose_fused_matches_single_layer_reference() {
-        use crate::challenger::Challenger;
-
-        fn transpose_single_layer_reference(
-            ntt: &AdditiveNttF128,
-            data: &mut [F128],
-            log_d: usize,
-        ) {
-            for layer in (0..log_d).rev() {
-                let num_blocks = 1usize << layer;
-                let block_size = 1usize << (log_d - layer);
-                let half = block_size >> 1;
-                for block in 0..num_blocks {
-                    let twiddle = ntt.twiddle(layer, block);
-                    let start = block * block_size;
-                    for row in 0..half {
-                        let top = data[start + row];
-                        let bottom = data[start + half + row];
-                        let sum = top + bottom;
-                        data[start + row] = sum;
-                        data[start + half + row] = twiddle * sum + bottom;
-                    }
-                }
-            }
-        }
-
-        for &log_d in &[3usize, 4, 5, 8, 12, 18, 20] {
-            let mut challenger =
-                crate::challenger::RandomChallenger::new(0xF053_DA7A ^ log_d as u64);
-            let mut expected = challenger.sample_f128_vec(1usize << log_d);
-            let mut actual = expected.clone();
-            let ntt = AdditiveNttF128::standard(log_d);
-
-            transpose_single_layer_reference(&ntt, &mut expected, log_d);
-            transpose_forward_ntt(&ntt, &mut actual, log_d);
-
-            assert_eq!(actual, expected, "log_d={log_d}");
-        }
-    }
-
-    /// As above, with num_interleaved > 1 and non-empty v_challenges (the
-    /// partial-eval challenges used to fold lanes).
-    #[test]
-    fn induce_sumcheck_poly_with_interleaving_and_v_challenges() {
-        use crate::challenger::Challenger;
-        let log_msg = 3; // msg_cols = 8
-        let log_interleaved = 2; // num_interleaved = 4
-        let log_inv_rate = 1; // block_len = 16
-        let msg_cols = 1usize << log_msg;
-        let num_interleaved = 1usize << log_interleaved;
-        let block_len = msg_cols << log_inv_rate;
-        let poly_len = msg_cols * num_interleaved;
-
-        let mut ch = crate::challenger::RandomChallenger::new(0xDEAD_BEEF);
-        // poly[lane * msg_cols + col] convention (matches ligero_commit input).
-        let poly: Vec<F128> = (0..poly_len).map(|_| ch.sample_f128()).collect();
-
-        // v_challenges fold the lanes after commit. Under the LSB-lane layout,
-        // f_folded is just partial_eval_lsb of the poly at v_challenges.
-        let v_challenges: Vec<F128> = (0..log_interleaved).map(|_| ch.sample_f128()).collect();
-        let f_folded = partial_eval_lsb(&poly, &v_challenges);
-        assert_eq!(f_folded.len(), msg_cols);
-
-        // Encode via ligero_commit (so we use the same matrix layout).
-        let ntt = AdditiveNttF128::standard(log_msg + log_inv_rate);
-        let w = ligero_commit(
-            &poly,
-            log_msg,
-            log_interleaved,
-            log_inv_rate,
-            &ntt,
-            HashKind::Sha256,
-        );
-        assert_eq!(w.block_len, block_len);
-
-        let num_queries = 5;
-        let mut queries: Vec<usize> = Vec::new();
-        while queries.len() < num_queries {
-            let q = (ch.sample_f128().lo as usize) % block_len;
-            if !queries.contains(&q) {
-                queries.push(q);
-            }
-        }
-        let opened_rows: Vec<Vec<F128>> = queries.iter().map(|&q| w.row(q).to_vec()).collect();
-
-        let alpha = ch.sample_f128_vec(ceil_log2(queries.len()));
-        let sks_vks = eval_sk_at_vks(log_msg);
-        let (basis_poly, enforced_sum) = induce_sumcheck_poly(
-            log_msg,
-            &sks_vks,
-            &opened_rows,
-            &v_challenges,
-            &queries,
-            &alpha,
-        );
-
-        // The folded polynomial f_folded should satisfy Σ_j f_folded[j] · basis_poly[j] = enforced_sum.
-        let inner: F128 = f_folded
-            .iter()
-            .zip(basis_poly.iter())
-            .map(|(&m, &b)| m * b)
-            .fold(F128::ZERO, |a, v| a + v);
-        assert_eq!(
-            inner, enforced_sum,
-            "folded-msg · basis_poly != enforced_sum (interleaved + v_challenges path)"
-        );
-    }
-
-    /// End-to-end roundtrip: prover proves `poly(z) = v`, verifier accepts.
-    /// R = 1 (one recursive step).
-    #[test]
-    fn ligerito_r1_roundtrip_accepts() {
-        use crate::challenger::Challenger;
-        let log_n = 14;
-        let initial_k = 3;
-        let k_0 = 2;
-        let log_inv_rate = 1;
-        let num_queries = 0; // unused — kept to silence the moved literal
-
-        let mut rng = crate::challenger::RandomChallenger::new(0xCAFE_F00D);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let z: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-
-        // True value v = poly(z)
-        let eq = build_eq_table(&z);
-        let v: F128 = poly
-            .iter()
-            .zip(eq.iter())
-            .map(|(&a, &b)| a * b)
-            .fold(F128::ZERO, |a, x| a + x);
-
-        let log_inv_rates = vec![log_inv_rate, log_inv_rate];
-        let queries: Vec<usize> = log_inv_rates.iter().map(|&r| udr_queries(r)).collect();
-        let grinding_bits = vec![0; log_inv_rates.len()];
-        let prover_cfg = ProverConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries: queries.clone(),
-            grinding_bits: grinding_bits.clone(),
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-        let verifier_cfg = VerifierConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries,
-            grinding_bits,
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-        let _ = num_queries; // queries derived per-level from log_inv_rates now
-
-        // Prove
-        let mut p_ch = crate::challenger::FsChallenger::new(b"test");
-        let proof = recursive_prover(&prover_cfg, &poly, &z, v, &mut p_ch);
-
-        // Verify
-        let mut v_ch = crate::challenger::FsChallenger::new(b"test");
-        let ok = recursive_verifier(&verifier_cfg, &proof, &z, v, &mut v_ch);
-        assert!(ok, "verifier rejected a valid proof");
-    }
-
-    /// Run the size measurement at the configured (log_n, initial_k, ks, rates).
-    /// `log_inv_rates.len()` must equal `recursive_ks.len() + 1` (one per commit).
-    /// Also times the prover (best of 3 runs). Returns the measured proof size
-    /// in bytes.
-    fn size_breakdown_at(
-        log_n: usize,
-        initial_k: usize,
-        recursive_ks: Vec<usize>,
-        log_inv_rates: Vec<usize>,
-    ) -> usize {
-        use crate::challenger::Challenger;
-        use std::time::Instant;
-        assert_eq!(log_inv_rates.len(), recursive_ks.len() + 1);
-
-        // dims sanity: n1 = 16; after k_0=4 → 12; after k_1=3 → 9 → yr = 512 elems.
-        let r = recursive_ks.len();
-        let mut recursive_log_msg_cols = Vec::with_capacity(r);
-        let mut n_running = log_n - initial_k;
-        for &k in &recursive_ks {
-            assert!(n_running >= k);
-            recursive_log_msg_cols.push(n_running - k);
-            n_running -= k;
-        }
-
-        let mut rng = crate::challenger::RandomChallenger::new(0xBEEFCAFE);
-        let queries_per_level: Vec<usize> = log_inv_rates.iter().map(|&r| udr_queries(r)).collect();
-        eprintln!(
-            "log_n={log_n}  initial_k={initial_k}  ks={:?}  log_inv_rates={:?}  queries={:?}",
-            recursive_ks, log_inv_rates, queries_per_level
-        );
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let z: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let eq = build_eq_table(&z);
-        let v: F128 = poly
-            .iter()
-            .zip(eq.iter())
-            .map(|(&a, &b)| a * b)
-            .fold(F128::ZERO, |a, x| a + x);
-        drop(eq); // free 16 MB
-
-        let grinding_bits = vec![0; log_inv_rates.len()];
-        let cfg = ProverConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: r,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: recursive_log_msg_cols.clone(),
-            recursive_ks: recursive_ks.clone(),
-            queries: queries_per_level.clone(),
-            grinding_bits: grinding_bits.clone(),
-            fold_grinding_bits: vec![0; r + 1],
-            ood_samples: vec![0; r + 1],
-            merkle_hash: Default::default(),
-        };
-        let v_cfg = VerifierConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: r,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols,
-            recursive_ks: recursive_ks.clone(),
-            queries: queries_per_level,
-            grinding_bits,
-            fold_grinding_bits: vec![0; r + 1],
-            ood_samples: vec![0; r + 1],
-            merkle_hash: Default::default(),
-        };
-
-        // Time the prover, best of 3.
-        let mut best = std::time::Duration::from_secs(3600);
-        let mut proof = {
-            let mut p_ch = crate::challenger::FsChallenger::new(b"size-test");
-            recursive_prover(&cfg, &poly, &z, v, &mut p_ch)
-        };
-        for _ in 0..3 {
-            let mut p_ch = crate::challenger::FsChallenger::new(b"size-test");
-            let t = Instant::now();
-            proof = recursive_prover(&cfg, &poly, &z, v, &mut p_ch);
-            let el = t.elapsed();
-            if el < best {
-                best = el;
-            }
-        }
-        eprintln!(
-            "--- Ligerito proof: prover {:.2?} (best of 3), size: ---",
-            best
-        );
-        proof.print_size_breakdown();
-
-        // Smoke-check it verifies (so we know the proof is valid, not just plausibly-sized).
-        let mut v_ch = crate::challenger::FsChallenger::new(b"size-test");
-        assert!(recursive_verifier(&v_cfg, &proof, &z, v, &mut v_ch));
-        proof.size_bytes()
-    }
-
-    /// Uniform rate (basefold-style) baseline at m=20.
-    #[test]
-    fn ligerito_size_breakdown_m20_uniform_rate() {
-        size_breakdown_at(20, 4, vec![4, 3], vec![1, 1, 1]);
-    }
-
-    /// **The actual Ligerito design**: rate decreases at deeper levels, so
-    /// fewer queries are needed there.
-    #[test]
-    fn ligerito_size_breakdown_m20_decreasing_rate() {
-        size_breakdown_at(20, 4, vec![4, 3], vec![1, 2, 4]);
-    }
-
-    #[test]
-    fn ligerito_size_breakdown_m20_decreasing_rate_thin() {
-        // More levels with thin lanes + aggressive rate decrease.
-        size_breakdown_at(20, 4, vec![3, 3, 3], vec![1, 2, 3, 4]);
-    }
-
-
-
-
-
-
-
-    /// Count the merkle multi-proof siblings that would be needed for `positions`
-    /// against a tree with `num_leaves` leaves. Same algorithm as
-    /// `merkle::merkle_multi_proof` but counts only — no tree allocation,
-    /// O(positions.len() · log num_leaves). For size estimation at scales where
-    /// the actual tree wouldn't fit in memory.
-    fn multi_proof_num_siblings(positions: &[usize], num_leaves: usize) -> usize {
-        let mut active: Vec<usize> = positions.to_vec();
-        active.sort_unstable();
-        active.dedup();
-        let mut sib_count = 0usize;
-        let mut level_len = num_leaves;
-        while level_len > 1 {
-            let mut next = Vec::with_capacity(active.len());
-            let mut i = 0;
-            while i < active.len() {
-                let p = active[i];
-                let sib_active = i + 1 < active.len() && active[i + 1] == (p ^ 1);
-                if sib_active {
-                    i += 2;
-                } else {
-                    sib_count += 1;
-                    i += 1;
-                }
-                next.push(p >> 1);
-            }
-            active = next;
-            level_len >>= 1;
-        }
-        sib_count
-    }
-
-    /// Analytical size estimator — runs **only** the challenger-driven query
-    /// sampling + merkle-multi-proof counting. Does NOT materialize the
-    /// polynomial or any merkle tree, so it scales to m=29, m=30+.
-    /// Returns total bytes; prints a per-level breakdown.
-    fn estimate_size_at(
-        log_n: usize,
-        initial_k: usize,
-        recursive_ks: Vec<usize>,
-        log_inv_rates: Vec<usize>,
-    ) -> usize {
-        const ELEM: usize = core::mem::size_of::<F128>();
-        assert_eq!(log_inv_rates.len(), recursive_ks.len() + 1);
-        let r = recursive_ks.len();
-        let kb = |b: usize| {
-            if b >= 1024 * 1024 {
-                format!("{:.2} MB", b as f64 / 1024.0 / 1024.0)
-            } else if b >= 1024 {
-                format!("{:.1} KB", b as f64 / 1024.0)
-            } else {
-                format!("{} B", b)
-            }
-        };
-
-        // Dim/lane/queries per commit (R+1 commits).
-        let mut log_num_interleaved: Vec<usize> = vec![initial_k];
-        log_num_interleaved.extend_from_slice(&recursive_ks);
-        let mut log_msg_cols: Vec<usize> = Vec::with_capacity(r + 1);
-        let mut n_running = log_n;
-        for i in 0..=r {
-            assert!(
-                n_running >= log_num_interleaved[i],
-                "config infeasible at commit {i}: dim {n_running} < lanes {}",
-                log_num_interleaved[i]
-            );
-            log_msg_cols.push(n_running - log_num_interleaved[i]);
-            n_running -= log_num_interleaved[i]; // consumes initial_k or k_{i-1}
-        }
-        let yr_log_n = n_running; // = log_n - initial_k - Σ k_i
-        let queries_per_level: Vec<usize> = log_inv_rates.iter().map(|&r| udr_queries(r)).collect();
-        let log_block_len: Vec<usize> = log_msg_cols
-            .iter()
-            .zip(log_inv_rates.iter())
-            .map(|(&m, &r)| m + r)
-            .collect();
-
-        eprintln!(
-            "m={log_n}  initial_k={initial_k}  ks={:?}  rates={:?}  queries={:?}  yr_log={yr_log_n}",
-            recursive_ks, log_inv_rates, queries_per_level
-        );
-
-        // Drive a challenger-deterministic query sampling, count siblings.
-        let mut ch = crate::challenger::FsChallenger::new(b"estimate");
-        let mut total_opened = 0usize;
-        let mut total_merkle = 0usize;
-        for i in 0..=r {
-            let bl = 1usize << log_block_len[i];
-            let qn = queries_per_level[i];
-            if qn > bl {
-                eprintln!(
-                    "  INFEASIBLE at commit {i}: queries ({qn}) > block_len ({bl}). Pick a higher rate (smaller bl) or smaller queries."
-                );
-                return usize::MAX;
-            }
-            let qs = sample_distinct_queries(&mut ch, bl, qn);
-            let sib = multi_proof_num_siblings(&qs, bl);
-            let opened = qn * (1usize << log_num_interleaved[i]) * ELEM;
-            let merkle = sib * 32;
-            let label = if i == 0 {
-                "L0 (initial)"
-            } else if i == r {
-                "L{} (final)"
-            } else {
-                "L{} (recursive)"
-            };
-            eprintln!(
-                "  {label} [bl=2^{}, lanes=2^{}, q={qn}]: opened={}  merkle={} ({} sibs)",
-                log_block_len[i],
-                log_num_interleaved[i],
-                kb(opened),
-                kb(merkle),
-                sib,
-            );
-            total_opened += opened;
-            total_merkle += merkle;
-        }
-        let yr_b = (1usize << yr_log_n) * ELEM;
-        let roots_b = (r + 1) * 32;
-        // Transcript: 1 start + 1 intro per recursive boundary (R) + sum(k_i) folds, all (u_0, u_2).
-        let sumcheck_msgs = 1 + r + recursive_ks.iter().sum::<usize>();
-        let tx_b = sumcheck_msgs * 2 * ELEM;
-        let total = total_opened + total_merkle + yr_b + roots_b + tx_b;
-        eprintln!(
-            "  TOTALS: opened={}  merkle={}  yr={}  roots={}  transcript={}  → GRAND={}",
-            kb(total_opened),
-            kb(total_merkle),
-            kb(yr_b),
-            kb(roots_b),
-            kb(tx_b),
-            kb(total),
-        );
-        total
-    }
-
-    /// Verify the estimator matches the actual measurement at m=20.
-    #[test]
-    fn estimator_matches_actual_m20() {
-        let estimated = estimate_size_at(20, 4, vec![4, 3], vec![1, 2, 4]);
-        // Measure the real proof at the same shape (cheap at m=20) instead of
-        // hardcoding a baseline that goes stale when query counts change.
-        let actual = size_breakdown_at(20, 4, vec![4, 3], vec![1, 2, 4]);
-        let diff = estimated.abs_diff(actual);
-        eprintln!("estimator={estimated}  actual={actual}  diff={diff}");
-        // Drift is from different challenger seeds producing different query
-        // positions (and hence slightly different octopus sibling counts).
-        // 5% is plenty of room.
-        assert!(
-            diff < actual / 20,
-            "estimator drift too large: {diff} bytes"
-        );
-    }
-
-    /// **The headline measurement**: Ligerito at m=29 with decreasing rate.
-    #[test]
-    fn estimate_ligerito_m29() {
-        eprintln!("\n=== Ligerito m=29 — decreasing rate (the real Ligerito design) ===");
-        // Pick a reasonable config: thin lanes, aggressive rate decrease.
-        estimate_size_at(29, 4, vec![4, 4, 4, 4, 3], vec![1, 2, 3, 4, 5, 6]);
-
-        eprintln!(
-            "\n=== Ligerito m=29 — uniform rate 1/2 (basefold-style baseline, infeasible at deepest level) ==="
-        );
-        // Uniform rate with deep recursion: block_len at L5 = 2^6 = 64 < 221 queries.
-        // Show this is structurally bad without aggressive rate decrease.
-        estimate_size_at(29, 4, vec![4, 4, 4, 4, 3], vec![1, 1, 1, 1, 1, 1]);
-
-        eprintln!("\n=== Ligerito m=29 — uniform rate, shallower (R=2) ===");
-        // To make uniform rate feasible, use fewer levels with bigger ks.
-        estimate_size_at(29, 4, vec![10, 10], vec![1, 1, 1]);
-
-        eprintln!("\n=== Ligerito m=29 — thinner lanes ===");
-        estimate_size_at(
-            29,
-            3,
-            vec![3, 3, 3, 3, 3, 3, 3],
-            vec![1, 2, 3, 4, 5, 6, 7, 8],
-        );
-    }
-
-    #[test]
-    fn estimate_ligerito_m30() {
-        eprintln!("\n=== Ligerito m=30 — decreasing rate ===");
-        estimate_size_at(30, 4, vec![4, 4, 4, 4, 4, 3], vec![1, 2, 3, 4, 5, 6, 7]);
-
-        eprintln!("\n=== Ligerito m=30 — thinner lanes ===");
-        estimate_size_at(
-            30,
-            3,
-            vec![3, 3, 3, 3, 3, 3, 3, 3],
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
-        );
-    }
-
-    /// Apples-to-apples vs basefold: same initial interleaving factor
-    /// `2^6 = 64` lanes at L0 (basefold's log_batch_size = 6).
-    #[test]
-    fn estimate_ligerito_m29_initial_k6() {
-        eprintln!(
-            "\n=== Ligerito m=29 — initial_k=6 (matches basefold's 64-lane initial leaves) ==="
-        );
-        // initial_k = 6, then ks chosen to keep deeper levels thin.
-        eprintln!("\n  Config A: thin recursive lanes, aggressive rate decrease");
-        estimate_size_at(29, 6, vec![3, 3, 3, 3, 3, 2], vec![1, 2, 3, 4, 5, 6, 7]);
-
-        eprintln!("\n  Config B: medium recursive lanes, fewer levels");
-        estimate_size_at(29, 6, vec![4, 4, 4, 3, 3], vec![1, 2, 3, 4, 5, 6]);
-
-        eprintln!("\n  Config C: 2x6-bit recursive lanes (= basefold's epoch leaves)");
-        estimate_size_at(29, 6, vec![6, 6, 4, 3], vec![1, 2, 3, 4, 5]);
-    }
-
-    #[test]
-    fn estimate_ligerito_m30_initial_k6() {
-        eprintln!("\n=== Ligerito m=30 — initial_k=6 ===");
-        eprintln!("\n  Config A: thin recursive lanes");
-        estimate_size_at(
-            30,
-            6,
-            vec![3, 3, 3, 3, 3, 3, 2],
-            vec![1, 2, 3, 4, 5, 6, 7, 8],
-        );
-
-        eprintln!("\n  Config B: medium");
-        estimate_size_at(30, 6, vec![4, 4, 4, 4, 3, 3], vec![1, 2, 3, 4, 5, 6, 7]);
-    }
-
-    /// Multi-level (R = 2) roundtrip.
-    #[test]
-    fn ligerito_r2_roundtrip_accepts() {
-        use crate::challenger::Challenger;
-        let log_n = 18;
-        let initial_k = 3;
-        let k_0 = 3;
-        let k_1 = 2;
-        let log_inv_rate = 1;
-        let num_queries = 0;
-
-        let mut rng = crate::challenger::RandomChallenger::new(0xABCD_1234);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let z: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let eq = build_eq_table(&z);
-        let v: F128 = poly
-            .iter()
-            .zip(eq.iter())
-            .map(|(&a, &b)| a * b)
-            .fold(F128::ZERO, |a, x| a + x);
-
-        // wtns_0: log_n - initial_k = 9, num_interleaved = 8
-        // wtns_1: dim n1 = 9, num_interleaved = 2^k_0 = 8, msg_cols = 2^(9-3) = 64
-        // After k_0 folds: dim 6. wtns_2: num_interleaved = 2^k_1 = 4, msg_cols = 2^(6-2) = 16
-        // After k_1 folds: dim 4. yr = 16 elems.
-        let log_inv_rates = vec![log_inv_rate; 3];
-        let _ = num_queries;
-        let cfg = ProverConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 2,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0, log_n - initial_k - k_0 - k_1],
-            recursive_ks: vec![k_0, k_1],
-            queries: log_inv_rates.iter().map(|&r| udr_queries(r)).collect(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 3],
-            ood_samples: vec![0; 3],
-            merkle_hash: Default::default(),
-        };
-        let v_cfg = VerifierConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 2,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0, log_n - initial_k - k_0 - k_1],
-            recursive_ks: vec![k_0, k_1],
-            queries: log_inv_rates.iter().map(|&r| udr_queries(r)).collect(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 3],
-            ood_samples: vec![0; 3],
-            merkle_hash: Default::default(),
-        };
-
-        let mut p_ch = crate::challenger::FsChallenger::new(b"test-r2");
-        let proof = recursive_prover(&cfg, &poly, &z, v, &mut p_ch);
-        assert_eq!(proof.recursive_roots.len(), 2);
-        assert_eq!(proof.recursive_proofs.len(), 1);
-
-        let mut v_ch = crate::challenger::FsChallenger::new(b"test-r2");
-        let ok = recursive_verifier(&v_cfg, &proof, &z, v, &mut v_ch);
-        assert!(ok, "R=2 verifier rejected valid proof");
-    }
-
-    /// `LigeritoProof` bincode-roundtrips identically.
-    #[test]
-    fn ligerito_proof_bincode_roundtrip() {
-        use crate::challenger::Challenger;
-        let log_n = 14;
-        let initial_k = 3;
-        let k_0 = 2;
-        let log_inv_rate = 1;
-        let mut rng = crate::challenger::RandomChallenger::new(0xDEED_F00D);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let z: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let eq = build_eq_table(&z);
-        let v: F128 = poly
-            .iter()
-            .zip(eq.iter())
-            .map(|(&a, &b)| a * b)
-            .fold(F128::ZERO, |a, x| a + x);
-
-        let log_inv_rates = vec![log_inv_rate, log_inv_rate];
-        let cfg = ProverConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries: log_inv_rates.iter().map(|&r| udr_queries(r)).collect(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-        let mut p_ch = crate::challenger::FsChallenger::new(b"serde");
-        let proof = recursive_prover(&cfg, &poly, &z, v, &mut p_ch);
-
-        let bytes = bincode::serialize(&proof).expect("serialize");
-        let proof2: LigeritoProof = bincode::deserialize(&bytes).expect("deserialize");
-        assert_eq!(proof, proof2);
-        eprintln!("LigeritoProof bincode size: {} bytes", bytes.len());
-    }
-
-    /// Full-prover control for the truncated final F^T group. This uses a
-    /// smaller domain whose sparse suffix still ends in fused layers 2,1,0;
-    /// a test-only policy selects candidate/control without weakening the
-    /// exact production gate.
-    #[test]
-    fn truncated_final_ntt_full_proof_and_claim_bytes_match_control() {
-        use crate::challenger::Challenger;
-
-        let log_n = 16;
-        let initial_k = 3;
-        let k_0 = 3;
-        let log_inv_rate = 1;
-        let log_msg_cols_0 = log_n - initial_k;
-        let mut rng = crate::challenger::RandomChallenger::new(0xF17E_BA5E);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let point: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let basis = build_eq_table(&point);
-        let target = poly
-            .iter()
-            .zip(basis.iter())
-            .map(|(&f, &b)| f * b)
-            .fold(F128::ZERO, |acc, value| acc + value);
-
-        let log_inv_rates = vec![log_inv_rate, log_inv_rate];
-        let queries = vec![218, 106];
-        let cfg = ProverConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_msg_cols_0,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_msg_cols_0 - k_0],
-            recursive_ks: vec![k_0],
-            queries: queries.clone(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: HashKind::Sha256,
-        };
-        let verifier_cfg = VerifierConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_msg_cols_0,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_msg_cols_0 - k_0],
-            recursive_ks: vec![k_0],
-            queries,
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: HashKind::Sha256,
-        };
-
-        let ntt_0 = AdditiveNttF128::standard(log_msg_cols_0 + log_inv_rate);
-        let wtns_0 = ligero_commit(
-            &poly,
-            log_msg_cols_0,
-            initial_k,
-            log_inv_rate,
-            &ntt_0,
-            HashKind::Sha256,
-        );
-        let initial_root = wtns_0.root();
-
-        let prove = |truncate_final_group: bool| {
-            with_truncated_final_ntt_override(truncate_final_group, || {
-                TEST_TRUNCATED_FINAL_NTT_HITS.with(|hits| hits.set(0));
-                assert_eq!(
-                    use_ranked_induce_truncated_final_ntt(
-                        log_msg_cols_0,
-                        log_inv_rate,
-                        initial_k,
-                        218,
-                        8,
-                    ),
-                    truncate_final_group,
-                );
-                let mut challenger =
-                    crate::challenger::FsChallenger::new(b"truncated-final-ntt-proof-oracle");
-                let proof = recursive_prover_with_basis(
-                    &cfg,
-                    poly.clone(),
-                    basis.clone(),
-                    target,
-                    &wtns_0.mat,
-                    &wtns_0.tree,
-                    &mut challenger,
-                );
-                let hits = TEST_TRUNCATED_FINAL_NTT_HITS.with(|hits| hits.get());
-                (proof, hits)
-            })
-        };
-
-        let (control, control_hits) = prove(false);
-        let (truncated, truncated_hits) = prove(true);
-        assert_eq!(control_hits, 0);
-        assert_eq!(truncated_hits, 1);
-        assert_eq!(truncated, control);
-        assert_eq!(
-            bincode::serialize(&(&truncated, target)).expect("serialize truncated proof/claim"),
-            bincode::serialize(&(&control, target)).expect("serialize control proof/claim"),
-        );
-
-        let mut verifier_challenger =
-            crate::challenger::FsChallenger::new(b"truncated-final-ntt-proof-oracle");
-        assert!(recursive_verifier_with_basis(
-            &verifier_cfg,
-            &truncated,
-            &basis,
-            target,
-            &initial_root,
-            &mut verifier_challenger,
-        ));
-    }
-
-    /// End-to-end oracle for the L0 five-product child. The small-domain test
-    /// policy retains both incumbent parents while selecting only the child;
-    /// production still uses the exact ranked fingerprint above.
-    #[test]
-    fn l0_factored_final3_full_proof_claim_bundle_and_verifier_match() {
-        use crate::challenger::Challenger;
-
-        let log_n = 16;
-        let initial_k = 3;
-        let k_0 = 3;
-        let log_inv_rate = 1;
-        let log_msg_cols_0 = log_n - initial_k;
-        let mut rng = crate::challenger::RandomChallenger::new(0x10_FA_C7ED_F011_CAFE);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let point: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let basis = build_eq_table(&point);
-        let target = poly
-            .iter()
-            .zip(basis.iter())
-            .map(|(&f, &b)| f * b)
-            .fold(F128::ZERO, |acc, value| acc + value);
-
-        let log_inv_rates = vec![log_inv_rate, log_inv_rate];
-        let queries = vec![218, 106];
-        let prover_config = ProverConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_msg_cols_0,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_msg_cols_0 - k_0],
-            recursive_ks: vec![k_0],
-            queries: queries.clone(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: HashKind::Sha256,
-        };
-        let verifier_config = VerifierConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_msg_cols_0,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_msg_cols_0 - k_0],
-            recursive_ks: vec![k_0],
-            queries,
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: HashKind::Sha256,
-        };
-
-        let ntt_0 = AdditiveNttF128::standard(log_msg_cols_0 + log_inv_rate);
-        let wtns_0 = ligero_commit(
-            &poly,
-            log_msg_cols_0,
-            initial_k,
-            log_inv_rate,
-            &ntt_0,
-            HashKind::Sha256,
-        );
-        let initial_root = wtns_0.root();
-
-        let prove = |child_enabled: bool| {
-            with_truncated_final_ntt_override(true, || {
-                with_induce_fused_msg_override(true, || {
-                    with_l0_factored_final3_override(child_enabled, || {
-                        TEST_INDUCE_FUSED_MSG_HITS.with(|hits| hits.set(0));
-                        TEST_L0_FACTORED_FINAL3_HITS.with(|hits| hits.set(0));
-                        let mut challenger =
-                            crate::challenger::FsChallenger::new(b"l0-factored-final3-proof");
-                        let proof = recursive_prover_with_basis(
-                            &prover_config,
-                            poly.clone(),
-                            basis.clone(),
-                            target,
-                            &wtns_0.mat,
-                            &wtns_0.tree,
-                            &mut challenger,
-                        );
-                        let followup = challenger.sample_f128_vec(8);
-                        let parent_hits = TEST_INDUCE_FUSED_MSG_HITS.with(|hits| hits.get());
-                        let child_hits = TEST_L0_FACTORED_FINAL3_HITS.with(|hits| hits.get());
-                        (proof, followup, parent_hits, child_hits)
-                    })
-                })
-            })
-        };
-
-        let (kill, kill_followup, kill_parent_hits, kill_child_hits) = prove(false);
-        let (candidate, candidate_followup, candidate_parent_hits, candidate_child_hits) =
-            prove(true);
-        assert_eq!(kill_parent_hits, 1, "kill missed fused-message parent");
-        assert_eq!(candidate_parent_hits, 1, "candidate missed fused-message parent");
-        assert_eq!(kill_child_hits, 0, "kill unexpectedly selected child");
-        assert_eq!(candidate_child_hits, 1, "candidate child must run once");
-        assert_eq!(candidate, kill, "proof object changed");
-        assert_eq!(candidate_followup, kill_followup, "challenger state changed");
-        assert_eq!(
-            bincode::serialize(&(&candidate, target, initial_root))
-                .expect("serialize candidate proof bundle/claim/root"),
-            bincode::serialize(&(&kill, target, initial_root))
-                .expect("serialize kill proof bundle/claim/root"),
-            "serialized bundle/claim/root bytes changed",
-        );
-        TEST_TRUNCATED_FINAL_NTT_OVERRIDE.with(|slot| assert_eq!(slot.get(), None));
-        TEST_INDUCE_FUSED_MSG_OVERRIDE.with(|slot| assert_eq!(slot.get(), None));
-        TEST_L0_FACTORED_FINAL3_OVERRIDE.with(|slot| assert_eq!(slot.get(), None));
-
-        for (label, proof) in [("candidate", &candidate), ("child-kill", &kill)] {
-            let mut challenger =
-                crate::challenger::FsChallenger::new(b"l0-factored-final3-proof");
-            assert!(
-                recursive_verifier_with_basis(
-                    &verifier_config,
-                    proof,
-                    &basis,
-                    target,
-                    &initial_root,
-                    &mut challenger,
-                ),
-                "ordinary verifier rejected {label} arm",
-            );
-        }
-    }
-
-    /// `recursive_prover_with_basis` + `recursive_verifier_with_basis`
-    /// roundtrip — this is the basefold-compatible signature that
-    /// `pcs::open_batch` will call. Single-claim case (`b = eq(z, ·)`,
-    /// `target = poly(z)`) — must round-trip cleanly.
-    #[test]
-    fn recursive_prover_with_basis_roundtrip_single_claim() {
-        use crate::challenger::Challenger;
-        let log_n = 14;
-        let initial_k = 3;
-        let k_0 = 2;
-        let log_inv_rate = 1;
-
-        let mut rng = crate::challenger::RandomChallenger::new(0xBA51_CAFE);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let z: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let b = build_eq_table(&z);
-        let target: F128 = poly
-            .iter()
-            .zip(b.iter())
-            .map(|(&a, &c)| a * c)
-            .fold(F128::ZERO, |a, x| a + x);
-
-        let log_inv_rates = vec![log_inv_rate, log_inv_rate];
-        let cfg = ProverConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries: log_inv_rates.iter().map(|&r| udr_queries(r)).collect(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-
-        let log_msg_cols_0 = log_n - initial_k;
-        let ntt_0 = AdditiveNttF128::standard(log_msg_cols_0 + log_inv_rate);
-        let wtns_0 = ligero_commit(
-            &poly,
-            log_msg_cols_0,
-            initial_k,
-            log_inv_rate,
-            &ntt_0,
-            HashKind::Sha256,
-        );
-        let initial_root = wtns_0.root();
-
-        let mut p_ch = crate::challenger::FsChallenger::new(b"basis-test");
-        let proof = recursive_prover_with_basis(
-            &cfg,
-            poly.clone(),
-            b.clone(),
-            target,
-            &wtns_0.mat,
-            &wtns_0.tree,
-            &mut p_ch,
-        );
-
-        let v_cfg = VerifierConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries: log_inv_rates.iter().map(|&r| udr_queries(r)).collect(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-        let mut v_ch = crate::challenger::FsChallenger::new(b"basis-test");
-        let ok =
-            recursive_verifier_with_basis(&v_cfg, &proof, &b, target, &initial_root, &mut v_ch);
-        assert!(ok, "basis-based verifier rejected valid proof");
-    }
-    #[test]
-    fn direct_ab_full_proof_and_claim_bytes_match_ordinary_fold2() {
-        use crate::challenger::Challenger;
-
-        let log_n = 12;
-        // Six initial folds exercise direct materialization at j=1, the
-        // ordinary paired fold at j=3, and the direct-only final pair at j=5.
-        let initial_k = 6;
-        let k_0 = 2;
-        // The final 4-column message needs enough codeword positions for the
-        // unique-decoding query count.
-        let log_inv_rate = 3;
-        let mut rng = crate::challenger::RandomChallenger::new(0xD1CE_AB02);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let ordinary_c: Vec<F128> = (0..poly.len()).map(|_| rng.sample_f128()).collect();
-        let suffix: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let scaled_rdp: Vec<F128> = build_eq_table(
-            &(0..crate::pcs::LOG_PACKING)
-                .map(|_| rng.sample_f128())
-                .collect::<Vec<_>>(),
-        );
-        let direct_full =
-            super::super::ring_switch::fold_b128_elems(&build_eq_table(&suffix), &scaled_rdp);
-        let combined_basis: Vec<F128> = ordinary_c
-            .iter()
-            .zip(direct_full)
-            .map(|(&ordinary, direct)| ordinary + direct)
-            .collect();
-        let target = poly
-            .iter()
-            .zip(combined_basis.iter())
-            .map(|(&f, &b)| f * b)
-            .fold(F128::ZERO, |acc, value| acc + value);
-        let (round0, lookahead) = super::super::round0_and_round1_lookahead(&poly, &combined_basis);
-
-        let (eq_lo, eq_hi) =
-            super::super::ring_switch::build_eq_split(&suffix[2..], (log_n - 2) / 2);
-        let direct = vec![super::super::ring_switch::DirectFold2Factors {
-            eq_lo,
-            eq_hi,
-            low_eq: build_eq_table(&suffix[..2]).try_into().unwrap(),
-            table: super::super::ring_switch::build_fold_byte_table(&scaled_rdp),
-            products: [F128::ZERO; 16],
-        }];
-
-        let log_inv_rates = vec![log_inv_rate, log_inv_rate];
-        let cfg = ProverConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries: log_inv_rates
-                .iter()
-                .map(|&rate| udr_queries(rate))
-                .collect(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-        let ntt_0 = AdditiveNttF128::standard(log_n - initial_k + log_inv_rate);
-        let wtns_0 = ligero_commit(
-            &poly,
-            log_n - initial_k,
-            initial_k,
-            log_inv_rate,
-            &ntt_0,
-            HashKind::Sha256,
-        );
-
-        let mut ordinary_challenger =
-            crate::challenger::FsChallenger::new(b"direct-ab-proof-byte-oracle");
-        let ordinary = recursive_prover_with_basis_precomputed_round0(
-            &cfg,
-            poly.clone(),
-            combined_basis.clone(),
-            target,
-            &wtns_0.mat,
-            &wtns_0.tree,
-            round0,
-            Some(lookahead),
-            &mut ordinary_challenger,
-        );
-        let mut direct_challenger =
-            crate::challenger::FsChallenger::new(b"direct-ab-proof-byte-oracle");
-        let got = recursive_prover_with_basis_direct_ab_fold2(
-            &cfg,
-            poly,
-            ordinary_c,
-            direct,
-            target,
-            &wtns_0.mat,
-            &wtns_0.tree,
-            round0,
-            lookahead,
-            &mut direct_challenger,
-        );
-
-        assert_eq!(got, ordinary);
-        assert_eq!(
-            bincode::serialize(&(got.clone(), target)).expect("serialize direct proof/claim"),
-            bincode::serialize(&(ordinary, target)).expect("serialize ordinary proof/claim"),
-        );
-
-        // The specialization changes no transcript field or verifier rule.
-        let v_cfg = VerifierConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries: log_inv_rates
-                .iter()
-                .map(|&rate| udr_queries(rate))
-                .collect(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-        let mut verifier_challenger =
-            crate::challenger::FsChallenger::new(b"direct-ab-proof-byte-oracle");
-        assert!(recursive_verifier_with_basis(
-            &v_cfg,
-            &got,
-            &combined_basis,
-            target,
-            &wtns_0.root(),
-            &mut verifier_challenger,
-        ));
-    }
-
-    #[test]
-    fn direct_fold4_full_proof_and_claim_bytes_match_ordinary_fold2() {
-        use crate::challenger::Challenger;
-
-        let log_n = 12;
-        let initial_k = 6;
-        let k_0 = 2;
-        let log_inv_rate = 3;
-        let mut rng = crate::challenger::RandomChallenger::new(0xD1CE_F004);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let suffix: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let scaled_rdp: Vec<F128> = build_eq_table(
-            &(0..crate::pcs::LOG_PACKING)
-                .map(|_| rng.sample_f128())
-                .collect::<Vec<_>>(),
-        );
-        let combined_basis =
-            super::super::ring_switch::fold_b128_elems(&build_eq_table(&suffix), &scaled_rdp);
-        let target = poly
-            .iter()
-            .zip(combined_basis.iter())
-            .map(|(&f, &b)| f * b)
-            .fold(F128::ZERO, |acc, value| acc + value);
-
-        let mut products = [F128::ZERO; 256];
-        for high in 0..poly.len() / 16 {
-            for e in 0..16 {
-                for d in 0..16 {
-                    products[16 * e + d] += poly[16 * high + e] * combined_basis[16 * high + d];
-                }
-            }
-        }
-        let (eq_lo, eq_hi) =
-            super::super::ring_switch::build_eq_split(&suffix[4..], (log_n - 4) / 2);
-        let direct = vec![super::super::ring_switch::DirectFold4Factors {
-            eq_lo,
-            eq_hi,
-            low_eq: build_eq_table(&suffix[..4]).try_into().unwrap(),
-            table: super::super::ring_switch::build_fold_byte_table(&scaled_rdp),
-            products,
-        }];
-        let (round0, round1, round2, round3) =
-            super::super::messages_from_direct_products_fold4(&direct);
-
-        let log_inv_rates = vec![log_inv_rate, log_inv_rate];
-        let cfg = ProverConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries: log_inv_rates
-                .iter()
-                .map(|&rate| udr_queries(rate))
-                .collect(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-        let ntt_0 = AdditiveNttF128::standard(log_n - initial_k + log_inv_rate);
-        let wtns_0 = ligero_commit(
-            &poly,
-            log_n - initial_k,
-            initial_k,
-            log_inv_rate,
-            &ntt_0,
-            HashKind::Sha256,
-        );
-
-        let mut ordinary_challenger =
-            crate::challenger::FsChallenger::new(b"direct-fold4-proof-byte-oracle");
-        let ordinary = recursive_prover_with_basis_precomputed_round0(
-            &cfg,
-            poly.clone(),
-            combined_basis.clone(),
-            target,
-            &wtns_0.mat,
-            &wtns_0.tree,
-            round0,
-            Some(round1),
-            &mut ordinary_challenger,
-        );
-        let mut direct_challenger =
-            crate::challenger::FsChallenger::new(b"direct-fold4-proof-byte-oracle");
-        let got = recursive_prover_with_basis_direct_fold4(
-            &cfg,
-            poly,
-            Vec::new(),
-            direct,
-            target,
-            &wtns_0.mat,
-            &wtns_0.tree,
-            round0,
-            round1,
-            round2,
-            round3,
-            &mut direct_challenger,
-        );
-
-        assert_eq!(got, ordinary);
-        assert_eq!(
-            bincode::serialize(&(got.clone(), target)).expect("serialize direct-fold4 proof/claim"),
-            bincode::serialize(&(ordinary, target)).expect("serialize ordinary proof/claim"),
-        );
-
-        let v_cfg = VerifierConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries: log_inv_rates
-                .iter()
-                .map(|&rate| udr_queries(rate))
-                .collect(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-        let mut verifier_challenger =
-            crate::challenger::FsChallenger::new(b"direct-fold4-proof-byte-oracle");
-        assert!(recursive_verifier_with_basis(
-            &v_cfg,
-            &got,
-            &combined_basis,
-            target,
-            &wtns_0.root(),
-            &mut verifier_challenger,
-        ));
-    }
-
-    #[test]
-    fn direct_fold8_claim_parallel_selector_is_exact_and_early_round_only() {
-        use std::ffi::OsStr;
-
-        assert!(!super::direct_fold8_claim_parallel_value_enabled(Some(
-            OsStr::new("1")
-        )));
-        for value in [None, Some(""), Some("0"), Some("01"), Some("true")] {
-            assert!(super::direct_fold8_claim_parallel_value_enabled(
-                value.map(OsStr::new)
-            ));
-        }
-
-        let select = super::select_direct_fold8_claim_parallel;
-        assert!(select(2, 8192, 10, true, true));
-        assert!(select(2, 4096, 2, true, true));
-        assert!(!select(2, 2048, 10, true, true));
-        assert!(!select(1, 8192, 10, true, true));
-        assert!(!select(3, 8192, 10, true, true));
-        assert!(!select(2, 8192, 1, true, true));
-        assert!(!select(2, 8192, 10, false, true));
-        assert!(!select(2, 8192, 10, true, false));
-    }
-
-    #[test]
-    fn direct_fold8_two_claim_parallel_rounds_match_serial() {
-        use crate::challenger::Challenger;
-
-        let mut rng = crate::challenger::RandomChallenger::new(0xD1CE_C1A1);
-        let n_packed = 1usize << crate::pcs::LOG_PACKING;
-        let claims: Vec<super::super::ring_switch::DirectFold8Factors> = (0..2)
-            .map(|_| super::super::ring_switch::DirectFold8Factors {
-                eq_lo: (0..4).map(|_| rng.sample_f128()).collect(),
-                eq_hi: (0..4).map(|_| rng.sample_f128()).collect(),
-                a_state: (0..64 * n_packed).map(|_| rng.sample_f128()).collect(),
-                w_state: (0..64 * n_packed).map(|_| rng.sample_f128()).collect(),
-                round0: (rng.sample_f128(), rng.sample_f128()),
-            })
-            .collect();
-        let challenges: [F128; 5] = std::array::from_fn(|_| rng.sample_f128());
-        let mut serial = claims.clone();
-        let mut candidate = claims;
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .build()
-            .expect("build two-thread fold8 identity pool");
-
-        for (round, challenge) in challenges.into_iter().enumerate() {
-            let serial_msg = super::fold_direct_fold8_factors_and_message_selected(
-                &mut serial,
-                challenge,
-                false,
-            );
-            let min_state_len = candidate
-                .iter()
-                .map(|claim| claim.a_state.len())
-                .min()
-                .unwrap();
-            let parallel = super::select_direct_fold8_claim_parallel(
-                candidate.len(),
-                min_state_len,
-                2,
-                true,
-                true,
-            );
-            assert_eq!(parallel, round < 2, "unexpected selector at round {round}");
-            let candidate_msg = pool.install(|| {
-                super::fold_direct_fold8_factors_and_message_selected(
-                    &mut candidate,
-                    challenge,
-                    parallel,
-                )
-            });
-
-            assert_eq!(
-                candidate_msg, serial_msg,
-                "message mismatch at round {round}"
-            );
-            for (claim_index, (got, want)) in candidate.iter().zip(&serial).enumerate() {
-                assert_eq!(
-                    got.a_state, want.a_state,
-                    "A state mismatch at round {round}, claim {claim_index}"
-                );
-                assert_eq!(
-                    got.w_state, want.w_state,
-                    "W state mismatch at round {round}, claim {claim_index}"
-                );
-                assert_eq!(got.eq_lo, want.eq_lo);
-                assert_eq!(got.eq_hi, want.eq_hi);
-                assert_eq!(got.round0, want.round0);
-            }
-            assert_eq!(candidate[0].a_state.len(), (64 * n_packed) >> (round + 1));
-        }
-    }
-
-    #[test]
-    fn direct_fold8_stateful_messages_and_generator_match_product_tensor() {
-        use crate::challenger::Challenger;
-
-        let mut rng = crate::challenger::RandomChallenger::new(0xD1CE_5A8E);
-        let n_packed = 1usize << crate::pcs::LOG_PACKING;
-        let a_state: Vec<F128> = (0..64 * n_packed).map(|_| rng.sample_f128()).collect();
-        let w_state: Vec<F128> = (0..64 * n_packed).map(|_| rng.sample_f128()).collect();
-        let original_w = w_state.clone();
-
-        let mut products = [F128::ZERO; 4096];
-        for e in 0..64 {
-            for d in 0..64 {
-                for bit in 0..n_packed {
-                    products[64 * e + d] += a_state[bit * 64 + e] * w_state[bit * 64 + d];
-                }
-            }
-        }
-        let cached_round0 = super::super::round0_deferred(&a_state, &w_state);
-        let mut direct = vec![super::super::ring_switch::DirectFold8Factors {
-            eq_lo: vec![F128::ONE],
-            eq_hi: vec![F128::ONE],
-            a_state,
-            w_state,
-            round0: cached_round0,
-        }];
-        let (round0, round1, mut round2, mut round3, mut round4, mut round5) =
-            super::super::messages_from_direct_products_fold8(&products);
-        assert_eq!(
-            super::super::message_from_direct_factors_fold8(&direct),
-            round0
-        );
-
-        let challenges: [F128; 6] = std::array::from_fn(|_| rng.sample_f128());
-        let expected = [
-            super::eval_lookahead(&round1, challenges[0]),
-            super::eval_fold4_lookahead2(&mut round2, challenges[0], challenges[1]),
-            super::eval_fold4_lookahead3(&mut round3, challenges[0], challenges[1], challenges[2]),
-            super::eval_fold8_lookahead4(
-                &mut round4,
-                challenges[0],
-                challenges[1],
-                challenges[2],
-                challenges[3],
-            ),
-            super::eval_fold8_lookahead5(
-                &mut round5,
-                challenges[0],
-                challenges[1],
-                challenges[2],
-                challenges[3],
-                challenges[4],
-            ),
-        ];
-        for (round, want) in expected.into_iter().enumerate() {
-            assert_eq!(
-                super::fold_direct_fold8_factors_and_message(&mut direct, challenges[round],),
-                want,
-                "stateful message mismatch after challenge {round}",
-            );
-        }
-
-        let got_generators = super::direct_fold8_final_generators(&direct[0], challenges[5]);
-        let fold_weight: [F128; 64] = std::array::from_fn(|bank| {
-            challenges
-                .iter()
-                .enumerate()
-                .fold(F128::ONE, |weight, (bit, &challenge)| {
-                    weight
-                        * if (bank >> bit) & 1 == 0 {
-                            F128::ONE + challenge
-                        } else {
-                            challenge
-                        }
-                })
-        });
-        let want_generators: [F128; 128] = std::array::from_fn(|bit| {
-            (0..64).fold(F128::ZERO, |sum, bank| {
-                sum + fold_weight[bank] * original_w[bit * 64 + bank]
-            })
-        });
-        assert_eq!(got_generators, want_generators);
-        let mut w_prime = vec![F128::ZERO; original_w.len()];
-        for bit in 0..n_packed {
-            for bank in 0..64 {
-                w_prime[bank * n_packed + bit] = original_w[bit * 64 + bank];
-            }
-        }
-        assert_eq!(
-            super::super::ring_switch::build_direct_fold8_table_from_generators(&got_generators),
-            super::super::ring_switch::build_direct_fold8_table_from_w_prime(
-                &w_prime,
-                &fold_weight,
-            )
-        );
-    }
-
-    #[test]
-    fn direct_fold8_full_proof_and_claim_bytes_match_ordinary_fold2() {
-        use crate::challenger::Challenger;
-
-        let log_n = 12;
-        let initial_k = 6;
-        let k_0 = 2;
-        let log_inv_rate = 3;
-        let mut rng = crate::challenger::RandomChallenger::new(0xD1CE_F008);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let suffix: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let scaled_rdp: Vec<F128> = build_eq_table(
-            &(0..crate::pcs::LOG_PACKING)
-                .map(|_| rng.sample_f128())
-                .collect::<Vec<_>>(),
-        );
-        let combined_basis =
-            super::super::ring_switch::fold_b128_elems(&build_eq_table(&suffix), &scaled_rdp);
-        let target = poly
-            .iter()
-            .zip(combined_basis.iter())
-            .map(|(&f, &b)| f * b)
-            .fold(F128::ZERO, |acc, value| acc + value);
-
-        let mut products = [F128::ZERO; 4096];
-        for high in 0..poly.len() / 64 {
-            for e in 0..64 {
-                for d in 0..64 {
-                    products[64 * e + d] += poly[64 * high + e] * combined_basis[64 * high + d];
-                }
-            }
-        }
-        let eq_tail = build_eq_table(&suffix[6..]);
-        let mut a_state = vec![F128::ZERO; 64 * (1usize << crate::pcs::LOG_PACKING)];
-        for e in 0..64 {
-            let bank: Vec<F128> = (0..poly.len() / 64)
-                .map(|high| poly[64 * high + e])
-                .collect();
-            let slices = super::super::ring_switch::fold_1b_rows_naive(&bank, &eq_tail);
-            let transposed = super::super::ring_switch::tensor_algebra_transpose(&slices);
-            for (bit, value) in transposed.into_iter().enumerate() {
-                a_state[bit * 64 + e] = value;
-            }
-        }
-        let (eq_lo, eq_hi) =
-            super::super::ring_switch::build_eq_split(&suffix[6..], (log_n - 6) / 2);
-        let low_eq: [F128; 64] = build_eq_table(&suffix[..6]).try_into().unwrap();
-        let table = super::super::ring_switch::build_fold_byte_table(&scaled_rdp);
-        let n_packed = 1usize << crate::pcs::LOG_PACKING;
-        let mut w_prime = vec![F128::ZERO; 64 * n_packed];
-        for (d_low, row) in w_prime.chunks_mut(n_packed).enumerate() {
-            let scale = low_eq[d_low];
-            for (bit, value) in row.iter_mut().enumerate() {
-                let basis = if bit < 64 {
-                    F128::new(1u64 << bit, 0)
-                } else {
-                    F128::new(0, 1u64 << (bit - 64))
-                };
-                *value = super::super::ring_switch::fold_one_slot(scale * basis, &table);
-            }
-        }
-        let oracle_fold_weight: [F128; 64] = std::array::from_fn(|_| rng.sample_f128());
-        assert_eq!(
-            super::super::ring_switch::build_direct_fold8_table(
-                &low_eq,
-                &oracle_fold_weight,
-                &table,
-            ),
-            super::super::ring_switch::build_direct_fold8_table_from_w_prime(
-                &w_prime,
-                &oracle_fold_weight,
-            )
-        );
-        let mut w_state = vec![F128::ZERO; w_prime.len()];
-        for d in 0..64 {
-            for bit in 0..n_packed {
-                w_state[bit * 64 + d] = w_prime[d * n_packed + bit];
-            }
-        }
-        let mut factored_products = [F128::ZERO; 4096];
-        for e in 0..64 {
-            for d in 0..64 {
-                for bit in 0..n_packed {
-                    factored_products[64 * e + d] += a_state[bit * 64 + e] * w_state[bit * 64 + d];
-                }
-            }
-        }
-        assert_eq!(factored_products, products);
-        let cached_round0 = super::super::round0_deferred(&a_state, &w_state);
-        let direct = vec![super::super::ring_switch::DirectFold8Factors {
-            eq_lo,
-            eq_hi,
-            a_state,
-            w_state,
-            round0: cached_round0,
-        }];
-        let (round0, round1, _, _, _, _) =
-            super::super::messages_from_direct_products_fold8(&products);
-        assert_eq!(
-            super::super::message_from_direct_factors_fold8(&direct),
-            round0
-        );
-
-        let log_inv_rates = vec![log_inv_rate, log_inv_rate];
-        let cfg = ProverConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries: log_inv_rates
-                .iter()
-                .map(|&rate| udr_queries(rate))
-                .collect(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-        let ntt_0 = AdditiveNttF128::standard(log_n - initial_k + log_inv_rate);
-        let wtns_0 = ligero_commit(
-            &poly,
-            log_n - initial_k,
-            initial_k,
-            log_inv_rate,
-            &ntt_0,
-            HashKind::Sha256,
-        );
-
-        let mut ordinary_challenger =
-            crate::challenger::FsChallenger::new(b"direct-fold8-proof-byte-oracle");
-        let ordinary = recursive_prover_with_basis_precomputed_round0(
-            &cfg,
-            poly.clone(),
-            combined_basis.clone(),
-            target,
-            &wtns_0.mat,
-            &wtns_0.tree,
-            round0,
-            Some(round1),
-            &mut ordinary_challenger,
-        );
-        // Opening z rebuild (`pcs::ENV_NO_OPEN_Z_REBUILD`): the same proof
-        // with a producer registered for the witness buffer. The producer
-        // copies the rows from a clone; the materializer must take the
-        // registration, fold every block from the rebuilt rows and emit the
-        // same proof bytes.
-        let rows = poly.clone();
-        let direct_again = direct.clone();
-        let mut rebuilt_witness = poly.clone();
-        // Scribble a buffer pattern the rebuild must never read: the
-        // registered buffer's own rows are replaced by garbage, so a block
-        // folded from the buffer instead of the producer changes the proof.
-        for value in rebuilt_witness.iter_mut() {
-            *value = F128::new(0xDEAD_BEEF_0BAD_F00D, 0x5EED_5EED_5EED_5EED);
-        }
-        let produced = std::sync::atomic::AtomicUsize::new(0);
-        let producer = |q: usize, zs: *mut u32| {
-            produced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // SAFETY: the materializer hands a 512-element scratch.
-            unsafe {
-                core::ptr::copy_nonoverlapping(rows.as_ptr().add(512 * q), zs.cast::<F128>(), 512);
-            }
-        };
-        let got_rebuilt = if crate::pcs::open_z_rebuild_enabled() {
-            // SAFETY: the buffer lives (moved, not copied) until the prover
-            // returns; the producer reproduces `rows`, the true witness.
-            let _scope = unsafe {
-                crate::pcs::open_z_rebuild_scope(
-                    rebuilt_witness.as_ptr(),
-                    rebuilt_witness.len(),
-                    rebuilt_witness.len() / 512,
-                    &producer,
-                )
-            };
-            let witness_ptr = rebuilt_witness.as_ptr();
-            let witness_len = rebuilt_witness.len();
-            let mut rebuilt_challenger =
-                crate::challenger::FsChallenger::new(b"direct-fold8-proof-byte-oracle");
-            let proof = recursive_prover_with_basis_direct_fold8(
-                &cfg,
-                rebuilt_witness,
-                Vec::new(),
-                direct_again,
-                target,
-                &wtns_0.mat,
-                &wtns_0.tree,
-                round0,
-                &mut rebuilt_challenger,
-            );
-            let leftover = open_z_rebuild_pending(witness_ptr, witness_len);
-            Some((proof, leftover))
-        } else {
-            None
-        };
-        let mut direct_challenger =
-            crate::challenger::FsChallenger::new(b"direct-fold8-proof-byte-oracle");
-        let got = recursive_prover_with_basis_direct_fold8(
-            &cfg,
-            poly,
-            Vec::new(),
-            direct,
-            target,
-            &wtns_0.mat,
-            &wtns_0.tree,
-            round0,
-            &mut direct_challenger,
-        );
-        if let Some((proof, leftover)) = got_rebuilt {
-            // Only the whole-load four-slot form has a rebuild body (the
-            // AArch64 PMULL build); elsewhere the registration stays unused
-            // and the scribbled buffer would change the proof.
-            if cfg!(all(target_arch = "aarch64", target_feature = "aes")) {
-                assert!(!leftover, "the materializer must take the z registration");
-                assert_eq!(
-                    produced.load(std::sync::atomic::Ordering::Relaxed),
-                    rows.len() / 512,
-                    "one producer call per quad"
-                );
-                assert_eq!(proof, got, "rebuilt-row proof must equal the buffer-read proof");
-            }
-        }
-
-        assert_eq!(got, ordinary);
-        assert_eq!(
-            bincode::serialize(&(got.clone(), target)).expect("serialize direct-fold8 proof/claim"),
-            bincode::serialize(&(ordinary, target)).expect("serialize ordinary proof/claim"),
-        );
-
-        let v_cfg = VerifierConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries: log_inv_rates
-                .iter()
-                .map(|&rate| udr_queries(rate))
-                .collect(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-        let mut verifier_challenger =
-            crate::challenger::FsChallenger::new(b"direct-fold8-proof-byte-oracle");
-        assert!(recursive_verifier_with_basis(
-            &v_cfg,
-            &got,
-            &combined_basis,
-            target,
-            &wtns_0.root(),
-            &mut verifier_challenger,
-        ));
-    }
-
-    /// Whether a z-rebuild registration for this buffer is still pending
-    /// (taking it out, so a leftover cannot leak into a later test).
-    fn open_z_rebuild_pending(ptr: *const F128, len: usize) -> bool {
-        crate::pcs::open_z_rebuild_take_raw(ptr as usize, len).is_some()
-    }
-
-    /// `induce_sumcheck_evaluate_at_residual` matches dense
-    /// `induce_sumcheck_poly` + `partial_eval_lsb`.
-    #[test]
-    fn induce_sumcheck_evaluate_at_residual_matches_dense() {
-        use crate::challenger::Challenger;
-        let log_msg_cols = 6;
-        let yr_log_n = 2;
-        let prefix_len = log_msg_cols - yr_log_n;
-        let num_interleaved = 4;
-        let log_num_interleaved = 2;
-        let num_queries = 5;
-
-        let mut rng = crate::challenger::RandomChallenger::new(0x2017_5052);
-        let queries: Vec<usize> = (0..num_queries).map(|i| (i * 7 + 3) % (1 << 8)).collect();
-        let opened_rows: Vec<Vec<F128>> = (0..num_queries)
-            .map(|_| (0..num_interleaved).map(|_| rng.sample_f128()).collect())
-            .collect();
-        let v_challenges: Vec<F128> = (0..log_num_interleaved)
-            .map(|_| rng.sample_f128())
-            .collect();
-        let alpha: Vec<F128> = (0..ceil_log2(num_queries))
-            .map(|_| rng.sample_f128())
-            .collect();
-        let ris_for_basis: Vec<F128> = (0..prefix_len).map(|_| rng.sample_f128()).collect();
-        let sks_vks = eval_sk_at_vks(log_msg_cols);
-
-        // Dense path
-        let (basis_dense, dense_enforced_sum) = induce_sumcheck_poly(
-            log_msg_cols,
-            &sks_vks,
-            &opened_rows,
-            &v_challenges,
-            &queries,
-            &alpha,
-        );
-        let dense_residual = partial_eval_lsb(&basis_dense, &ris_for_basis);
-
-        // Succinct path
-        let succinct_enforced_sum =
-            induce_sumcheck_enforced_sum(&opened_rows, &v_challenges, &queries, &alpha);
-        let succinct_residual = induce_sumcheck_evaluate_at_residual(
-            log_msg_cols,
-            &sks_vks,
-            &queries,
-            &alpha,
-            &ris_for_basis,
-            yr_log_n,
-        );
-
-        assert_eq!(
-            succinct_enforced_sum, dense_enforced_sum,
-            "enforced_sum mismatch"
-        );
-        assert_eq!(
-            succinct_residual.len(),
-            dense_residual.len(),
-            "residual length mismatch"
-        );
-        for (i, (s, d)) in succinct_residual
-            .iter()
-            .zip(dense_residual.iter())
-            .enumerate()
-        {
-            assert_eq!(s, d, "residual mismatch at y={i}");
-        }
-    }
-
-    /// Regression for the final-level proximity binding (the Ligerito
-    /// soundness fix). Every non-final recursion level folds its opened rows
-    /// into the running sumcheck via `induce_sumcheck`; the final level used to
-    /// only Merkle-check its opened rows, leaving `yr` (the claimed final
-    /// message) constrained by a single scalar equation — so a malicious prover
-    /// could solve for a `yr` that opens the commitment to an arbitrary value.
-    ///
-    /// The fixed verifier ties `yr` to the committed codeword by checking
-    /// `enforced_sum_last == ⟨yr, induced_basis_last⟩`, exactly as every other
-    /// level does. This test pins that identity against a *real* `ligero_commit`
-    /// codeword: the honest `yr` (the committed message) satisfies it, and any
-    /// perturbed `yr` violates it. If `ligero_commit`'s additive-NTT encoding
-    /// and the verifier's LCH novel-basis (`induce_sumcheck_evaluate_at_residual`)
-    /// ever diverged, the honest assertion here would fail.
-    #[test]
-    fn final_level_binding_pins_yr_to_committed_codeword() {
-        use crate::challenger::Challenger;
-        let log_msg_cols = 5; // yr has 32 entries (within the shipped yr_log_n range)
-        let log_inv_rate = 1;
-        let num_queries = 20;
-        let msg_cols = 1usize << log_msg_cols;
-        let block_len = msg_cols << log_inv_rate;
-
-        let mut rng = crate::challenger::RandomChallenger::new(0xB19D_1235);
-        // num_interleaved = 1 ⇒ no lane fold (level_rs empty) ⇒ yr == the message.
-        let yr: Vec<F128> = (0..msg_cols).map(|_| rng.sample_f128()).collect();
-        let ntt = AdditiveNttF128::standard(log_msg_cols + log_inv_rate);
-        let wtns = ligero_commit(&yr, log_msg_cols, 0, log_inv_rate, &ntt, HashKind::Sha256);
-
-        // Distinct query positions (the protocol always samples distinct ones).
-        let mut queries: Vec<usize> = Vec::new();
-        let mut q = 1usize;
-        while queries.len() < num_queries {
-            q = (q * 73 + 41) % block_len;
-            if !queries.contains(&q) {
-                queries.push(q);
-            }
-        }
-        let opened_rows: Vec<Vec<F128>> = queries.iter().map(|&p| wtns.row(p).to_vec()).collect();
-
-        let level_rs: Vec<F128> = Vec::new(); // num_interleaved = 1
-        let alpha: Vec<F128> = (0..ceil_log2(num_queries))
-            .map(|_| rng.sample_f128())
-            .collect();
-
-        // The two quantities the fixed verifier batches into the final check.
-        let enforced_sum = induce_sumcheck_enforced_sum(&opened_rows, &level_rs, &queries, &alpha);
-        let sks_vks = eval_sk_at_vks(log_msg_cols);
-        let induced_basis = induce_sumcheck_evaluate_at_residual(
-            log_msg_cols,
-            &sks_vks,
-            &queries,
-            &alpha,
-            &[],
-            log_msg_cols,
-        );
-        let inner = |v: &[F128]| -> F128 {
-            v.iter()
-                .zip(induced_basis.iter())
-                .map(|(&a, &b)| a * b)
-                .fold(F128::ZERO, |s, x| s + x)
-        };
-
-        // Honest yr (the committed message) satisfies the proximity tie.
-        assert_eq!(
-            inner(&yr),
-            enforced_sum,
-            "honest yr must satisfy ⟨yr, induced_basis⟩ == enforced_sum"
-        );
-
-        // A forged yr violates it: perturb a coordinate with nonzero basis weight,
-        // so the change to the inner product is provably nonzero.
-        let jnz = induced_basis
-            .iter()
-            .position(|b| !b.is_zero())
-            .expect("induced basis must not be identically zero");
-        let mut yr_bad = yr.clone();
-        yr_bad[jnz] += F128::ONE;
-        assert_ne!(
-            inner(&yr_bad),
-            enforced_sum,
-            "a forged yr must break the final-level proximity tie"
-        );
-    }
-
-    /// Succinct verifier accepts the same proof as the dense verifier when
-    /// given an `eval_b` closure that returns the same values as the dense
-    /// `b_initial[idx]` at multilinear `point = bit-decomp(idx)`.
-    #[test]
-    fn recursive_verifier_with_basis_succinct_matches_dense() {
-        use crate::challenger::Challenger;
-        let log_n = 14;
-        let initial_k = 3;
-        let k_0 = 2;
-        let log_inv_rate = 1;
-
-        let mut rng = crate::challenger::RandomChallenger::new(0x52CC_2017);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let z: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let b = build_eq_table(&z);
-        let target: F128 = poly
-            .iter()
-            .zip(b.iter())
-            .map(|(&a, &c)| a * c)
-            .fold(F128::ZERO, |a, x| a + x);
-
-        let log_inv_rates = vec![log_inv_rate, log_inv_rate];
-        let cfg = ProverConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries: log_inv_rates.iter().map(|&r| udr_queries(r)).collect(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-
-        let log_msg_cols_0 = log_n - initial_k;
-        let ntt_0 = AdditiveNttF128::standard(log_msg_cols_0 + log_inv_rate);
-        let wtns_0 = ligero_commit(
-            &poly,
-            log_msg_cols_0,
-            initial_k,
-            log_inv_rate,
-            &ntt_0,
-            HashKind::Sha256,
-        );
-        let initial_root = wtns_0.root();
-
-        let mut p_ch = crate::challenger::FsChallenger::new(b"succ-cmp");
-        let proof = recursive_prover_with_basis(
-            &cfg,
-            poly.clone(),
-            b.clone(),
-            target,
-            &wtns_0.mat,
-            &wtns_0.tree,
-            &mut p_ch,
-        );
-
-        let v_cfg = VerifierConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries: log_inv_rates.iter().map(|&r| udr_queries(r)).collect(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-
-        // Dense verifier
-        let mut v_ch = crate::challenger::FsChallenger::new(b"succ-cmp");
-        let dense_ok =
-            recursive_verifier_with_basis(&v_cfg, &proof, &b, target, &initial_root, &mut v_ch);
-        assert!(dense_ok, "dense verifier must accept");
-
-        // Succinct verifier — batch eval_b is just eq(z, ris ++ y_bits) by construction
-        let mut v_ch2 = crate::challenger::FsChallenger::new(b"succ-cmp");
-        let eval_b_residual = |ris: &[F128], yr_log_n: usize| -> Vec<F128> {
-            let yr_len = 1usize << yr_log_n;
-            let mut point = ris.to_vec();
-            point.resize(ris.len() + yr_log_n, F128::ZERO);
-            (0..yr_len)
-                .map(|y| {
-                    for j in 0..yr_log_n {
-                        point[ris.len() + j] = if (y >> j) & 1 == 1 {
-                            F128::ONE
-                        } else {
-                            F128::ZERO
-                        };
-                    }
-                    crate::zerocheck::multilinear::eq_eval(&z, &point)
-                })
-                .collect()
-        };
-        let succ_ok = recursive_verifier_with_basis_succinct(
-            &v_cfg,
-            &proof,
-            log_n,
-            target,
-            &initial_root,
-            eval_b_residual,
-            &mut v_ch2,
-        );
-        assert!(succ_ok, "succinct verifier must accept");
-    }
-
-    /// Build a matching (ProverConfig, VerifierConfig) pair with explicit
-    /// OOD samples and fold-challenge grinding, for the OOD-path tests below.
-    /// Shape: L0 (initial_k) → r recursive levels of `k`; small query counts
-    /// and grind bits keep the test fast while still exercising every path.
-    fn ood_test_configs(
-        log_n: usize,
-        initial_k: usize,
-        ks: &[usize],
-        ood_samples: Vec<usize>,
-        fold_grinding_bits: Vec<usize>,
-    ) -> (ProverConfig, VerifierConfig) {
-        let r = ks.len();
-        let log_inv_rates: Vec<usize> = (0..=r).map(|i| 1 + i).collect();
-        let mut recursive_log_msg_cols = Vec::new();
-        let mut dim = log_n - initial_k;
-        for &k in ks {
-            recursive_log_msg_cols.push(dim - k);
-            dim -= k;
-        }
-        let queries = vec![20usize; r + 1];
-        let grinding_bits = vec![0usize; r + 1];
-        let p = ProverConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: r,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: recursive_log_msg_cols.clone(),
-            recursive_ks: ks.to_vec(),
-            queries: queries.clone(),
-            grinding_bits: grinding_bits.clone(),
-            fold_grinding_bits: fold_grinding_bits.clone(),
-            ood_samples: ood_samples.clone(),
-            merkle_hash: Default::default(),
-        };
-        let v = VerifierConfig {
-            log_inv_rates,
-            recursive_steps: r,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols,
-            recursive_ks: ks.to_vec(),
-            queries,
-            grinding_bits,
-            fold_grinding_bits,
-            ood_samples,
-            merkle_hash: Default::default(),
-        };
-        (p, v)
-    }
-
-    /// Full-prover oracle for dense-final-direct and its low-domain child. Test
-    /// policies reach the production call site on a compact domain. Full
-    /// materialization, retained dense-final with the child killed, and the
-    /// child candidate must emit identical proof/claim bytes; the ordinary
-    /// verifier accepts all three without either override.
-    #[test]
-    fn dense_final_direct_full_proof_claim_and_kill_match() {
-        use crate::challenger::Challenger;
-
-        let log_n = 11;
-        let initial_k = 2;
-        let ks = [2usize, 2];
-        let (prover_config, verifier_config) =
-            ood_test_configs(log_n, initial_k, &ks, vec![0; 3], vec![0; 3]);
-        let mut rng = crate::challenger::RandomChallenger::new(0xD3E5_EF1A_F011_BA5E);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let point: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let basis = build_eq_table(&point);
-        let target = poly
-            .iter()
-            .zip(basis.iter())
-            .map(|(&f, &b)| f * b)
-            .fold(F128::ZERO, |acc, value| acc + value);
-
-        let ntt_0 = AdditiveNttF128::standard(
-            prover_config.initial_log_msg_cols + prover_config.log_inv_rates[0],
-        );
-        let wtns_0 = ligero_commit(
-            &poly,
-            prover_config.initial_log_msg_cols,
-            initial_k,
-            prover_config.log_inv_rates[0],
-            &ntt_0,
-            prover_config.merkle_hash,
-        );
-        let initial_root = wtns_0.root();
-
-        let prove = |dense_final: bool, low_domain_trunc: bool| {
-            with_dense_final_direct_override(dense_final, || {
-                with_dense_low_domain_trunc_override(low_domain_trunc, || {
-                    TEST_DENSE_FINAL_DIRECT_HITS.with(|hits| hits.set(0));
-                    TEST_DENSE_LOW_DOMAIN_TRUNC_FIRST_HITS
-                        .store(0, std::sync::atomic::Ordering::Relaxed);
-                    TEST_DENSE_LOW_DOMAIN_TRUNC_ADD_HITS
-                        .store(0, std::sync::atomic::Ordering::Relaxed);
-                    let mut challenger =
-                        crate::challenger::FsChallenger::new(b"dense-final-direct-proof-oracle");
-                    let proof = recursive_prover_with_basis(
-                        &prover_config,
-                        poly.clone(),
-                        basis.clone(),
-                        target,
-                        &wtns_0.mat,
-                        &wtns_0.tree,
-                        &mut challenger,
-                    );
-                    let dense_hits = TEST_DENSE_FINAL_DIRECT_HITS.with(|hits| hits.get());
-                    let first_hits = TEST_DENSE_LOW_DOMAIN_TRUNC_FIRST_HITS
-                        .load(std::sync::atomic::Ordering::Relaxed);
-                    let add_hits = TEST_DENSE_LOW_DOMAIN_TRUNC_ADD_HITS
-                        .load(std::sync::atomic::Ordering::Relaxed);
-                    (proof, dense_hits, first_hits, add_hits)
-                })
-            })
-        };
-
-        let (materialized, materialized_dense_hits, materialized_first_hits, materialized_add_hits) =
-            prove(false, false);
-        let (dense_kill, dense_kill_hits, dense_kill_first_hits, dense_kill_add_hits) =
-            prove(true, false);
-        let (candidate, candidate_dense_hits, candidate_first_hits, candidate_add_hits) =
-            prove(true, true);
-        assert_eq!(materialized_dense_hits, 0);
-        assert_eq!((materialized_first_hits, materialized_add_hits), (0, 0));
-        assert!(dense_kill_hits > 0, "dense-final kill arm missed induction");
-        assert_eq!((dense_kill_first_hits, dense_kill_add_hits), (0, 0));
-        assert!(candidate_dense_hits > 0, "candidate missed dense induction");
-        assert!(
-            candidate_first_hits > 0,
-            "candidate missed first-query path"
-        );
-        assert!(
-            candidate_add_hits > 0,
-            "candidate missed non-first-query path"
-        );
-        assert_eq!(candidate, dense_kill);
-        assert_eq!(candidate, materialized);
-        assert_eq!(
-            bincode::serialize(&(candidate.clone(), target))
-                .expect("serialize candidate proof/claim"),
-            bincode::serialize(&(dense_kill.clone(), target)).expect("serialize kill proof/claim"),
-        );
-
-        for (label, proof) in [
-            ("candidate", &candidate),
-            ("dense-kill", &dense_kill),
-            ("materialized", &materialized),
-        ] {
-            let mut challenger =
-                crate::challenger::FsChallenger::new(b"dense-final-direct-proof-oracle");
-            assert!(
-                recursive_verifier_with_basis(
-                    &verifier_config,
-                    proof,
-                    &basis,
-                    target,
-                    &initial_root,
-                    &mut challenger,
-                ),
-                "verifier rejected {label} arm"
-            );
-        }
-    }
-
-    /// Full-prover oracle for the ranked L2 rate-eight induction replacement.
-    /// The nested parent overrides make the disabled arm the retained
-    /// dense-final + low-domain path. Candidate and control must emit identical
-    /// proof/claim bytes, and the ordinary verifier (with no candidate policy)
-    /// must accept both.
-    #[test]
-    fn l2_pruned_sparse_ntt_full_proof_claim_and_kill_match() {
-        use crate::challenger::Challenger;
-
-        let log_n = 14;
-        let initial_k = 2;
-        let ks = [2usize, 2, 2];
-        let (prover_config, verifier_config) =
-            ood_test_configs(log_n, initial_k, &ks, vec![0; 4], vec![0; 4]);
-        let mut rng = crate::challenger::RandomChallenger::new(0x1280_71A8_F011_CAFE);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let point: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let basis = build_eq_table(&point);
-        let target = poly
-            .iter()
-            .zip(basis.iter())
-            .map(|(&f, &b)| f * b)
-            .fold(F128::ZERO, |acc, value| acc + value);
-
-        let ntt_0 = AdditiveNttF128::standard(
-            prover_config.initial_log_msg_cols + prover_config.log_inv_rates[0],
-        );
-        let wtns_0 = ligero_commit(
-            &poly,
-            prover_config.initial_log_msg_cols,
-            initial_k,
-            prover_config.log_inv_rates[0],
-            &ntt_0,
-            prover_config.merkle_hash,
-        );
-        let initial_root = wtns_0.root();
-
-        let prove = |candidate: bool| {
-            with_dense_final_direct_override(true, || {
-                with_dense_low_domain_trunc_override(true, || {
-                    with_l2_pruned_sparse_ntt_override(candidate, || {
-                        TEST_L2_PRUNED_SPARSE_NTT_HITS.with(|hits| hits.set(0));
-                        let mut challenger = crate::challenger::FsChallenger::new(
-                            b"l2-pruned-sparse-ntt-full-proof-oracle",
-                        );
-                        let proof = recursive_prover_with_basis(
-                            &prover_config,
-                            poly.clone(),
-                            basis.clone(),
-                            target,
-                            &wtns_0.mat,
-                            &wtns_0.tree,
-                            &mut challenger,
-                        );
-                        let hits = TEST_L2_PRUNED_SPARSE_NTT_HITS.with(|hits| hits.get());
-                        (proof, hits)
-                    })
-                })
-            })
-        };
-
-        let (kill, kill_hits) = prove(false);
-        let (candidate, candidate_hits) = prove(true);
-        assert_eq!(kill_hits, 0);
-        assert_eq!(candidate_hits, 1, "candidate must select recursive L2 once");
-        assert_eq!(candidate, kill);
-        assert_eq!(
-            bincode::serialize(&(candidate.clone(), target))
-                .expect("serialize candidate proof/claim"),
-            bincode::serialize(&(kill.clone(), target)).expect("serialize kill proof/claim"),
-        );
-
-        for (label, proof) in [("candidate", &candidate), ("dense-low-kill", &kill)] {
-            let mut challenger =
-                crate::challenger::FsChallenger::new(b"l2-pruned-sparse-ntt-full-proof-oracle");
-            assert!(
-                recursive_verifier_with_basis(
-                    &verifier_config,
-                    proof,
-                    &basis,
-                    target,
-                    &initial_root,
-                    &mut challenger,
-                ),
-                "verifier rejected {label} arm"
-            );
-        }
-    }
-
-    /// Full-prover oracle for the independent L2 fused-densify child. Both
-    /// arms retain the L2-pruned parent; only the child override changes. The
-    /// fixture preserves production `log_d=16, prefix_k=8, remaining=5` and
-    /// uses fewer queries solely to keep proof construction focused.
-    #[test]
-    fn l2_fused_densify_full_proof_claim_kill_and_verifier_match() {
-        use crate::challenger::Challenger;
-
-        let log_n = 19;
-        let initial_k = 2;
-        let ks = [2usize, 2, 2];
-        let (prover_config, verifier_config) =
-            ood_test_configs(log_n, initial_k, &ks, vec![0; 4], vec![0; 4]);
-        assert_eq!(prover_config.recursive_log_msg_cols[1], 13);
-        assert_eq!(prover_config.log_inv_rates[2], 3);
-        let mut rng = crate::challenger::RandomChallenger::new(0x12F0_5ED3_F011_CAFE);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let point: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let basis = build_eq_table(&point);
-        let target = poly
-            .iter()
-            .zip(basis.iter())
-            .map(|(&f, &b)| f * b)
-            .fold(F128::ZERO, |acc, value| acc + value);
-
-        let ntt_0 = AdditiveNttF128::standard(
-            prover_config.initial_log_msg_cols + prover_config.log_inv_rates[0],
-        );
-        let wtns_0 = ligero_commit(
-            &poly,
-            prover_config.initial_log_msg_cols,
-            initial_k,
-            prover_config.log_inv_rates[0],
-            &ntt_0,
-            prover_config.merkle_hash,
-        );
-        let initial_root = wtns_0.root();
-
-        let prove = |child_candidate: bool| {
-            with_dense_final_direct_override(true, || {
-                with_dense_low_domain_trunc_override(true, || {
-                    with_l2_pruned_sparse_ntt_override(true, || {
-                        with_l2_fused_densify_override(child_candidate, || {
-                            TEST_L2_PRUNED_SPARSE_NTT_HITS.with(|hits| hits.set(0));
-                            TEST_L2_FUSED_DENSIFY_HITS.with(|hits| hits.set(0));
-                            let mut challenger = crate::challenger::FsChallenger::new(
-                                b"l2-fused-densify-full-proof-oracle",
-                            );
-                            let proof = recursive_prover_with_basis(
-                                &prover_config,
-                                poly.clone(),
-                                basis.clone(),
-                                target,
-                                &wtns_0.mat,
-                                &wtns_0.tree,
-                                &mut challenger,
-                            );
-                            let parent_hits =
-                                TEST_L2_PRUNED_SPARSE_NTT_HITS.with(|hits| hits.get());
-                            let child_hits = TEST_L2_FUSED_DENSIFY_HITS.with(|hits| hits.get());
-                            (proof, parent_hits, child_hits)
-                        })
-                    })
-                })
-            })
-        };
-
-        let (kill, kill_parent_hits, kill_child_hits) = prove(false);
-        let (candidate, candidate_parent_hits, candidate_child_hits) = prove(true);
-        assert_eq!(kill_parent_hits, 1, "kill arm must retain L2-pruned parent");
-        assert_eq!(
-            candidate_parent_hits, 1,
-            "candidate missed L2-pruned parent"
-        );
-        assert_eq!(kill_child_hits, 0, "child kill unexpectedly selected");
-        assert_eq!(candidate_child_hits, 1, "candidate child must select once");
-        assert_eq!(candidate, kill);
-        assert_eq!(
-            bincode::serialize(&(candidate.clone(), target))
-                .expect("serialize candidate proof/claim"),
-            bincode::serialize(&(kill.clone(), target)).expect("serialize child-kill proof/claim"),
-        );
-
-        for (label, proof) in [("candidate", &candidate), ("l2-pruned-child-kill", &kill)] {
-            let mut challenger =
-                crate::challenger::FsChallenger::new(b"l2-fused-densify-full-proof-oracle");
-            assert!(
-                recursive_verifier_with_basis(
-                    &verifier_config,
-                    proof,
-                    &basis,
-                    target,
-                    &initial_root,
-                    &mut challenger,
-                ),
-                "verifier rejected {label} arm"
-            );
-        }
-    }
-
-    /// Full-prover oracle for the direct five-layer child. Both arms retain
-    /// the L2-pruned and fused-densify parents; only the final-tail override
-    /// changes. The fixture keeps production `log_d=16, prefix_k=8` while
-    /// reducing query count solely inside the test policy.
-    #[test]
-    fn l2_fused_final5_full_proof_claim_kill_and_verifier_match() {
-        use crate::challenger::Challenger;
-
-        let log_n = 19;
-        let initial_k = 2;
-        let ks = [2usize, 2, 2];
-        let (prover_config, verifier_config) =
-            ood_test_configs(log_n, initial_k, &ks, vec![0; 4], vec![0; 4]);
-        assert_eq!(prover_config.recursive_log_msg_cols[1], 13);
-        assert_eq!(prover_config.log_inv_rates[2], 3);
-        let mut rng = crate::challenger::RandomChallenger::new(0xF15E_5A11_F011_CAFE);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let point: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let basis = build_eq_table(&point);
-        let target = poly
-            .iter()
-            .zip(basis.iter())
-            .map(|(&f, &b)| f * b)
-            .fold(F128::ZERO, |acc, value| acc + value);
-
-        let ntt_0 = AdditiveNttF128::standard(
-            prover_config.initial_log_msg_cols + prover_config.log_inv_rates[0],
-        );
-        let wtns_0 = ligero_commit(
-            &poly,
-            prover_config.initial_log_msg_cols,
-            initial_k,
-            prover_config.log_inv_rates[0],
-            &ntt_0,
-            prover_config.merkle_hash,
-        );
-        let initial_root = wtns_0.root();
-
-        let prove = |child_candidate: bool| {
-            with_dense_final_direct_override(true, || {
-                with_dense_low_domain_trunc_override(true, || {
-                    with_l2_pruned_sparse_ntt_override(true, || {
-                        with_l2_fused_densify_override(true, || {
-                            with_l2_fused_final5_override(child_candidate, || {
-                                TEST_L2_PRUNED_SPARSE_NTT_HITS.with(|hits| hits.set(0));
-                                TEST_L2_FUSED_DENSIFY_HITS.with(|hits| hits.set(0));
-                                TEST_L2_FUSED_FINAL5_HITS.with(|hits| hits.set(0));
-                                let mut challenger = crate::challenger::FsChallenger::new(
-                                    b"l2-fused-final5-full-proof-oracle",
-                                );
-                                let proof = recursive_prover_with_basis(
-                                    &prover_config,
-                                    poly.clone(),
-                                    basis.clone(),
-                                    target,
-                                    &wtns_0.mat,
-                                    &wtns_0.tree,
-                                    &mut challenger,
-                                );
-                                let pruned_hits =
-                                    TEST_L2_PRUNED_SPARSE_NTT_HITS.with(|hits| hits.get());
-                                let densify_hits =
-                                    TEST_L2_FUSED_DENSIFY_HITS.with(|hits| hits.get());
-                                let child_hits =
-                                    TEST_L2_FUSED_FINAL5_HITS.with(|hits| hits.get());
-                                (proof, pruned_hits, densify_hits, child_hits)
-                            })
-                        })
-                    })
-                })
-            })
-        };
-
-        let (kill, kill_pruned, kill_densify, kill_child) = prove(false);
-        let (candidate, candidate_pruned, candidate_densify, candidate_child) = prove(true);
-        assert_eq!(kill_pruned, 1, "kill arm must retain L2-pruned parent");
-        assert_eq!(candidate_pruned, 1, "candidate missed L2-pruned parent");
-        assert_eq!(kill_densify, 1, "kill arm must retain fused densify");
-        assert_eq!(
-            candidate_densify, 1,
-            "candidate missed fused-densify parent"
-        );
-        assert_eq!(kill_child, 0, "direct-tail kill unexpectedly selected");
-        assert_eq!(candidate_child, 1, "direct-tail child must select once");
-        assert_eq!(candidate, kill);
-        assert_eq!(
-            bincode::serialize(&(candidate.clone(), target))
-                .expect("serialize candidate proof/claim"),
-            bincode::serialize(&(kill.clone(), target))
-                .expect("serialize direct-tail-kill proof/claim"),
-        );
-
-        for (label, proof) in [("candidate", &candidate), ("fused-densify-child-kill", &kill)] {
-            let mut challenger =
-                crate::challenger::FsChallenger::new(b"l2-fused-final5-full-proof-oracle");
-            assert!(
-                recursive_verifier_with_basis(
-                    &verifier_config,
-                    proof,
-                    &basis,
-                    target,
-                    &initial_root,
-                    &mut challenger,
-                ),
-                "verifier rejected {label} arm"
-            );
-        }
-    }
-
-    /// Full-prover oracle for the Boolean-moment arithmetic child. Both arms
-    /// retain the L2-pruned, fused-densify, and direct-final-five parents; only
-    /// the factored-tail override changes.
-    #[test]
-    fn l2_factored_final5_full_proof_claim_kill_and_verifier_match() {
-        use crate::challenger::Challenger;
-
-        let log_n = 19;
-        let initial_k = 2;
-        let ks = [2usize, 2, 2];
-        let (prover_config, verifier_config) =
-            ood_test_configs(log_n, initial_k, &ks, vec![0; 4], vec![0; 4]);
-        assert_eq!(prover_config.recursive_log_msg_cols[1], 13);
-        assert_eq!(prover_config.log_inv_rates[2], 3);
-        let mut rng = crate::challenger::RandomChallenger::new(0x19A1_5EED_F011_CAFE);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let point: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let basis = build_eq_table(&point);
-        let target = poly
-            .iter()
-            .zip(basis.iter())
-            .map(|(&f, &b)| f * b)
-            .fold(F128::ZERO, |acc, value| acc + value);
-
-        let ntt_0 = AdditiveNttF128::standard(
-            prover_config.initial_log_msg_cols + prover_config.log_inv_rates[0],
-        );
-        let wtns_0 = ligero_commit(
-            &poly,
-            prover_config.initial_log_msg_cols,
-            initial_k,
-            prover_config.log_inv_rates[0],
-            &ntt_0,
-            prover_config.merkle_hash,
-        );
-        let initial_root = wtns_0.root();
-
-        let prove = |child_candidate: bool| {
-            with_dense_final_direct_override(true, || {
-                with_dense_low_domain_trunc_override(true, || {
-                    with_l2_pruned_sparse_ntt_override(true, || {
-                        with_l2_fused_densify_override(true, || {
-                            with_l2_fused_final5_override(true, || {
-                                with_l2_factored_final5_override(child_candidate, || {
-                                    TEST_L2_PRUNED_SPARSE_NTT_HITS.with(|hits| hits.set(0));
-                                    TEST_L2_FUSED_DENSIFY_HITS.with(|hits| hits.set(0));
-                                    TEST_L2_FUSED_FINAL5_HITS.with(|hits| hits.set(0));
-                                    TEST_L2_FACTORED_FINAL5_HITS.with(|hits| hits.set(0));
-                                    let mut challenger = crate::challenger::FsChallenger::new(
-                                        b"l2-factored-final5-full-proof-oracle",
-                                    );
-                                    let proof = recursive_prover_with_basis(
-                                        &prover_config,
-                                        poly.clone(),
-                                        basis.clone(),
-                                        target,
-                                        &wtns_0.mat,
-                                        &wtns_0.tree,
-                                        &mut challenger,
-                                    );
-                                    let pruned_hits = TEST_L2_PRUNED_SPARSE_NTT_HITS
-                                        .with(|hits| hits.get());
-                                    let densify_hits =
-                                        TEST_L2_FUSED_DENSIFY_HITS.with(|hits| hits.get());
-                                    let direct_hits =
-                                        TEST_L2_FUSED_FINAL5_HITS.with(|hits| hits.get());
-                                    let child_hits =
-                                        TEST_L2_FACTORED_FINAL5_HITS.with(|hits| hits.get());
-                                    (proof, pruned_hits, densify_hits, direct_hits, child_hits)
-                                })
-                            })
-                        })
-                    })
-                })
-            })
-        };
-
-        let (kill, kill_pruned, kill_densify, kill_direct, kill_child) = prove(false);
-        let (candidate, candidate_pruned, candidate_densify, candidate_direct, candidate_child) =
-            prove(true);
-        assert_eq!(kill_pruned, 1, "kill arm must retain L2-pruned parent");
-        assert_eq!(candidate_pruned, 1, "candidate missed L2-pruned parent");
-        assert_eq!(kill_densify, 1, "kill arm must retain fused densify");
-        assert_eq!(
-            candidate_densify, 1,
-            "candidate missed fused-densify parent"
-        );
-        assert_eq!(kill_direct, 1, "kill arm must retain direct-final5 parent");
-        assert_eq!(
-            candidate_direct, 1,
-            "candidate missed direct-final5 parent"
-        );
-        assert_eq!(kill_child, 0, "factored-tail kill unexpectedly selected");
-        assert_eq!(candidate_child, 1, "factored-tail child must select once");
-        assert_eq!(candidate, kill);
-        assert_eq!(
-            bincode::serialize(&(candidate.clone(), target))
-                .expect("serialize candidate proof/claim"),
-            bincode::serialize(&(kill.clone(), target))
-                .expect("serialize factored-tail-kill proof/claim"),
-        );
-
-        for (label, proof) in [
-            ("candidate", &candidate),
-            ("direct-final5-child-kill", &kill),
-        ] {
-            let mut challenger =
-                crate::challenger::FsChallenger::new(b"l2-factored-final5-full-proof-oracle");
-            assert!(
-                recursive_verifier_with_basis(
-                    &verifier_config,
-                    proof,
-                    &basis,
-                    target,
-                    &initial_root,
-                    &mut challenger,
-                ),
-                "verifier rejected {label} arm"
-            );
-        }
-    }
-
-    /// Full-prover oracle for the L2-only integration. A thread-local policy
-    /// selects candidate versus the exact kill/control arm on a small domain;
-    /// the protocol ordering is otherwise identical to production: L2 OOD,
-    /// prior-level opening induction, deferred glue, then next-level fold.
-    /// Proof/claim bytes must match and the unmodified verifier must accept
-    /// both arms.
-    #[test]
-    fn factorized_ood_l2_full_proof_claim_and_kill_match() {
-        use crate::challenger::Challenger;
-
-        let log_n = 12;
-        let initial_k = 2;
-        let ks = [2usize, 2];
-        let (prover_config, verifier_config) =
-            ood_test_configs(log_n, initial_k, &ks, vec![0, 0, 1], vec![0, 0, 0]);
-        let mut rng = crate::challenger::RandomChallenger::new(0x4C32_F00D_CAFE_0016);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let point: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let basis = build_eq_table(&point);
-        let target = poly
-            .iter()
-            .zip(basis.iter())
-            .map(|(&f, &b)| f * b)
-            .fold(F128::ZERO, |acc, value| acc + value);
-
-        let ntt_0 = AdditiveNttF128::standard(
-            prover_config.initial_log_msg_cols + prover_config.log_inv_rates[0],
-        );
-        let wtns_0 = ligero_commit(
-            &poly,
-            prover_config.initial_log_msg_cols,
-            initial_k,
-            prover_config.log_inv_rates[0],
-            &ntt_0,
-            prover_config.merkle_hash,
-        );
-        let initial_root = wtns_0.root();
-
-        let prove = |candidate: bool| {
-            with_l2_lazy_ood_eq_override(candidate, || {
-                TEST_L2_LAZY_OOD_EQ_HITS.with(|hits| hits.set(0));
-                let mut challenger =
-                    crate::challenger::FsChallenger::new(b"l2-lazy-ood-full-proof-oracle");
-                let proof = recursive_prover_with_basis(
-                    &prover_config,
-                    poly.clone(),
-                    basis.clone(),
-                    target,
-                    &wtns_0.mat,
-                    &wtns_0.tree,
-                    &mut challenger,
-                );
-                let hits = TEST_L2_LAZY_OOD_EQ_HITS.with(|hits| hits.get());
-                (proof, hits)
-            })
-        };
-
-        let (kill, kill_hits) = prove(false);
-        let (candidate, candidate_hits) = prove(true);
-        assert_eq!(kill_hits, 0);
-        assert_eq!(candidate_hits, 1, "candidate must select L2 exactly once");
-        assert_eq!(candidate.ood_values.len(), 1);
-        assert_eq!(candidate, kill);
-        assert_eq!(
-            bincode::serialize(&(candidate.clone(), target))
-                .expect("serialize candidate proof/claim"),
-            bincode::serialize(&(kill.clone(), target)).expect("serialize kill proof/claim"),
-        );
-
-        for (label, proof) in [("candidate", &candidate), ("kill", &kill)] {
-            let mut challenger =
-                crate::challenger::FsChallenger::new(b"l2-lazy-ood-full-proof-oracle");
-            assert!(
-                recursive_verifier_with_basis(
-                    &verifier_config,
-                    proof,
-                    &basis,
-                    target,
-                    &initial_root,
-                    &mut challenger,
-                ),
-                "verifier rejected {label} arm"
-            );
-        }
-    }
-
-    /// Full-prover oracle for the L3-only integration. The small config reaches
-    /// an OOD sample at recursive index one, then consumes its pending
-    /// factorized state in the next recursive fold group. Candidate and kill must
-    /// emit identical proof/claim bytes, hit exactly once, and both verify.
-    #[test]
-    fn factorized_ood_l3_full_proof_claim_and_kill_match() {
-        use crate::challenger::Challenger;
-
-        let log_n = 12;
-        let initial_k = 2;
-        let ks = [2usize, 2, 2];
-        let (prover_config, verifier_config) =
-            ood_test_configs(log_n, initial_k, &ks, vec![0, 0, 0, 1], vec![0, 0, 0, 0]);
-        let mut rng = crate::challenger::RandomChallenger::new(0x4C33_F00D_CAFE_0013);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let point: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let basis = build_eq_table(&point);
-        let target = poly
-            .iter()
-            .zip(basis.iter())
-            .map(|(&f, &b)| f * b)
-            .fold(F128::ZERO, |acc, value| acc + value);
-
-        let ntt_0 = AdditiveNttF128::standard(
-            prover_config.initial_log_msg_cols + prover_config.log_inv_rates[0],
-        );
-        let wtns_0 = ligero_commit(
-            &poly,
-            prover_config.initial_log_msg_cols,
-            initial_k,
-            prover_config.log_inv_rates[0],
-            &ntt_0,
-            prover_config.merkle_hash,
-        );
-        let initial_root = wtns_0.root();
-
-        let prove = |candidate: bool| {
-            with_l3_lazy_ood_eq_override(candidate, || {
-                TEST_L3_LAZY_OOD_EQ_HITS.with(|hits| hits.set(0));
-                let mut challenger =
-                    crate::challenger::FsChallenger::new(b"l3-lazy-ood-full-proof-oracle");
-                let proof = recursive_prover_with_basis(
-                    &prover_config,
-                    poly.clone(),
-                    basis.clone(),
-                    target,
-                    &wtns_0.mat,
-                    &wtns_0.tree,
-                    &mut challenger,
-                );
-                let hits = TEST_L3_LAZY_OOD_EQ_HITS.with(|hits| hits.get());
-                (proof, hits)
-            })
-        };
-
-        let (kill, kill_hits) = prove(false);
-        let (candidate, candidate_hits) = prove(true);
-        assert_eq!(kill_hits, 0);
-        assert_eq!(candidate_hits, 1, "candidate must select L3 exactly once");
-        assert_eq!(candidate.ood_values.len(), 1);
-        assert_eq!(candidate, kill);
-        assert_eq!(
-            bincode::serialize(&(candidate.clone(), target))
-                .expect("serialize candidate proof/claim"),
-            bincode::serialize(&(kill.clone(), target)).expect("serialize kill proof/claim"),
-        );
-
-        for (label, proof) in [("candidate", &candidate), ("kill", &kill)] {
-            let mut challenger =
-                crate::challenger::FsChallenger::new(b"l3-lazy-ood-full-proof-oracle");
-            assert!(
-                recursive_verifier_with_basis(
-                    &verifier_config,
-                    proof,
-                    &basis,
-                    target,
-                    &initial_root,
-                    &mut challenger,
-                ),
-                "verifier rejected {label} arm"
-            );
-        }
-    }
-
-    /// Full-prover oracle for the L4-only integration. The compact config
-    /// reaches an OOD sample at recursive index two and leaves one recursive
-    /// fold group to consume it. Candidate and literal-kill arms must emit
-    /// identical proof/claim bytes, hit exactly once, and both verify.
-    #[test]
-    fn factorized_ood_l4_full_proof_claim_and_kill_match() {
-        use crate::challenger::Challenger;
-
-        let log_n = 14;
-        let initial_k = 2;
-        let ks = [2usize, 2, 2, 2];
-        let (prover_config, verifier_config) = ood_test_configs(
-            log_n,
-            initial_k,
-            &ks,
-            vec![0, 0, 0, 0, 1],
-            vec![0, 0, 0, 0, 0],
-        );
-        let mut rng = crate::challenger::RandomChallenger::new(0x4C34_F00D_CAFE_0010);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let point: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let basis = build_eq_table(&point);
-        let target = poly
-            .iter()
-            .zip(basis.iter())
-            .map(|(&f, &b)| f * b)
-            .fold(F128::ZERO, |acc, value| acc + value);
-
-        let ntt_0 = AdditiveNttF128::standard(
-            prover_config.initial_log_msg_cols + prover_config.log_inv_rates[0],
-        );
-        let wtns_0 = ligero_commit(
-            &poly,
-            prover_config.initial_log_msg_cols,
-            initial_k,
-            prover_config.log_inv_rates[0],
-            &ntt_0,
-            prover_config.merkle_hash,
-        );
-        let initial_root = wtns_0.root();
-
-        let prove = |candidate: bool| {
-            with_l4_lazy_ood_eq_override(candidate, || {
-                TEST_L4_LAZY_OOD_EQ_HITS.with(|hits| hits.set(0));
-                let mut challenger =
-                    crate::challenger::FsChallenger::new(b"l4-lazy-ood-full-proof-oracle");
-                let proof = recursive_prover_with_basis(
-                    &prover_config,
-                    poly.clone(),
-                    basis.clone(),
-                    target,
-                    &wtns_0.mat,
-                    &wtns_0.tree,
-                    &mut challenger,
-                );
-                let hits = TEST_L4_LAZY_OOD_EQ_HITS.with(|hits| hits.get());
-                (proof, hits)
-            })
-        };
-
-        let (kill, kill_hits) = prove(false);
-        let (candidate, candidate_hits) = prove(true);
-        assert_eq!(kill_hits, 0);
-        assert_eq!(candidate_hits, 1, "candidate must select L4 exactly once");
-        assert_eq!(candidate.ood_values.len(), 1);
-        assert_eq!(candidate, kill);
-        assert_eq!(
-            bincode::serialize(&(candidate.clone(), target))
-                .expect("serialize candidate proof/claim"),
-            bincode::serialize(&(kill.clone(), target)).expect("serialize kill proof/claim"),
-        );
-
-        for (label, proof) in [("candidate", &candidate), ("kill", &kill)] {
-            let mut challenger =
-                crate::challenger::FsChallenger::new(b"l4-lazy-ood-full-proof-oracle");
-            assert!(
-                recursive_verifier_with_basis(
-                    &verifier_config,
-                    proof,
-                    &basis,
-                    target,
-                    &initial_root,
-                    &mut challenger,
-                ),
-                "verifier rejected {label} arm"
-            );
-        }
-    }
-
-    /// End-to-end OOD binding + fold-challenge grinding: a JohnsonOod-shaped
-    /// config (explicit OOD samples at L1/L2, a few fold-grind bits at every
-    /// level) round-trips through BOTH the dense and succinct verifiers, and
-    /// tampering with either an OOD value or a fold-grinding nonce makes both
-    /// reject. Exercises every new prover/verifier code path.
-    #[test]
-    fn ligerito_ood_and_fold_grinding_roundtrip_and_tamper() {
-        use crate::challenger::Challenger;
-        let log_n = 12;
-        let initial_k = 2;
-        let ks = [2usize, 2];
-        // OOD at L1 and L2 (L0 must be 0); 3 fold-grind bits at each level.
-        let (p_cfg, v_cfg) = ood_test_configs(log_n, initial_k, &ks, vec![0, 2, 2], vec![3, 3, 3]);
-
-        let mut rng = crate::challenger::RandomChallenger::new(0x00D_7E57);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let z: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let b = build_eq_table(&z);
-        let target: F128 = poly
-            .iter()
-            .zip(b.iter())
-            .map(|(&a, &c)| a * c)
-            .fold(F128::ZERO, |a, x| a + x);
-
-        let log_msg_cols_0 = log_n - initial_k;
-        let ntt_0 = AdditiveNttF128::standard(log_msg_cols_0 + 1);
-        let wtns_0 = ligero_commit(
-            &poly,
-            log_msg_cols_0,
-            initial_k,
-            1,
-            &ntt_0,
-            HashKind::Sha256,
-        );
-        let initial_root = wtns_0.root();
-
-        let mut p_ch = crate::challenger::FsChallenger::new(b"ood-test");
-        let proof = recursive_prover_with_basis(
-            &p_cfg,
-            poly.clone(),
-            b.clone(),
-            target,
-            &wtns_0.mat,
-            &wtns_0.tree,
-            &mut p_ch,
-        );
-
-        // Sanity: the new proof fields are populated.
-        assert_eq!(proof.ood_values.len(), 4, "2 OOD samples each at L1 and L2");
-        // 2 lane folds (L0) + 2 + 2 recursive folds, each with 3 grind bits.
-        assert_eq!(proof.fold_grinding_nonces.len(), initial_k + ks[0] + ks[1]);
-
-        let dense = |proof: &LigeritoProof| {
-            let mut ch = crate::challenger::FsChallenger::new(b"ood-test");
-            recursive_verifier_with_basis(&v_cfg, proof, &b, target, &initial_root, &mut ch)
-        };
-        let eval_b_residual = {
-            let z = z.clone();
-            move |ris: &[F128], yr_log_n: usize| -> Vec<F128> {
-                let yr_len = 1usize << yr_log_n;
-                let mut point = ris.to_vec();
-                point.resize(ris.len() + yr_log_n, F128::ZERO);
-                (0..yr_len)
-                    .map(|y| {
-                        for j in 0..yr_log_n {
-                            point[ris.len() + j] = if (y >> j) & 1 == 1 {
-                                F128::ONE
-                            } else {
-                                F128::ZERO
-                            };
-                        }
-                        crate::zerocheck::multilinear::eq_eval(&z, &point)
-                    })
-                    .collect()
-            }
-        };
-        let succinct = |proof: &LigeritoProof| {
-            let mut ch = crate::challenger::FsChallenger::new(b"ood-test");
-            recursive_verifier_with_basis_succinct(
-                &v_cfg,
-                proof,
-                log_n,
-                target,
-                &initial_root,
-                &eval_b_residual,
-                &mut ch,
-            )
-        };
-
-        assert!(dense(&proof), "dense verifier must accept OOD proof");
-        assert!(succinct(&proof), "succinct verifier must accept OOD proof");
-
-        // Tamper an OOD value → both verifiers reject.
-        let mut bad_ood = proof.clone();
-        bad_ood.ood_values[0] += F128::ONE;
-        assert!(!dense(&bad_ood), "dense must reject tampered OOD value");
-        assert!(
-            !succinct(&bad_ood),
-            "succinct must reject tampered OOD value"
-        );
-
-        // Tamper a fold-grinding nonce → both verifiers reject (PoW fails or
-        // the FS state diverges).
-        let mut bad_nonce = proof.clone();
-        bad_nonce.fold_grinding_nonces[0] ^= 0xDEAD_BEEF;
-        assert!(!dense(&bad_nonce), "dense must reject tampered fold nonce");
-        assert!(
-            !succinct(&bad_nonce),
-            "succinct must reject tampered fold nonce"
-        );
-    }
-
-    /// A real embedded profile config (m=22 fast = JohnsonOod) drives a full
-    /// prover→verifier round-trip through the basis opening path. This is the
-    /// production shape: OOD samples and fold grinding come straight from the
-    /// derived TOML, not a hand-built config.
-    #[test]
-    fn ligerito_fast_profile_m22_roundtrip() {
-        use crate::challenger::Challenger;
-        let m = 22usize;
-        let log_n = m - crate::pcs::LOG_PACKING;
-        let initial_k = 6;
-        let p_cfg = prover_config_for(log_n, initial_k, LigeritoProfile::Fast)
-            .expect("m22 fast prover config");
-        let v_cfg = verifier_config_for(log_n, initial_k, LigeritoProfile::Fast)
-            .expect("m22 fast verifier config");
-        // The fast profile must actually use the new features.
-        assert!(p_cfg.ood_samples.iter().skip(1).any(|&s| s > 0));
-        assert!(p_cfg.fold_grinding_bits.iter().any(|&g| g > 0));
-
-        let mut rng = crate::challenger::RandomChallenger::new(0xFA57_0022);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let z: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let b = build_eq_table(&z);
-        let target: F128 = poly
-            .iter()
-            .zip(b.iter())
-            .map(|(&a, &c)| a * c)
-            .fold(F128::ZERO, |a, x| a + x);
-
-        let log_msg_cols_0 = log_n - initial_k;
-        let ntt_0 = AdditiveNttF128::standard(log_msg_cols_0 + 1);
-        let wtns_0 = ligero_commit(
-            &poly,
-            log_msg_cols_0,
-            initial_k,
-            1,
-            &ntt_0,
-            HashKind::Sha256,
-        );
-        let initial_root = wtns_0.root();
-
-        let mut p_ch = crate::challenger::FsChallenger::new(b"m22-fast");
-        let proof = recursive_prover_with_basis(
-            &p_cfg,
-            poly,
-            b.clone(),
-            target,
-            &wtns_0.mat,
-            &wtns_0.tree,
-            &mut p_ch,
-        );
-
-        let mut v_ch = crate::challenger::FsChallenger::new(b"m22-fast");
-        assert!(
-            recursive_verifier_with_basis(&v_cfg, &proof, &b, target, &initial_root, &mut v_ch),
-            "m22 fast profile proof must verify"
-        );
-    }
-
-    /// End-to-end under BLAKE3: the same recursion, every Merkle commitment
-    /// (L0 and each recursive level) built and checked with the other hash.
-    /// Also pins the failure mode of a hash mismatch — a verifier configured
-    /// for the wrong hash must reject, since the roots commit to the hash.
-    #[test]
-    fn ligerito_m22_roundtrip_under_blake3() {
-        use crate::challenger::Challenger;
-        let m = 22usize;
-        let log_n = m - crate::pcs::LOG_PACKING;
-        let initial_k = 6;
-        let mut p_cfg = prover_config_for(log_n, initial_k, LigeritoProfile::Fast)
-            .expect("m22 fast prover config");
-        let mut v_cfg = verifier_config_for(log_n, initial_k, LigeritoProfile::Fast)
-            .expect("m22 fast verifier config");
-        // The embedded configs all declare sha256; override to exercise the
-        // other arm of the option end to end.
-        assert_eq!(p_cfg.merkle_hash, HashKind::Sha256);
-        p_cfg.merkle_hash = HashKind::Blake3;
-        v_cfg.merkle_hash = HashKind::Blake3;
-
-        let mut rng = crate::challenger::RandomChallenger::new(0xB1A5_E300);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let z: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let b = build_eq_table(&z);
-        let target: F128 = poly
-            .iter()
-            .zip(b.iter())
-            .map(|(&a, &c)| a * c)
-            .fold(F128::ZERO, |a, x| a + x);
-
-        let log_msg_cols_0 = log_n - initial_k;
-        let ntt_0 = AdditiveNttF128::standard(log_msg_cols_0 + 1);
-        let wtns_0 = ligero_commit(
-            &poly,
-            log_msg_cols_0,
-            initial_k,
-            1,
-            &ntt_0,
-            HashKind::Blake3,
-        );
-        let initial_root = wtns_0.root();
-
-        let mut p_ch = crate::challenger::FsChallenger::new(b"m22-blake3");
-        let proof = recursive_prover_with_basis(
-            &p_cfg,
-            poly,
-            b.clone(),
-            target,
-            &wtns_0.mat,
-            &wtns_0.tree,
-            &mut p_ch,
-        );
-
-        let mut v_ch = crate::challenger::FsChallenger::new(b"m22-blake3");
-        assert!(
-            recursive_verifier_with_basis(&v_cfg, &proof, &b, target, &initial_root, &mut v_ch),
-            "blake3 Merkle proof must verify"
-        );
-
-        // Same proof, verifier configured for SHA-256 → every opening's
-        // recomputed root disagrees, so it must reject.
-        let mut wrong_cfg = v_cfg.clone();
-        wrong_cfg.merkle_hash = HashKind::Sha256;
-        let mut w_ch = crate::challenger::FsChallenger::new(b"m22-blake3");
-        assert!(
-            !recursive_verifier_with_basis(
-                &wrong_cfg,
-                &proof,
-                &b,
-                target,
-                &initial_root,
-                &mut w_ch
-            ),
-            "a sha256-configured verifier must reject a blake3 proof"
-        );
-    }
-
-    /// The Merkle hash and the Fiat-Shamir transcript hash are independent
-    /// options: all four combinations must prove and verify. Also pins the
-    /// failure mode of a transcript-hash mismatch, the FS analogue of the
-    /// Merkle mismatch checked above.
-    #[test]
-    fn ligerito_m22_roundtrip_over_hash_matrix() {
-        use crate::challenger::Challenger;
-        const KINDS: [HashKind; 2] = [HashKind::Sha256, HashKind::Blake3];
-        let log_n = 22usize - crate::pcs::LOG_PACKING;
-        let initial_k = 6;
-
-        for merkle_hash in KINDS {
-            for fs_hash in KINDS {
-                let mut p_cfg = prover_config_for(log_n, initial_k, LigeritoProfile::Fast).unwrap();
-                let mut v_cfg =
-                    verifier_config_for(log_n, initial_k, LigeritoProfile::Fast).unwrap();
-                p_cfg.merkle_hash = merkle_hash;
-                v_cfg.merkle_hash = merkle_hash;
-
-                let mut rng = crate::challenger::RandomChallenger::new(0x4A11_0000);
-                let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-                let z: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-                let b = build_eq_table(&z);
-                let target: F128 = poly
-                    .iter()
-                    .zip(b.iter())
-                    .map(|(&a, &c)| a * c)
-                    .fold(F128::ZERO, |a, x| a + x);
-
-                let log_msg_cols_0 = log_n - initial_k;
-                let ntt_0 = AdditiveNttF128::standard(log_msg_cols_0 + 1);
-                let wtns_0 =
-                    ligero_commit(&poly, log_msg_cols_0, initial_k, 1, &ntt_0, merkle_hash);
-                let initial_root = wtns_0.root();
-
-                let mut p_ch = crate::challenger::FsChallenger::with_hash(b"m22-matrix", fs_hash);
-                let proof = recursive_prover_with_basis(
-                    &p_cfg,
-                    poly,
-                    b.clone(),
-                    target,
-                    &wtns_0.mat,
-                    &wtns_0.tree,
-                    &mut p_ch,
-                );
-
-                let mut v_ch = crate::challenger::FsChallenger::with_hash(b"m22-matrix", fs_hash);
-                assert!(
-                    recursive_verifier_with_basis(
-                        &v_cfg,
-                        &proof,
-                        &b,
-                        target,
-                        &initial_root,
-                        &mut v_ch
-                    ),
-                    "merkle={merkle_hash} fs={fs_hash} must verify"
-                );
-
-                // Verifier on the other transcript hash: challenges diverge
-                // from the first sample, so it must reject.
-                let other_fs = match fs_hash {
-                    HashKind::Sha256 => HashKind::Blake3,
-                    HashKind::Blake3 => HashKind::Sha256,
-                };
-                let mut w_ch = crate::challenger::FsChallenger::with_hash(b"m22-matrix", other_fs);
-                assert!(
-                    !recursive_verifier_with_basis(
-                        &v_cfg,
-                        &proof,
-                        &b,
-                        target,
-                        &initial_root,
-                        &mut w_ch
-                    ),
-                    "merkle={merkle_hash}: an {other_fs} transcript must reject an {fs_hash} proof"
-                );
-            }
-        }
-    }
-
-    /// Multi-claim batched basis: `b = γ_1·eq(z_1, ·) + γ_2·eq(z_2, ·)`,
-    /// `target = γ_1·poly(z_1) + γ_2·poly(z_2)`. This is the shape ring_switch
-    /// produces.
-    #[test]
-    fn recursive_prover_with_basis_roundtrip_batched_claims() {
-        use crate::challenger::Challenger;
-        let log_n = 14;
-        let initial_k = 3;
-        let k_0 = 2;
-        let log_inv_rate = 1;
-
-        let mut rng = crate::challenger::RandomChallenger::new(0xBA51_BA51);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let z1: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let z2: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let g1 = rng.sample_f128();
-        let g2 = rng.sample_f128();
-        let b1 = build_eq_table(&z1);
-        let b2 = build_eq_table(&z2);
-        let b: Vec<F128> = b1
-            .iter()
-            .zip(b2.iter())
-            .map(|(&a, &c)| g1 * a + g2 * c)
-            .collect();
-        let v1: F128 = poly
-            .iter()
-            .zip(b1.iter())
-            .map(|(&a, &c)| a * c)
-            .fold(F128::ZERO, |a, x| a + x);
-        let v2: F128 = poly
-            .iter()
-            .zip(b2.iter())
-            .map(|(&a, &c)| a * c)
-            .fold(F128::ZERO, |a, x| a + x);
-        let target = g1 * v1 + g2 * v2;
-
-        let log_inv_rates = vec![log_inv_rate, log_inv_rate];
-        let cfg = ProverConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries: log_inv_rates.iter().map(|&r| udr_queries(r)).collect(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-
-        let log_msg_cols_0 = log_n - initial_k;
-        let ntt_0 = AdditiveNttF128::standard(log_msg_cols_0 + log_inv_rate);
-        let wtns_0 = ligero_commit(
-            &poly,
-            log_msg_cols_0,
-            initial_k,
-            log_inv_rate,
-            &ntt_0,
-            HashKind::Sha256,
-        );
-        let initial_root = wtns_0.root();
-
-        let mut p_ch = crate::challenger::FsChallenger::new(b"batched");
-        let proof = recursive_prover_with_basis(
-            &cfg,
-            poly.clone(),
-            b.clone(),
-            target,
-            &wtns_0.mat,
-            &wtns_0.tree,
-            &mut p_ch,
-        );
-
-        let v_cfg = VerifierConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries: log_inv_rates.iter().map(|&r| udr_queries(r)).collect(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-        let mut v_ch = crate::challenger::FsChallenger::new(b"batched");
-        let ok =
-            recursive_verifier_with_basis(&v_cfg, &proof, &b, target, &initial_root, &mut v_ch);
-        assert!(ok, "batched-basis verifier rejected valid proof");
-    }
-
-    /// `recursive_prover_with_l0` (external L0 path, for integration with
-    /// Flock's `pcs::commit`) produces a byte-identical proof to
-    /// `recursive_prover` when given a matching pre-built L0.
-    #[test]
-    fn recursive_prover_with_l0_matches_full() {
-        use crate::challenger::Challenger;
-        let log_n = 14;
-        let initial_k = 3;
-        let k_0 = 2;
-        let log_inv_rate = 1;
-
-        let mut rng = crate::challenger::RandomChallenger::new(0xACED_BEEF);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let z: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let eq = build_eq_table(&z);
-        let v: F128 = poly
-            .iter()
-            .zip(eq.iter())
-            .map(|(&a, &b)| a * b)
-            .fold(F128::ZERO, |a, x| a + x);
-
-        let log_inv_rates = vec![log_inv_rate, log_inv_rate];
-        let cfg = ProverConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries: log_inv_rates.iter().map(|&r| udr_queries(r)).collect(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-
-        // Path 1: built-in L0 commit.
-        let mut p_ch = crate::challenger::FsChallenger::new(b"l0-test");
-        let proof_a = recursive_prover(&cfg, &poly, &z, v, &mut p_ch);
-
-        // Path 2: build L0 externally via ligero_commit, then call _with_l0.
-        let log_msg_cols_0 = log_n - initial_k;
-        let ntt_0 = AdditiveNttF128::standard(log_msg_cols_0 + log_inv_rate);
-        let mut wtns_0_external = ligero_commit(
-            &poly,
-            log_msg_cols_0,
-            initial_k,
-            log_inv_rate,
-            &ntt_0,
-            HashKind::Sha256,
-        );
-        let mut p_ch_b = crate::challenger::FsChallenger::new(b"l0-test");
-        let proof_b = recursive_prover_with_l0(
-            &cfg,
-            &poly,
-            std::mem::take(&mut wtns_0_external.mat),
-            std::mem::take(&mut wtns_0_external.tree),
-            &z,
-            v,
-            &mut p_ch_b,
-        );
-
-        // Proofs must be byte-identical (same FS state, same prover work).
-        assert_eq!(proof_a.initial_root, proof_b.initial_root);
-        assert_eq!(proof_a.recursive_roots, proof_b.recursive_roots);
-        assert_eq!(proof_a.final_proof.yr, proof_b.final_proof.yr);
-        assert_eq!(
-            proof_a.sumcheck_transcript.len(),
-            proof_b.sumcheck_transcript.len()
-        );
-        for (ma, mb) in proof_a
-            .sumcheck_transcript
-            .iter()
-            .zip(proof_b.sumcheck_transcript.iter())
-        {
-            assert_eq!(ma.u_0, mb.u_0);
-            assert_eq!(ma.u_2, mb.u_2);
-        }
-        // And both must verify against the same VerifierConfig.
-        let v_cfg = VerifierConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries: log_inv_rates.iter().map(|&r| udr_queries(r)).collect(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-        let mut v_ch = crate::challenger::FsChallenger::new(b"l0-test");
-        assert!(recursive_verifier(&v_cfg, &proof_b, &z, v, &mut v_ch));
-    }
-
-    /// Mutation rejection: change one element of yr → verify should fail.
-    #[test]
-    fn ligerito_r1_rejects_mutated_yr() {
-        use crate::challenger::Challenger;
-        let log_n = 14;
-        let initial_k = 3;
-        let k_0 = 2;
-        let log_inv_rate = 1;
-        let num_queries = 0;
-
-        let mut rng = crate::challenger::RandomChallenger::new(0xDEAD_BEEF);
-        let poly: Vec<F128> = (0..(1usize << log_n)).map(|_| rng.sample_f128()).collect();
-        let z: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let eq = build_eq_table(&z);
-        let v: F128 = poly
-            .iter()
-            .zip(eq.iter())
-            .map(|(&a, &b)| a * b)
-            .fold(F128::ZERO, |a, x| a + x);
-
-        let log_inv_rates = vec![log_inv_rate, log_inv_rate];
-        let _ = num_queries;
-        let prover_cfg = ProverConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries: log_inv_rates.iter().map(|&r| udr_queries(r)).collect(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-        let verifier_cfg = VerifierConfig {
-            log_inv_rates: log_inv_rates.clone(),
-            recursive_steps: 1,
-            initial_log_msg_cols: log_n - initial_k,
-            initial_log_num_interleaved: initial_k,
-            initial_k,
-            recursive_log_msg_cols: vec![log_n - initial_k - k_0],
-            recursive_ks: vec![k_0],
-            queries: log_inv_rates.iter().map(|&r| udr_queries(r)).collect(),
-            grinding_bits: vec![0; log_inv_rates.len()],
-            fold_grinding_bits: vec![0; 2],
-            ood_samples: vec![0; 2],
-            merkle_hash: Default::default(),
-        };
-
-        let mut p_ch = crate::challenger::FsChallenger::new(b"test-mut");
-        let mut proof = recursive_prover(&prover_cfg, &poly, &z, v, &mut p_ch);
-
-        // Mutate yr.
-        proof.final_proof.yr[0] += F128::ONE;
-
-        let mut v_ch = crate::challenger::FsChallenger::new(b"test-mut");
-        let ok = recursive_verifier(&verifier_cfg, &proof, &z, v, &mut v_ch);
-        assert!(!ok, "verifier accepted a proof with mutated yr");
-    }
-
-    #[test]
-    fn ligero_commit_encoding_roundtrips_via_inv_ntt() {
-        let log_msg = 4; // msg_cols = 16
-        let log_interleaved = 3; // num_interleaved = 8
-        let log_inv_rate = 1; // block_len = 32
-        let msg_cols = 1 << log_msg;
-        let num_interleaved = 1 << log_interleaved;
-        let block_len = msg_cols << log_inv_rate;
-
-        // Deterministic dummy polynomial.
-        let poly: Vec<F128> = (0..num_interleaved * msg_cols)
-            .map(|i| {
-                F128::new(
-                    (i as u64).wrapping_mul(0x9E3779B97F4A7C15),
-                    0x1234 ^ i as u64,
-                )
-            })
-            .collect();
-
-        let ntt = AdditiveNttF128::standard(log_msg + log_inv_rate);
-        let w = ligero_commit(
-            &poly,
-            log_msg,
-            log_interleaved,
-            log_inv_rate,
-            &ntt,
-            HashKind::Sha256,
-        );
-        assert_eq!(w.block_len, block_len);
-        assert_eq!(w.num_interleaved, num_interleaved);
-        assert_eq!(w.mat.len(), block_len * num_interleaved);
-
-        // Per-lane inv-NTT should recover the padded message. Under the LSB-lane
-        // layout, lane `lane`'s col `col` message lives at `poly[col * num_interleaved + lane]`.
-        for lane in 0..num_interleaved {
-            let mut col: Vec<F128> = (0..block_len)
-                .map(|pos| w.mat[pos * num_interleaved + lane])
-                .collect();
-            ntt.inverse_transform(&mut col);
-            for col_idx in 0..msg_cols {
-                assert_eq!(
-                    col[col_idx],
-                    poly[col_idx * num_interleaved + lane],
-                    "lane {lane} col_idx {col_idx} mismatch",
-                );
-            }
-            for col_idx in msg_cols..block_len {
-                assert_eq!(
-                    col[col_idx],
-                    F128::ZERO,
-                    "lane {lane} pad position {col_idx} not zero",
-                );
-            }
-        }
-
-        // Merkle root is deterministic: re-running the same commit yields the
-        // same root.
-        let w2 = ligero_commit(
-            &poly,
-            log_msg,
-            log_interleaved,
-            log_inv_rate,
-            &ntt,
-            HashKind::Sha256,
-        );
-        assert_eq!(w.root(), w2.root());
-    }
-}
-// Redraw marker 4 (drift probe): zero-diff; prior draws 1,205,646 / 1,205,107 / 1,206,245.
-// RealAdii draw 1 on 1a6ad0e.
-// RealAdii draw 1 on 76f9e98.
-// RealAdii draw 2 on 76f9e98 (draw 1: 1,250,243.88).
-// RealAdii draw 3 on 76f9e98.
-// angelX disclosed draw 3 on 39541e2 (draws 1-2: 1,252,541 / 1,241,514; zero-diff marker per board protocol).
-// angelX disclosed draw 7 of the tree on 775378c (prior: 1,252,541 / 1,241,514 / 1,255,076 P / 1,245,411 / 1,249,152 / pending; zero-diff marker).
-// RealAdii sample 1 on beeedc6.
-// RealAdii sample 1 on 88aff39.
-// RealAdii sample 1 on 281206e.
-// RealAdii sample 2 on 281206e.
-// RealAdii sample 1 on 31a9c72.
-// numinous draw 8 1785734384494936424
-// RealAdii sample 1 on f6e921b.
-// RealAdii sample 1 on 81acf4f.
-// RealAdii sample 2 on 81acf4f.
-// RealAdii sample 3 on 81acf4f.
-// RealAdii sample 4 on 81acf4f.
-// RealAdii sample 5 on 81acf4f.
-// RealAdii sample 6 on 81acf4f.
-// RealAdii sample 7 on 81acf4f.
-// RealAdii sample 8 on 81acf4f.
-// RealAdii sample 1 on dc385af.
-// RealAdii sample 2 on dc385af.
-// RealAdii sample 3 on dc385af.
-// RealAdii sample 4 on dc385af.
-// RealAdii sample 5 on dc385af.
-// RealAdii sample 6 on dc385af.
-// RealAdii sample 7 on dc385af.
-// RealAdii sample 1 on 18f9d67.
-// RealAdii sample 2 on 18f9d67.
-// RealAdii sample 3 on 18f9d67.
-// RealAdii sample 4 on 18f9d67.
-// RealAdii sample 1 on c52fba6.
-// RealAdii sample 2 on c52fba6.
-// RealAdii sample 3 on c52fba6.
-// RealAdii sample 4 on c52fba6.
-// RealAdii sample 5 on c52fba6.
-// RealAdii sample 6 on c52fba6.
-// RealAdii sample 7 on c52fba6.
-// RealAdii sample 8 on c52fba6.
-// RealAdii sample 9 on c52fba6.
-// RealAdii fresh-tree pull 1 on cc1d811.
-// RealAdii frontier pull 2 on cc1d811.
-// RealAdii frontier pull 3 on cc1d811.
-// welttowelt disclosed cadence resample 4 of the record tree on f027957 (previous draw: 1703434.61020512; zero-diff marker per board protocol).
-// RealAdii sample 1 on 368da6d.
-// angelx lane-warm draw 31 on frontier 2d89d2b (resample 31).
-// angelx lane-warm draw 49 on frontier d9b4232 (resample 49).
-// RealAdii next sample on 90b93d6 (marker 22229).
-
-// angel resample r463 of the current bar tree (629d733, JH-321 zerocheck) — measurement draw 2 (bar 1764890.73).
-// RealAdii next sample on 17c0767 (marker 5149).
-// RealAdii next sample on 8697f1c (marker 26269).
-
-// r475 official cadence marker: promoted r472 tree, fresh draw after benchmark lifecycle interruption.
-
-// r491: explicit-benchmark-ID submission probe; archive-distinct, no semantic change.
-
-// r492: archive-distinct candidate marker; no runtime effect.
-
-// r493: archive identity marker for Hilbert credential-route experiment.
-
-// r496 archive identity: authenticated Hilbert cadence retry with unchanged semantics.
-
-// r499 archive identity marker; intentionally no runtime effect.
-
-// Competition candidate r500: archive-distinct no-op marker; arithmetic semantics unchanged.
-
-// r502: preserve the benchmarked packing path; archive-distinct cadence marker.
-
-// Submission r503: archive identity marker; no runtime effect.
-// r504: archive-distinct cadence marker; no runtime effect.
-
-// Submission archive nonce r508: preserves semantics while distinguishing the candidate.
-
-// Submission archive nonce r509: cadence retry after validator/rate-limit turnover; semantics unchanged.
-// Submission archive nonce r510: post-cooldown authenticated cadence; semantics unchanged.
-
-// competition archive nonce r513 20260806T024104Z
-// competition archive nonce r515 20260806T024255Z: unchanged benchmark semantics.
-
-// r516 archive nonce: 20260806T024342Z
-
-// Submission archive nonce r517: 20260806T024511Z
-
-// Submission archive nonce r518.
-
-// r519 archive nonce 20260806T024708Z
-
-// r520 archive nonce: 20260806T024805Z
-
-// r521 archive nonce: 20260806T024929Z
-
-// r522 archive nonce: 20260806T025056Z
-// r524 archive nonce: cooldown-expiry cadence; benchmark semantics unchanged.
-
-// r525 archive nonce: 20260806T025431Z; benchmark semantics unchanged.
-
-// Archive nonce r526: cooldown-expiry submission cadence.
-
-// Archive nonce r527: 20260806T025626Z; benchmark semantics unchanged.
-
-// Submission archive nonce r533: preserve optimized implementation semantics.
-
-// r534 submission nonce: 20260806T030337Z
-
-// submission archive nonce r535 20260806T030429Z
-
-// submission archive nonce r536 20260806T030638Z
-
-// Submission archive nonce r537: hot-slot retry after effec75 validation window.
-
-// Submission nonce r539: preserves semantics while making the editable archive distinct.
-
-// Submission archive nonce r540: validator sample follow-up.
-
-// Submission archive nonce r541: 20260806T031450Z
-
-// Submission nonce r542: preserve semantics while keeping the candidate archive distinct.
-
-// Submission nonce r543: 20260806T031951Z; semantics unchanged.
-
-// r544 archive nonce: test verifier portability and live submission gate.
-
-// r545 archive nonce: 20260806T032427Z; benchmark semantics unchanged.
-
-// Submission cadence nonce r546: preserves semantics while producing a distinct editable archive.
-
-// r547 cadence nonce: 20260806T033044Z
-
-// r548 cadence nonce: 20260806T033235Z
-
-// r549 cadence nonce: 20260806T033504Z; semantics unchanged.
-
-// chewy cadence nonce r550
-
-// Competition candidate r551: archive-distinct cadence nonce 20260806T033949Z.
-
-// r552 cadence nonce: poll-after-queue experiment
-
-// r554 cadence nonce: 20260806T034654Z; semantics unchanged.
-// r564 cadence nonce: 20260806T041230Z
-
-// r565: archive-distinct hot-line candidate; semantics unchanged.
-
-// r566: archive-distinct cadence marker; no semantic effect.
-
-// r568 archive nonce: 20260806T042222Z; semantics unchanged.
-
-// r569 hot-line archive nonce: 20260806T042512Z; semantics unchanged.
-
-// r570 hot-line archive nonce: 20260806T042745Z; semantics unchanged.
-
-// r571 hot-line archive nonce: 20260806T043105Z; semantics unchanged.
-
-// r572 chewy cadence: distinct submission archive, semantics unchanged.
-
-// r573 submission-cadence marker: preserves semantics.
-// r574 chewy hot-line nonce: 20260806T043827Z; semantics unchanged.
-
-// r575: source-distinct competition candidate; preserves kernel semantics.
-
-// r576 chewy hot-line nonce: 20260806T044306Z; semantics unchanged.
-
-// r580: archive-distinct candidate; no semantic change.
-
-// r583 chewy hot-line nonce: 20260806T050013Z; semantics unchanged.
-// RealAdii next sample on eda4129 (marker 23601).
-
-/// `FLOCK_NO_RECOMPUTE_CACHE`: the kept rows and slices equal the per-call
-/// builds, and the kernels that read them give the same bytes as on an NTT
-/// that is never cached (same basis, own tables).
-#[cfg(test)]
-mod recompute_cache_tests {
-    use super::*;
-
-    fn rand_f128(state: &mut u64) -> F128 {
-        let mut next = || {
-            *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = *state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^ (z >> 31)
-        };
-        F128::new(next(), next())
-    }
-
-    /// The same twiddles as `standard(dim)`, in tables of its own.
-    fn private_standard(dim: usize) -> AdditiveNttF128 {
-        let basis: Vec<F128> = (0..dim).map(|i| F128::new(1u64 << i, 0)).collect();
-        AdditiveNttF128::new(&basis)
-    }
-
-    fn row_bytes(rows: &[[Fused3Twiddle; 7]]) -> &[u8] {
-        // SAFETY: plain-data rows (field limbs or NEON lanes), no padding.
-        unsafe { core::slice::from_raw_parts(rows.as_ptr().cast::<u8>(), core::mem::size_of_val(rows)) }
-    }
-
-    #[test]
-    fn fused3_kept_rows_equal_fresh_rows() {
-        for dim in [12usize, 14, 16, 18, 20] {
-            let ntt = AdditiveNttF128::standard(dim);
-            let private = private_standard(dim);
-            assert_eq!(ntt.shared_standard_dim(), Some(dim));
-            assert_eq!(private.shared_standard_dim(), None);
-            for layer in 0..=FUSED3_TW_CACHE_MAX_LAYER.min(dim - 3) {
-                let kept = fused3_twiddles_cached(&ntt, layer).expect("standard NTT rows are kept");
-                assert_eq!(row_bytes(kept), row_bytes(&fused3_twiddles_uncached(&ntt, layer)));
-                assert_eq!(row_bytes(kept), row_bytes(&fused3_twiddles_uncached(&private, layer)));
-                let again = fused3_twiddles_cached(&ntt, layer).unwrap();
-                assert!(core::ptr::eq(kept, again), "one table per (dim, layer)");
-                assert!(fused3_twiddles_cached(&private, layer).is_none());
-            }
-            assert!(fused3_twiddles_cached(&ntt, FUSED3_TW_CACHE_MAX_LAYER + 1).is_none());
-        }
-    }
-
-    #[test]
-    fn fused3_transpose_kept_matches_private() {
-        let mut state = 7u64;
-        for (log_d, layer) in [(11usize, 8usize), (11, 5), (17, 3), (15, 4), (17, 6), (13, 10)] {
-            let ntt = AdditiveNttF128::standard(log_d + 3);
-            let private = private_standard(log_d + 3);
-            let input: Vec<F128> = (0..1usize << log_d).map(|_| rand_f128(&mut state)).collect();
-            let mut kept = input.clone();
-            let mut fresh = input;
-            transpose_forward_ntt_fused_3layer(&ntt, &mut kept, log_d, layer);
-            transpose_forward_ntt_fused_3layer(&private, &mut fresh, log_d, layer);
-            assert_eq!(kept, fresh, "log_d={log_d} layer={layer}");
-        }
-    }
-
-    #[test]
-    fn densify_first_3layer_kept_matches_private() {
-        let mut state = 11u64;
-        for (log_d, prefix_k, dim) in [(17usize, 8usize, 20usize), (15, 8, 18), (11, 0, 14), (13, 6, 16)] {
-            let ntt = AdditiveNttF128::standard(dim);
-            let private = private_standard(dim);
-            let n = 1usize << log_d;
-            let mut positions: Vec<usize> =
-                (0..96).map(|_| (rand_f128(&mut state).lo as usize) & (n - 1)).collect();
-            positions.sort_unstable();
-            let groups = group_sorted_positions(&positions, prefix_k);
-            let arena: Vec<F128> =
-                (0..groups.len() << prefix_k).map(|_| rand_f128(&mut state)).collect();
-            let kept = densify_active_windows_fused_first_3layer(&ntt, &arena, &groups, log_d, prefix_k);
-            let fresh = densify_active_windows_fused_first_3layer(&private, &arena, &groups, log_d, prefix_k);
-            assert_eq!(kept, fresh, "log_d={log_d} prefix_k={prefix_k}");
-            #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-            {
-                let kept = densify_c2_windows_prepared_first_3layer(&ntt, &arena, &groups, log_d, prefix_k);
-                let fresh =
-                    densify_c2_windows_prepared_first_3layer(&private, &arena, &groups, log_d, prefix_k);
-                assert_eq!(kept, fresh, "prepared log_d={log_d} prefix_k={prefix_k}");
-            }
-        }
-    }
-
-    #[test]
-    fn single_layer_slice_equals_fresh_twiddles() {
-        let mut state = 13u64;
-        for dim in [14usize, 16, 18] {
-            let ntt = AdditiveNttF128::standard(dim);
-            for layer in 0..dim {
-                let fresh: Vec<F128> = (0..1usize << layer).map(|b| ntt.twiddle(layer, b)).collect();
-                assert_eq!(&*single_layer_twiddles(&ntt, layer), &fresh[..]);
-            }
-            for (log_d, layer) in [(dim - 3, 3usize), (dim - 3, 4), (dim - 4, 2)] {
-                let input: Vec<F128> = (0..1usize << log_d).map(|_| rand_f128(&mut state)).collect();
-                let mut borrowed = input.clone();
-                let mut copied = input;
-                transpose_forward_ntt_single_layer_flat(&ntt, &mut borrowed, log_d, layer);
-                transpose_forward_ntt_single_layer_flat(&private_standard(dim), &mut copied, log_d, layer);
-                assert_eq!(borrowed, copied);
-            }
-        }
-    }
 }

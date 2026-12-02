@@ -417,6 +417,45 @@ impl DeferredAb<'_> {
         unreachable!("deferred A/B handles are minted by the aarch64 SIMD driver only");
     }
 
+    /// Write the z rows of quad `q` (compressions `4q..4q + 4`) into `zs` in
+    /// untransposed word-major SOA layout (`zs[4*w + j]` = u32 word `w` of
+    /// compression `4q + j`, `w = 0..484`; words `484..512` left unwritten).
+    ///
+    /// # Safety
+    /// `zs` is valid for `4 * (K / 32)` u32 writes.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+    pub(crate) unsafe fn fill_z_quad_soa(&self, q: usize, zs: *mut u32) {
+        assert!(q < self.n_quads);
+        #[cfg(target_arch = "aarch64")]
+        {
+            use witgen_simd::QuadInput;
+            let first = 4 * q;
+            // SAFETY: the scratch contract is the caller's.
+            let emit = |input: QuadInput<'_>| unsafe { witgen_simd::build_quad_z_rows_soa(input, zs) };
+            match self.spec_init {
+                Some(init) if self.gen_ilp && self.seed_in_place => {
+                    let mut slot = std::mem::MaybeUninit::uninit();
+                    emit(QuadInput::Seeded(crate::seed_pipe::gen_quad_soa_into(init, first, &mut slot)));
+                }
+                Some(init) if self.gen_ilp => {
+                    let seeded = crate::seed_pipe::gen_quad_soa(init, first);
+                    emit(QuadInput::Seeded(&seeded));
+                }
+                Some(init) => {
+                    let synth: [Compression; 4] = std::array::from_fn(|j| {
+                        crate::seed_pipe::gen_block_with(init, first + j, self.gen_ilp)
+                    });
+                    emit(QuadInput::Blocks(std::array::from_fn(|j| &synth[j])));
+                }
+                None => {
+                    emit(QuadInput::Blocks(std::array::from_fn(|j| &self.blocks[first + j])));
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        unreachable!("deferred A/B handles are minted by the aarch64 SIMD driver only");
+    }
+
     /// Produce every quad now, without scratch copies (any route that does
     /// not hand the producer to the AB precompute).
     pub(crate) fn fill_all(&self) {
@@ -3695,9 +3734,9 @@ pub(crate) mod witgen_simd {
     ) {
         unsafe {
             if ab_rebuild_enabled() {
-                build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, WZ, true, true, false, false, false>(inputs, z, a, b, sa, sb)
+                build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, WZ, true, true, false, false, false, false>(inputs, z, a, b, sa, sb)
             } else {
-                build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, false, false, false, false, false, false>(inputs, z, a, b, sa, sb)
+                build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, false, false, false, false, false, false, false>(inputs, z, a, b, sa, sb)
             }
         }
     }
@@ -3735,7 +3774,7 @@ pub(crate) mod witgen_simd {
         sb: *mut u32,
     ) {
         unsafe {
-            build_quad_split_neon_impl::<false, true, true, true, true, true, true, true, false, true>(
+            build_quad_split_neon_impl::<false, true, true, true, true, true, true, true, false, true, false>(
                 inputs,
                 core::ptr::null_mut(),
                 a,
@@ -3757,7 +3796,7 @@ pub(crate) mod witgen_simd {
     ) {
         unsafe {
             if ab_rebuild_enabled() {
-                build_quad_split_neon_impl::<false, true, PRIMED, true, true, true, true, true, false, false>(
+                build_quad_split_neon_impl::<false, true, PRIMED, true, true, true, true, true, false, false, false>(
                     inputs,
                     core::ptr::null_mut(),
                     a,
@@ -3766,7 +3805,7 @@ pub(crate) mod witgen_simd {
                     sb,
                 )
             } else {
-                build_quad_split_neon_impl::<false, true, PRIMED, true, true, false, false, false, false, false>(
+                build_quad_split_neon_impl::<false, true, PRIMED, true, true, false, false, false, false, false, false>(
                     inputs,
                     core::ptr::null_mut(),
                     a,
@@ -3821,7 +3860,7 @@ pub(crate) mod witgen_simd {
         sb: *mut u32,
     ) {
         unsafe {
-            build_quad_split_neon_impl::<false, true, true, true, true, true, true, true, false, WIDE>(
+            build_quad_split_neon_impl::<false, true, true, true, true, true, true, true, false, WIDE, false>(
                 inputs, core::ptr::null_mut(), a, b, sa, sb,
             )
         }
@@ -3843,7 +3882,7 @@ pub(crate) mod witgen_simd {
         sb: *mut u32,
     ) {
         unsafe {
-            build_quad_split_neon_impl::<false, true, PRIMED, true, true, true, true, false, false, false>(
+            build_quad_split_neon_impl::<false, true, PRIMED, true, true, true, true, false, false, false, false>(
                 inputs, core::ptr::null_mut(), a, b, sa, sb,
             )
         }
@@ -3869,7 +3908,7 @@ pub(crate) mod witgen_simd {
     #[inline(never)]
     unsafe fn build_quad_z_rows_plain_direct(inputs: QuadInput<'_>, zs: *mut u32) {
         unsafe {
-            build_quad_split_neon_impl::<true, false, false, false, true, false, true, false, true, true>(
+            build_quad_split_neon_impl::<true, false, false, false, true, false, true, false, true, true, false>(
                 inputs,
                 zs,
                 core::ptr::null_mut(),
@@ -3884,7 +3923,7 @@ pub(crate) mod witgen_simd {
     #[inline(never)]
     unsafe fn build_quad_z_rows_plain_staged(inputs: QuadInput<'_>, zs: *mut u32) {
         unsafe {
-            build_quad_split_neon_impl::<true, false, false, false, true, false, true, false, true, false>(
+            build_quad_split_neon_impl::<true, false, false, false, true, false, true, false, true, false, false>(
                 inputs,
                 zs,
                 core::ptr::null_mut(),
@@ -3892,6 +3931,41 @@ pub(crate) mod witgen_simd {
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
             )
+        }
+    }
+
+    /// Zero-transpose word-major SOA z-row builder: writes words `0..484`
+    /// straight into `zs` as sequential `uint32x4_t` pairs (`stp q, q`) with
+    /// zero `trn`/`zip` transpose shuffles and zero drain pass.
+    #[inline(never)]
+    pub(crate) unsafe fn build_quad_z_rows_soa(inputs: QuadInput<'_>, zs: *mut u32) {
+        unsafe {
+            build_quad_split_neon_impl::<true, false, false, false, true, false, true, false, true, false, true>(
+                inputs,
+                zs,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn store_v4_pair<const WORD: usize>(stage: *mut V4, a: V4, b: V4) {
+        const {
+            assert!(WORD.is_multiple_of(2));
+            assert!(WORD + 2 <= U32_PER_BLOCK);
+        }
+        unsafe {
+            core::arch::asm!(
+                "stp {x:q}, {y:q}, [{p}, #{off}]",
+                x = in(vreg) a,
+                y = in(vreg) b,
+                p = in(reg) stage.add((WORD / 64) * 64),
+                off = const (WORD & 62) * 16,
+                options(nostack, preserves_flags),
+            );
         }
     }
 
@@ -3938,6 +4012,7 @@ pub(crate) mod witgen_simd {
         const DIRECT_SCRATCH: bool,
         const ZPLAIN: bool,
         const WIDE_STORES: bool,
+        const Z_SOA: bool,
     >(
         inputs: QuadInput<'_>,
         z: *mut u32,
@@ -3948,6 +4023,7 @@ pub(crate) mod witgen_simd {
     ) {
         const {
             assert!(!ZPLAIN || WZ);
+            assert!(!Z_SOA || (WZ && ZPLAIN && MEM && PAIR_STAGE_STORES && !WIDE_STORES && !SCRATCH));
             assert!(!WIDE_STORES || (DIRECT_SCRATCH && PRIMED) || (WZ && ZPLAIN));
             assert!(!MEM || WZ || (SCRATCH && COPY));
             assert!(!DIRECT_SCRATCH || (!WZ && SCRATCH && COPY));
@@ -4114,7 +4190,34 @@ pub(crate) mod witgen_simd {
                 m[13], m[14], m[15], tlo, thi, blen, flags,
             ];
             let zplain_direct = WZ && ZPLAIN && WIDE_STORES;
-            if (DIRECT_SCRATCH && PRIMED && WIDE_STORES) || zplain_direct {
+            if Z_SOA {
+                // Zero-transpose SOA form: write cv_v[0..8] and shifted
+                // chain[0..20] straight into `z` as sequential V4 pairs, never
+                // touching `za`/`bs` or running any `trn`/`zip` shuffles.
+                let z_soa = z.cast::<V4>();
+                store_v4_pair::<0>(z_soa, cv_v[0], cv_v[1]);
+                store_v4_pair::<2>(z_soa, cv_v[2], cv_v[3]);
+                store_v4_pair::<4>(z_soa, cv_v[4], cv_v[5]);
+                store_v4_pair::<6>(z_soa, cv_v[6], cv_v[7]);
+                macro_rules! chain_w {
+                    (0) => {
+                        vorrq_u32(one, vshlq_n_u32::<1>(chain[0]))
+                    };
+                    ($k:literal) => {
+                        vorrq_u32(vshrq_n_u32::<31>(chain[$k - 1]), vshlq_n_u32::<1>(chain[$k]))
+                    };
+                }
+                store_v4_pair::<16>(z_soa, chain_w!(0), chain_w!(1));
+                store_v4_pair::<18>(z_soa, chain_w!(2), chain_w!(3));
+                store_v4_pair::<20>(z_soa, chain_w!(4), chain_w!(5));
+                store_v4_pair::<22>(z_soa, chain_w!(6), chain_w!(7));
+                store_v4_pair::<24>(z_soa, chain_w!(8), chain_w!(9));
+                store_v4_pair::<26>(z_soa, chain_w!(10), chain_w!(11));
+                store_v4_pair::<28>(z_soa, chain_w!(12), chain_w!(13));
+                store_v4_pair::<30>(z_soa, chain_w!(14), chain_w!(15));
+                store_v4_pair::<32>(z_soa, chain_w!(16), chain_w!(17));
+                store_v4_pair::<34>(z_soa, chain_w!(18), chain_w!(19));
+            } else if (DIRECT_SCRATCH && PRIMED && WIDE_STORES) || zplain_direct {
                 // Direct-IO wide form: write cv_v[0..8] and shifted chain[0..20]
                 // straight to `sa`/`z` via `store_group_rows`, never touching
                 // the `za`/`bs` stack stages.
@@ -4174,7 +4277,9 @@ pub(crate) mod witgen_simd {
 
             // ---- G stream ----
             let pending_bit = vshrq_n_u32::<31>(flags);
-            let mut wz = if zplain_direct {
+            let mut wz = if Z_SOA {
+                W32::at_paired(z.cast::<V4>(), pending_bit, true)
+            } else if zplain_direct {
                 W32::at_direct_wide(z, pending_bit)
             } else {
                 W32::at_paired(za, pending_bit, PAIR_STAGE_STORES)
@@ -4302,7 +4407,12 @@ pub(crate) mod witgen_simd {
                 assert!(U32_PER_BLOCK - ZERO_FILL_WORD == 30);
                 assert!(ZERO_FILL_WORD == RANKED_SPARSE_TAIL_WORD + 2);
             }
-            if full_scratch {
+            if Z_SOA {
+                // Words 480..482 were written by `wz.finish()`; zero words
+                // 482..484 so both `<57, true>` and `<57, false>` SOA folds
+                // observe exact zeros (words 484..512 are never read).
+                store_v4_pair::<482>(z.cast::<V4>(), zero, zero);
+            } else if full_scratch {
                 // Complete stages: the scratch receives every chunk.
                 for w in 0..30usize {
                     vst1q_u32(za.add(ZERO_FILL_WORD + w) as *mut u32, zero);
@@ -4321,7 +4431,13 @@ pub(crate) mod witgen_simd {
             }
 
             // ---- out_lo slot, words 8..16 (z = a) ----
-            if (DIRECT_SCRATCH && PRIMED && WIDE_STORES) || zplain_direct {
+            if Z_SOA {
+                let z_soa = z.cast::<V4>();
+                store_v4_pair::<8>(z_soa, veorq_u32(state[0], state[8]), veorq_u32(state[1], state[9]));
+                store_v4_pair::<10>(z_soa, veorq_u32(state[2], state[10]), veorq_u32(state[3], state[11]));
+                store_v4_pair::<12>(z_soa, veorq_u32(state[4], state[12]), veorq_u32(state[5], state[13]));
+                store_v4_pair::<14>(z_soa, veorq_u32(state[6], state[14]), veorq_u32(state[7], state[15]));
+            } else if (DIRECT_SCRATCH && PRIMED && WIDE_STORES) || zplain_direct {
                 let direct_dst = if WZ { z } else { sa };
                 store_group_rows::<8>(
                     direct_dst,
@@ -4345,7 +4461,9 @@ pub(crate) mod witgen_simd {
             }
 
             // ---- drain ----
-            if zplain_direct {
+            if Z_SOA {
+                // Already written straight into `z` in word-major SOA form.
+            } else if zplain_direct {
                 // Words 480..483 were written by `wz.finish()`; zero words 484..488 directly.
                 store_group_rows::<484>(z, zero, zero, zero, zero);
             } else if WZ && ZPLAIN {
@@ -5961,20 +6079,36 @@ impl Blake3Setup {
                         unsafe { handle.fill_z_quad(q, zs) };
                     }
                 };
+                let open_z_produce_soa = |q: usize, zs: *mut u32| {
+                    if let Some(handle) = z_handle {
+                        // SAFETY: the materialize hands a 512-F128 scratch.
+                        unsafe { handle.fill_z_quad_soa(q, zs) };
+                    }
+                };
                 let _open_z_rebuild = match z_handle {
                     Some(handle) if flock_core::pcs::open_z_rebuild_enabled() && z_packed.len() == handle.n_quads() * 4 * (K / 128) => {
                         // SAFETY: the z buffer keeps its allocation (the
                         // prover moves the Vec, never its contents) and no
                         // one writes it until the prove below returns, before
                         // this scope drops; the producer reproduces the
-                        // driver's z rows (`DeferredAb::fill_z_quad`).
+                        // driver's z rows (`DeferredAb::fill_z_quad` / `fill_z_quad_soa`).
                         Some(unsafe {
-                            flock_core::pcs::open_z_rebuild_scope(
-                                z_packed.as_ptr(),
-                                z_packed.len(),
-                                handle.n_quads(),
-                                &open_z_produce,
-                            )
+                            if flock_core::pcs::open_z_soa_enabled() {
+                                flock_core::pcs::open_z_rebuild_scope_with_soa(
+                                    z_packed.as_ptr(),
+                                    z_packed.len(),
+                                    handle.n_quads(),
+                                    &open_z_produce,
+                                    &open_z_produce_soa,
+                                )
+                            } else {
+                                flock_core::pcs::open_z_rebuild_scope(
+                                    z_packed.as_ptr(),
+                                    z_packed.len(),
+                                    handle.n_quads(),
+                                    &open_z_produce,
+                                )
+                            }
                         })
                     }
                     _ => None,
@@ -7755,6 +7889,21 @@ mod tests {
                             "words past 488 are left alone"
                         );
                     }
+                    let mut soa = vec![0x5A5A_5A5Au32; U32S];
+                    unsafe { handle.fill_z_quad_soa(q, soa.as_mut_ptr()) };
+                    for w in 0..484usize {
+                        for r in 0..4usize {
+                            assert_eq!(
+                                soa[w * 4 + r],
+                                truth[q * U32S + r * ROW + w],
+                                "SOA rebuilt z word (case {case} spec {spec_init:?} ilp {gen_ilp} in-place {seed_in_place} q {q} r {r} w {w})"
+                            );
+                        }
+                    }
+                    assert!(
+                        soa[484 * 4..U32S].iter().all(|&w| w == 0x5A5A_5A5A),
+                        "SOA words past 484 are left alone"
+                    );
                 }
                 assert!(ha == a && hb == b, "the z fill touches neither buffer");
             }

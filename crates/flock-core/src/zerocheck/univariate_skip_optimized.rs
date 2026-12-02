@@ -1522,7 +1522,7 @@ fn precompute_round1_ab_inner_packed_padded_body(
         assert_eq!(padding.useful_bits_per_block, 15_409);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let mixed_residual_enabled = kernels::aarch64::ab_mixed_row_residual_enabled()
-            && std::env::var_os("FLOCK_NO_ZC_AB_C_MIXED_RECOVERY").is_none();
+            && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_AB_C_MIXED_RECOVERY").is_none());
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let mixed_residual_enabled = false;
         if mixed_residual_enabled
@@ -1762,8 +1762,10 @@ fn ranked_ab_pre_fast_policy_hoist_shape(
 pub const ENV_NO_ZC_AB_PRE_FAST_POLICY_HOIST: &str = "FLOCK_NO_ZC_AB_PRE_FAST_POLICY_HOIST";
 
 fn zc_ab_pre_fast_policy_hoist_enabled() -> bool {
-    std::env::var_os(ENV_NO_ZC_AB_PRE_FAST_POLICY_HOIST).as_deref()
-        != Some(std::ffi::OsStr::new("1"))
+    crate::env_once_sweep!(
+        std::env::var_os(ENV_NO_ZC_AB_PRE_FAST_POLICY_HOIST).as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+    )
 }
 
 /// Compile-time default for the QS5 hetero AB-precompute drain (the ranked
@@ -1822,6 +1824,9 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
     let chunks_per_job = ab_pre_chunks_per_job(n_chunks);
     let out_base = crate::epool::SyncPtr(out_bytes.as_mut_ptr());
     // Resolve the rollback once before worker/row dispatch; no table setup.
+    #[cfg(target_arch = "aarch64")]
+    let transform_trim = ab_transform_trim_enabled();
+    #[cfg(not(target_arch = "aarch64"))]
     let transform_trim = std::env::var_os("FLOCK_NO_TRANSFORM_TRIM").as_deref()
         != Some(std::ffi::OsStr::new("1"));
     if let Some(producer) = producer {
@@ -3502,7 +3507,9 @@ fn ab_eq_fold_from_env() -> AbEqFold {
 }
 
 fn zc_ab_bank_deferred_enabled() -> bool {
-    zc_ab_bank_deferred_enabled_from_value(std::env::var_os(ENV_NO_ZC_AB_BANK_DEFERRED).as_deref())
+    crate::env_once_sweep!(zc_ab_bank_deferred_enabled_from_value(
+        std::env::var_os(ENV_NO_ZC_AB_BANK_DEFERRED).as_deref()
+    ))
 }
 
 fn zc_ab_bank_deferred_enabled_from_value(value: Option<&std::ffi::OsStr>) -> bool {
@@ -3669,6 +3676,95 @@ fn build_ab_eq_fold_tables(eq_top_scaled: &[F128], convert: &[F128]) -> Vec<F128
                 }
             } else {
                 for (out, base) in slot.iter_mut().zip(convert.iter()) {
+                    *out = *base * *scale;
+                }
+            }
+        });
+    tables
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+const CONVERT_TABLE_K7_SIZE: usize = 7 * 256;
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn zc_ab_k7_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_K7").is_none())
+}
+
+/// 7-bank twin of [`build_ab_eq_fold_tables`]: builds only banks `0..7`
+/// (`28 KiB` per `w`) because `convert[b] = x^b * convert[0]` lets the sweep
+/// evaluate a 14-row span as two 7-row halves bridged by one `mul_by_x7`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn build_ab_eq_fold_tables_k7(eq_top_scaled: &[F128], convert: &[F128]) -> Vec<F128> {
+    use rayon::prelude::*;
+
+    debug_assert_eq!(convert.len(), CONVERT_TABLE_SIZE);
+    let derive_rows = CONVERT_TABLE_CACHE
+        .get()
+        .is_some_and(|table| core::ptr::eq(convert, table.as_slice()));
+    let mut tables = crate::scratch::take_f128(eq_top_scaled.len() * CONVERT_TABLE_K7_SIZE);
+    tables
+        .par_chunks_mut(CONVERT_TABLE_K7_SIZE)
+        .zip(eq_top_scaled.par_iter())
+        .for_each(|(slot, scale)| {
+            if derive_rows {
+                let deltas = [
+                    *scale,
+                    convert[3] * *scale,
+                    convert[7] * *scale,
+                    convert[15] * *scale,
+                    convert[31] * *scale,
+                    convert[63] * *scale,
+                    convert[127] * *scale,
+                    convert[255] * *scale,
+                ];
+                // SAFETY: each ST2 writes two adjacent F128 entries; largest
+                // start is `6 * 256 + 254 = 1790 < 1792 == CONVERT_TABLE_K7_SIZE`.
+                unsafe {
+                    use core::arch::aarch64::*;
+
+                    let output: &mut [F128; CONVERT_TABLE_K7_SIZE] =
+                        slot.try_into().expect("complete 7-bank convert image");
+                    let scale_vec = core::mem::transmute::<F128, uint64x2_t>(*scale);
+                    let reduction = vdupq_n_u64(0x87);
+                    let mut base = vdupq_n_u64(0);
+                    for byte in (0usize..256).step_by(2) {
+                        if byte != 0 {
+                            let delta = core::mem::transmute::<F128, uint64x2_t>(
+                                deltas[byte.trailing_zeros() as usize],
+                            );
+                            base = veorq_u64(veorq_u64(base, delta), scale_vec);
+                        }
+                        let odd = veorq_u64(base, scale_vec);
+                        let mut lo = vzip1q_u64(base, odd);
+                        let mut hi = vzip2q_u64(base, odd);
+                        let dst = output.as_mut_ptr().add(byte);
+                        vst2q_u64(dst.cast(), uint64x2x2_t(lo, hi));
+                        macro_rules! next_bank {
+                            ($bank:literal) => {{
+                                let top = vandq_u64(
+                                    vreinterpretq_u64_s64(vshrq_n_s64::<63>(
+                                        vreinterpretq_s64_u64(hi),
+                                    )),
+                                    reduction,
+                                );
+                                let carry = vshrq_n_u64::<63>(lo);
+                                hi = vsliq_n_u64::<1>(carry, hi);
+                                lo = veorq_u64(vshlq_n_u64::<1>(lo), top);
+                                vst2q_u64(dst.add($bank * 256).cast(), uint64x2x2_t(lo, hi));
+                            }};
+                        }
+                        next_bank!(1);
+                        next_bank!(2);
+                        next_bank!(3);
+                        next_bank!(4);
+                        next_bank!(5);
+                        next_bank!(6);
+                    }
+                }
+            } else {
+                for (out, base) in slot.iter_mut().zip(convert.iter().take(CONVERT_TABLE_K7_SIZE)) {
                     *out = *base * *scale;
                 }
             }
@@ -4441,6 +4537,7 @@ enum AbCompletionSetup {
         eq_bot: Vec<F128>,
         tables: Vec<F128>,
         bank_deferred: bool,
+        k7_spec: Option<(usize, usize)>,
     },
 }
 
@@ -4472,6 +4569,37 @@ where
     let n_hi = fold4_n_hi.min(r_outer.len());
     let n_lo = r_outer.len() - n_hi;
     let bank_bits = fold.bank_bits(n_lo);
+    let (within_outer_mask, b_med_counts) = build_b_med_counts(padding);
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    let k7_spec: Option<(usize, usize)> = if cfg!(target_feature = "aes")
+        && zc_ab_k7_enabled()
+        && zc_ab_unscaled_enabled()
+        && zc_ab_seeded_enabled()
+        && bank_bits.is_some_and(|b| b >= 1 && b <= n_lo)
+        && within_outer_mask == 1
+        && b_med_counts.len() >= 2
+        && b_med_counts[0] != 0
+        && b_med_counts[1] != 0
+        && ab_completion_convert_basis().is_some()
+    {
+        let f0 = ab_inner.representation.first_materialized_b_med(0);
+        let e0 = ab_inner
+            .representation
+            .materialized_b_med_end(0, b_med_counts[0] as usize);
+        let f1 = ab_inner.representation.first_materialized_b_med(1);
+        let e1 = ab_inner
+            .representation
+            .materialized_b_med_end(1, b_med_counts[1] as usize);
+        if e0.saturating_sub(f0) == 14 && e1.saturating_sub(f1) == 14 && e0 <= 16 && e1 <= 16 {
+            Some((f0, f1))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    let k7_spec: Option<(usize, usize)> = None;
     // GPU prefix arm (`FLOCK_NO_GPU_ZC_AB_COMPLETION` kills): submitted first
     // so the GPU starts while the CPU builds its tables. Folded drain only.
     let gpu_prefix = if bank_bits.is_some() && n_hi > 0 {
@@ -4489,8 +4617,26 @@ where
                 hi: build_eq(&r_outer[n_lo..]),
             };
             let r_lo = &r[k_skip + N_INNER..k_skip + N_INNER + eq.n_lo];
-            let (eq_bot, eq_top_scaled) = ab_eq_fold_factors(r_lo, bank_bits);
-            let tables = build_ab_eq_fold_tables(&eq_top_scaled, convert_table());
+            let (mut eq_bot, eq_top_scaled) = ab_eq_fold_factors(r_lo, bank_bits);
+            let tables = {
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                if let Some((f0, f1)) = k7_spec {
+                    for (u, v) in eq_bot.iter_mut().enumerate() {
+                        let shift = if (u & 1) == 0 { f0 } else { f1 };
+                        for _ in 0..shift {
+                            *v = mul_by_x(*v);
+                        }
+                    }
+                    build_ab_eq_fold_tables_k7(&eq_top_scaled, convert_table())
+                } else {
+                    build_ab_eq_fold_tables(&eq_top_scaled, convert_table())
+                }
+                #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+                {
+                    let _ = &mut eq_bot;
+                    build_ab_eq_fold_tables(&eq_top_scaled, convert_table())
+                }
+            };
             let bank_len = eq_bot.len() * ELL;
             let bank_deferred = ranked_ab_bank_deferred_shape(
                 m,
@@ -4510,6 +4656,7 @@ where
                 eq_bot,
                 tables,
                 bank_deferred,
+                k7_spec,
             }
         } else {
             let eq = SplitEqGhash::with_n_hi(r_outer, fold4_n_hi);
@@ -4528,7 +4675,6 @@ where
     let big_lo_size = 1usize << n_lo;
     let n_lo_and_inner = n_lo + N_INNER;
     let convert = convert_table();
-    let (within_outer_mask, b_med_counts) = build_b_med_counts(padding);
     let ab_inner_bytes = ab_inner.as_bytes();
 
     let mut partials: Vec<[F128; ELL]> = crate::alloc_uninit_vec(hi_size);
@@ -4567,6 +4713,7 @@ where
             eq_bot,
             tables,
             bank_deferred,
+            k7_spec,
         } => {
             let bank_len = eq_bot.len() * ELL;
             // GPU prefix arm: in an admitted prove the GPU owns chunks
@@ -4599,6 +4746,44 @@ where
                         banks.clear();
                         banks.resize(bank_len, F128::ZERO);
                     }
+                    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                    if let Some((f0, f1)) = k7_spec {
+                        let n_banks = 1usize << bank_bits;
+                        debug_assert!(range.start.is_multiple_of(n_banks));
+                        debug_assert!(range.end.is_multiple_of(n_banks));
+                        debug_assert!(!range.is_empty());
+                        let w_start = range.start >> bank_bits;
+                        let w_end = range.end >> bank_bits;
+                        // SAFETY: `ab_inner_bytes` covers `hi_size << (n_lo + N_INNER)`
+                        // 8-byte chunks (`1024 B` per `x_outer_lo`), `tables` holds
+                        // `(1 << (n_lo - bank_bits)) * CONVERT_TABLE_K7_SIZE` F128s,
+                        // `banks` holds `n_banks * ELL` F128s, and `f0 + 14 <= 16`,
+                        // `f1 + 14 <= 16`.
+                        unsafe {
+                            let ab_chunk_base = ab_inner_bytes
+                                .as_ptr()
+                                .add((x_hi << n_lo_and_inner) * N_CHUNKS);
+                            kernels::sweep_ab_nomul_k7_chunk::<true>(
+                                ab_chunk_base,
+                                tables.as_ptr(),
+                                banks.as_mut_ptr(),
+                                w_start,
+                                w_end,
+                                bank_bits,
+                                f0,
+                                f1,
+                            );
+                        }
+                        finish_ab_eq_fold_banks(
+                            &eq_bot,
+                            eq.hi[x_hi],
+                            &banks,
+                            bank_deferred,
+                            &mut partial,
+                        );
+                        return;
+                    }
+                    let _ = k7_spec;
                     process_one_x_hi_range_with_precomputed_ab_fold4_ab_eq_folded(
                         x_hi,
                         range,
