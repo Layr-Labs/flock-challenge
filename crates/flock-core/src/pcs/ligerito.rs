@@ -4626,6 +4626,10 @@ fn densify_active_windows_fused_first_3layer(
     log_d: usize,
     prefix_k: usize,
 ) -> Vec<F128> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if crate::env_once_sweep!(std::env::var_os("FLOCK_NO_DENSIFY_PREP").is_none()) {
+        return densify_c2_windows_prepared_first_3layer(ntt, arena, groups, log_d, prefix_k);
+    }
     // Off AES aarch64 the kept prepared rows are these plain rows.
     #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
     let kept = log_d
