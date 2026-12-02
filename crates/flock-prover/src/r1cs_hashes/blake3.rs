@@ -2900,9 +2900,8 @@ pub(crate) mod witgen_simd {
     fn add_carry_parts_v(x: V4, y: V4) -> (V4, V4, V4, V4) {
         unsafe {
             let sum = vaddq_u32(x, y);
-            let cin = veorq_u32(veorq_u32(sum, x), y);
-            let left = veorq_u32(x, cin);
-            let right = veorq_u32(y, cin);
+            let left = veorq_u32(sum, y);
+            let right = veorq_u32(sum, x);
             let carry = vandq_u32(left, right);
             (sum, left, right, carry)
         }
@@ -3669,6 +3668,7 @@ pub(crate) mod witgen_simd {
         nt0: usize,
         nt1: usize,
         sparse_tail: bool,
+        prog: bool,
     ) {
         debug_assert!(s0 <= nt0 && nt1 + usize::from(sparse_tail) <= s1);
         unsafe {
@@ -3696,7 +3696,17 @@ pub(crate) mod witgen_simd {
             // A null `dst`: the scratch only (the rows stay unpublished; see
             // `DeferredAb::fill_quad_to`).
             if !dst.is_null() {
-                copy_out_imm(scratch, dst, nt0, end);
+                if prog {
+                    // Chunks `2..58` were published progressively during the
+                    // G stream (`prog_copy!`); the head (out_lo, chunk 1) and
+                    // the tail (stream end) remain.
+                    if nt0 < 2 {
+                        copy_out_imm(scratch, dst, nt0, 2);
+                    }
+                    copy_out_imm(scratch, dst, PROG_AB_TAIL_CHUNK.max(nt0), end);
+                } else {
+                    copy_out_imm(scratch, dst, nt0, end);
+                }
             }
         }
     }
@@ -3788,6 +3798,27 @@ pub(crate) mod witgen_simd {
     /// selected form writes; the skipped constant chunks of those buffers
     /// must already hold the per-block constants (token-certified).
     /// `sa` / `sb` must each be valid for `4 * U32_PER_BLOCK` words when
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn build_quad_split_neon_legacy<
+        const WZ: bool,
+        const SCRATCH: bool,
+        const PRIMED: bool,
+        const COPY: bool,
+    >(
+        inputs: QuadInput<'_>,
+        z: *mut u32,
+        a: *mut u32,
+        b: *mut u32,
+        sa: *mut u32,
+        sb: *mut u32,
+    ) {
+        unsafe {
+            build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, false, false, false, false, false, false, false>(inputs, z, a, b, sa, sb)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn build_quad_split_neon<
         const WZ: bool,
@@ -3806,10 +3837,34 @@ pub(crate) mod witgen_simd {
             if ab_rebuild_enabled() {
                 build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, WZ, true, true, false, false, false, false>(inputs, z, a, b, sa, sb)
             } else {
-                build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, false, false, false, false, false, false, false>(inputs, z, a, b, sa, sb)
+                build_quad_split_neon_legacy::<WZ, SCRATCH, PRIMED, COPY>(inputs, z, a, b, sa, sb)
             }
         }
     }
+
+    /// Kill switch for the progressive z drain of the ranked z-only quad
+    /// builder: any value of `FLOCK_NO_WIT_PROG_DRAIN` drains the whole L1
+    /// stage after the G stream (incumbent). Default drains each 16-word line
+    /// group of the stage as soon as the G rounds have finished writing it, so
+    /// the NT stores overlap the following rounds. Same z bytes either way.
+    fn prog_drain_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_WIT_PROG_DRAIN").is_none())
+    }
+
+    /// Kill switch for the progressive a/b scratch copy-out of the primed
+    /// direct-scratch form: any value of `FLOCK_NO_AB_PROG_DRAIN` copies the
+    /// published chunks out of the scratch after the whole G stream
+    /// (incumbent). Default copies each finished 16-word line group after the
+    /// round that completed it, so the NT stores overlap the later rounds.
+    /// Same published bytes either way.
+    fn ab_prog_drain_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_PROG_DRAIN").is_none())
+    }
+
+    /// First chunk the progressive a/b copy-out leaves to the kernel tail.
+    const PROG_AB_TAIL_CHUNK: usize = 58;
 
     /// Kill switch for the rebuilt a/b stage stores of the split quad
     /// builder (paired stage stores, the unread B-stage tail words elided
@@ -4540,13 +4595,82 @@ pub(crate) mod witgen_simd {
                     g!($gb + 7, 3, 4, 9, 14, $m14, $m15);
                 }};
             }
+            // Progressive z drain (`FLOCK_NO_WIT_PROG_DRAIN` restores the
+            // end-of-kernel drain): after round k, stage words
+            // `0..done(k)` are stored (word pairs go out together once the
+            // odd word is complete), so every 16-word line group wholly
+            // below that is final except group 0 (words 8..16 are the
+            // out_lo slot, written after the stream). Chunk pairs
+            // `2 g, 2 g + 1` of group g drain with the same line-grouped NT
+            // stores as the end drain.
+            let prog = WZ && !ZPLAIN && !Z_SOA && prog_drain_enabled();
+            macro_rules! prog_drain {
+                ($g0:literal, $g1:literal) => {{
+                    if prog {
+                        dump_range_lines_nt(za, z, 2 * $g0, 2 * $g1);
+                    }
+                }};
+            }
+            const {
+                const fn done(k: usize) -> usize {
+                    ((GS_BASE + G_STRIDE * 8 * (k + 1)) / 32) & !1
+                }
+                assert!(done(0) / 16 >= 6 && done(1) / 16 >= 10 && done(2) / 16 >= 13);
+                assert!(done(3) / 16 >= 17 && done(4) / 16 >= 21 && done(5) / 16 >= 25);
+                assert!(done(6) / 16 >= 29);
+            }
+            // Progressive a/b scratch copy-out (primed direct form, published
+            // rows only; `FLOCK_NO_AB_PROG_DRAIN` restores the tail copy).
+            // After round k the direct stores have completed 4-word groups
+            // `0..done4(k)` (position `GS_BASE + G_STRIDE * 8 (k + 1)`), so
+            // even chunk ranges below `done4 / 8` are final, except chunk 1
+            // (out_lo, written after the stream) and, for b, chunks < 4.
+            let prog_ab = !WZ
+                && SCRATCH
+                && COPY
+                && DIRECT_SCRATCH
+                && PRIMED
+                && !a.is_null()
+                && !b.is_null()
+                && ab_prog_drain_enabled();
+            macro_rules! prog_copy {
+                ($lo:literal, $hi:literal) => {{
+                    if prog_ab {
+                        copy_out_imm(sa, a, if $lo < 2 { 2 } else { $lo }, $hi);
+                        copy_out_imm(sb, b, if $lo < 4 { 4 } else { $lo }, $hi);
+                    }
+                }};
+            }
+            const {
+                const fn done_chunks(k: usize) -> usize {
+                    ((((GS_BASE + G_STRIDE * 8 * (k + 1)) / 32) & !3) / 8) & !1
+                }
+                assert!(done_chunks(0) >= 12 && done_chunks(1) >= 20 && done_chunks(2) >= 26);
+                assert!(done_chunks(3) >= 34 && done_chunks(4) >= 42 && done_chunks(5) >= 50);
+                assert!(done_chunks(6) >= PROG_AB_TAIL_CHUNK);
+                assert!(PROG_AB_TAIL_CHUNK <= ELIDE_B_TAIL_CHUNK - 1);
+            }
             round!(0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+            prog_copy!(0, 12);
+            prog_drain!(1, 5);
             round!(8, 2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8);
+            prog_drain!(5, 9);
+            prog_copy!(12, 20);
             round!(16, 3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1);
+            prog_drain!(9, 12);
+            prog_copy!(20, 26);
             round!(24, 10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6);
+            prog_drain!(12, 16);
+            prog_copy!(26, 34);
             round!(32, 12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4);
+            prog_drain!(16, 20);
+            prog_copy!(34, 42);
             round!(40, 9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7);
+            prog_drain!(20, 24);
+            prog_copy!(42, 50);
             round!(48, 11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13);
+            prog_drain!(24, 28);
+            prog_copy!(50, 58);
 
             // ---- out_hi, stream-sequential (z = a, b = MAX) ----
             const {
@@ -4658,7 +4782,14 @@ pub(crate) mod witgen_simd {
                 }
                 dump_range::<false>(za, z, 0, ELIDE_ZERO_CHUNK);
             } else if WZ {
-                dump_range_lines_nt(za, z, 0, RANKED_SPARSE_TAIL_CHUNK);
+                if prog {
+                    // Groups 1..29 are out; group 0 (out_lo) and group 29
+                    // (words 464..480, the stream's last) remain.
+                    dump_range_lines_nt(za, z, 0, 2);
+                    dump_range_lines_nt(za, z, 56, RANKED_SPARSE_TAIL_CHUNK);
+                } else {
+                    dump_range_lines_nt(za, z, 0, RANKED_SPARSE_TAIL_CHUNK);
+                }
                 dump_ranked_sparse_tail_nt(za, z);
             } else if SCRATCH && COPY {
                 // Copy drain.  The scratch receives every chunk when it is
@@ -4670,7 +4801,7 @@ pub(crate) mod witgen_simd {
                 } else {
                     (DUMP_CHUNKS, 0, DUMP_CHUNKS)
                 };
-                dump_dual_copy::<DIRECT_SCRATCH, PRIMED, WIDE_STORES>(za, sa, a, 0, a1, 0, RANKED_SPARSE_TAIL_CHUNK, true);
+                dump_dual_copy::<DIRECT_SCRATCH, PRIMED, WIDE_STORES>(za, sa, a, 0, a1, 0, RANKED_SPARSE_TAIL_CHUNK, true, prog_ab);
                 dump_dual_copy::<DIRECT_SCRATCH, PRIMED, WIDE_STORES>(
                     bs,
                     sb,
@@ -4680,6 +4811,7 @@ pub(crate) mod witgen_simd {
                     ELIDE_B_PREFIX_CHUNKS,
                     ELIDE_B_TAIL_CHUNK,
                     false,
+                    prog_ab,
                 );
             } else if full_scratch {
                 dump_dual(za, sa, a, 0, RANKED_SPARSE_TAIL_CHUNK, true);
