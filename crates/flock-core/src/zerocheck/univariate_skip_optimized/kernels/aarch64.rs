@@ -684,6 +684,87 @@ unsafe fn mul_xb_u8(
     out
 }
 
+/// Specialized 1-PMULL `(v * x^7) ^ row6` for the fixed 7-row AB bridge
+/// (`STORE=true`): replaces 2 PMULLs with `ushr #57` + `shl #7`, frees `xb7`
+/// and one scratch vector register, and matches `mul_xb_u8(v, x^7, k) ^ row6`
+/// bit-for-bit.
+#[inline(always)]
+unsafe fn mul_x7_xor1_u8(
+    mut v: core::arch::aarch64::uint8x16_t,
+    k: core::arch::aarch64::uint64x2_t,
+    row6: core::arch::aarch64::uint8x16_t,
+) -> core::arch::aarch64::uint8x16_t {
+    #[cfg(target_feature = "sha3")]
+    {
+        unsafe {
+            core::arch::asm!(
+                "ushr   {t:v}.2d, {v:v}.2d, #57",
+                "shl    {v:v}.2d, {v:v}.2d, #7",
+                "pmull2 {r:v}.1q, {t:v}.2d, {k:v}.2d",
+                "zip1   {r:v}.2d, {r:v}.2d, {t:v}.2d",
+                "eor3   {v:v}.16b, {v:v}.16b, {r:v}.16b, {w:v}.16b",
+                v = inout(vreg) v,
+                k = in(vreg) k,
+                w = in(vreg) row6,
+                t = out(vreg) _,
+                r = out(vreg) _,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        v
+    }
+    #[cfg(not(target_feature = "sha3"))]
+    unsafe {
+        let xb7 = core::arch::aarch64::vdupq_n_u64(1u64 << 7);
+        core::arch::aarch64::veorq_u8(mul_xb_u8(v, xb7, k), row6)
+    }
+}
+
+/// Specialized 1-PMULL `(v * x^7) ^ bank ^ row6` for the fixed 7-row AB bridge
+/// (`STORE=false`): cuts PMULLs per 16-lane bridge from 48 -> 16 while
+/// overlapping `eor3(shl, bank, row6)` with `pmull2(ushr, 0x87) + zip1`.
+#[inline(always)]
+unsafe fn mul_x7_xor2_u8(
+    mut v: core::arch::aarch64::uint8x16_t,
+    k: core::arch::aarch64::uint64x2_t,
+    bank: core::arch::aarch64::uint8x16_t,
+    row6: core::arch::aarch64::uint8x16_t,
+) -> core::arch::aarch64::uint8x16_t {
+    #[cfg(target_feature = "sha3")]
+    {
+        unsafe {
+            core::arch::asm!(
+                "ushr   {t:v}.2d, {v:v}.2d, #57",
+                "shl    {v:v}.2d, {v:v}.2d, #7",
+                "pmull2 {r:v}.1q, {t:v}.2d, {k:v}.2d",
+                "eor3   {v:v}.16b, {v:v}.16b, {b:v}.16b, {w:v}.16b",
+                "zip1   {r:v}.2d, {r:v}.2d, {t:v}.2d",
+                "eor    {v:v}.16b, {v:v}.16b, {r:v}.16b",
+                v = inout(vreg) v,
+                k = in(vreg) k,
+                b = in(vreg) bank,
+                w = in(vreg) row6,
+                t = out(vreg) _,
+                r = out(vreg) _,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        v
+    }
+    #[cfg(not(target_feature = "sha3"))]
+    unsafe {
+        let xb7 = core::arch::aarch64::vdupq_n_u64(1u64 << 7);
+        xor3_u8(mul_xb_u8(v, xb7, k), bank, row6)
+    }
+}
+
+/// Kill switch: `FLOCK_NO_AB_K7_X7_BRIDGE=1` disables the 1-PMULL specialized
+/// `x^7` bridge ([`mul_x7_xor1_u8`]/[`mul_x7_xor2_u8`]) in [`sweep_ab_nomul_k7_chunk`].
+fn ab_k7_x7_bridge_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_K7_X7_BRIDGE").is_none())
+}
+
 /// 7-bank (`28 KiB`) folded round-one AB sweep over `w_start..w_end` (each `w`
 /// covering all `1 << bank_bits` banks `u`), replacing the 16-bank (`64 KiB`)
 /// per-row table sweep with two 7-row halves bridged by one `mul_by_x7` per
@@ -706,7 +787,7 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn sweep_one_w<const STORE: bool>(
+    unsafe fn sweep_one_w<const STORE: bool, const X7: bool>(
         ab_w_base: *const u8,
         tw: *const u8,
         banks_base: *mut u8,
@@ -767,13 +848,21 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
             }
             macro_rules! bridge {
                 ($acc:ident, $slot:expr, $off:literal, $w6:expr, $shift:literal) => {{
-                    let scaled = mul_xb_u8($acc, xb7, k87);
                     let row6 = ab_ld::<true, $shift>(t6, $w6);
-                    $acc = if STORE {
-                        veorq_u8(scaled, row6)
+                    if X7 {
+                        $acc = if STORE {
+                            mul_x7_xor1_u8($acc, k87, row6)
+                        } else {
+                            mul_x7_xor2_u8($acc, k87, vld1q_u8($slot.add($off)), row6)
+                        };
                     } else {
-                        xor3_u8(scaled, vld1q_u8($slot.add($off)), row6)
-                    };
+                        let scaled = mul_xb_u8($acc, xb7, k87);
+                        $acc = if STORE {
+                            veorq_u8(scaled, row6)
+                        } else {
+                            xor3_u8(scaled, vld1q_u8($slot.add($off)), row6)
+                        };
+                    }
                 }};
             }
 
@@ -837,43 +926,69 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
         }
     }
 
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sweep_w_range<const STORE_FIRST: bool, const X7: bool>(
+        ab_chunk_base: *const u8,
+        tables_base: *const u8,
+        banks_base: *mut u8,
+        w_start: usize,
+        w_end: usize,
+        bank_bits: usize,
+        f0_bytes: usize,
+        f1_bytes: usize,
+    ) {
+        unsafe {
+            let n_banks = 1usize << bank_bits;
+            let xb7 = vdupq_n_u64(1u64 << 7);
+            let k87 = vdupq_n_u64(0x87);
+            let mut w = w_start;
+            if STORE_FIRST {
+                sweep_one_w::<true, X7>(
+                    ab_chunk_base.add((w << bank_bits) * 1024),
+                    tables_base.add(w * 7 * 4096),
+                    banks_base,
+                    n_banks,
+                    f0_bytes,
+                    f1_bytes,
+                    xb7,
+                    k87,
+                );
+                w += 1;
+            }
+            while w < w_end {
+                sweep_one_w::<false, X7>(
+                    ab_chunk_base.add((w << bank_bits) * 1024),
+                    tables_base.add(w * 7 * 4096),
+                    banks_base,
+                    n_banks,
+                    f0_bytes,
+                    f1_bytes,
+                    xb7,
+                    k87,
+                );
+                w += 1;
+            }
+        }
+    }
+
     unsafe {
-        let n_banks = 1usize << bank_bits;
-        let f0_bytes = f0 * 64;
-        let f1_bytes = f1 * 64;
-        let xb7 = vdupq_n_u64(1u64 << 7);
-        let k87 = vdupq_n_u64(0x87);
-        let banks_base = banks as *mut u8;
-        let tables_base = tables7 as *const u8;
         if w_start >= w_end {
             return;
         }
-        let mut w = w_start;
-        if STORE_FIRST {
-            sweep_one_w::<true>(
-                ab_chunk_base.add((w << bank_bits) * 1024),
-                tables_base.add(w * 7 * 4096),
-                banks_base,
-                n_banks,
-                f0_bytes,
-                f1_bytes,
-                xb7,
-                k87,
+        let f0_bytes = f0 * 64;
+        let f1_bytes = f1 * 64;
+        let banks_base = banks as *mut u8;
+        let tables_base = tables7 as *const u8;
+        if ab_k7_x7_bridge_enabled() {
+            sweep_w_range::<STORE_FIRST, true>(
+                ab_chunk_base, tables_base, banks_base, w_start, w_end, bank_bits, f0_bytes, f1_bytes,
             );
-            w += 1;
-        }
-        while w < w_end {
-            sweep_one_w::<false>(
-                ab_chunk_base.add((w << bank_bits) * 1024),
-                tables_base.add(w * 7 * 4096),
-                banks_base,
-                n_banks,
-                f0_bytes,
-                f1_bytes,
-                xb7,
-                k87,
+        } else {
+            sweep_w_range::<STORE_FIRST, false>(
+                ab_chunk_base, tables_base, banks_base, w_start, w_end, bank_bits, f0_bytes, f1_bytes,
             );
-            w += 1;
         }
     }
 }

@@ -2708,6 +2708,392 @@ unsafe fn fold2_two_and_msg_impl<const NT: bool, const PREP: bool>(
     }
 }
 
+/// Kill switch for D6-FOLD2-ZERO-SPILL (register-scoped zero-spill Pass 1 +
+/// split 4+4 `KaraNeon` Pass 2a/2b for `fold2_two_and_msgs` and `fold2_two_and_msg`).
+/// `FLOCK_NO_FOLD2_ZERO_SPILL=1` restores the incumbent combined 8-accumulator loops.
+#[inline]
+fn fold2_zero_spill_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_FOLD2_ZERO_SPILL").as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+/// Zero-spill Pass 1 for two-challenge Ligerito fold (`chunk` even): computes
+/// `wf[0..chunk]` and `wb[0..chunk]` with only `ra_p, rb_p, rab_p` live (0 accumulators),
+/// pairing stores (`stp` for `NT=false`; L1-hot `tmp` `stp` + DRAM `stnp` for `NT=true`).
+#[inline(never)]
+#[target_feature(enable = "aes")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fold2_pass1_prep<const NT: bool>(
+    mut fp: *const F128,
+    mut bp: *const F128,
+    mut wfp: *mut F128,
+    mut wbp: *mut F128,
+    mut tfp: *mut F128,
+    mut tbp: *mut F128,
+    chunk: usize,
+    ra_p: crate::field::gf2_128::aarch64::ConstPrep,
+    rb_p: crate::field::gf2_128::aarch64::ConstPrep,
+    rab_p: crate::field::gf2_128::aarch64::ConstPrep,
+) {
+    #[inline(always)]
+    unsafe fn store_pair_nt_post(dst: &mut *mut F128, x: uint64x2_t, y: uint64x2_t) {
+        unsafe {
+            core::arch::asm!(
+                "stnp {x:q}, {y:q}, [{dst}]",
+                dst = in(reg) *dst,
+                x = in(vreg) x,
+                y = in(vreg) y,
+                options(nostack, preserves_flags),
+            );
+            *dst = dst.add(2);
+        }
+    }
+    unsafe {
+        let mut pairs = chunk / 2;
+        while pairs != 0 {
+            let (fe0, fo0) = load_pair_post(&mut fp);
+            let (fe1, fo1) = load_pair_post(&mut fp);
+            let df0 = veorq_u64(fe0, fo0);
+            let df1 = veorq_u64(fe1, fo1);
+            let wqf0 = mul_three_const_sum_prep_xor(
+                ra_p,
+                df0,
+                rb_p,
+                veorq_u64(fe0, fe1),
+                rab_p,
+                veorq_u64(df0, df1),
+                fe0,
+            );
+            let (fe2, fo2) = load_pair_post(&mut fp);
+            let (fe3, fo3) = load_pair_post(&mut fp);
+            let df2 = veorq_u64(fe2, fo2);
+            let df3 = veorq_u64(fe3, fo3);
+            let wqf1 = mul_three_const_sum_prep_xor(
+                ra_p,
+                df2,
+                rb_p,
+                veorq_u64(fe2, fe3),
+                rab_p,
+                veorq_u64(df2, df3),
+                fe2,
+            );
+            if NT {
+                store_pair_post(&mut tfp, wqf0, wqf1);
+                store_pair_nt_post(&mut wfp, wqf0, wqf1);
+            } else {
+                store_pair_post(&mut wfp, wqf0, wqf1);
+            }
+
+            let (be0, bo0) = load_pair_post(&mut bp);
+            let (be1, bo1) = load_pair_post(&mut bp);
+            let db0 = veorq_u64(be0, bo0);
+            let db1 = veorq_u64(be1, bo1);
+            let wqb0 = mul_three_const_sum_prep_xor(
+                ra_p,
+                db0,
+                rb_p,
+                veorq_u64(be0, be1),
+                rab_p,
+                veorq_u64(db0, db1),
+                be0,
+            );
+            let (be2, bo2) = load_pair_post(&mut bp);
+            let (be3, bo3) = load_pair_post(&mut bp);
+            let db2 = veorq_u64(be2, bo2);
+            let db3 = veorq_u64(be3, bo3);
+            let wqb1 = mul_three_const_sum_prep_xor(
+                ra_p,
+                db2,
+                rb_p,
+                veorq_u64(be2, be3),
+                rab_p,
+                veorq_u64(db2, db3),
+                be2,
+            );
+            if NT {
+                store_pair_post(&mut tbp, wqb0, wqb1);
+                store_pair_nt_post(&mut wbp, wqb0, wqb1);
+            } else {
+                store_pair_post(&mut wbp, wqb0, wqb1);
+            }
+            pairs -= 1;
+        }
+    }
+}
+
+/// Zero-spill Pass 2a over L1-hot `chunk` (multiple of 4): accumulates the
+/// first 4 `KaraNeon` accumulators `(a_u0a, a_c1, a_u2a, a_u2b)` (12 Q-regs).
+#[inline(never)]
+#[target_feature(enable = "aes")]
+unsafe fn fold2_pass2a_acc4(
+    mut fp: *const F128,
+    mut bp: *const F128,
+    chunk: usize,
+    accs: &mut [KaraNeon; 4],
+) {
+    unsafe {
+        let mut a_u0a = accs[0];
+        let mut a_c1 = accs[1];
+        let mut a_u2a = accs[2];
+        let mut a_u2b = accs[3];
+        let mut rem = chunk / 4;
+        while rem != 0 {
+            let (f0, f1) = load_pair_post(&mut fp);
+            let (b0, b1) = load_pair_post(&mut bp);
+            kara_acc_pair(&mut a_u0a, &mut a_c1, f0, b0, f1, b1);
+            let s0f = veorq_u64(f0, f1);
+            let s0b = veorq_u64(b0, b1);
+            let (f2, f3) = load_pair_post(&mut fp);
+            let (b2, b3) = load_pair_post(&mut bp);
+            let s1f = veorq_u64(f2, f3);
+            let s1b = veorq_u64(b2, b3);
+            kara_acc_pair(&mut a_u2a, &mut a_u2b, s0f, s0b, s1f, s1b);
+            rem -= 1;
+        }
+        accs[0] = a_u0a;
+        accs[1] = a_c1;
+        accs[2] = a_u2a;
+        accs[3] = a_u2b;
+    }
+}
+
+/// Zero-spill Pass 2b over L1-hot `chunk` (multiple of 4): accumulates the
+/// remaining 4 `KaraNeon` accumulators `(a_u0b, a_c3, a_c4, a_c5)` (12 Q-regs).
+#[inline(never)]
+#[target_feature(enable = "aes")]
+unsafe fn fold2_pass2b_acc4(
+    mut fp: *const F128,
+    mut bp: *const F128,
+    chunk: usize,
+    accs: &mut [KaraNeon; 4],
+) {
+    unsafe {
+        let mut a_u0b = accs[0];
+        let mut a_c3 = accs[1];
+        let mut a_c4 = accs[2];
+        let mut a_c5 = accs[3];
+        let mut rem = chunk / 4;
+        while rem != 0 {
+            let (f0, f1) = load_pair_post(&mut fp);
+            let (f2, f3) = load_pair_post(&mut fp);
+            let (b0, b1) = load_pair_post(&mut bp);
+            let (b2, b3) = load_pair_post(&mut bp);
+            let e_f = veorq_u64(f0, f2);
+            let o_f = veorq_u64(f1, f3);
+            let e_b = veorq_u64(b0, b2);
+            let o_b = veorq_u64(b1, b3);
+            kara_acc_pair(&mut a_u0b, &mut a_c3, f2, b2, e_f, e_b);
+            kara_acc_pair(
+                &mut a_c4,
+                &mut a_c5,
+                o_f,
+                o_b,
+                veorq_u64(e_f, o_f),
+                veorq_u64(e_b, o_b),
+            );
+            rem -= 1;
+        }
+        accs[0] = a_u0b;
+        accs[1] = a_c3;
+        accs[2] = a_c4;
+        accs[3] = a_c5;
+    }
+}
+
+/// Zero-spill Pass 2 for direct-message-only `fold2_two_and_msg` (only 2
+/// `KaraNeon` accumulators = 6 Q-regs).
+#[inline(never)]
+#[target_feature(enable = "aes")]
+unsafe fn fold2_pass2_u0u2(
+    mut fp: *const F128,
+    mut bp: *const F128,
+    chunk: usize,
+    u0_acc: &mut KaraNeon,
+    u2_acc: &mut KaraNeon,
+) {
+    unsafe {
+        let mut u0 = *u0_acc;
+        let mut u2 = *u2_acc;
+        let mut rem = chunk / 4;
+        while rem != 0 {
+            let (f0, f1) = load_pair_post(&mut fp);
+            let (f2, f3) = load_pair_post(&mut fp);
+            let (b0, b1) = load_pair_post(&mut bp);
+            let (b2, b3) = load_pair_post(&mut bp);
+            let b02_lo = vuzp1q_u64(b0, b2);
+            let b02_hi = vuzp2q_u64(b0, b2);
+            let b02_mid = veorq_u64(b02_lo, b02_hi);
+            kara_acc_two_banks(&mut u0, f0, f2, b02_lo, b02_hi, b02_mid);
+            let s0b = veorq_u64(b0, b1);
+            let s1b = veorq_u64(b2, b3);
+            let s_lo = vuzp1q_u64(s0b, s1b);
+            let s_hi = vuzp2q_u64(s0b, s1b);
+            let s_mid = veorq_u64(s_lo, s_hi);
+            kara_acc_two_banks(&mut u2, veorq_u64(f0, f1), veorq_u64(f2, f3), s_lo, s_hi, s_mid);
+            rem -= 1;
+        }
+        *u0_acc = u0;
+        *u2_acc = u2;
+    }
+}
+
+#[inline(never)]
+#[target_feature(enable = "aes")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fold2_two_and_msgs_zero_spill<const NT: bool>(
+    f: &[F128],
+    b: &[F128],
+    base: usize,
+    wf: &mut [F128],
+    wb: &mut [F128],
+    r_a: F128,
+    r_b: F128,
+) -> (F128, F128, [F128; 6]) {
+    unsafe {
+        let ra_q = transmute::<F128, uint64x2_t>(r_a);
+        let rb_q = transmute::<F128, uint64x2_t>(r_b);
+        let rab_q = transmute::<F128, uint64x2_t>(r_a * r_b);
+        let ra_p = const_prep(ra_q);
+        let rb_p = const_prep(rb_q);
+        let rab_p = const_prep(rab_q);
+        let mut acc_a = [KaraNeon::zero(); 4];
+        let mut acc_b = [KaraNeon::zero(); 4];
+        const NT_BLK: usize = 64;
+        const CACHE_BLK: usize = 256;
+        let mut tmp_f = [core::mem::MaybeUninit::<F128>::uninit(); NT_BLK];
+        let mut tmp_b = [core::mem::MaybeUninit::<F128>::uninit(); NT_BLK];
+        let blk = if NT { NT_BLK } else { CACHE_BLK };
+        let mut t = 0usize;
+        while t < wf.len() {
+            let chunk = (wf.len() - t).min(blk);
+            let src = 4 * (base + t);
+            let fp = f.as_ptr().add(src);
+            let bp = b.as_ptr().add(src);
+            let wfp = wf.as_mut_ptr().add(t);
+            let wbp = wb.as_mut_ptr().add(t);
+            let tfp = tmp_f.as_mut_ptr().cast::<F128>();
+            let tbp = tmp_b.as_mut_ptr().cast::<F128>();
+            fold2_pass1_prep::<NT>(fp, bp, wfp, wbp, tfp, tbp, chunk, ra_p, rb_p, rab_p);
+            let (rfp, rbp): (*const F128, *const F128) = if NT { (tfp, tbp) } else { (wfp, wbp) };
+            fold2_pass2a_acc4(rfp, rbp, chunk, &mut acc_a);
+            fold2_pass2b_acc4(rfp, rbp, chunk, &mut acc_b);
+            t += chunk;
+        }
+        let red = |w: KaraNeon| transmute::<uint64x2_t, F128>(reduce_wide(kara_to_wide(w)));
+        let c0 = red(acc_a[0]);
+        let c2v = red(acc_a[2]);
+        let c1 = red(acc_a[1]) + c0 + c2v;
+        let c3 = red(acc_b[1]);
+        let c5 = red(acc_b[3]);
+        let c4 = red(acc_b[2]) + c3 + c5;
+        let u_0 = c0 + red(acc_b[0]);
+        let u_2 = c2v + red(acc_a[3]);
+        (u_0, u_2, [c0, c1, c2v, c3, c4, c5])
+    }
+}
+
+#[inline(never)]
+#[target_feature(enable = "aes")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fold2_two_and_msg_zero_spill<const NT: bool>(
+    f: &[F128],
+    b: &[F128],
+    base: usize,
+    wf: &mut [F128],
+    wb: &mut [F128],
+    r_a: F128,
+    r_b: F128,
+) -> (F128, F128) {
+    unsafe {
+        let ra_q = transmute::<F128, uint64x2_t>(r_a);
+        let rb_q = transmute::<F128, uint64x2_t>(r_b);
+        let rab_q = transmute::<F128, uint64x2_t>(r_a * r_b);
+        let ra_p = const_prep(ra_q);
+        let rb_p = const_prep(rb_q);
+        let rab_p = const_prep(rab_q);
+        let mut u0 = KaraNeon::zero();
+        let mut u2 = KaraNeon::zero();
+        const NT_BLK: usize = 64;
+        const CACHE_BLK: usize = 256;
+        let mut tmp_f = [core::mem::MaybeUninit::<F128>::uninit(); NT_BLK];
+        let mut tmp_b = [core::mem::MaybeUninit::<F128>::uninit(); NT_BLK];
+        let blk = if NT { NT_BLK } else { CACHE_BLK };
+        let mut t = 0usize;
+        while t < wf.len() {
+            let chunk = (wf.len() - t).min(blk);
+            let src = 4 * (base + t);
+            let fp = f.as_ptr().add(src);
+            let bp = b.as_ptr().add(src);
+            let wfp = wf.as_mut_ptr().add(t);
+            let wbp = wb.as_mut_ptr().add(t);
+            let tfp = tmp_f.as_mut_ptr().cast::<F128>();
+            let tbp = tmp_b.as_mut_ptr().cast::<F128>();
+            fold2_pass1_prep::<NT>(fp, bp, wfp, wbp, tfp, tbp, chunk, ra_p, rb_p, rab_p);
+            let (rfp, rbp): (*const F128, *const F128) = if NT { (tfp, tbp) } else { (wfp, wbp) };
+            fold2_pass2_u0u2(rfp, rbp, chunk, &mut u0, &mut u2);
+            t += chunk;
+        }
+        let reduced = reduce_wide_pair(kara_to_wide(u0), kara_to_wide(u2));
+        (
+            transmute::<uint64x2_t, F128>(reduced[0]),
+            transmute::<uint64x2_t, F128>(reduced[1]),
+        )
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "aes")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fold2_two_and_msgs_legacy(
+    f: &[F128],
+    b: &[F128],
+    base: usize,
+    wf: &mut [F128],
+    wb: &mut [F128],
+    r_a: F128,
+    r_b: F128,
+    nt_stores: bool,
+    prep: bool,
+) -> (F128, F128, [F128; 6]) {
+    unsafe {
+        match (nt_stores, prep) {
+            (false, true) => fold2_two_and_msgs_impl::<false, true>(f, b, base, wf, wb, r_a, r_b),
+            (true, true) => fold2_two_and_msgs_impl::<true, true>(f, b, base, wf, wb, r_a, r_b),
+            (false, false) => fold2_two_and_msgs_impl::<false, false>(f, b, base, wf, wb, r_a, r_b),
+            (true, false) => fold2_two_and_msgs_impl::<true, false>(f, b, base, wf, wb, r_a, r_b),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "aes")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fold2_two_and_msg_legacy(
+    f: &[F128],
+    b: &[F128],
+    base: usize,
+    wf: &mut [F128],
+    wb: &mut [F128],
+    r_a: F128,
+    r_b: F128,
+    nt_stores: bool,
+    prep: bool,
+) -> (F128, F128) {
+    unsafe {
+        match (nt_stores, prep) {
+            (false, true) => fold2_two_and_msg_impl::<false, true>(f, b, base, wf, wb, r_a, r_b),
+            (true, true) => fold2_two_and_msg_impl::<true, true>(f, b, base, wf, wb, r_a, r_b),
+            (false, false) => fold2_two_and_msg_impl::<false, false>(f, b, base, wf, wb, r_a, r_b),
+            (true, false) => fold2_two_and_msg_impl::<true, false>(f, b, base, wf, wb, r_a, r_b),
+        }
+    }
+}
+
 /// Prepared fixed-multiplier products in the two-challenge fold kernels;
 /// `FLOCK_NO_FOLD2_CONST_PREP=1` restores the Karatsuba constant kernel.
 #[inline]
@@ -2734,11 +3120,15 @@ pub(super) unsafe fn fold2_two_and_msgs(
     nt_stores: bool,
 ) -> (F128, F128, [F128; 6]) {
     unsafe {
-        match (nt_stores, use_fold2_const_prep()) {
-            (false, true) => fold2_two_and_msgs_impl::<false, true>(f, b, base, wf, wb, r_a, r_b),
-            (true, true) => fold2_two_and_msgs_impl::<true, true>(f, b, base, wf, wb, r_a, r_b),
-            (false, false) => fold2_two_and_msgs_impl::<false, false>(f, b, base, wf, wb, r_a, r_b),
-            (true, false) => fold2_two_and_msgs_impl::<true, false>(f, b, base, wf, wb, r_a, r_b),
+        let prep = use_fold2_const_prep();
+        if prep && fold2_zero_spill_enabled() {
+            if nt_stores {
+                fold2_two_and_msgs_zero_spill::<true>(f, b, base, wf, wb, r_a, r_b)
+            } else {
+                fold2_two_and_msgs_zero_spill::<false>(f, b, base, wf, wb, r_a, r_b)
+            }
+        } else {
+            fold2_two_and_msgs_legacy(f, b, base, wf, wb, r_a, r_b, nt_stores, prep)
         }
     }
 }
@@ -2760,11 +3150,15 @@ pub(super) unsafe fn fold2_two_and_msg(
     nt_stores: bool,
 ) -> (F128, F128) {
     unsafe {
-        match (nt_stores, use_fold2_const_prep()) {
-            (false, true) => fold2_two_and_msg_impl::<false, true>(f, b, base, wf, wb, r_a, r_b),
-            (true, true) => fold2_two_and_msg_impl::<true, true>(f, b, base, wf, wb, r_a, r_b),
-            (false, false) => fold2_two_and_msg_impl::<false, false>(f, b, base, wf, wb, r_a, r_b),
-            (true, false) => fold2_two_and_msg_impl::<true, false>(f, b, base, wf, wb, r_a, r_b),
+        let prep = use_fold2_const_prep();
+        if prep && fold2_zero_spill_enabled() {
+            if nt_stores {
+                fold2_two_and_msg_zero_spill::<true>(f, b, base, wf, wb, r_a, r_b)
+            } else {
+                fold2_two_and_msg_zero_spill::<false>(f, b, base, wf, wb, r_a, r_b)
+            }
+        } else {
+            fold2_two_and_msg_legacy(f, b, base, wf, wb, r_a, r_b, nt_stores, prep)
         }
     }
 }
