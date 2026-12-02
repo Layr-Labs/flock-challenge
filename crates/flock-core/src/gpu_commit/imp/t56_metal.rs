@@ -398,6 +398,8 @@ const ZC_T56_UNCALIBRATED: u8 = 0;
 const ZC_T56_ADMITTED: u8 = 1;
 const ZC_T56_DISABLED: u8 = 2;
 static ZC_T56_FIRED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ZC_T56_CALIB_GPU_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ZC_T56_CALIB_CPU_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 unsafe fn zc_t56_alloc(gpu: &Gpu, cap: usize) -> Result<ZcT56, String> {
     let mut made: Vec<Id> = Vec::with_capacity(5);
@@ -533,7 +535,12 @@ pub(crate) fn launch_zc_t56_prefix(
         }
     };
     if slot.is_none() {
-        match unsafe { zc_t56_alloc(gpu, chunks) } {
+        let alloc_cap = if super::gpu_zc_t56_autotune_enabled() {
+            chunks.max(super::ZC_T56_AUTO_MAX_CHUNKS)
+        } else {
+            chunks
+        };
+        match unsafe { zc_t56_alloc(gpu, alloc_cap) } {
             Ok(s) => *slot = Some(s),
             Err(e) => {
                 if debug {
@@ -844,6 +851,10 @@ pub(crate) fn zc_t56_wait(job: ZcT56Job, hi_size: usize, cpu_ms: f64) -> ZcT56Re
         let a = gpu.buffer_contents(state.out_a).cast::<F128>().cast_const();
         let b = gpu.buffer_contents(state.out_b).cast::<F128>().cast_const();
         drop(slot);
+        if job.calibration {
+            ZC_T56_CALIB_GPU_MS.store(gpu_ms.to_bits(), Ordering::Relaxed);
+            ZC_T56_CALIB_CPU_MS.store(cpu_ms.to_bits(), Ordering::Relaxed);
+        }
         if debug {
             let what = if job.calibration {
                 "oracle launch".to_string()
@@ -863,14 +874,59 @@ pub(crate) fn zc_t56_wait(job: ZcT56Job, hi_size: usize, cpu_ms: f64) -> ZcT56Re
     }
 }
 
-/// Record the oracle verdict of the first launch.
+/// Record the oracle verdict of the first launch and, when auto-tuning is
+/// active on ranked geometry, balance the closed-loop GPU share from warm-up
+/// CPU/GPU rates and fault any extra tail pages strictly past `0..chunks`.
 pub(crate) fn zc_t56_verdict(equal: bool, chunks: usize, hi_size: usize) {
     use std::sync::atomic::Ordering;
     ZC_T56_MODE.store(if equal { ZC_T56_ADMITTED } else { ZC_T56_DISABLED }, Ordering::Relaxed);
+    let mut tuned = chunks;
+    let gpu_ms = f64::from_bits(ZC_T56_CALIB_GPU_MS.load(Ordering::Relaxed));
+    let cpu_ms = f64::from_bits(ZC_T56_CALIB_CPU_MS.load(Ordering::Relaxed));
+    if equal
+        && super::gpu_zc_t56_autotune_enabled()
+        && hi_size == zc_t56::HI
+        && chunks > 0
+        && gpu_ms > 0.1
+        && gpu_ms < 100.0
+        && cpu_ms > 0.2
+        && cpu_ms < 100.0
+    {
+        let u_gpu = (gpu_ms / (chunks as f64)).max(0.001);
+        let u_cpu = (0.95 * cpu_ms / (hi_size as f64)).clamp(0.0038, 0.0052);
+        // Leave 0.20 ms headroom so GPU finishes ahead of CPU without steal-waste on the command buffer.
+        let raw = ((hi_size as f64 * u_cpu - 0.20).max(0.0)) / (u_cpu + u_gpu);
+        let k_cap = (super::gpu_zc_k_share() / 4).min(super::ZC_T56_AUTO_MAX_CHUNKS);
+        tuned = (((raw / 16.0).round() as usize) * 16)
+            .clamp(128, k_cap.max(128))
+            .min(super::ZC_T56_AUTO_MAX_CHUNKS);
+        super::ZC_T56_TUNED_SHARE.store(tuned, Ordering::Relaxed);
+        if tuned > chunks
+            && let Ok(gpu) = gpu()
+            && let Ok(slot) = ZC_T56_STATE.lock()
+            && let Some(st) = slot.as_ref()
+            && tuned <= st.cap
+        {
+            unsafe {
+                let touch_tail = |buf: Id, from: usize, to: usize| {
+                    let base = gpu.buffer_contents(buf);
+                    let mut off = from;
+                    while off < to {
+                        base.add(off).write_volatile(0);
+                        off += 16384;
+                    }
+                };
+                touch_tail(st.out_a, chunks * OUT * 16, tuned * OUT * 16);
+                touch_tail(st.out_b, chunks * OUT * 16, tuned * OUT * 16);
+                touch_tail(st.banks_buf, chunks * BANKS * 32, tuned * BANKS * 32);
+            }
+        }
+    }
     if super::gpu_zc_t56_debug() {
         if equal {
             eprintln!(
-                "[zc-t56-gpu] oracle: GPU outputs and slots of chunks 0..{chunks} EQUAL the CPU's -> admitted, share {chunks}/{hi_size}"
+                "[zc-t56-gpu] oracle: GPU outputs and slots of chunks 0..{chunks} EQUAL the CPU's -> admitted, \
+                 share {tuned}/{hi_size} (calib gpu={gpu_ms:.2}ms/{chunks} cpu={cpu_ms:.2}ms/{hi_size})"
             );
         } else {
             eprintln!("[zc-t56-gpu] oracle MISMATCH -> arm disabled for the process");

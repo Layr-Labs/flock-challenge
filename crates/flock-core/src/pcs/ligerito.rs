@@ -6608,37 +6608,36 @@ fn transpose_forward_ntt_sparse_retained_with(
     Some(retained)
 }
 
-/// Fused variant of [`transpose_forward_ntt_sparse_retained`] that XOR-adds
-/// the retained basis straight into `dst` (skipping the intermediate `retained`
-/// allocation, write, readback, and `xor_slice_add_assign` pass on C2 merges).
-fn transpose_forward_ntt_sparse_retained_add_into(
+/// Prepare the intermediate `2^log_d` buffer for the `drop_log == 1`
+/// `low_half_final` C2 materialize path up to (but excluding) the final 3-layer
+/// low-half fold, so this work can overlap `sc.fold(r)` inside `rayon::join`
+/// before [`transpose_forward_ntt_factored_final_3layer_low_half_add_into`]
+/// XOR-adds the final 3 layers directly into `sc.combined_basis`.
+pub(super) fn transpose_forward_ntt_sparse_pre_final_low_half(
     ntt: &AdditiveNttF128,
     positions: &[usize],
     values: &[F128],
     log_d: usize,
     drop_log: usize,
-    dst: &mut [F128],
-) -> bool {
+) -> Option<Vec<F128>> {
     let lean = c2_lean_windows_enabled();
-    if drop_log == 0
+    if drop_log != 1
         || drop_log >= log_d
         || positions.len() != values.len()
         || !positions_are_sorted(positions)
-        || dst.len() != (1usize << (log_d - drop_log))
     {
-        return false;
+        return None;
     }
     let n = 1usize << log_d;
     let k = if log_d >= 12 { 8usize.min(log_d) } else { 0 };
     if log_d - k < drop_log {
-        return false;
+        return None;
     }
     let mut remaining = log_d - k;
-    let low_half_final = drop_log == 1 && remaining >= 3 && remaining.is_multiple_of(3);
-    if low_half_final {
-        return false;
+    if remaining < 3 || !remaining.is_multiple_of(3) {
+        return None;
     }
-    let fuse_first = lean && k > 0 && remaining >= drop_log + 3;
+    let fuse_first = lean && k > 0 && remaining > 3;
     let mut data: Vec<F128> = if k == 0 {
         let mut data = vec![F128::ZERO; n];
         for (&p, &v) in positions.iter().zip(values) {
@@ -6666,6 +6665,87 @@ fn transpose_forward_ntt_sparse_retained_add_into(
     };
     if fuse_first {
         remaining -= 3;
+    }
+    while remaining > 3 {
+        remaining -= 3;
+        transpose_forward_ntt_fused_3layer(ntt, &mut data, log_d, remaining);
+    }
+    Some(data)
+}
+
+/// Fused variant of [`transpose_forward_ntt_sparse_retained`] that XOR-adds
+/// the retained basis straight into `dst` (skipping the intermediate `retained`
+/// allocation, write, readback, and `xor_slice_add_assign` pass on C2 merges).
+fn transpose_forward_ntt_sparse_retained_add_into(
+    ntt: &AdditiveNttF128,
+    positions: &[usize],
+    values: &[F128],
+    log_d: usize,
+    drop_log: usize,
+    dst: &mut [F128],
+) -> bool {
+    let lean = c2_lean_windows_enabled();
+    if drop_log == 0
+        || drop_log >= log_d
+        || positions.len() != values.len()
+        || !positions_are_sorted(positions)
+        || dst.len() != (1usize << (log_d - drop_log))
+    {
+        return false;
+    }
+    let n = 1usize << log_d;
+    let k = if log_d >= 12 { 8usize.min(log_d) } else { 0 };
+    if log_d - k < drop_log {
+        return false;
+    }
+    let mut remaining = log_d - k;
+    let low_half_final = drop_log == 1 && remaining >= 3 && remaining.is_multiple_of(3);
+    if low_half_final && !c2::w9_pcs_screc_enabled() {
+        return false;
+    }
+    let fuse_first = lean
+        && k > 0
+        && if low_half_final {
+            remaining > 3
+        } else {
+            remaining >= drop_log + 3
+        };
+    let mut data: Vec<F128> = if k == 0 {
+        let mut data = vec![F128::ZERO; n];
+        for (&p, &v) in positions.iter().zip(values) {
+            data[p] += v;
+        }
+        data
+    } else if lean {
+        let groups = group_sorted_positions(positions, k);
+        let mut arena = take_c2_window_arena(groups.len() << k);
+        transform_active_windows_lean(ntt, &mut arena, &groups, positions, values, k, log_d);
+        let data = if fuse_first {
+            densify_c2_windows_fused_first_3layer(
+                ntt, &arena, &groups, log_d, k, drop_log, positions.len(),
+            )
+        } else {
+            densify_active_windows(&arena, &groups, log_d, k)
+        };
+        give_c2_window_arena(arena);
+        data
+    } else {
+        let groups = group_sorted_positions(positions, k);
+        let mut arena = scatter_active_windows(&groups, positions, values, k);
+        transform_active_windows(ntt, &mut arena, &groups, positions, values, k, log_d);
+        densify_active_windows(&arena, &groups, log_d, k)
+    };
+    if fuse_first {
+        remaining -= 3;
+    }
+    if low_half_final {
+        while remaining > 3 {
+            remaining -= 3;
+            transpose_forward_ntt_fused_3layer(ntt, &mut data, log_d, remaining);
+        }
+        transpose_forward_ntt_factored_final_3layer_low_half_add_into(ntt, &data, log_d, dst);
+        crate::scratch::give_sparse_ntt_data(data);
+        return true;
     }
     while remaining >= drop_log + 3 {
         remaining -= 3;
@@ -6859,6 +6939,102 @@ fn transpose_forward_ntt_factored_final_3layer_low_half(
                 for (i, value) in retained.into_iter().enumerate() {
                     *ptr.add(row + i * eighth) = value;
                 }
+            }
+        });
+}
+
+/// Fused XOR-add variant of [`transpose_forward_ntt_factored_final_3layer_low_half`]
+/// that writes directly into `dst` (`dst[row + i*eighth] ^= retained[i]`), deleting
+/// the intermediate `1 MiB` write/reload and separate XOR dispatch on L0 C2 merge.
+pub(super) fn transpose_forward_ntt_factored_final_3layer_low_half_add_into(
+    ntt: &AdditiveNttF128,
+    data: &[F128],
+    log_d: usize,
+    dst: &mut [F128],
+) {
+    use rayon::prelude::*;
+
+    assert!(log_d >= 3);
+    assert_eq!(data.len(), 1usize << log_d);
+    assert_eq!(dst.len(), data.len() >> 1);
+    let eighth = data.len() >> 3;
+    let layer_1_twiddles = [ntt.twiddle(1, 0), ntt.twiddle(1, 1)];
+    let layer_2_twiddles: [F128; 4] = core::array::from_fn(|block| ntt.twiddle(2, block));
+    assert_eq!(layer_1_twiddles[0], F128::ZERO);
+    assert_eq!(layer_2_twiddles[0], F128::ZERO);
+    assert_eq!(
+        layer_2_twiddles[3],
+        layer_2_twiddles[1] + layer_2_twiddles[2]
+    );
+    let constants = L0FactoredFinal3Constants {
+        a: layer_2_twiddles[1],
+        d: layer_2_twiddles[2],
+        a_plus_d: layer_2_twiddles[3],
+        b: layer_1_twiddles[1],
+    };
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    let constants = {
+        use core::arch::aarch64::uint64x2_t;
+        use crate::field::gf2_128::aarch64::const_prep;
+        unsafe {
+            [constants.a, constants.d, constants.a_plus_d, constants.b]
+                .map(|t| const_prep(core::mem::transmute::<F128, uint64x2_t>(t)))
+        }
+    };
+    let src_ptr = data.as_ptr() as usize;
+    let dst_ptr = dst.as_mut_ptr() as usize;
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if pcs_slice4_enabled() && eighth.is_multiple_of(2) {
+        use core::arch::aarch64::{veorq_u64, vld1q_u64, vst1q_u64};
+        let n_pairs = eighth / 2;
+        let run_chunk = |ci: usize| {
+            let p_start = ci * 256;
+            let p_end = (p_start + 256).min(n_pairs);
+            let s_base = src_ptr as *const F128;
+            let d_base = dst_ptr as *mut F128;
+            unsafe {
+                for pair in p_start..p_end {
+                    let row = 2 * pair;
+                    let mut va = [core::arch::aarch64::vdupq_n_u64(0); 8];
+                    let mut vb = [core::arch::aarch64::vdupq_n_u64(0); 8];
+                    for i in 0..8 {
+                        let p = s_base.add(row + i * eighth).cast::<u64>();
+                        va[i] = vld1q_u64(p);
+                        vb[i] = vld1q_u64(p.add(2));
+                    }
+                    let ra = l0_factored_final3_prepared_row_q(va, constants);
+                    let rb = l0_factored_final3_prepared_row_q(vb, constants);
+                    for i in 0..4 {
+                        let dp = d_base.add(row + i * eighth).cast::<u64>();
+                        vst1q_u64(dp, veorq_u64(vld1q_u64(dp), ra[i]));
+                        vst1q_u64(dp.add(2), veorq_u64(vld1q_u64(dp.add(2)), rb[i]));
+                    }
+                }
+            }
+        };
+        let n_chunks = n_pairs.div_ceil(256);
+        if n_chunks <= 1 || rayon::current_num_threads() <= 1 {
+            for ci in 0..n_chunks {
+                run_chunk(ci);
+            }
+        } else {
+            (0..n_chunks).into_par_iter().for_each(run_chunk);
+        }
+        return;
+    }
+    (0..eighth)
+        .into_par_iter()
+        .with_min_len(small_ntt_min_jobs(8))
+        .for_each(|row| unsafe {
+            let s_base = src_ptr as *const F128;
+            let d_base = dst_ptr as *mut F128;
+            let values = core::array::from_fn(|i| *s_base.add(row + i * eighth));
+            #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+            let retained = l0_factored_final3_prepared_row(values, constants);
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
+            let retained = l0_factored_final3_retained_row(values, constants);
+            for (i, value) in retained.into_iter().enumerate() {
+                *d_base.add(row + i * eighth) += value;
             }
         });
 }
@@ -7385,6 +7561,15 @@ fn ligero_commit_impl_view(
                     tree_view = Some(view);
                     Some(Vec::new())
                 }
+                None if crate::gpu_commit::w13_l1_event_enabled() => {
+                    match crate::gpu_commit::gpu_recursive_merkle_blake3_view(data_bytes, block_len) {
+                        Some(view) => {
+                            tree_view = Some(view);
+                            Some(Vec::new())
+                        }
+                        None => crate::gpu_commit::gpu_recursive_merkle_blake3(data_bytes, block_len),
+                    }
+                }
                 None => crate::gpu_commit::gpu_recursive_merkle_blake3(data_bytes, block_len),
             }
         } else {
@@ -7393,7 +7578,17 @@ fn ligero_commit_impl_view(
                 .or_else(|| crate::gpu_commit::gpu_recursive_merkle_blake3(data_bytes, block_len))
         }
     } else if matches!(kind, HashKind::Blake3) && leaf_size_bytes == 128 {
-        crate::gpu_commit::gpu_recursive_merkle_blake3(data_bytes, block_len)
+        if allow_tree_view && crate::gpu_commit::w13_l1_event_enabled() {
+            match crate::gpu_commit::gpu_recursive_merkle_blake3_view(data_bytes, block_len) {
+                Some(view) => {
+                    tree_view = Some(view);
+                    Some(Vec::new())
+                }
+                None => crate::gpu_commit::gpu_recursive_merkle_blake3(data_bytes, block_len),
+            }
+        } else {
+            crate::gpu_commit::gpu_recursive_merkle_blake3(data_bytes, block_len)
+        }
     } else {
         None
     };
@@ -7656,7 +7851,10 @@ mod l1_l2_ntt {
     }
 
     #[inline(always)]
-    unsafe fn fused3_prepared_absorb_q(v: &mut [uint64x2_t; 8], t: &[Prep; 7]) {
+    unsafe fn fused3_prepared_absorb_q<const STREAM_T34: bool>(
+        v: &mut [uint64x2_t; 8],
+        t: &[Prep; 7],
+    ) {
         unsafe {
             let [x0, x1, x2, x3, x4, x5, x6, x7] = *v;
             let u0 = fused_pmull_hi_acc(fused_pmull_lo_acc(x0, x4, t[0].0), x4, t[0].0);
@@ -7675,9 +7873,31 @@ mod l1_l2_ntt {
             let m5 = fused_pmull_hi_acc(fused_pmull_lo_acc(p1, r7, t[2].1), r7, t[2].1);
             let u5b = fold_x64_plus_into(l5, m5, x5);
             let r7b = veorq_u64(r7, u5b);
-            let (o0, o1) = three_fold(u0b, u1b, t[3], q0);
-            let l2 = fused_pmull_hi_acc(fused_pmull_lo_acc(u0b, r3, t[4].0), r3, t[4].0);
-            let m2 = fused_pmull_hi_acc(fused_pmull_lo_acc(q0, r3, t[4].1), r3, t[4].1);
+            let (t3_pair, t4_pair) = if STREAM_T34 {
+                let tp = t.as_ptr().cast::<u8>();
+                let (t3_0, t3_1): (uint64x2_t, uint64x2_t);
+                core::arch::asm!(
+                    "ldp {a:q}, {b:q}, [{p}, #96]",
+                    p = in(reg) tp,
+                    a = out(vreg) t3_0,
+                    b = out(vreg) t3_1,
+                    options(pure, readonly, nostack, preserves_flags),
+                );
+                let (t4_0, t4_1): (uint64x2_t, uint64x2_t);
+                core::arch::asm!(
+                    "ldp {a:q}, {b:q}, [{p}, #128]",
+                    p = in(reg) tp,
+                    a = out(vreg) t4_0,
+                    b = out(vreg) t4_1,
+                    options(pure, readonly, nostack, preserves_flags),
+                );
+                ((t3_0, t3_1), (t4_0, t4_1))
+            } else {
+                (t[3], t[4])
+            };
+            let (o0, o1) = three_fold(u0b, u1b, t3_pair, q0);
+            let l2 = fused_pmull_hi_acc(fused_pmull_lo_acc(u0b, r3, t4_pair.0), r3, t4_pair.0);
+            let m2 = fused_pmull_hi_acc(fused_pmull_lo_acc(q0, r3, t4_pair.1), r3, t4_pair.1);
             let o2 = fold_x64_plus_into(l2, m2, u2);
             let o3 = veorq_u64(r3, o2);
             let l4 = fused_pmull_hi_acc(fused_pmull_lo_acc(u4p, u5b, t[5].0), u5b, t[5].0);
@@ -7832,7 +8052,7 @@ mod l1_l2_ntt {
                     if ZERO_ROOT {
                         fused3_zero_root_prepared_q(&mut v, t2, t4, t5, t6);
                     } else {
-                        fused3_prepared_absorb_q(&mut v, p);
+                        fused3_prepared_absorb_q::<true>(&mut v, p);
                     }
                     for i in 0..8usize {
                         vst1q_u64(out_buf.as_mut_ptr().add(i * 8 + lane).cast(), v[i]);
@@ -7972,7 +8192,7 @@ mod l1_l2_ntt {
                         vld1q_u64(lp.add(48).cast()),
                         vld1q_u64(lp.add(56).cast()),
                     ];
-                    fused3_prepared_absorb_q(&mut v, &p);
+                    fused3_prepared_absorb_q::<false>(&mut v, &p);
                     vst1q_u64(lp.cast(), v[0]);
                     vst1q_u64(lp.add(8).cast(), v[1]);
                     vst1q_u64(lp.add(16).cast(), v[2]);
@@ -9164,7 +9384,31 @@ fn l1_overlap_warmup_race(
         (tree, t.elapsed().as_secs_f64() * 1e3)
     };
 
-    // Primer (untimed).
+    let run_incumbent_view = |mat: &mut [F128]| -> (Option<(usize, usize)>, f64) {
+        let t = std::time::Instant::now();
+        if !recursive_l1_l2_ntt_from_message_and_then(
+            ntt,
+            poly,
+            mat,
+            num_interleaved,
+            log_inv_rate,
+            |_, _| {},
+        ) {
+            ntt.forward_transform_interleaved_from_message_fused3(
+                poly,
+                mat,
+                num_interleaved,
+                log_inv_rate,
+            );
+        }
+        let data_bytes: &[u8] = unsafe {
+            core::slice::from_raw_parts(mat.as_ptr().cast::<u8>(), core::mem::size_of_val(mat))
+        };
+        let view = crate::gpu_commit::gpu_recursive_merkle_blake3_view(data_bytes, block_len);
+        (view, t.elapsed().as_secs_f64() * 1e3)
+    };
+
+    // Primer (untimed): produces the ground-truth copied tree reference.
     let (primer_tree, _) = run_incumbent(mat);
     let Some(mut incumbent_tree) = primer_tree else {
         // No incumbent GPU tree — nothing to overlap with; latch Off.
@@ -9172,22 +9416,22 @@ fn l1_overlap_warmup_race(
         return None;
     };
 
-    // In the timed prove the L1 commit follows 10+ ms of CPU-only sumcheck
-    // folds, so its GPU dispatches run on idle-decayed clocks — the exact
-    // regime the overlap hides under the NTT. Racing the arms back-to-back
-    // instead lets the second arm reap the first arm's clock ramp (measured:
-    // the incumbent's whole-tree pass drops from its steady ~1.4 ms timed
-    // wall to ~0.6 ms in-race, flip-flopping the latch). Re-create the timed
-    // approach with a short GPU-idle settle before each timed arm.
-    let settle = || std::thread::sleep(std::time::Duration::from_millis(12));
+    // In the timed prove the L1 commit immediately follows `zfold` on the GPU,
+    // so GPU clocks are already warm entering L1. Racing both zero-copy arms
+    // warm (without an artificial idle sleep) reflects the real timed regime
+    // and prevents false overlap latches that slow down the CPU NTT.
+    let settle = || {
+        if !crate::gpu_commit::w13_l1_fused_p8_enabled() {
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+    };
 
+    let use_view_race = crate::gpu_commit::w13_l1_event_enabled();
     let mut next_session = Some(session);
     let mut wall_a = f64::INFINITY;
     let mut wall_b = f64::INFINITY;
     let mut equal = true;
-    // Three samples per arm, racing the minima: single warmup-prove samples
-    // of either arm swing by >1.5 ms with pcs-open context noise (measured),
-    // and the latch must not go Off on one unlucky overlapped sample.
+    // Three samples per arm, racing the minima.
     for _round in 0..3 {
         // Overlapped arm.
         let Some(s) = next_session.take().or_else(|| {
@@ -9224,21 +9468,31 @@ fn l1_overlap_warmup_race(
             crate::gpu_commit::l1_overlap_report(f64::INFINITY, wall_b, None);
             return Some(incumbent_tree);
         };
-        // SAFETY: `finish_view` drained every L1 Merkle command buffer on the
-        // persistent shared tree storage; the view remains valid until the next
-        // L1 recursive Merkle dispatch in the incumbent arm below.
+        // SAFETY: `finish_view` synchronized every L1 Merkle write on the
+        // persistent shared tree storage; valid until the next L1 dispatch.
         let tree_a = unsafe { core::slice::from_raw_parts(ptr as *const Hash, len) };
         equal &= tree_a == incumbent_tree.as_slice();
 
-        // Incumbent arm.
+        // Incumbent arm (zero-copy view when L1 event enabled).
         settle();
-        let (tree_b, round_wall_b) = run_incumbent(mat);
-        let Some(tree_b) = tree_b else {
-            crate::gpu_commit::l1_overlap_report(wall_a, f64::INFINITY, None);
-            return Some(incumbent_tree);
-        };
-        wall_b = wall_b.min(round_wall_b);
-        crate::scratch::give_hash_tree(std::mem::replace(&mut incumbent_tree, tree_b));
+        if use_view_race {
+            let (view_b, round_wall_b) = run_incumbent_view(mat);
+            let Some((ptr_b, len_b)) = view_b else {
+                crate::gpu_commit::l1_overlap_report(wall_a, f64::INFINITY, None);
+                return Some(incumbent_tree);
+            };
+            wall_b = wall_b.min(round_wall_b);
+            let tree_b = unsafe { core::slice::from_raw_parts(ptr_b as *const Hash, len_b) };
+            equal &= tree_b == incumbent_tree.as_slice();
+        } else {
+            let (tree_b, round_wall_b) = run_incumbent(mat);
+            let Some(tree_b) = tree_b else {
+                crate::gpu_commit::l1_overlap_report(wall_a, f64::INFINITY, None);
+                return Some(incumbent_tree);
+            };
+            wall_b = wall_b.min(round_wall_b);
+            crate::scratch::give_hash_tree(std::mem::replace(&mut incumbent_tree, tree_b));
+        }
     }
     crate::gpu_commit::l1_overlap_report(wall_a, wall_b, Some(equal));
     Some(incumbent_tree)
@@ -14687,6 +14941,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     // borrow their own challenges only until the end of the same iteration.
     let mut level_rs = r_lane_fold;
 
+    let mut level_rs = Vec::with_capacity(config.recursive_ks.iter().copied().max().unwrap_or(0));
     for i in 0..r {
         if i + 3 == r || (r < 3 && i == 0) {
             // Publish-path warm-up (x86 fd1b67de item 20): fire the
@@ -14975,27 +15230,52 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         };
         let _t = std::time::Instant::now();
         let ((merkle_proof_i, opened_rows_i), sparse_deep_i) = if use_deep_c2 {
-            let dual_i = || {
-                c2::Dual::new_sync(
-                    3,
-                    n_next + config.log_inv_rates[i + 1],
-                    config.log_inv_rates[i + 1],
-                    &level_rs,
-                    &queries_i,
-                    &alpha_i,
-                    |q| wtns_prev.row(q),
-                )
-            };
-            // Small levels (`FLOCK_NO_SMALL_SERIAL=1` kills): the dual and the
-            // opening are a few microseconds each from the 2^15-state level
-            // down, so they run one after the other on this thread instead
-            // of as a Rayon join. Same two computations, same results.
-            let (dual, opened) = if n_next <= SMALL_SERIAL_MAX_LOG_STATE && crate::small_serial_enabled() {
-                (dual_i(), open_i())
+            if c2::w9_pcs_screc_enabled() && c2::w6_c2_open_enabled() {
+                let dual_with_rows = || {
+                    c2::Dual::new_sync_with_opened_rows(
+                        3,
+                        n_next + config.log_inv_rates[i + 1],
+                        config.log_inv_rates[i + 1],
+                        &level_rs,
+                        &queries_i,
+                        &alpha_i,
+                        |q| wtns_prev.row(q),
+                    )
+                };
+                let merkle_i = || {
+                    merkle_multi_proof_for(wtns_prev.nodes(), wtns_prev.block_len, &queries_i)
+                };
+                let ((dual, enforced, opened_rows), merkle_proof) =
+                    if n_next <= SMALL_SERIAL_MAX_LOG_STATE && crate::small_serial_enabled() {
+                        (dual_with_rows(), merkle_i())
+                    } else {
+                        rayon::join(dual_with_rows, merkle_i)
+                    };
+                ((merkle_proof, opened_rows), Some((dual, enforced)))
             } else {
-                rayon::join(dual_i, open_i)
-            };
-            (opened, Some(dual))
+                let dual_i = || {
+                    c2::Dual::new_sync(
+                        3,
+                        n_next + config.log_inv_rates[i + 1],
+                        config.log_inv_rates[i + 1],
+                        &level_rs,
+                        &queries_i,
+                        &alpha_i,
+                        |q| wtns_prev.row(q),
+                    )
+                };
+                // Small levels (`FLOCK_NO_SMALL_SERIAL=1` kills): the dual and the
+                // opening are a few microseconds each from the 2^15-state level
+                // down, so they run one after the other on this thread instead
+                // of as a Rayon join. Same two computations, same results.
+                let (dual, opened) =
+                    if n_next <= SMALL_SERIAL_MAX_LOG_STATE && crate::small_serial_enabled() {
+                        (dual_i(), open_i())
+                    } else {
+                        rayon::join(dual_i, open_i)
+                    };
+                (opened, Some(dual))
+            }
         } else {
             (open_i(), None)
         };
