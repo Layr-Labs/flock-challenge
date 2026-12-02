@@ -299,11 +299,7 @@ const POW_FLAGS: u32 = 11; // CHUNK_START | CHUNK_END | ROOT
 struct PowFixed {
     /// Digest message words `m[0..8]`.
     dw: [u32; 8],
-    /// State after round 1's column half plus its three nonce-independent
-    /// diagonal G's. Entries 0, 5, 10, 15 hold the PRE-diagonal (column-half)
-    /// values — the per-attempt nonce G at (0,5,10,15) starts from them.
-    c: [u32; 16],
-    /// `c[0] + c[5]`, the nonce G's first add, folded ahead of time.
+    r2_seed: [u32; 16],
     p05: u32,
 }
 
@@ -344,7 +340,13 @@ fn pow_fixed(state_digest: &[u8; 32]) -> PowFixed {
     g_scalar(&mut s, 1, 6, 11, 12, 0, 0);
     g_scalar(&mut s, 2, 7, 8, 13, 0, 0);
     g_scalar(&mut s, 3, 4, 9, 14, 0, 0);
-    PowFixed { dw, c: s, p05 }
+
+    s[0] = s[4].wrapping_add(dw[2]);
+    s[1] = s[1].wrapping_add(dw[3]);
+    s[2] = s[2].wrapping_add(s[6]).wrapping_add(dw[7]);
+    s[3] = s[3].wrapping_add(s[7]).wrapping_add(dw[4]);
+    s[14] = (s[14] ^ s[2]).rotate_right(16);
+    PowFixed { dw, r2_seed: s, p05 }
 }
 
 /// Leading-zero predicate mask over output word 0 (little-endian byte order),
@@ -406,14 +408,33 @@ unsafe fn g3s(
     mx: Msg3,
     my: Msg3,
 ) {
+    unsafe { g3s_from_seed::<true, true>(v0, v1, v2, a, b, c, d, mx, my) }
+}
+
+#[inline(always)]
+unsafe fn g3s_from_seed<const UPDATE_A: bool, const ROTATE_D: bool>(
+    v0: &mut [uint32x4_t; 16],
+    v1: &mut [uint32x4_t; 16],
+    v2: &mut [uint32x4_t; 16],
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    mx: Msg3,
+    my: Msg3,
+) {
     unsafe {
-        v0[a] = vaddq_u32(v0[a], v0[b]);
-        v1[a] = vaddq_u32(v1[a], v1[b]);
-        v2[a] = vaddq_u32(v2[a], v2[b]);
-        madd3!(v0, v1, v2, a, mx);
-        v0[d] = rotate16(veorq_u32(v0[d], v0[a]));
-        v1[d] = rotate16(veorq_u32(v1[d], v1[a]));
-        v2[d] = rotate16(veorq_u32(v2[d], v2[a]));
+        if UPDATE_A {
+            v0[a] = vaddq_u32(v0[a], v0[b]);
+            v1[a] = vaddq_u32(v1[a], v1[b]);
+            v2[a] = vaddq_u32(v2[a], v2[b]);
+            madd3!(v0, v1, v2, a, mx);
+        }
+        if ROTATE_D {
+            v0[d] = rotate16(veorq_u32(v0[d], v0[a]));
+            v1[d] = rotate16(veorq_u32(v1[d], v1[a]));
+            v2[d] = rotate16(veorq_u32(v2[d], v2[a]));
+        }
         v0[c] = vaddq_u32(v0[c], v0[d]);
         v1[c] = vaddq_u32(v1[c], v1[d]);
         v2[c] = vaddq_u32(v2[c], v2[d]);
@@ -536,7 +557,7 @@ unsafe fn pow_scan_reg_inner(fx: &PowFixed, start: u64, len: u64, mask: u32) -> 
         // Broadcast the grind-invariant state once; these stay live across
         // every attempt in the scan.
         let dv: [uint32x4_t; 8] = core::array::from_fn(|j| vdupq_n_u32(fx.dw[j]));
-        let cb: [uint32x4_t; 16] = core::array::from_fn(|i| vdupq_n_u32(fx.c[i]));
+        let cb: [uint32x4_t; 16] = fx.r2_seed.map(|word| vdupq_n_u32(word));
         let p05 = vdupq_n_u32(fx.p05);
         let maskv = vdupq_n_u32(mask);
 
@@ -566,8 +587,6 @@ unsafe fn pow_scan_reg_inner(fx: &PowFixed, start: u64, len: u64, mask: u32) -> 
                 vld1q_u32(hi[2].as_ptr()),
             ];
 
-            // Round 1 = just the nonce G at (0,5,10,15), from precomputed
-            // column-half inputs; all other words come in as constants.
             let mut v0 = cb;
             let mut v1 = cb;
             let mut v2 = cb;
@@ -580,18 +599,17 @@ unsafe fn pow_scan_reg_inner(fx: &PowFixed, start: u64, len: u64, mask: u32) -> 
                 d = rotate8(veorq_u32(d, a));
                 c = vaddq_u32(c, d);
                 b = rotate7(veorq_u32(b, c));
-                v[0] = a;
+                v[0] = vaddq_u32(a, cb[0]);
                 v[5] = b;
                 v[10] = c;
                 v[15] = d;
             }
 
             let (v0, v1, v2) = (&mut v0, &mut v1, &mut v2);
-            // round 2 (schedule row 1)
-            g3s(v0, v1, v2, 0, 4, 8, 12, Msg3::S(dv[2]), Msg3::S(dv[6]));
-            g3s(v0, v1, v2, 1, 5, 9, 13, Msg3::S(dv[3]), Msg3::Z);
-            g3s(v0, v1, v2, 2, 6, 10, 14, Msg3::S(dv[7]), Msg3::S(dv[0]));
-            g3s(v0, v1, v2, 3, 7, 11, 15, Msg3::S(dv[4]), Msg3::Z);
+            g3s_from_seed::<false, true>(v0, v1, v2, 0, 4, 8, 12, Msg3::Z, Msg3::S(dv[6]));
+            g3s_from_seed::<true, true>(v0, v1, v2, 1, 5, 9, 13, Msg3::Z, Msg3::Z);
+            g3s_from_seed::<false, false>(v0, v1, v2, 2, 6, 10, 14, Msg3::Z, Msg3::S(dv[0]));
+            g3s_from_seed::<false, true>(v0, v1, v2, 3, 7, 11, 15, Msg3::Z, Msg3::Z);
             g3s(v0, v1, v2, 0, 5, 10, 15, Msg3::S(dv[1]), Msg3::Z);
             g3s(v0, v1, v2, 1, 6, 11, 12, Msg3::Z, Msg3::S(dv[5]));
             g3s(v0, v1, v2, 2, 7, 8, 13, Msg3::P(n9), Msg3::Z);
