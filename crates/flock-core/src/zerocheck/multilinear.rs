@@ -4095,6 +4095,7 @@ fn fold2_compact_and_round45_into_packed_b(
                 share,
                 out_chunk / 256 * 244,
                 out_chunk / 64 * b_block,
+                k_xb,
             )
         } else {
             None
@@ -4244,7 +4245,9 @@ fn fold2_compact_and_round45_into_packed_b(
             crate::field::f128_slice::scale_slice_into(&mut *partials_base.ptr().add(x_hi), &outv, eq_h);
         }
     };
+    let cpu_t0 = std::time::Instant::now();
     crate::epool::run_hetero_chunks(hi_size - cpu_base, |i| chunk_body(cpu_base + i));
+    let cpu_ms = cpu_t0.elapsed().as_secs_f64() * 1e3;
 
     // Join the GPU prefix (it was submitted first and is normally done).
     #[allow(unused_mut)]
@@ -4273,7 +4276,7 @@ fn fold2_compact_and_round45_into_packed_b(
                             && ga == &a_out[..len_a]
                             && gb == &b_out[..len_b]
                             && parts.as_slice() == &partials[..chunks];
-                        crate::gpu_commit::zc_k_verdict(equal, chunks, hi_size);
+                        crate::gpu_commit::zc_k_verdict(equal, chunks, hi_size, cpu_ms);
                         // With the 5+6 GPU arm on, an admitted probe hands its
                         // buffers (byte-equal to the CPU's outputs above) to
                         // the 5+6 pass, so that arm's own first launch, its
@@ -5503,17 +5506,21 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
                 }
             };
             // The record's launch and queue: the GPU's share first, the CPU
-            // folds the chunks after it in ascending order.
+            // folds the chunks after it in ascending order. Once the main-pool
+            // P-cores exhaust `cpu_base..hi_size`, they seamlessly steal
+            // downward from the GPU's top via `run_hetero_chunks_then` without
+            // waiting for E-cores or launching a second pool barrier.
             let job = crate::gpu_commit::launch_zc_t56_loop(pa, pb, share, rhos[0], rhos[1], eq_lo);
             let cpu_base = job.as_ref().map_or(0, |j| j.chunks());
-            crate::epool::run_hetero_chunks(hi_size - cpu_base, |i| fold(cpu_base + i));
-            if let Some(job) = job {
-                let mut lo = cpu_base;
-                let mut gpu_done = job.done();
-                if !gpu_done {
-                    // The GPU is late: steal from the top of its share.
-                    let claims = std::sync::Mutex::new((cpu_base, false));
-                    crate::epool::run_hetero_chunks(cpu_base, |_| {
+            let claims = std::sync::Mutex::new((cpu_base, false));
+            crate::epool::run_hetero_chunks_then(
+                hi_size - cpu_base,
+                &|i| fold(cpu_base + i),
+                &|| {
+                    let Some(ref job) = job else {
+                        return;
+                    };
+                    loop {
                         let x_hi = {
                             let mut g = claims.lock().unwrap_or_else(|e| e.into_inner());
                             if g.1 || g.0 == 0 {
@@ -5540,12 +5547,44 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
                             g.0
                         };
                         fold(x_hi);
-                    });
-                    (lo, gpu_done) = claims.into_inner().unwrap_or_else(|e| e.into_inner());
-                    // Without the completion seen, the CPU folded every
-                    // chunk and nothing of the GPU's is read.
-                    assert!(gpu_done || lo == 0, "5+6 steal ended early");
+                    }
+                },
+            );
+            if let Some(job) = job {
+                let (mut lo, mut gpu_done) = claims.into_inner().unwrap_or_else(|e| e.into_inner());
+                if !gpu_done && lo > 0 {
+                    gpu_done = job.done();
+                    if !gpu_done {
+                        let rem = std::sync::Mutex::new((lo, false));
+                        crate::epool::run_caller_first_chunks(lo, &|_| {
+                            let x_hi = {
+                                let mut g = rem.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.1 || g.0 == 0 {
+                                    return;
+                                }
+                                if job.done() {
+                                    g.1 = true;
+                                    return;
+                                }
+                                if g.0 <= t56_loop_hold() {
+                                    while !job.done() {
+                                        std::hint::spin_loop();
+                                    }
+                                    g.1 = true;
+                                    return;
+                                }
+                                job.set_cut(g.0 - 1);
+                                g.0 -= 1;
+                                g.0
+                            };
+                            fold(x_hi);
+                        });
+                        (lo, gpu_done) = rem.into_inner().unwrap_or_else(|e| e.into_inner());
+                    }
                 }
+                // Without the completion seen, the CPU folded every
+                // chunk and nothing of the GPU's is read.
+                assert!(gpu_done || lo == 0, "5+6 steal ended early");
                 // A buffer that signalled and still reports an error is not
                 // trusted (the record's join checks the status too): the CPU
                 // folds what it had left to the GPU; `finish` turns the arm
