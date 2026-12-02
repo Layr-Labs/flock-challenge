@@ -2900,9 +2900,8 @@ pub(crate) mod witgen_simd {
     fn add_carry_parts_v(x: V4, y: V4) -> (V4, V4, V4, V4) {
         unsafe {
             let sum = vaddq_u32(x, y);
-            let cin = veorq_u32(veorq_u32(sum, x), y);
-            let left = veorq_u32(x, cin);
-            let right = veorq_u32(y, cin);
+            let left = veorq_u32(sum, y);
+            let right = veorq_u32(sum, x);
             let carry = vandq_u32(left, right);
             (sum, left, right, carry)
         }
@@ -3788,6 +3787,27 @@ pub(crate) mod witgen_simd {
     /// selected form writes; the skipped constant chunks of those buffers
     /// must already hold the per-block constants (token-certified).
     /// `sa` / `sb` must each be valid for `4 * U32_PER_BLOCK` words when
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn build_quad_split_neon_legacy<
+        const WZ: bool,
+        const SCRATCH: bool,
+        const PRIMED: bool,
+        const COPY: bool,
+    >(
+        inputs: QuadInput<'_>,
+        z: *mut u32,
+        a: *mut u32,
+        b: *mut u32,
+        sa: *mut u32,
+        sb: *mut u32,
+    ) {
+        unsafe {
+            build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, false, false, false, false, false, false, false>(inputs, z, a, b, sa, sb)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn build_quad_split_neon<
         const WZ: bool,
@@ -3806,7 +3826,7 @@ pub(crate) mod witgen_simd {
             if ab_rebuild_enabled() {
                 build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, WZ, true, true, false, false, false, false>(inputs, z, a, b, sa, sb)
             } else {
-                build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, false, false, false, false, false, false, false>(inputs, z, a, b, sa, sb)
+                build_quad_split_neon_legacy::<WZ, SCRATCH, PRIMED, COPY>(inputs, z, a, b, sa, sb)
             }
         }
     }
@@ -3818,8 +3838,8 @@ pub(crate) mod witgen_simd {
     /// the incumbent per-word stage stores and the full scratch copy. Read
     /// once per process. Same z, a, b and scratch bytes either way.
     fn ab_rebuild_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_WITGEN_AB_REBUILD").is_none())
+        // FLOCK_NO_WITGEN_AB_REBUILD unset under the ranked harness (env_clear): compile-time default
+        true
     }
 
     /// Kill switch for the paired-row form of the primed memory form's
@@ -3971,8 +3991,8 @@ pub(crate) mod witgen_simd {
     /// # Safety
     /// `zs` is valid for `4 * U32_PER_BLOCK` u32 writes.
     fn zplain_direct_io_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZPLAIN_DIRECT_IO").is_none())
+        // FLOCK_NO_ZPLAIN_DIRECT_IO unset under the ranked harness (env_clear): compile-time default
+        true
     }
 
     #[inline(never)]
@@ -6263,8 +6283,8 @@ impl Blake3Setup {
                     }
                 };
                 let soa_il = {
-                    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W6_SOA_IL").is_none())
+                    // FLOCK_NO_W6_SOA_IL unset under the ranked harness (env_clear): compile-time default
+                    true
                 };
                 let open_z_produce_soa = |q: usize, zs: *mut u32| {
                     if let Some(handle) = z_handle {

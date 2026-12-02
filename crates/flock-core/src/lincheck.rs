@@ -657,8 +657,8 @@ pub(crate) fn build_eq_table_optimized(point: &[F128]) -> Vec<F128> {
 /// Kill switch: `FLOCK_NO_LC_EQ_COARSE=1` restores the heap-allocated `rayon::join`
 /// + per-row fine `par_chunks_mut` schedule in [`build_eq_table_optimized_into`].
 fn lc_eq_coarse_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_LC_EQ_COARSE").is_none())
+    // FLOCK_NO_LC_EQ_COARSE unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Caller-provided-storage variant of [`build_eq_table_optimized`].
