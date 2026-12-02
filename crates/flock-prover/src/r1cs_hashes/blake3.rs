@@ -417,6 +417,38 @@ impl DeferredAb<'_> {
         unreachable!("deferred A/B handles are minted by the aarch64 SIMD driver only");
     }
 
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+    pub(crate) unsafe fn fill_z_quad_soa(&self, q: usize, zs_soa: *mut u32) {
+        assert!(q < self.n_quads);
+        #[cfg(target_arch = "aarch64")]
+        {
+            use witgen_simd::QuadInput;
+            let first = 4 * q;
+            let emit = |input: QuadInput<'_>| unsafe { witgen_simd::build_quad_z_rows_soa(input, zs_soa) };
+            match self.spec_init {
+                Some(init) if self.gen_ilp && self.seed_in_place => {
+                    let mut slot = std::mem::MaybeUninit::uninit();
+                    emit(QuadInput::Seeded(crate::seed_pipe::gen_quad_soa_into(init, first, &mut slot)));
+                }
+                Some(init) if self.gen_ilp => {
+                    let seeded = crate::seed_pipe::gen_quad_soa(init, first);
+                    emit(QuadInput::Seeded(&seeded));
+                }
+                Some(init) => {
+                    let synth: [Compression; 4] = std::array::from_fn(|j| {
+                        crate::seed_pipe::gen_block_with(init, first + j, self.gen_ilp)
+                    });
+                    emit(QuadInput::Blocks(std::array::from_fn(|j| &synth[j])));
+                }
+                None => {
+                    emit(QuadInput::Blocks(std::array::from_fn(|j| &self.blocks[first + j])));
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        unreachable!("deferred A/B handles are minted by the aarch64 SIMD driver only");
+    }
+
     /// Produce every quad now, without scratch copies (any route that does
     /// not hand the producer to the AB precompute).
     pub(crate) fn fill_all(&self) {
@@ -3905,6 +3937,20 @@ pub(crate) mod witgen_simd {
         }
     }
 
+    #[inline(never)]
+    pub(crate) unsafe fn build_quad_z_rows_soa(inputs: QuadInput<'_>, zs_soa: *mut u32) {
+        unsafe {
+            build_quad_split_neon_core::<true, false, false, false, true, false, true, false, true, false, true>(
+                inputs,
+                zs_soa,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        }
+    }
+
     /// One 16-byte load at a constant byte offset that the optimizer cannot
     /// merge with other loads of the same word (a merged load would be held
     /// in a register, which is what the memory form avoids).
@@ -3938,6 +3984,36 @@ pub(crate) mod witgen_simd {
         const DIRECT_SCRATCH: bool,
         const ZPLAIN: bool,
         const WIDE_STORES: bool,
+    >(
+        inputs: QuadInput<'_>,
+        z: *mut u32,
+        a: *mut u32,
+        b: *mut u32,
+        sa: *mut u32,
+        sb: *mut u32,
+    ) {
+        unsafe {
+            build_quad_split_neon_core::<
+                WZ, SCRATCH, PRIMED, COPY, MEM, ELIDE_B_STAGE_TAIL, PAIR_STAGE_STORES,
+                DIRECT_SCRATCH, ZPLAIN, WIDE_STORES, false,
+            >(inputs, z, a, b, sa, sb)
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn build_quad_split_neon_core<
+        const WZ: bool,
+        const SCRATCH: bool,
+        const PRIMED: bool,
+        const COPY: bool,
+        const MEM: bool,
+        const ELIDE_B_STAGE_TAIL: bool,
+        const PAIR_STAGE_STORES: bool,
+        const DIRECT_SCRATCH: bool,
+        const ZPLAIN: bool,
+        const WIDE_STORES: bool,
+        const Z_SOA: bool,
     >(
         inputs: QuadInput<'_>,
         z: *mut u32,
@@ -4104,7 +4180,11 @@ pub(crate) mod witgen_simd {
             let one = vdupq_n_u32(1);
             let mut za = core::mem::MaybeUninit::<[V4; U32_PER_BLOCK]>::uninit();
             let mut bs = core::mem::MaybeUninit::<[V4; U32_PER_BLOCK]>::uninit();
-            let za = za.as_mut_ptr().cast::<V4>();
+            let za = if Z_SOA {
+                z.cast::<V4>()
+            } else {
+                za.as_mut_ptr().cast::<V4>()
+            };
             let bs = bs.as_mut_ptr().cast::<V4>();
 
             // ---- prefix: cv slot words 0..8 (z = a = cv) ----
@@ -4345,7 +4425,9 @@ pub(crate) mod witgen_simd {
             }
 
             // ---- drain ----
-            if zplain_direct {
+            if Z_SOA {
+                // Untransposed SOA words 0..482 are already written directly into `z`.
+            } else if zplain_direct {
                 // Words 480..483 were written by `wz.finish()`; zero words 484..488 directly.
                 store_group_rows::<484>(z, zero, zero, zero, zero);
             } else if WZ && ZPLAIN {
@@ -5961,6 +6043,11 @@ impl Blake3Setup {
                         unsafe { handle.fill_z_quad(q, zs) };
                     }
                 };
+                let open_z_produce_soa = |q: usize, zs: *mut u32| {
+                    if let Some(handle) = z_handle {
+                        unsafe { handle.fill_z_quad_soa(q, zs) };
+                    }
+                };
                 let _open_z_rebuild = match z_handle {
                     Some(handle) if flock_core::pcs::open_z_rebuild_enabled() && z_packed.len() == handle.n_quads() * 4 * (K / 128) => {
                         // SAFETY: the z buffer keeps its allocation (the
@@ -5969,11 +6056,12 @@ impl Blake3Setup {
                         // this scope drops; the producer reproduces the
                         // driver's z rows (`DeferredAb::fill_z_quad`).
                         Some(unsafe {
-                            flock_core::pcs::open_z_rebuild_scope(
+                            flock_core::pcs::open_z_rebuild_scope_with_soa(
                                 z_packed.as_ptr(),
                                 z_packed.len(),
                                 handle.n_quads(),
                                 &open_z_produce,
+                                Some(&open_z_produce_soa),
                             )
                         })
                     }

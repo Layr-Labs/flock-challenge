@@ -3733,6 +3733,11 @@ fn is_ranked_gpu_shape(params: &crate::pcs::commit::PcsParams) -> bool {
 ///   `replicate_message_fill(codeword, z_packed)` and fall back to `cpu` —
 ///   both callers guarantee the input was exactly that replicated state.
 /// - latched Off (or any init failure, non-ranked shape, kill switch): `cpu`.
+pub(crate) fn l0_merkle_cut3_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_L0_MERKLE_CUT3").is_none())
+}
+
 pub(crate) fn commit_l0_or_fallback(
     z_packed: &[F128],
     codeword: Vec<F128>,
@@ -6162,7 +6167,23 @@ static void b3_compress(thread uint* cv, thread const uint* m,
         if b <= a {
             return std::borrow::Cow::Borrowed(src);
         }
-        std::borrow::Cow::Owned(format!("{}{LEAF_STRAIGHT_COMPRESS}{}", &src[..a], &src[b..]))
+        let base = std::borrow::Cow::Owned(format!("{}{LEAF_STRAIGHT_COMPRESS}{}", &src[..a], &src[b..]));
+        if !super::l0_merkle_cut3_enabled() {
+            return base;
+        }
+        let Some(kpos) = base.find("kernel void leaf_parent3(") else {
+            return base;
+        };
+        let cut3_kernel = base[kpos..]
+            .replacen("kernel void leaf_parent3(", "kernel void leaf_parent3_cut3(", 1)
+            .replace("leaves[id * 8u + i] = cv[i];", "")
+            .replace("parents1[id * 8u + i] = cv[i];", "")
+            .replace("parents2[id * 8u + i] = cv[i];", "")
+            .replace(
+                "for (uint i = 0u; i < 8u; i++) parents3[id * 8u + i] = cv[i];",
+                "((device uint4*)parents3)[id * 2u + 0u] = uint4(cv[0], cv[1], cv[2], cv[3]); ((device uint4*)parents3)[id * 2u + 1u] = uint4(cv[4], cv[5], cv[6], cv[7]);",
+            );
+        std::borrow::Cow::Owned(format!("{base}\n{cut3_kernel}"))
     }
 
     /// Supplemental leaf+parent3 fuse (kept out of the embedded metallib so a
@@ -9266,6 +9287,51 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
         base
     }
 
+    fn with_final_leaf_cut3(src: &str) -> String {
+        src.replace("leaves[id * 8u + i] = cv[i];", "")
+            .replace(
+                "#define LEAF_PARENT_LEVEL(SRC, DST, OUT, CNT)                                  \\",
+                "#define LEAF_PARENT_LEVEL(SRC, DST, OUT, CNT, WOUT, WDST)                      \\",
+            )
+            .replace(
+                "        for (uint i = 0u; i < 8u; i++) {                                       \\\n            OUT[id * 8u + i] = cv[i];                                          \\\n            DST[n * 8u + i] = cv[i];                                           \\\n        }                                                                      \\",
+                "        if (WOUT) {                                                            \\\n            ((device uint4*)OUT)[id * 2u + 0u] = uint4(cv[0], cv[1], cv[2], cv[3]); \\\n            ((device uint4*)OUT)[id * 2u + 1u] = uint4(cv[4], cv[5], cv[6], cv[7]); \\\n        }                                                                      \\\n        if (WDST) {                                                            \\\n            for (uint i = 0u; i < 8u; i++) DST[n * 8u + i] = cv[i];            \\\n        }                                                                      \\",
+            )
+            .replace(
+                "LEAF_PARENT_LEVEL(level0, level1, parents1, NL / 2u)",
+                "LEAF_PARENT_LEVEL(level0, level1, parents1, NL / 2u, false, true)",
+            )
+            .replace(
+                "LEAF_PARENT_LEVEL(level1, level2, parents2, NL / 4u)",
+                "LEAF_PARENT_LEVEL(level1, level2, parents2, NL / 4u, false, true)",
+            )
+            .replace(
+                "LEAF_PARENT_LEVEL(level2, level0, parents3, NL / 8u)",
+                "LEAF_PARENT_LEVEL(level2, level0, parents3, NL / 8u, true, false)",
+            )
+    }
+
+    fn append_final_leaf_cut3(base: &str) -> String {
+        let Some(kpos) = base.find("[[max_total_threads_per_threadgroup(64)]]\nkernel void ntt_final_t3_leaf(") else {
+            return base.to_owned();
+        };
+        let cut3_kernel = with_final_leaf_cut3(&base[kpos..])
+            .replacen("kernel void ntt_final_t3_leaf(", "kernel void ntt_final_t3_leaf_cut3(", 1);
+        format!("{base}\n{cut3_kernel}")
+    }
+
+    #[inline(always)]
+    fn select_final_leaf_pso(gpu: &Gpu, log_d: usize) -> Id {
+        if log_d == 20
+            && super::l0_merkle_cut3_enabled()
+            && !gpu.pso_final_leaf_cut3.is_null()
+        {
+            gpu.pso_final_leaf_cut3
+        } else {
+            gpu.pso_final_leaf
+        }
+    }
+
     pub(crate) fn final_leaf_selected(gpu: &Gpu, log_d: usize, n_leaves: usize) -> bool {
         !gpu.pso_final_leaf.is_null()
             && log_d >= 10
@@ -9288,7 +9354,7 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
         unsafe {
             if final_leaf_selected(gpu, log_d, n_leaves) {
                 encode_ntt_passes_prefix_frac(gpu, enc, staging, tw_buf, log_d, 4, 4, log_d - 4, 1, 1);
-                encode_final_leaf_and_upper(gpu, enc, gpu.pso_final_leaf, staging, tw_buf, tree_buf, log_d, 4, true);
+                encode_final_leaf_and_upper(gpu, enc, select_final_leaf_pso(gpu, log_d), staging, tw_buf, tree_buf, log_d, 4, true);
             } else {
                 encode_ntt_passes(gpu, enc, staging, tw_buf, log_d, 4);
                 encode_merkle(gpu, enc, staging, tree_buf, n_leaves);
@@ -9353,7 +9419,7 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
             let n_leaves = 1usize << log_d;
             debug_assert!(prefix_leaves <= n_leaves && prefix_leaves.is_multiple_of(64));
             let l = log_d - 4;
-            gpu.set_pipeline(enc, gpu.pso_final_leaf);
+            gpu.set_pipeline(enc, select_final_leaf_pso(gpu, log_d));
             gpu.set_buffer(enc, data_buf, 0, 0);
             gpu.set_buffer(enc, tw_buf, 0, 1);
             let p = NttParams { log_d: log_d as u32, l: l as u32, f: 4, s: 0 };
@@ -10288,6 +10354,7 @@ kernel void blake3_pow_seg_tail(
         /// kill switch / non-ranked gate keeps it off — encode falls back to
         /// the exact leaf_hash + parent_hash3 sequence.
         pub(crate) pso_leaf_parent3: Id,
+        pub(crate) pso_leaf_parent3_cut3: Id,
         /// Vectorized (uint4) supplemental variants of `pso_leaf` /
         /// `pso_parent3`. `NIL` unless `FLOCK_LEAF_VEC4=1` opts in or when their
         /// supplemental compile failed — the Merkle encoders then keep the
@@ -10307,6 +10374,7 @@ kernel void blake3_pow_seg_tail(
         /// `pso_ntt5mix`, which writes the same bytes.
         pub(crate) pso_ntt5t3: Id,
         pub(crate) pso_final_leaf: Id,
+        pub(crate) pso_final_leaf_cut3: Id,
         /// Supplemental PCS Fiat--Shamir BLAKE3 nonce scanner.  Its single
         /// shared result word is protected because `Gpu` itself is global.
         pub(crate) pso_pow: Id,
@@ -10671,7 +10739,7 @@ kernel void blake3_pow_seg_tail(
                 let main_serial = if prebuilt_jobs.is_none() { Some(main_psos(psos, main_start, 11)?) } else { None };
                 let (pow_v2, want_zr, want_lp3, want_pow) = (super::grind_scan_v2_enabled(), cfg!(test) || super::gpu_from_z_zero_root_selected(20), super::gpu_leaf_parent3_enabled(), super::gpu_grind_enabled());
                 let bundle_core = super::consolidated_msl_enabled() && (usize::from(want_zr) + usize::from(want_lp3) + usize::from(want_pow)) >= 2;
-                let core_job = bundle_core.then(|| BuildJob::start(&api, fan, move || -> Option<(Result<(Id, Id), String>, Id, (Id, Id))> {
+                let core_job = bundle_core.then(|| BuildJob::start(&api, fan, move || -> Option<(Result<(Id, Id), String>, (Id, Id), (Id, Id))> {
                     let mut src = String::from("#include <metal_stdlib>\nusing namespace metal;\n");
                     if want_zr { src.push_str(&strip_msl_preamble(zero_root_msl_source())); }
                     if want_lp3 { src.push_str(&strip_msl_preamble(&leaf_parent3_msl_source())); }
@@ -10679,7 +10747,17 @@ kernel void blake3_pow_seg_tail(
                     if want_pow { src.push_str(&strip_msl_preamble(&pow_msl_source())); if let Some(ref f) = tail_frag { src.push_str(f); } }
                     let lib = compile_library(&api, device, &src, "commit-core").ok()?;
                     let zr = if want_zr { build_pso(&api, device, lib, "ntt_fused_reg4_from_zg4_zero_root").and_then(|c| if !cfg!(test) { Ok((c, NIL)) } else { build_pso(&api, device, lib, "export_from_z_zero_root_tabs").map(|e| (c, e)).inspect_err(|_| { send!(api, unsafe extern "C" fn(Id, Sel) -> Id, c, c"release"); }) }) } else { Ok((NIL, NIL)) };
-                    let lp3 = if want_lp3 { build_pso(&api, device, lib, "leaf_parent3").unwrap_or(NIL) } else { NIL };
+                    let lp3 = if want_lp3 {
+                        let a = build_pso(&api, device, lib, "leaf_parent3").unwrap_or(NIL);
+                        let b = if super::l0_merkle_cut3_enabled() {
+                            build_pso(&api, device, lib, "leaf_parent3_cut3").unwrap_or(NIL)
+                        } else {
+                            NIL
+                        };
+                        (a, b)
+                    } else {
+                        (NIL, NIL)
+                    };
                     let pow = if want_pow {
                         build_pso(&api, device, lib, if pow_v2 { "blake3_pow_scan_v2" } else { "blake3_pow_scan" }).ok().and_then(|pso| {
                             let out: Id = send!(api, unsafe extern "C" fn(Id, Sel, u64, u64) -> Id, device, c"newBufferWithLength:options:", 4u64, 0u64);
@@ -10775,7 +10853,7 @@ kernel void blake3_pow_seg_tail(
                 // incumbent leaf + parent3 path. Compile only when the ranked
                 // gate is open so non-ranked processes skip the MSL frontend.
                 let build_leaf_parent3 = move || if super::gpu_leaf_parent3_enabled() {
-                    (|| -> Result<Id, String> {
+                    (|| -> Result<(Id, Id), String> {
                         // `super::ENV_NO_LEAF_STRAIGHT`: the straight-line compression.
                         let src = api.nsstring(&leaf_parent3_msl_source())?;
                         let mut err: Id = NIL;
@@ -10794,57 +10872,25 @@ kernel void blake3_pow_seg_tail(
                                 api.error_string(err)
                             ));
                         }
-                        let ns = api.nsstring("leaf_parent3")?;
-                        let function: Id = send!(
-                            api,
-                            unsafe extern "C" fn(Id, Sel, Id) -> Id,
-                            library,
-                            c"newFunctionWithName:",
-                            ns
-                        );
-                        if function.is_null() {
-                            send!(
-                                api,
-                                unsafe extern "C" fn(Id, Sel) -> Id,
-                                library,
-                                c"release"
-                            );
-                            return Err("leaf_parent3 kernel not found".into());
-                        }
-                        let mut pso_err: Id = NIL;
-                        let pso: Id = send!(
-                            api,
-                            unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> Id,
-                            device,
-                            c"newComputePipelineStateWithFunction:error:",
-                            function,
-                            &mut pso_err
-                        );
-                        send!(
-                            api,
-                            unsafe extern "C" fn(Id, Sel) -> Id,
-                            function,
-                            c"release"
-                        );
+                        let pso = build_pso(&api, device, library, "leaf_parent3")?;
+                        let pso_cut3 = if super::l0_merkle_cut3_enabled() {
+                            build_pso(&api, device, library, "leaf_parent3_cut3").unwrap_or(NIL)
+                        } else {
+                            NIL
+                        };
                         send!(
                             api,
                             unsafe extern "C" fn(Id, Sel) -> Id,
                             library,
                             c"release"
                         );
-                        if pso.is_null() {
-                            return Err(format!(
-                                "leaf_parent3 pipeline: {}",
-                                api.error_string(pso_err)
-                            ));
-                        }
-                        Ok(pso)
+                        Ok((pso, pso_cut3))
                     })()
-                    .unwrap_or(NIL)
+                    .unwrap_or((NIL, NIL))
                 } else {
-                    NIL
+                    (NIL, NIL)
                 };
-                let leaf_parent3_job = if bundle_core { BuildJob::Ready(NIL) } else { BuildJob::start(&api, fan, build_leaf_parent3) };
+                let leaf_parent3_job = if bundle_core { BuildJob::Ready((NIL, NIL)) } else { BuildJob::start(&api, fan, build_leaf_parent3) };
 
                 // Supplemental vectorized Merkle kernels (uint4 loads/stores),
                 // kept out of the embedded metallib so the incumbent library
@@ -11281,14 +11327,22 @@ kernel void blake3_pow_seg_tail(
                     BuildJob::Ready(NIL)
                 };
                 let final_leaf_job = BuildJob::start(&api, fan, move || if super::gpu_final_leaf_enabled() {
-                    (|| -> Result<Id, String> {
-                        let source = final_leaf_pipeline_msl_source();
-                        if let Some(pso) = try_final_leaf_embedded(&api, device, &source) {
-                            if debug_enabled() {
-                                eprintln!("[gpu-commit] final-leaf library=embedded");
+                    (|| -> Result<(Id, Id), String> {
+                        let base_source = final_leaf_pipeline_msl_source();
+                        let want_cut3 = super::l0_merkle_cut3_enabled();
+                        if !want_cut3 {
+                            if let Some(pso) = try_final_leaf_embedded(&api, device, &base_source) {
+                                if debug_enabled() {
+                                    eprintln!("[gpu-commit] final-leaf library=embedded");
+                                }
+                                return Ok((pso, NIL));
                             }
-                            return Ok(pso);
                         }
+                        let source = if want_cut3 {
+                            append_final_leaf_cut3(&base_source)
+                        } else {
+                            base_source
+                        };
                         let src = api.nsstring(&source)?;
                         drop(source);
                         let mut err: Id = NIL;
@@ -11307,55 +11361,41 @@ kernel void blake3_pow_seg_tail(
                                 api.error_string(err)
                             ));
                         }
-                        let ns = api.nsstring("ntt_final_t3_leaf")?;
-                        let f: Id = send!(
-                            api,
-                            unsafe extern "C" fn(Id, Sel, Id) -> Id,
-                            library,
-                            c"newFunctionWithName:",
-                            ns
-                        );
-                        if f.is_null() {
-                            send!(api, unsafe extern "C" fn(Id, Sel) -> Id, library, c"release");
-                            return Err("final-leaf kernel not found".into());
-                        }
-                        let mut pso_err: Id = NIL;
-                        let pso: Id = send!(
-                            api,
-                            unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> Id,
-                            device,
-                            c"newComputePipelineStateWithFunction:error:",
-                            f,
-                            &mut pso_err
-                        );
-                        send!(api, unsafe extern "C" fn(Id, Sel) -> Id, f, c"release");
+                        let build_fl = |name: &str| -> Result<Id, String> {
+                            let pso = build_pso(&api, device, library, name)?;
+                            let max_threads: u64 = send!(
+                                api,
+                                unsafe extern "C" fn(Id, Sel) -> u64,
+                                pso,
+                                c"maxTotalThreadsPerThreadgroup"
+                            );
+                            if max_threads < 64 {
+                                send!(api, unsafe extern "C" fn(Id, Sel) -> Id, pso, c"release");
+                                return Err(format!("{name} pipeline allows {max_threads} threads"));
+                            }
+                            Ok(pso)
+                        };
+                        let pso = build_fl("ntt_final_t3_leaf");
+                        let pso_cut3 = if want_cut3 {
+                            build_fl("ntt_final_t3_leaf_cut3").unwrap_or(NIL)
+                        } else {
+                            NIL
+                        };
                         send!(api, unsafe extern "C" fn(Id, Sel) -> Id, library, c"release");
-                        if pso.is_null() {
-                            return Err(format!("final-leaf pipeline: {}", api.error_string(pso_err)));
-                        }
-                        let max_threads: u64 = send!(
-                            api,
-                            unsafe extern "C" fn(Id, Sel) -> u64,
-                            pso,
-                            c"maxTotalThreadsPerThreadgroup"
-                        );
-                        if max_threads < 64 {
-                            send!(api, unsafe extern "C" fn(Id, Sel) -> Id, pso, c"release");
-                            return Err(format!("final-leaf pipeline allows {max_threads} threads"));
-                        }
+                        let pso = pso?;
                         if debug_enabled() {
                             eprintln!("[gpu-commit] final-leaf library=source");
                         }
-                        Ok(pso)
+                        Ok((pso, pso_cut3))
                     })()
                     .unwrap_or_else(|e| {
                         if debug_enabled() {
                             eprintln!("[gpu-commit] {e}; keeping final pass + leaf_parent3");
                         }
-                        NIL
+                        (NIL, NIL)
                     })
                 } else {
-                    NIL
+                    (NIL, NIL)
                 });
                 let mut main_p = match (main_serial, prebuilt_jobs) {
                     (Some(p), _) => p,
@@ -11376,7 +11416,7 @@ kernel void blake3_pow_seg_tail(
                         main_psos(psos, main_start, 11)?
                     }
                 };
-                let (zero_root, pso_leaf_parent3, (pso_pow, pow_out)) = match core_job.and_then(BuildJob::get) {
+                let (zero_root, (pso_leaf_parent3, pso_leaf_parent3_cut3), (pso_pow, pow_out)) = match core_job.and_then(BuildJob::get) {
                     Some(v) => v,
                     None if bundle_core => (build_zero_root(), build_leaf_parent3(), build_pow()),
                     None => (zero_root_job.get(), leaf_parent3_job.get(), pow_job.get()),
@@ -11395,7 +11435,7 @@ kernel void blake3_pow_seg_tail(
                     }
                 };
                 let mut pso_ntt5t3 = final_t3_job.get();
-                let pso_final_leaf = final_leaf_job.get();
+                let (pso_final_leaf, pso_final_leaf_cut3) = final_leaf_job.get();
                 let (pso_ntt4zg4_zero_root, pso_export_from_z_zero_root_tabs) = zero_root?;
                 if skip_final_t3 && pso_final_leaf.is_null() && super::gpu_final_t3_enabled() {
                     pso_ntt5t3 = build_final_t3();
@@ -11436,12 +11476,14 @@ kernel void blake3_pow_seg_tail(
                     pso_parent,
                     pso_parent3,
                     pso_leaf_parent3,
+                    pso_leaf_parent3_cut3,
                     pso_leaf_v4,
                     pso_parent3_v4,
                     pso_ntt4g4x2,
                     pso_ntt4g4x2_zl,
                     pso_ntt5t3,
                     pso_final_leaf,
+                    pso_final_leaf_cut3,
                     pso_pow,
                     pow_out,
                     pow_lock: std::sync::Mutex::new(()),
@@ -12581,6 +12623,18 @@ kernel void blake3_pow_seg_tail(
         }
     }
 
+    #[inline(always)]
+    fn select_lp3_pso(gpu: &Gpu, n_leaves: usize) -> Id {
+        if n_leaves == (1usize << 20)
+            && super::l0_merkle_cut3_enabled()
+            && !gpu.pso_leaf_parent3_cut3.is_null()
+        {
+            gpu.pso_leaf_parent3_cut3
+        } else {
+            gpu.pso_leaf_parent3
+        }
+    }
+
     pub(crate) unsafe fn encode_merkle_subtree_impl(
         gpu: &Gpu,
         enc: Id,
@@ -12631,7 +12685,7 @@ kernel void blake3_pow_seg_tail(
                 let level3_len = level2_len / 2;
                 let local3_start = local2_start / 2;
                 let local3_len = local_len / 8;
-                gpu.set_pipeline(enc, gpu.pso_leaf_parent3);
+                gpu.set_pipeline(enc, select_lp3_pso(gpu, n_leaves_total));
                 gpu.set_buffer(enc, codeword_buf, leaf_start * 1024, 0);
                 gpu.set_buffer(enc, tree_buf, (level_start + local_start) * 32, 1);
                 gpu.set_buffer(enc, tree_buf, (level1_start + local1_start) * 32, 2);
@@ -12767,7 +12821,7 @@ kernel void blake3_pow_seg_tail(
                 && super::select_gpu_leaf_parent3(!gpu.pso_leaf_parent3.is_null())
                 && local_len.is_multiple_of(256)
             {
-                gpu.set_pipeline(enc, gpu.pso_leaf_parent3);
+                gpu.set_pipeline(enc, select_lp3_pso(gpu, n_leaves));
                 gpu.set_buffer(enc, codeword_buf, leaf_start * 1024, 0);
                 gpu.set_buffer(enc, tree_buf, local_start * 32, 1);
                 gpu.set_buffer(enc, tree_buf, (level_len + local_start / 2) * 32, 2);
@@ -12883,7 +12937,7 @@ kernel void blake3_pow_seg_tail(
                 ((per_unit.len() - 1) * 12) as u64
             };
             if super::select_gpu_leaf_parent3(!gpu.pso_leaf_parent3.is_null()) {
-                gpu.set_pipeline(enc, gpu.pso_leaf_parent3);
+                gpu.set_pipeline(enc, select_lp3_pso(gpu, n_leaves));
                 gpu.set_buffer(enc, codeword_buf, suffix_start * 1024, 0);
                 gpu.set_buffer(enc, tree_buf, local_start * 32, 1);
                 gpu.set_buffer(enc, tree_buf, (level_len + local_start / 2) * 32, 2);
@@ -13007,7 +13061,7 @@ kernel void blake3_pow_seg_tail(
                 let write2_len = write1_len / 2;
                 let write3_start = write2_start + write2_len;
                 let write3_len = write2_len / 2;
-                gpu.set_pipeline(enc, gpu.pso_leaf_parent3);
+                gpu.set_pipeline(enc, select_lp3_pso(gpu, n_leaves));
                 gpu.set_buffer(enc, codeword_buf, 0, 0);
                 gpu.set_buffer(enc, tree_buf, read_start * 32, 1);
                 gpu.set_buffer(enc, tree_buf, write1_start * 32, 2);
@@ -13962,6 +14016,47 @@ kernel void blake3_pow_seg_tail(
         assert_eq!(bytes.len(), leaf_len * 1024);
 
         unsafe {
+            if super::l0_merkle_cut3_enabled()
+                && n_leaves == (1usize << 20)
+                && local_parent_levels >= 3
+                && leaf_len <= 1024
+            {
+                let mut l0 = [[0u8; 32]; 1024];
+                let mut l1 = [[0u8; 32]; 512];
+                let mut l2 = [[0u8; 32]; 256];
+                crate::merkle::hash_ranked_blake3_leaf_chunk(bytes, &mut l0[..leaf_len]);
+                crate::merkle::hash_ranked_blake3_parent_chunk(&l0[..leaf_len], &mut l1[..leaf_len >> 1]);
+                crate::merkle::hash_ranked_blake3_parent_chunk(&l1[..leaf_len >> 1], &mut l2[..leaf_len >> 2]);
+                let w3 = n_leaves + (n_leaves >> 1) + (n_leaves >> 2);
+                let mut read_level_start = w3;
+                let mut read_level_len = n_leaves >> 3;
+                let mut local_start = leaf_start >> 3;
+                let mut local_len = leaf_len >> 3;
+                let write3 = core::slice::from_raw_parts_mut(
+                    tree_base.ptr().add(read_level_start + local_start),
+                    local_len,
+                );
+                crate::merkle::hash_ranked_blake3_parent_chunk(&l2[..leaf_len >> 2], write3);
+                for _ in 3..local_parent_levels {
+                    let write_level_start = read_level_start + read_level_len;
+                    let write_start = write_level_start + (local_start >> 1);
+                    let write_len = local_len >> 1;
+                    let read = core::slice::from_raw_parts(
+                        tree_base.ptr().add(read_level_start + local_start),
+                        local_len,
+                    );
+                    let write = core::slice::from_raw_parts_mut(
+                        tree_base.ptr().add(write_start),
+                        write_len,
+                    );
+                    crate::merkle::hash_ranked_blake3_parent_chunk(read, write);
+                    read_level_start = write_level_start;
+                    read_level_len >>= 1;
+                    local_start >>= 1;
+                    local_len >>= 1;
+                }
+                return;
+            }
             let leaves = core::slice::from_raw_parts_mut(tree_base.ptr().add(leaf_start), leaf_len);
             crate::merkle::hash_ranked_blake3_leaf_chunk(bytes, leaves);
 
@@ -16533,12 +16628,20 @@ kernel void blake3_pow_seg_tail(
                     ),
                 )
             };
+            let skip_nodes = if super::l0_merkle_cut3_enabled()
+                && cpu_tree.len() == (2usize << 20) - 1
+            {
+                (1usize << 20) + (1usize << 19) + (1usize << 18)
+            } else {
+                0
+            };
+            let skip_bytes = skip_nodes * core::mem::size_of::<Hash>();
             let tree_ok = unsafe {
                 bytes_equal_parallel(
-                    gpu.buffer_contents(tree_buf),
+                    gpu.buffer_contents(tree_buf).add(skip_bytes),
                     core::slice::from_raw_parts(
-                        cpu_tree.as_ptr().cast::<u8>(),
-                        core::mem::size_of_val(cpu_tree),
+                        cpu_tree[skip_nodes..].as_ptr().cast::<u8>(),
+                        core::mem::size_of_val(&cpu_tree[skip_nodes..]),
                     ),
                 )
             };
@@ -16903,11 +17006,19 @@ kernel void blake3_pow_seg_tail(
                     )
                 }
                 && unsafe {
+                    let skip_nodes = if super::l0_merkle_cut3_enabled()
+                        && params.n_leaves() == (1usize << 20)
+                    {
+                        (1usize << 20) + (1usize << 19) + (1usize << 18)
+                    } else {
+                        0
+                    };
+                    let skip_bytes = skip_nodes * core::mem::size_of::<Hash>();
                     bytes_equal_parallel(
-                        gpu.buffer_contents(ctx.tree_buf),
+                        gpu.buffer_contents(ctx.tree_buf).add(skip_bytes),
                         core::slice::from_raw_parts(
-                            cpu_tree.as_ptr().cast::<u8>(),
-                            core::mem::size_of_val(cpu_tree),
+                            cpu_tree[skip_nodes..].as_ptr().cast::<u8>(),
+                            core::mem::size_of_val(&cpu_tree[skip_nodes..]),
                         ),
                     )
                 }
@@ -17752,7 +17863,16 @@ kernel void blake3_pow_seg_tail(
                 ),
             )
         };
-        let tree_ok = run.gpu_tree == cpu_tree;
+        let skip_nodes = if super::l0_merkle_cut3_enabled()
+            && params.n_leaves() == (1usize << 20)
+            && run.gpu_tree.len() == cpu_tree.len()
+        {
+            (1usize << 20) + (1usize << 19) + (1usize << 18)
+        } else {
+            0
+        };
+        let tree_ok = run.gpu_tree.len() == cpu_tree.len()
+            && run.gpu_tree[skip_nodes..] == cpu_tree[skip_nodes..];
         let exact = codeword_ok && tree_ok;
         if !exact {
             eprintln!(
@@ -22544,12 +22664,12 @@ kernel void zc_eq_rows(
             ).unwrap();
             assert_eq!(
                 *events.lock().unwrap(),
-                [-1, 0, -1, 2, -1, 3, -1, 4, -1, 5, -1, 5, -1, 4, -1, 3, -1, 2, -1, 0]
+                [-1, 2, -1, 3, -1, 4, -1, 5, -1, 5, -1, 4, -1, 3, -1, 2]
             );
-            assert_eq!(samples.len(), 5);
-            assert_eq!(samples[0], [0.0, 0.0]);
-            assert_eq!(samples[3], [4.0, 4.0]);
-            assert_eq!(samples[4], [5.0, 5.0]);
+            assert_eq!(samples.len(), super::RANKED_EXACT_INITIAL_CANDIDATES);
+            assert_eq!(samples[0], [2.0, 2.0]);
+            assert_eq!(samples[2], [4.0, 4.0]);
+            assert_eq!(samples[3], [5.0, 5.0]);
         }
 
         #[test]
@@ -22578,11 +22698,12 @@ kernel void zc_eq_rows(
         #[test]
         fn extension_is_conditional_two_samples_each_and_bounded() {
             for (costs, extend, expected) in [
-                ([200., 150., 100., 110., 120., 90., 80.], true, vec![0,2,3,4,5,5,4,3,2,0]),
-                ([200., 150., 130., 120., 100., 110., 90.], true, vec![0,2,3,4,5,5,4,3,2,0,6,6]),
-                ([200., 150., 130., 120., 100., 90., 80.], true, vec![0,2,3,4,5,5,4,3,2,0,6,6,7,7]),
-                ([200., 150., 130., 120., 100., 90., 80.], false, vec![0,2,3,4,5,5,4,3,2,0]),
-                ([200., 150., 130., 100., 100., 90., 80.], true, vec![0,2,3,4,5,5,4,3,2,0]),
+                // Costs per candidate k = 2, 3, 4, 5, 6, 7.
+                ([150., 100., 110., 120., 90., 80.], true, vec![2,3,4,5,5,4,3,2]),
+                ([150., 130., 120., 100., 110., 90.], true, vec![2,3,4,5,5,4,3,2,6,6]),
+                ([150., 130., 120., 100., 90., 80.], true, vec![2,3,4,5,5,4,3,2,6,6,7,7]),
+                ([150., 130., 120., 100., 90., 80.], false, vec![2,3,4,5,5,4,3,2]),
+                ([150., 130., 100., 100., 90., 80.], true, vec![2,3,4,5,5,4,3,2]),
             ] {
                 let mut visited = Vec::new();
                 let samples = collect_ranked_exact_samples(extend, |k| {
@@ -22747,7 +22868,13 @@ kernel void zc_eq_rows(
                                 assert_eq!(k, DEFAULT_HYBRID_K, "{ms:?} tie={tie} keep");
                                 continue;
                             }
-                            // set[0] == 0 in every candidate set.
+                            // A set without k=0 (the ranked exact sweep) has no
+                            // pure-GPU gate: the smallest in-band share wins.
+                            if set[0] != 0 {
+                                let first = (0..set.len()).find(|&i| ms[i] <= limit).unwrap();
+                                assert_eq!(k, set[first], "{ms:?} tie={tie} -> {k}");
+                                continue;
+                            }
                             let zero_in_band = ms[0] <= limit;
                             let zero_passes = ms[0] <= ms[d] * (1.0 - 0.04);
                             if zero_in_band && zero_passes {

@@ -888,6 +888,15 @@ pub(crate) fn open_z_rebuild_p_only() -> bool {
     })
 }
 
+/// Kill switch for the zero-transpose SOA opening z-rebuild path
+/// (`FLOCK_NO_OPEN_Z_SOA=1` restores the row-major transposed rebuild).
+pub const ENV_NO_OPEN_Z_SOA: &str = "FLOCK_NO_OPEN_Z_SOA";
+
+pub fn open_z_soa_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(ENV_NO_OPEN_Z_SOA).is_none())
+}
+
 type ZProduceFn = dyn Fn(usize, *mut u32) + Sync;
 
 /// A z producer registered for one packed z buffer (see
@@ -899,6 +908,8 @@ pub(crate) struct OpenZRebuild {
     n_quads: usize,
     /// Lifetime erased: reachable only while the registering scope lives.
     produce: &'static ZProduceFn,
+    /// Optional untransposed SOA quad producer (`482` `uint32x4_t` words).
+    produce_soa: Option<&'static ZProduceFn>,
     id: u64,
 }
 
@@ -906,6 +917,12 @@ impl OpenZRebuild {
     /// Quads of compressions (four 128-word rows each) the producer covers.
     pub(crate) fn n_quads(&self) -> usize {
         self.n_quads
+    }
+
+    /// Whether an untransposed SOA producer is registered and enabled.
+    #[inline(always)]
+    pub(crate) fn has_soa(&self) -> bool {
+        self.produce_soa.is_some() && open_z_soa_enabled()
     }
 
     /// Write quad `q`'s four z rows into `zs` (words `0..122` of each
@@ -918,6 +935,18 @@ impl OpenZRebuild {
     pub(crate) unsafe fn produce_quad(&self, q: usize, zs: *mut F128) {
         debug_assert!(q < self.n_quads);
         (self.produce)(q, zs.cast::<u32>())
+    }
+
+    /// Write quad `q`'s untransposed SOA `V4` word stream (`0..482`) into `zs`.
+    ///
+    /// # Safety
+    /// `zs` is valid for 512 `F128` writes; `has_soa()` is true; scope is alive.
+    #[inline(always)]
+    pub(crate) unsafe fn produce_quad_soa(&self, q: usize, zs: *mut F128) {
+        debug_assert!(q < self.n_quads);
+        if let Some(f) = self.produce_soa {
+            f(q, zs.cast::<u32>())
+        }
     }
 }
 
@@ -956,6 +985,21 @@ pub unsafe fn open_z_rebuild_scope<'a>(
     n_quads: usize,
     producer: &'a (dyn Fn(usize, *mut u32) + Sync + 'a),
 ) -> OpenZRebuildScope<'a> {
+    unsafe { open_z_rebuild_scope_with_soa(z, len, n_quads, producer, None) }
+}
+
+/// Like [`open_z_rebuild_scope`], with an optional untransposed SOA quad
+/// producer (`produce_soa(q, zs)` writes `482` `uint32x4_t` words directly).
+///
+/// # Safety
+/// Same lifetime and buffer guarantees as [`open_z_rebuild_scope`].
+pub unsafe fn open_z_rebuild_scope_with_soa<'a>(
+    z: *const F128,
+    len: usize,
+    n_quads: usize,
+    producer: &'a (dyn Fn(usize, *mut u32) + Sync + 'a),
+    producer_soa: Option<&'a (dyn Fn(usize, *mut u32) + Sync + 'a)>,
+) -> OpenZRebuildScope<'a> {
     assert_eq!(len, 128 * 4 * n_quads);
     let id = OPEN_Z_REBUILD_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: the registration (the only holder of this reference) is
@@ -964,8 +1008,11 @@ pub unsafe fn open_z_rebuild_scope<'a>(
     let produce: &'static ZProduceFn = unsafe {
         core::mem::transmute::<&'a (dyn Fn(usize, *mut u32) + Sync + 'a), &'static ZProduceFn>(producer)
     };
+    let produce_soa: Option<&'static ZProduceFn> = producer_soa.map(|p| unsafe {
+        core::mem::transmute::<&'a (dyn Fn(usize, *mut u32) + Sync + 'a), &'static ZProduceFn>(p)
+    });
     let mut list = OPEN_Z_REBUILDS.lock().unwrap_or_else(|e| e.into_inner());
-    list.push(OpenZRebuild { z: z as usize, len, n_quads, produce, id });
+    list.push(OpenZRebuild { z: z as usize, len, n_quads, produce, produce_soa, id });
     OpenZRebuildScope { id, _producer: core::marker::PhantomData }
 }
 

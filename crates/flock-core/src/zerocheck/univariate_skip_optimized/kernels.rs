@@ -626,6 +626,32 @@ pub(super) fn accumulate_convert_ab_nomul_seeded<const U: bool>(
     accumulate_convert_ab_nomul::<false, U>(chunk_ab_bytes, first_b_med, n_b_med, convert, bank);
 }
 
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
+    ab_chunk_base: *const u8,
+    tables7: *const super::F128,
+    banks: *mut super::F128,
+    w_start: usize,
+    w_end: usize,
+    bank_bits: usize,
+    f0: usize,
+    f1: usize,
+) {
+    unsafe {
+        aarch64::sweep_ab_nomul_k7_chunk::<STORE_FIRST>(
+            ab_chunk_base,
+            tables7,
+            banks,
+            w_start,
+            w_end,
+            bank_bits,
+            f0,
+            f1,
+        );
+    }
+}
+
 /// Portable reference for [`accumulate_c_banks`], and the shape the aarch64
 /// kernel is tested against.
 ///

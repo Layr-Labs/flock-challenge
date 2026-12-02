@@ -28,6 +28,7 @@ pub mod univariate_skip_optimized;
 
 use multilinear::{
     UniSkipFoldTable, eval_round3_lookahead, fold_and_compute_round_pair_into,
+    fold_round_pair_serial_kernel,
     fold_compact_and_compute_round_pair, fold_in_place_pair, fold2_in_place_pair, fold2_compact_and_round4_into,
     fold2_plain_and_round6_into, fold2_plain_and_round67_into,
     eq_drop_first, fold_in_place_and_round_pair_with_eq, interpolate_at_z_combined,
@@ -1625,7 +1626,28 @@ fn prove_packed_padded_inner<C: Challenger>(
             } else {
                 univariate_skip::build_eq(&r_next[1..])
             };
-            if zc_tail_fused_fold_enabled() {
+            let kernel = if zc_tail_fused_fold_enabled() {
+                fold_round_pair_serial_kernel(
+                    &a_mlv,
+                    &b_mlv,
+                    &mut a_nxt,
+                    &mut b_nxt,
+                    rho_prev,
+                    r_next[0],
+                    &tail_eq,
+                )
+            } else {
+                None
+            };
+            if let Some(msg) = kernel {
+                // Folded outputs are in the scratch pair: swap them in.
+                let half = a_mlv.len() / 2;
+                std::mem::swap(&mut a_mlv, &mut a_nxt);
+                std::mem::swap(&mut b_mlv, &mut b_nxt);
+                a_mlv.truncate(half);
+                b_mlv.truncate(half);
+                msg
+            } else if zc_tail_fused_fold_enabled() {
                 fold_in_place_and_round_pair_with_eq(
                     &mut a_mlv,
                     &mut b_mlv,
