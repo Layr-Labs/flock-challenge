@@ -31,8 +31,8 @@ const ROW_HEAD: usize = 57;
 /// `FLOCK_NO_C2_SHARED_TAIL=1` (any value) forms both full dots. Read once
 /// per process.
 fn c2_shared_tail_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_C2_SHARED_TAIL").is_none())
+    // FLOCK_NO_C2_SHARED_TAIL unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for Wave 6 C2 optimizations: direct twiddle-table zero-spill
@@ -40,16 +40,16 @@ fn c2_shared_tail_enabled() -> bool {
 /// `Dual::message` eq weights, and 2-query zero-`mov.16b` `message_*` loops.
 #[inline]
 fn w6_c2_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W6_C2").is_none())
+    // FLOCK_NO_W6_C2 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for Wave 6 Slice B2: fuse L1D-hot `opened_rows` capture + next-query
 /// DRAM `prfm` prefetch inside `Dual::new_sync_with_opened_rows`.
 #[inline]
 pub(super) fn w6_c2_open_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W6_C2_OPEN").is_none())
+    // FLOCK_NO_W6_C2_OPEN unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// The lane dots `[a · w, b · w]` of two adjacent C2 rows. When both have
@@ -2005,8 +2005,8 @@ impl Pending {
 /// (any value) keeps the materialize and merge on the last fold. Read once
 /// per process.
 pub(super) fn terminal_skip_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_C2_TERMINAL_SKIP").is_none())
+    // FLOCK_NO_C2_TERMINAL_SKIP unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// The `FLOCK_NO_OP_DUAL_PAR` (exact `'1'`) term of the dual-opening

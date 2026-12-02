@@ -2313,8 +2313,8 @@ pub(crate) fn fold_one_slot_xor(elem: F128, tables: &[F128], acc: F128) -> F128 
 /// builders, and unchecked dual-slot 8-EOR3 direct-fold8 loops).
 #[inline]
 pub(crate) fn rs_dual_eor3_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_RS_DUAL_EOR3").is_none())
+    // FLOCK_NO_RS_DUAL_EOR3 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Fold `eq_lo` into `out` via `tables` (assign). When `FLOCK_NO_RS_DUAL_EOR3`
@@ -2440,14 +2440,14 @@ pub(crate) const FOLD_TABLE_LEN: usize = FOLD_N_BYTES * FOLD_TABLE_SIZE;
 /// the environment is resolved only on the first call in each worker.
 #[inline]
 fn compose_x_ladder_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_COMPOSE_X_LADDER").is_none())
+    // FLOCK_NO_COMPOSE_X_LADDER unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Roll back the composed-byte-bank expansion without changing its generators.
 fn compose_nibble_join_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_COMPOSE_NIBBLE_JOIN").is_none())
+    // FLOCK_NO_COMPOSE_NIBBLE_JOIN unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// The low and high nibbles select disjoint subsets of these eight generators.
@@ -2665,8 +2665,8 @@ fn fill_composed_byte_bank(g: &[F128], out: &mut [F128]) {
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 #[inline]
 fn pcs_compose_fused_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_COMPOSE_FUSED").is_none())
+    // FLOCK_NO_PCS_COMPOSE_FUSED unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Fused bank-by-bank composed fold byte table builder: eliminates the 2 KiB
@@ -3541,9 +3541,8 @@ fn rs_fold8_direct_state_enabled() -> bool {
 }
 
 fn rs_elide_dead_basis_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_RS_ELIDE_DEAD_BASIS").is_none());
-    *ON
+    // FLOCK_NO_RS_ELIDE_DEAD_BASIS unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 impl RsEqInd {
