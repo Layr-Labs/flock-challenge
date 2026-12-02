@@ -804,6 +804,58 @@ pub fn fold_in_place_and_round_pair_with_eq(
     (r_0 * g_one.reduce(), g_inf.reduce())
 }
 
+/// `FLOCK_NO_ZC_TAIL_SERIAL_KERNEL` (any value) keeps the scalar serial
+/// tail round ([`fold_in_place_and_round_pair_with_eq`]). Read once.
+#[cfg(target_arch = "aarch64")]
+fn zc_tail_serial_kernel_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_TAIL_SERIAL_KERNEL").is_none())
+}
+
+/// The serial tail round through the fused NEON fold+message kernel the
+/// parallel rounds use (one chunk, `eq_remaining` = its `eq_lo`): writes the
+/// folded tables into `a_out`/`b_out` (the caller swaps them in) and returns
+/// the same `(r_0 * G(1), G(inf))` as [`fold_and_compute_round_pair_into`]'s
+/// single-chunk case. Same field values per output and same sums (deferred
+/// reduction is F2-linear), so the bytes match the scalar loop. `None` when
+/// the kernel does not apply (non-aarch64, switch set, tiny or mis-sized).
+pub fn fold_round_pair_serial_kernel(
+    a: &[F128],
+    b: &[F128],
+    a_out: &mut [F128],
+    b_out: &mut [F128],
+    r_fold: F128,
+    r_0: F128,
+    eq_remaining: &[F128],
+) -> Option<(F128, F128)> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let n = a.len();
+        let half = n / 2;
+        if n >= 16
+            && n.is_power_of_two()
+            && b.len() == n
+            && a_out.len() >= half
+            && b_out.len() >= half
+            && eq_remaining.len() == n / 4
+            && zc_tail_serial_kernel_enabled()
+        {
+            let (p1, pinf) = fold_and_message_aarch64(
+                a,
+                b,
+                &mut a_out[..half],
+                &mut b_out[..half],
+                r_fold,
+                eq_remaining,
+                false,
+            );
+            return Some((r_0 * p1, pinf));
+        }
+    }
+    let _ = (a, b, a_out, b_out, r_fold, r_0, eq_remaining);
+    None
+}
+
 /// The equality table of a challenge suffix one shorter: `eq(r[1..])[x] =
 /// eq(r)[2x] + eq(r)[2x + 1]`, since `eq(r_0, 0) + eq(r_0, 1) = 1` exactly.
 /// One XOR per entry where a fresh table takes one product per entry.
@@ -2664,7 +2716,7 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     let xb_rho_addr = xb_rho.as_ref().map_or(0usize, |t| t.as_ptr() as usize);
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     let full_xb = xb_rho_addr != 0;
-    #[cfg(all(target_arch = "aarch64", not(target_feature = "sha3")))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "sha3")))]
     let full_xb = false;
     // The full-sweep group weights `eq_lo[2u + 1]` in prepared form, shared
     // by every chunk's ranked loop (skipped when `full_xb` uses window-scaled
@@ -5184,11 +5236,28 @@ fn tri_weight_workers_enabled() -> bool {
 /// products).
 #[inline]
 fn tri_weigh(eq_h: F128, v: [F128; 26]) -> [F128; 26] {
-    let mut w = v;
-    for x in w.iter_mut() {
-        *x = eq_h * *x;
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    {
+        use core::arch::aarch64::{uint64x2_t, vdupq_n_u64};
+        use core::mem::transmute;
+        // The row shares one fully reduced field multiplier across all slots.
+        // SAFETY: AES is enabled and F128 stores its two u64 limbs in lane order.
+        unsafe {
+            let (lo, mid) = crate::field::gf2_128::aarch64::const_prep(
+                transmute::<F128, uint64x2_t>(eq_h),
+            );
+            let k86 = vdupq_n_u64(0x86);
+            v.map(|x| {
+                transmute::<uint64x2_t, F128>(kernels::aarch64::mul_prep86_seeded_q(
+                    lo, mid, transmute::<F128, uint64x2_t>(x), k86,
+                ))
+            })
+        }
     }
-    w
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+    {
+        v.map(|x| eq_h * x)
+    }
 }
 
 /// The 26 tri sums: of weighted rows (`weighted`) or of raw rows times their
@@ -9131,6 +9200,25 @@ mod tests {
             g_via_sum += eq_remaining[x_prime] * a_x * b_x;
         }
         assert_eq!(g_via_poly, g_via_sum);
+    }
+
+    #[test]
+    fn cut2_tri_row_weights_match_incumbent() {
+        let mut rng = Rng::new(0xdc42_5129);
+        // Each input row has exactly 26 slots. Include empty, singleton and
+        // ranked-size batches as well as one-hot rows to catch lane swaps.
+        for n in [0, 1, 2, 26, 512] {
+            let rows: Vec<[F128; 26]> = (0..n).map(|i| {
+                core::array::from_fn(|j| {
+                    if i < 26 && i != j { F128::ZERO } else { rng.f128() }
+                })
+            }).collect();
+            for row in rows {
+                for weight in [F128::ZERO, F128::ONE, F128::new(0, 1 << 63), rng.f128()] {
+                    assert_eq!(tri_weigh(weight, row), row.map(|x| weight * x));
+                }
+            }
+        }
     }
 
     #[test]
