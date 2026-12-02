@@ -2709,6 +2709,8 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     let full_xb = xb_rho_addr != 0;
     #[cfg(all(target_arch = "aarch64", not(target_feature = "sha3")))]
     let full_xb = false;
+    #[cfg(not(target_arch = "aarch64"))]
+    let full_xb = false;
     // The full-sweep group weights `eq_lo[2u + 1]` in prepared form, shared
     // by every chunk's ranked loop (skipped when `full_xb` uses window-scaled
     // weights; null without SHA3 or under `full_xb`, keeping fallbacks on the
