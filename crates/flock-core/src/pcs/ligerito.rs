@@ -4625,6 +4625,15 @@ fn densify_active_windows(
     data
 }
 
+/// Kill switch for routing every fused-first densify through the prepared
+/// producer (`FLOCK_NO_FUSED_DENSIFY_PREP_ALL=1`). Read once per process.
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[inline]
+fn fused_densify_prep_all_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_FUSED_DENSIFY_PREP_ALL").is_none())
+}
+
 /// Materialize the sparse-window arena directly through the first dense
 /// three-layer transpose group.
 ///
@@ -4642,6 +4651,16 @@ fn densify_active_windows_fused_first_3layer(
     log_d: usize,
     prefix_k: usize,
 ) -> Vec<F128> {
+    // On AES aarch64 every fused-first caller (ranked L2 and induced
+    // windows, not only the C2 seam) takes the prepared-twiddle producer:
+    // the same active-window gather and cached first-layer twiddles, with
+    // each butterfly a `const_prep` product whose bottom-lane XOR is fused
+    // into the reduction. `FLOCK_NO_FUSED_DENSIFY_PREP_ALL=1` keeps the
+    // generic-multiply rows below.
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if fused_densify_prep_all_enabled() {
+        return densify_c2_windows_prepared_first_3layer(ntt, arena, groups, log_d, prefix_k);
+    }
     // Off AES aarch64 the kept prepared rows are these plain rows.
     #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
     let kept = log_d
@@ -12404,6 +12423,7 @@ fn materialize_direct_fold8(
                             block_len,
                             zfold_env_usize("FLOCK_ZF_GPU_BLOCKS", n_blocks),
                             zfold_env_usize("FLOCK_ZF_CHUNK", zfold_default_chunk()),
+                            odd_slot_live,
                         ));
                         zf_launch_ns.store(
                             tl.elapsed().as_nanos() as u64,
