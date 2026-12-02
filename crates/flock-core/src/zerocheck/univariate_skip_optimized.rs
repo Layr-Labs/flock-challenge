@@ -7649,7 +7649,7 @@ mod tests {
         WINDOW_UNIT_CALLS.with(|calls| {
             calls.borrow_mut().push((x_outer, window_mask, chunk_byte_base, chunks, nt_store))
         });
-        let unit = ab_window_unit_plan(ab_window_rows_plan()).expect("a unit form");
+        let unit = ab_window_unit_plan(ab_window_rows_plan(), false).expect("a unit form");
         unit(x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials, out_unit, nt_store);
     }
 
@@ -7680,7 +7680,7 @@ mod tests {
         const MAIN: u32 = V0 | k::ABV_KARA_SLOT | k::ABV_HORNER2 | TRIM;
         const HELPER: u32 = k::AB_HZ_VARIANT | k::ABV_HORNER2 | TRIM;
         let maps = |r: AbWindowRows, u: AbWindowUnit| {
-            ab_window_unit_plan(r).is_some_and(|got| core::ptr::fn_addr_eq(got, u))
+            ab_window_unit_plan(r, false).is_some_and(|got| core::ptr::fn_addr_eq(got, u))
         };
         assert!(maps(rows::<MAIN, true>, unit::<MAIN, true>));
         assert!(maps(rows::<HELPER, true>, unit::<HELPER, true>));
@@ -7688,11 +7688,11 @@ mod tests {
         // switches take the plain rows instead), nor have the forms without
         // the complemented basis (`FLOCK_NO_TRANSFORM_TRIM` takes the plain
         // rows too).
-        assert!(ab_window_unit_plan(rows::<HELPER, false>).is_none());
-        assert!(ab_window_unit_plan(rows::<{ MAIN & !TRIM }, true>).is_none());
-        assert!(ab_window_unit_plan(rows::<{ HELPER & !TRIM }, true>).is_none());
-        assert!(ab_window_unit_plan(rows::<V0, true>).is_none());
-        assert!(ab_window_unit_plan(rows::<{ k::AB_ROWS_VARIANT }, false>).is_none());
+        assert!(ab_window_unit_plan(rows::<HELPER, false>, false).is_none());
+        assert!(ab_window_unit_plan(rows::<{ MAIN & !TRIM }, true>, false).is_none());
+        assert!(ab_window_unit_plan(rows::<{ HELPER & !TRIM }, true>, false).is_none());
+        assert!(ab_window_unit_plan(rows::<V0, true>, false).is_none());
+        assert!(ab_window_unit_plan(rows::<{ k::AB_ROWS_VARIANT }, false>, false).is_none());
         let switches = [
             "FLOCK_NO_TRANSFORM_TRIM",
             "FLOCK_NO_ZC_AB_KARA",
@@ -7711,11 +7711,11 @@ mod tests {
         if switches.iter().all(|s| std::env::var_os(s).is_none()) {
             k::ab_kara_force(true);
             k::ab_kara_note_worker();
-            assert!(ab_window_unit_plan(ab_window_rows_plan()).is_some());
+            assert!(ab_window_unit_plan(ab_window_rows_plan(), false).is_some());
         }
-        let worker = ab_window_unit_worker_plan(Some(rows::<MAIN, true>));
+        let worker = ab_window_unit_worker_plan(Some(rows::<MAIN, true>), false);
         assert_eq!(worker.is_some(), std::env::var_os(ENV_NO_ZC_AB_WINDOW_UNIT_CALL).is_none());
-        assert!(ab_window_unit_worker_plan(None).is_none());
+        assert!(ab_window_unit_worker_plan(None, false).is_none());
 
         let table = make_inv_table();
         let padding = PaddingSpec {
@@ -7761,7 +7761,7 @@ mod tests {
                 }
                 for kara in [true, false] {
                     k::ab_kara_force(kara);
-                    let mapped = ab_window_unit_plan(ab_window_rows_plan()).is_some();
+                    let mapped = ab_window_unit_plan(ab_window_rows_plan(), false).is_some();
                     // This thread's mixed-row plan in this state.
                     let mixed_worker = ab_mixed_row_worker_plan();
                     for representation in [
