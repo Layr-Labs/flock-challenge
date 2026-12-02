@@ -5128,6 +5128,144 @@ fn transpose_forward_ntt_final_5layer_factored_tile(
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[derive(Clone, Copy)]
+struct L2FactoredPrepC {
+    delta: crate::field::gf2_128::aarch64::ConstPrep,
+    a: [crate::field::gf2_128::aarch64::ConstPrep; 3],
+    b: [crate::field::gf2_128::aarch64::ConstPrep; 3],
+    g: [crate::field::gf2_128::aarch64::ConstPrep; 3],
+    e: [crate::field::gf2_128::aarch64::ConstPrep; 3],
+    h: [crate::field::gf2_128::aarch64::ConstPrep; 3],
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[inline(never)]
+#[target_feature(enable = "aes")]
+unsafe fn transpose_forward_ntt_final_5layer_factored_tile_q(
+    data_ptr: usize,
+    retained_ptr: usize,
+    row_start: usize,
+    eighth: usize,
+    quarter: usize,
+    pc: &L2FactoredPrepC,
+) {
+    use core::arch::aarch64::{uint64x2_t, veorq_u64, vld1q_u64, vst1q_u64};
+    use crate::field::gf2_128::aarch64::{
+        fold_lm, mul_three_const_sum_prep_xor, pmull_pair_acc, pmull_pair_sum,
+    };
+
+    #[inline(always)]
+    unsafe fn xor3(a: uint64x2_t, b: uint64x2_t, c: uint64x2_t) -> uint64x2_t {
+        #[cfg(target_feature = "sha3")]
+        {
+            unsafe { core::arch::aarch64::veor3q_u64(a, b, c) }
+        }
+        #[cfg(not(target_feature = "sha3"))]
+        {
+            unsafe { veorq_u64(veorq_u64(a, b), c) }
+        }
+    }
+
+    let mut staged = [[[core::mem::MaybeUninit::<uint64x2_t>::uninit();
+        L2_FACTORED_FINAL5_CHANNELS];
+        L2_FACTORED_FINAL5_ROW_TILE];
+        L2_FACTORED_FINAL5_COSETS];
+    unsafe {
+        let src = data_ptr as *const F128;
+        for coset in 0..L2_FACTORED_FINAL5_COSETS {
+            for lr in 0..L2_FACTORED_FINAL5_ROW_TILE {
+                let base = coset * eighth + row_start + lr;
+                let x0 = vld1q_u64(src.add(base).cast::<u64>());
+                let x1 = vld1q_u64(src.add(base + quarter).cast::<u64>());
+                let x2 = vld1q_u64(src.add(base + 2 * quarter).cast::<u64>());
+                let x3 = vld1q_u64(src.add(base + 3 * quarter).cast::<u64>());
+                let p0 = veorq_u64(x0, x1);
+                let p1 = veorq_u64(x2, x3);
+                staged[coset][lr][0].write(veorq_u64(p0, p1));
+                staged[coset][lr][1].write(p1);
+                staged[coset][lr][2].write(veorq_u64(x1, x3));
+                staged[coset][lr][3].write(x3);
+            }
+        }
+        let dst = retained_ptr as *mut F128;
+        for lr in 0..L2_FACTORED_FINAL5_ROW_TILE {
+            let ch = |c: usize| -> [uint64x2_t; 8] {
+                core::array::from_fn(|k| staged[k][lr][c].assume_init())
+            };
+            let q0 = ch(0);
+            let (s01, s23, s45, s67) = (
+                veorq_u64(q0[0], q0[1]),
+                veorq_u64(q0[2], q0[3]),
+                veorq_u64(q0[4], q0[5]),
+                veorq_u64(q0[6], q0[7]),
+            );
+            let p_up = veorq_u64(s45, s67);
+            let p = xor3(s01, s23, p_up);
+            let odd_hi = veorq_u64(q0[5], q0[7]);
+            let p_b0 = xor3(q0[1], q0[3], odd_hi);
+            let p_b1 = veorq_u64(s23, s67);
+            let pi = [p_b0, p_b1, p_up];
+            let pij = [veorq_u64(q0[3], q0[7]), odd_hi, s67];
+            let m1 = |q: [uint64x2_t; 8]| -> (uint64x2_t, [uint64x2_t; 3]) {
+                let (a, b, c, d) = (
+                    veorq_u64(q[0], q[1]),
+                    veorq_u64(q[2], q[3]),
+                    veorq_u64(q[4], q[5]),
+                    veorq_u64(q[6], q[7]),
+                );
+                let up = veorq_u64(c, d);
+                (
+                    xor3(a, b, up),
+                    [
+                        xor3(q[1], q[3], veorq_u64(q[5], q[7])),
+                        veorq_u64(b, d),
+                        up,
+                    ],
+                )
+            };
+            let (r, ri) = m1(ch(1));
+            let (d, di) = m1(ch(2));
+            let q3 = ch(3);
+            let b1 = xor3(
+                xor3(q3[0], q3[1], q3[2]),
+                xor3(q3[3], q3[4], q3[5]),
+                veorq_u64(q3[6], q3[7]),
+            );
+            let l_dr = pmull_pair_sum(r, pc.delta.0);
+            let m_dr = pmull_pair_sum(r, pc.delta.1);
+            let mut l1 = veorq_u64(d, l_dr);
+            let mut m1_ = m_dr;
+            for i in 0..3 {
+                l1 = pmull_pair_acc(l1, pi[i], pc.a[i].0);
+                m1_ = pmull_pair_acc(m1_, pi[i], pc.a[i].1);
+            }
+            let v1 = fold_lm(l1, m1_);
+            let v2 = mul_three_const_sum_prep_xor(
+                pc.b[0], pi[0], pc.b[1], pi[1], pc.b[2], pi[2], r,
+            );
+            let mut l3 = veorq_u64(b1, l_dr);
+            let mut m3 = m_dr;
+            for i in 0..3 {
+                l3 = pmull_pair_acc(l3, pi[i], pc.g[i].0);
+                m3 = pmull_pair_acc(m3, pi[i], pc.g[i].1);
+                l3 = pmull_pair_acc(l3, ri[i], pc.e[i].0);
+                m3 = pmull_pair_acc(m3, ri[i], pc.e[i].1);
+                l3 = pmull_pair_acc(l3, di[i], pc.b[i].0);
+                m3 = pmull_pair_acc(m3, di[i], pc.b[i].1);
+                l3 = pmull_pair_acc(l3, pij[i], pc.h[i].0);
+                m3 = pmull_pair_acc(m3, pij[i], pc.h[i].1);
+            }
+            let v3 = fold_lm(l3, m3);
+            let row = row_start + lr;
+            vst1q_u64(dst.add(row).cast::<u64>(), p);
+            vst1q_u64(dst.add(quarter + row).cast::<u64>(), v1);
+            vst1q_u64(dst.add(2 * quarter + row).cast::<u64>(), v2);
+            vst1q_u64(dst.add(3 * quarter + row).cast::<u64>(), v3);
+        }
+    }
+}
+
 /// Arithmetic-factored version of the ranked direct final-five tail.
 ///
 /// The post-layer-5 input and retained output traffic are identical to the
@@ -5153,6 +5291,39 @@ fn transpose_forward_ntt_final_5layer_low_eighth_factored(
     let data_ptr = data.as_ptr() as usize;
     let mut retained = Vec::<F128>::with_capacity(eighth);
     let retained_ptr = retained.as_mut_ptr() as usize;
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if crate::env_once_sweep!(std::env::var_os("FLOCK_NO_L2_FACTORED_Q").is_none()) {
+        use core::arch::aarch64::uint64x2_t;
+        use crate::field::gf2_128::aarch64::const_prep;
+        let prep = |f: F128| unsafe { const_prep(core::mem::transmute::<F128, uint64x2_t>(f)) };
+        let pc = L2FactoredPrepC {
+            delta: prep(constants.delta),
+            a: constants.a.map(prep),
+            b: constants.b.map(prep),
+            g: constants.g.map(prep),
+            e: constants.e.map(prep),
+            h: constants.h.map(prep),
+        };
+        (0..quarter / L2_FACTORED_FINAL5_ROW_TILE)
+            .into_par_iter()
+            .for_each(|tile| {
+                // SAFETY: `aes` is statically enabled on this cfg; disjoint tiles.
+                unsafe {
+                    transpose_forward_ntt_final_5layer_factored_tile_q(
+                        data_ptr,
+                        retained_ptr,
+                        tile * L2_FACTORED_FINAL5_ROW_TILE,
+                        eighth,
+                        quarter,
+                        &pc,
+                    );
+                }
+            });
+        // SAFETY: 256 disjoint leaf tiles initialize every retained output slot.
+        unsafe { retained.set_len(eighth) };
+        return retained;
+    }
 
     (0..quarter / L2_FACTORED_FINAL5_ROW_TILE)
         .into_par_iter()
@@ -8353,9 +8524,7 @@ fn direct_fold8_rest_claims_round0(
     {
         for (claim, table) in init_claims.iter().zip(init_tables.iter()) {
             super::ring_switch::compose_fold_byte_table_into(claim.eq_hi[block], table, scratch);
-            for (slot, out) in b_out.iter_mut().enumerate() {
-                *out += super::ring_switch::fold_one_slot(claim.eq_lo[slot], scratch);
-            }
+            super::ring_switch::fold_slots_add_assign(&claim.eq_lo, scratch, b_out);
         }
         super::ring_switch::compose_fold_byte_table_into(
             last_claim.eq_hi[block],
@@ -8366,6 +8535,14 @@ fn direct_fold8_rest_claims_round0(
         let eq_lo: &[F128] = &last_claim.eq_lo;
         // SAFETY: `last_claim.eq_lo.len() == b_out.len()` is checked above and
         // `round0_add_basis` invokes the closure only for `slot < b_out.len()`.
+        #[cfg(target_feature = "sha3")]
+        if super::ring_switch::rs_dual_eor3_enabled() {
+            let banks = super::ring_switch::table_bank_ptrs(tables);
+            return crate::field::f128_slice::round0_add_basis(f_out, b_out, |slot| {
+                let elem = unsafe { *eq_lo.get_unchecked(slot) };
+                unsafe { super::ring_switch::fold_one_slot_banks(elem, &banks) }
+            });
+        }
         return crate::field::f128_slice::round0_add_basis(f_out, b_out, |slot| {
             let elem = unsafe { *eq_lo.get_unchecked(slot) };
             super::ring_switch::fold_one_slot(elem, tables)
@@ -8373,9 +8550,7 @@ fn direct_fold8_rest_claims_round0(
     }
     for (claim, table) in rest_claims.iter().zip(rest_tables.iter()) {
         super::ring_switch::compose_fold_byte_table_into(claim.eq_hi[block], table, scratch);
-        for (slot, out) in b_out.iter_mut().enumerate() {
-            *out += super::ring_switch::fold_one_slot(claim.eq_lo[slot], scratch);
-        }
+        super::ring_switch::fold_slots_add_assign(&claim.eq_lo, scratch, b_out);
     }
     super::round0_deferred(f_out, b_out)
 }
@@ -8576,9 +8751,7 @@ fn materialize_direct_fold8(
                 first_table,
                 scratch,
             );
-            for (out, &eq_lo) in b_out.iter_mut().zip(first_claim.eq_lo.iter()) {
-                *out = super::ring_switch::fold_one_slot(eq_lo, scratch);
-            }
+            super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
             return direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out);
         }
         super::ring_switch::compose_fold_byte_table_into(
@@ -8799,9 +8972,7 @@ fn materialize_direct_fold8(
             first_table,
             scratch,
         );
-        for (out, &eq_lo) in b_out.iter_mut().zip(first_claim.eq_lo.iter()) {
-            *out = super::ring_switch::fold_one_slot(eq_lo, scratch);
-        }
+        super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
         direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out)
     };
     // A CPU-folded block: rebuilt rows when registered (and, under the
@@ -8845,9 +9016,7 @@ fn materialize_direct_fold8(
             first_table,
             scratch,
         );
-        for (out, &eq_lo) in b_out.iter_mut().zip(first_claim.eq_lo.iter()) {
-            *out = super::ring_switch::fold_one_slot(eq_lo, scratch);
-        }
+        super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
         direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out)
     };
 
