@@ -141,10 +141,15 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 apply_word_into_4_regs_v::<V, false>(plain, plain_sw, kplain, bw!($k))
             };
         }
+        macro_rules! z_sparse {
+            ($nb:literal, $high:literal, $w:expr) => {
+                apply_word_z_sparse::<$nb, $high, true>(plain, kplain, $w)
+            };
+        }
         macro_rules! bimg_g7 {
             ($k:literal) => {{
                 if V & ABV_BSTATIC_Z_SPARSE != 0 && V & ABV_BSTATIC_CERTIFIED != 0 {
-                    apply_word_z_sparse::<7, false, true>(plain, kplain, !bw!($k))
+                    z_sparse!(7, false, !bw!($k))
                 } else if V & ABV_HZ_SPARSE != 0 && V & ABV_BSTATIC_CERTIFIED != 0 {
                     apply_word_hz_sparse::<7, false, true>(plain, kplain, !bw!($k))
                 } else {
@@ -155,7 +160,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
         macro_rules! bimg_s {
             ($blk:literal, $k:literal, [(6, 7)], []) => {{
                 if V & ABV_BSTATIC_Z_SPARSE != 0 {
-                    apply_word_z_sparse::<2, true, true>(plain, kplain, !bw!($k))
+                    z_sparse!(2, true, !bw!($k))
                 } else if V & ABV_HZ_SPARSE != 0 {
                     apply_word_hz_sparse::<2, true, true>(plain, kplain, !bw!($k))
                 } else {
@@ -164,7 +169,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
             }};
             ($blk:literal, $k:literal, [(5, 6)], [7]) => {{
                 if V & ABV_BSTATIC_Z_SPARSE != 0 {
-                    apply_word_z_sparse::<3, true, true>(plain, kplain, !bw!($k))
+                    z_sparse!(3, true, !bw!($k))
                 } else if V & ABV_HZ_SPARSE != 0 {
                     apply_word_hz_sparse::<3, true, true>(plain, kplain, !bw!($k))
                 } else {
@@ -199,7 +204,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
         macro_rules! bimg_sk {
             ($blk:literal, $k:literal, [(4, 5), (6, 7)], []) => {{
                 if V & ABV_BSTATIC_Z_SPARSE != 0 {
-                    apply_word_z_sparse::<4, true, true>(plain, kplain, !bw!($k))
+                    z_sparse!(4, true, !bw!($k))
                 } else if V & ABV_HZ_SPARSE != 0 {
                     apply_word_hz_sparse::<4, true, true>(plain, kplain, !bw!($k))
                 } else {
@@ -208,7 +213,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
             }};
             ($blk:literal, $k:literal, [(0, 1), (2, 3)], [4]) => {{
                 if V & ABV_BSTATIC_Z_SPARSE != 0 {
-                    apply_word_z_sparse::<5, false, true>(plain, kplain, !bw!($k))
+                    z_sparse!(5, false, !bw!($k))
                 } else if V & ABV_HZ_SPARSE != 0 {
                     apply_word_hz_sparse::<5, false, true>(plain, kplain, !bw!($k))
                 } else {
@@ -217,7 +222,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
             }};
             ($blk:literal, $k:literal, [(3, 4), (5, 6)], [7]) => {{
                 if V & ABV_BSTATIC_Z_SPARSE != 0 {
-                    apply_word_z_sparse::<5, true, true>(plain, kplain, !bw!($k))
+                    z_sparse!(5, true, !bw!($k))
                 } else if V & ABV_HZ_SPARSE != 0 {
                     apply_word_hz_sparse::<5, true, true>(plain, kplain, !bw!($k))
                 } else {
@@ -226,7 +231,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
             }};
             ($blk:literal, $k:literal, [(0, 1), (2, 3), (4, 5)], []) => {{
                 if V & ABV_BSTATIC_Z_SPARSE != 0 {
-                    apply_word_z_sparse::<6, false, true>(plain, kplain, !bw!($k))
+                    z_sparse!(6, false, !bw!($k))
                 } else if V & ABV_HZ_SPARSE != 0 {
                     apply_word_hz_sparse::<6, false, true>(plain, kplain, !bw!($k))
                 } else {
@@ -235,7 +240,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
             }};
             ($blk:literal, $k:literal, [(2, 3), (4, 5), (6, 7)], []) => {{
                 if V & ABV_BSTATIC_Z_SPARSE != 0 {
-                    apply_word_z_sparse::<6, true, true>(plain, kplain, !bw!($k))
+                    z_sparse!(6, true, !bw!($k))
                 } else if V & ABV_HZ_SPARSE != 0 {
                     apply_word_hz_sparse::<6, true, true>(plain, kplain, !bw!($k))
                 } else {
@@ -243,7 +248,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 }
             }};
             (@base $blk:literal, $k:literal, $pairs:tt, $singles:tt) => {{
-                if V & ABV_KARA != 0 {
+                if V & (ABV_KARA | ABV_Z) != 0 {
                     apply_word_into_4_regs_v::<V, false>(plain, plain_sw, kplain, bw!($k))
                 } else {
                     bimg_s!($blk, $k, $pairs, $singles)
@@ -260,7 +265,7 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
         macro_rules! bimg_lz {
             ($blk:literal, $k:literal, $nb:literal, $inc:expr) => {{
                 if V & ABV_BSTATIC_Z_SPARSE != 0 {
-                    apply_word_z_sparse::<$nb, false, true>(plain, kplain, !bw!($k))
+                    z_sparse!($nb, false, !bw!($k))
                 } else if V & ABV_HZ_SPARSE != 0 {
                     apply_word_hz_sparse::<$nb, false, true>(plain, kplain, !bw!($k))
                 } else if V & ABV_BSTATIC_Z != 0 {
@@ -303,7 +308,8 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
         macro_rules! opnds {
             ($at:expr, $at_sw:expr, $kara:expr, $k:literal, $bimg:expr) => {{
                 let aw = u64::from_le(core::ptr::read_unaligned(a_base.add($k * N_CHUNKS).cast::<u64>()));
-                let (da0, da1, da2, da3) = apply_word_into_4_regs_v::<V, { $k >= 4 }>($at, $at_sw, $kara, aw);
+                let (da0, da1, da2, da3) =
+                    apply_word_into_4_regs_v::<V, { $k >= 4 }>($at, $at_sw, $kara, aw);
                 let (db0, db1, db2, db3) = $bimg;
                 ([da0, da1, da2, da3], [db0, db1, db2, db3])
             }};
@@ -337,1020 +343,399 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
             };
         }
         let carry_not = vreinterpretq_u8_u16(vdupq_n_u16(!HORNER_CARRY_X16));
+        macro_rules! eval_row {
+            (
+                k3=$b3:expr, k7=$b7:expr,
+                k2=$b2:expr, k6=$b6:expr,
+                k1=$b1:expr, k5=$b5:expr,
+                k0=$b0:expr, k4=$b4:expr,
+                ss=($ssk:literal, $ssnb:literal, $sshi:literal)
+            ) => {{
+                if V & ABV_FUSE == 0 {
+                    let lo3 = prods!(plain, plain_sw, kplain, 3, $b3);
+                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, $b7);
+                    let mut acc = seed!(lo3, hi3);
+                    let lo2 = prods!(plain, plain_sw, kplain, 2, $b2);
+                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, $b6);
+                    horner_absorb_first(&mut acc, &lo2, &hi2);
+                    let lo1 = prods!(plain, plain_sw, kplain, 1, $b1);
+                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, $b5);
+                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
+                    let lo0 = prods!(plain, plain_sw, kplain, 0, $b0);
+                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, $b4);
+                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
+                    acc
+                } else {
+                    let o3 = opnds!(plain, plain_sw, kplain, 3, $b3);
+                    let o7 = if V & ABV_SPARSE_SCALE != 0 && $ssk == 7 {
+                        opnds_ss!($ssk, $ssnb, $sshi)
+                    } else {
+                        opnds!(scaled, scaled_sw, kscaled, 7, $b7)
+                    };
+                    let mut acc = fuse_seed(&o3, &o7);
+                    let o2 = opnds!(plain, plain_sw, kplain, 2, $b2);
+                    let o6 = if V & ABV_SPARSE_SCALE != 0 && $ssk == 6 {
+                        opnds_ss!($ssk, $ssnb, $sshi)
+                    } else {
+                        opnds!(scaled, scaled_sw, kscaled, 6, $b6)
+                    };
+                    fuse_absorb_first(&mut acc, &o2, &o6);
+                    let o1 = opnds!(plain, plain_sw, kplain, 1, $b1);
+                    let o5 = if V & ABV_SPARSE_SCALE != 0 && $ssk == 5 {
+                        opnds_ss!($ssk, $ssnb, $sshi)
+                    } else {
+                        opnds!(scaled, scaled_sw, kscaled, 5, $b5)
+                    };
+                    fuse_absorb_k1(&mut acc, &o1, &o5);
+                    let o0 = opnds!(plain, plain_sw, kplain, 0, $b0);
+                    let o4 = if V & ABV_SPARSE_SCALE != 0 && $ssk == 4 {
+                        opnds_ss!($ssk, $ssnb, $sshi)
+                    } else {
+                        opnds!(scaled, scaled_sw, kscaled, 4, $b4)
+                    };
+                    fuse_absorb_k0(&mut acc, &o0, &o4);
+                    acc
+                }
+            }};
+        }
         let acc = match BLK {
             3 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(1) & 0x0000ffffffffffff) | (!bw!(4) & 0xffff000000000000) | (!bw!(5) & 0x000000ffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_s!(3, 1, [(6, 7)], []));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_s!(3, 5, [(5, 6)], [7]));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_g7!(0));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_sk!(3, 4, [(0, 1), (2, 3), (4, 5)], []));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_s!(3, 1, [(6, 7)], []));
-                    let o5 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(5, 3, true)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_s!(3, 5, [(5, 6)], [7]))
-                    };
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g7!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_sk!(3, 4, [(0, 1), (2, 3), (4, 5)], []));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_g!(3), k7=bimg_g!(7),
+                    k2=bimg_g!(2), k6=bimg_g!(6),
+                    k1=bimg_s!(3, 1, [(6, 7)], []), k5=bimg_s!(3, 5, [(5, 6)], [7]),
+                    k0=bimg_g7!(0), k4=bimg_sk!(3, 4, [(0, 1), (2, 3), (4, 5)], []),
+                    ss=(5, 3, true)
+                )
             }
             4 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0xffff000000000000) | (!bw!(1) & 0x000000ffffffffff) | (!bw!(4) & 0xffffff0000000000) | (!bw!(5) & 0x00000000ffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_s!(4, 1, [(5, 6)], [7]));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_sk!(4, 5, [(4, 5), (6, 7)], []));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_sk!(4, 0, [(0, 1), (2, 3), (4, 5)], []));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_sk!(4, 4, [(0, 1), (2, 3)], [4]));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_s!(4, 1, [(5, 6)], [7]));
-                    let o5 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(5, 4, true)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_sk!(4, 5, [(4, 5), (6, 7)], []))
-                    };
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_sk!(4, 0, [(0, 1), (2, 3), (4, 5)], []));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_sk!(4, 4, [(0, 1), (2, 3)], [4]));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_g!(3), k7=bimg_g!(7),
+                    k2=bimg_g!(2), k6=bimg_g!(6),
+                    k1=bimg_s!(4, 1, [(5, 6)], [7]), k5=bimg_sk!(4, 5, [(4, 5), (6, 7)], []),
+                    k0=bimg_sk!(4, 0, [(0, 1), (2, 3), (4, 5)], []), k4=bimg_sk!(4, 4, [(0, 1), (2, 3)], [4]),
+                    ss=(5, 4, true)
+                )
             }
             5 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0xffffffff00000000) | (!bw!(1) & 0x0000000000ffffff) | (!bw!(4) & 0xffffffffff000000) | (!bw!(5) & 0x000000000000ffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_sk!(5, 1, [(3, 4), (5, 6)], [7]));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_sk!(5, 5, [(2, 3), (4, 5), (6, 7)], []));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_lz!(5, 0, 4, bimg_sk!(5, 0, [(0, 1), (2, 3)], [])));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_lz!(5, 4, 3, bimg_s!(5, 4, [(0, 1)], [2])));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_sk!(5, 1, [(3, 4), (5, 6)], [7]));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_sk!(5, 5, [(2, 3), (4, 5), (6, 7)], []));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_lz!(5, 0, 4, bimg_sk!(5, 0, [(0, 1), (2, 3)], [])));
-                    let o4 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(4, 3, false)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_lz!(5, 4, 3, bimg_s!(5, 4, [(0, 1)], [2])))
-                    };
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_g!(3), k7=bimg_g!(7),
+                    k2=bimg_g!(2), k6=bimg_g!(6),
+                    k1=bimg_sk!(5, 1, [(3, 4), (5, 6)], [7]), k5=bimg_sk!(5, 5, [(2, 3), (4, 5), (6, 7)], []),
+                    k0=bimg_lz!(5, 0, 4, bimg_sk!(5, 0, [(0, 1), (2, 3)], [])), k4=bimg_lz!(5, 4, 3, bimg_s!(5, 4, [(0, 1)], [2])),
+                    ss=(4, 3, false)
+                )
             }
             6 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0xffffffffff000000) | (!bw!(1) & 0x000000000000ffff) | (!bw!(4) & 0xffffffffffff0000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_sk!(6, 1, [(2, 3), (4, 5), (6, 7)], []));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_lz!(6, 0, 3, bimg_s!(6, 0, [(0, 1)], [2])));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_lz!(6, 4, 2, bimg_s!(6, 4, [(0, 1)], [])));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_sk!(6, 1, [(2, 3), (4, 5), (6, 7)], []));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_lz!(6, 0, 3, bimg_s!(6, 0, [(0, 1)], [2])));
-                    let o4 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(4, 2, false)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_lz!(6, 4, 2, bimg_s!(6, 4, [(0, 1)], [])))
-                    };
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_g!(3), k7=bimg_g!(7),
+                    k2=bimg_g!(2), k6=bimg_g!(6),
+                    k1=bimg_sk!(6, 1, [(2, 3), (4, 5), (6, 7)], []), k5=bimg_g!(5),
+                    k0=bimg_lz!(6, 0, 3, bimg_s!(6, 0, [(0, 1)], [2])), k4=bimg_lz!(6, 4, 2, bimg_s!(6, 4, [(0, 1)], [])),
+                    ss=(4, 2, false)
+                )
             }
             7 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0xffffffffffffff00) | (!bw!(4) & 0x00ffffffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_s!(7, 0, [], [0]));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_s!(7, 4, [], [7]));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_s!(7, 0, [], [0]));
-                    let o4 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(4, 1, true)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_s!(7, 4, [], [7]))
-                    };
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_g!(3), k7=bimg_g!(7),
+                    k2=bimg_g!(2), k6=bimg_g!(6),
+                    k1=bimg_g!(1), k5=bimg_g!(5),
+                    k0=bimg_s!(7, 0, [], [0]), k4=bimg_s!(7, 4, [], [7]),
+                    ss=(4, 1, true)
+                )
             }
             8 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0x00ffffffffffffff) | (!bw!(4) & 0x0000ffffffffffff) | (!bw!(7) & 0xffff000000000000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_g7!(3));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_sk!(8, 7, [(0, 1), (2, 3), (4, 5)], []));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_s!(8, 0, [], [7]));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_s!(8, 4, [(6, 7)], []));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g7!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_sk!(8, 7, [(0, 1), (2, 3), (4, 5)], []));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_s!(8, 0, [], [7]));
-                    let o4 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(4, 2, true)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_s!(8, 4, [(6, 7)], []))
-                    };
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_g7!(3), k7=bimg_sk!(8, 7, [(0, 1), (2, 3), (4, 5)], []),
+                    k2=bimg_g!(2), k6=bimg_g!(6),
+                    k1=bimg_g!(1), k5=bimg_g!(5),
+                    k0=bimg_s!(8, 0, [], [7]), k4=bimg_s!(8, 4, [(6, 7)], []),
+                    ss=(4, 2, true)
+                )
             }
             9 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0x000000ffffffffff) | (!bw!(3) & 0xffffff0000000000) | (!bw!(4) & 0x00000000ffffffff) | (!bw!(7) & 0xffffff0000000000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_sk!(9, 3, [(0, 1), (2, 3)], [4]));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_sk!(9, 7, [(0, 1), (2, 3)], [4]));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_s!(9, 0, [(5, 6)], [7]));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_sk!(9, 4, [(4, 5), (6, 7)], []));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_sk!(9, 3, [(0, 1), (2, 3)], [4]));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_sk!(9, 7, [(0, 1), (2, 3)], [4]));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_s!(9, 0, [(5, 6)], [7]));
-                    let o4 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(4, 4, true)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_sk!(9, 4, [(4, 5), (6, 7)], []))
-                    };
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_sk!(9, 3, [(0, 1), (2, 3)], [4]), k7=bimg_sk!(9, 7, [(0, 1), (2, 3)], [4]),
+                    k2=bimg_g!(2), k6=bimg_g!(6),
+                    k1=bimg_g!(1), k5=bimg_g!(5),
+                    k0=bimg_s!(9, 0, [(5, 6)], [7]), k4=bimg_sk!(9, 4, [(4, 5), (6, 7)], []),
+                    ss=(4, 4, true)
+                )
             }
             10 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0x00000000ffffffff) | (!bw!(3) & 0xffffffff00000000) | (!bw!(4) & 0x0000000000ffffff) | (!bw!(7) & 0xffffffffff000000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_lz!(10, 3, 4, bimg_sk!(10, 3, [(0, 1), (2, 3)], [])));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_lz!(10, 7, 3, bimg_s!(10, 7, [(0, 1)], [2])));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_sk!(10, 0, [(4, 5), (6, 7)], []));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_sk!(10, 4, [(3, 4), (5, 6)], [7]));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_lz!(10, 3, 4, bimg_sk!(10, 3, [(0, 1), (2, 3)], [])));
-                    let o7 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(7, 3, false)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_lz!(10, 7, 3, bimg_s!(10, 7, [(0, 1)], [2])))
-                    };
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_sk!(10, 0, [(4, 5), (6, 7)], []));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_sk!(10, 4, [(3, 4), (5, 6)], [7]));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_lz!(10, 3, 4, bimg_sk!(10, 3, [(0, 1), (2, 3)], [])), k7=bimg_lz!(10, 7, 3, bimg_s!(10, 7, [(0, 1)], [2])),
+                    k2=bimg_g!(2), k6=bimg_g!(6),
+                    k1=bimg_g!(1), k5=bimg_g!(5),
+                    k0=bimg_sk!(10, 0, [(4, 5), (6, 7)], []), k4=bimg_sk!(10, 4, [(3, 4), (5, 6)], [7]),
+                    ss=(7, 3, false)
+                )
             }
             11 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0x000000000000ffff) | (!bw!(3) & 0xffffffffffff0000) | (!bw!(7) & 0xffffffffffff0000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_lz!(11, 3, 2, bimg_s!(11, 3, [(0, 1)], [])));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_lz!(11, 7, 2, bimg_s!(11, 7, [(0, 1)], [])));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_sk!(11, 0, [(2, 3), (4, 5), (6, 7)], []));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_lz!(11, 3, 2, bimg_s!(11, 3, [(0, 1)], [])));
-                    let o7 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(7, 2, false)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_lz!(11, 7, 2, bimg_s!(11, 7, [(0, 1)], [])))
-                    };
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_sk!(11, 0, [(2, 3), (4, 5), (6, 7)], []));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_lz!(11, 3, 2, bimg_s!(11, 3, [(0, 1)], [])), k7=bimg_lz!(11, 7, 2, bimg_s!(11, 7, [(0, 1)], [])),
+                    k2=bimg_g!(2), k6=bimg_g!(6),
+                    k1=bimg_g!(1), k5=bimg_g!(5),
+                    k0=bimg_sk!(11, 0, [(2, 3), (4, 5), (6, 7)], []), k4=bimg_g!(4),
+                    ss=(7, 2, false)
+                )
             }
             12 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(3) & 0xffffffffffffff00) | (!bw!(7) & 0x00ffffffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_s!(12, 3, [], [0]));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_s!(12, 7, [], [7]));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_s!(12, 3, [], [0]));
-                    let o7 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(7, 1, true)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_s!(12, 7, [], [7]))
-                    };
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_s!(12, 3, [], [0]), k7=bimg_s!(12, 7, [], [7]),
+                    k2=bimg_g!(2), k6=bimg_g!(6),
+                    k1=bimg_g!(1), k5=bimg_g!(5),
+                    k0=bimg_g!(0), k4=bimg_g!(4),
+                    ss=(7, 1, true)
+                )
             }
             13 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(3) & 0x0000ffffffffffff) | (!bw!(7) & 0x0000ffffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_s!(13, 3, [(6, 7)], []));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_s!(13, 7, [(6, 7)], []));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_g7!(2));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_g7!(6));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_s!(13, 3, [(6, 7)], []));
-                    let o7 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(7, 2, true)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_s!(13, 7, [(6, 7)], []))
-                    };
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g7!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g7!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_s!(13, 3, [(6, 7)], []), k7=bimg_s!(13, 7, [(6, 7)], []),
+                    k2=bimg_g7!(2), k6=bimg_g7!(6),
+                    k1=bimg_g!(1), k5=bimg_g!(5),
+                    k0=bimg_g!(0), k4=bimg_g!(4),
+                    ss=(7, 2, true)
+                )
             }
             14 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(2) & 0xffff000000000000) | (!bw!(3) & 0x000000ffffffffff) | (!bw!(6) & 0xffffff0000000000) | (!bw!(7) & 0x00000000ffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_s!(14, 3, [(5, 6)], [7]));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_sk!(14, 7, [(4, 5), (6, 7)], []));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_sk!(14, 2, [(0, 1), (2, 3), (4, 5)], []));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_sk!(14, 6, [(0, 1), (2, 3)], [4]));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_s!(14, 3, [(5, 6)], [7]));
-                    let o7 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(7, 4, true)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_sk!(14, 7, [(4, 5), (6, 7)], []))
-                    };
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_sk!(14, 2, [(0, 1), (2, 3), (4, 5)], []));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_sk!(14, 6, [(0, 1), (2, 3)], [4]));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_s!(14, 3, [(5, 6)], [7]), k7=bimg_sk!(14, 7, [(4, 5), (6, 7)], []),
+                    k2=bimg_sk!(14, 2, [(0, 1), (2, 3), (4, 5)], []), k6=bimg_sk!(14, 6, [(0, 1), (2, 3)], [4]),
+                    k1=bimg_g!(1), k5=bimg_g!(5),
+                    k0=bimg_g!(0), k4=bimg_g!(4),
+                    ss=(7, 4, true)
+                )
             }
             15 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(2) & 0xffffffff00000000) | (!bw!(3) & 0x0000000000ffffff) | (!bw!(6) & 0xffffffff00000000) | (!bw!(7) & 0x0000000000ffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_sk!(15, 3, [(3, 4), (5, 6)], [7]));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_sk!(15, 7, [(3, 4), (5, 6)], [7]));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_lz!(15, 2, 4, bimg_sk!(15, 2, [(0, 1), (2, 3)], [])));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_lz!(15, 6, 4, bimg_sk!(15, 6, [(0, 1), (2, 3)], [])));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_sk!(15, 3, [(3, 4), (5, 6)], [7]));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_sk!(15, 7, [(3, 4), (5, 6)], [7]));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_lz!(15, 2, 4, bimg_sk!(15, 2, [(0, 1), (2, 3)], [])));
-                    let o6 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(6, 4, false)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_lz!(15, 6, 4, bimg_sk!(15, 6, [(0, 1), (2, 3)], [])))
-                    };
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_sk!(15, 3, [(3, 4), (5, 6)], [7]), k7=bimg_sk!(15, 7, [(3, 4), (5, 6)], [7]),
+                    k2=bimg_lz!(15, 2, 4, bimg_sk!(15, 2, [(0, 1), (2, 3)], [])), k6=bimg_lz!(15, 6, 4, bimg_sk!(15, 6, [(0, 1), (2, 3)], [])),
+                    k1=bimg_g!(1), k5=bimg_g!(5),
+                    k0=bimg_g!(0), k4=bimg_g!(4),
+                    ss=(6, 4, false)
+                )
             }
             16 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(2) & 0xffffffffff000000) | (!bw!(3) & 0x000000000000ffff) | (!bw!(6) & 0xffffffffffff0000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_sk!(16, 3, [(2, 3), (4, 5), (6, 7)], []));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_lz!(16, 2, 3, bimg_s!(16, 2, [(0, 1)], [2])));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_lz!(16, 6, 2, bimg_s!(16, 6, [(0, 1)], [])));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_sk!(16, 3, [(2, 3), (4, 5), (6, 7)], []));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_lz!(16, 2, 3, bimg_s!(16, 2, [(0, 1)], [2])));
-                    let o6 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(6, 2, false)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_lz!(16, 6, 2, bimg_s!(16, 6, [(0, 1)], [])))
-                    };
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_sk!(16, 3, [(2, 3), (4, 5), (6, 7)], []), k7=bimg_g!(7),
+                    k2=bimg_lz!(16, 2, 3, bimg_s!(16, 2, [(0, 1)], [2])), k6=bimg_lz!(16, 6, 2, bimg_s!(16, 6, [(0, 1)], [])),
+                    k1=bimg_g!(1), k5=bimg_g!(5),
+                    k0=bimg_g!(0), k4=bimg_g!(4),
+                    ss=(6, 2, false)
+                )
             }
             17 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(2) & 0xffffffffffffff00) | (!bw!(6) & 0xffffffffffffff00)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_s!(17, 2, [], [0]));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_s!(17, 6, [], [0]));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_s!(17, 2, [], [0]));
-                    let o6 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(6, 1, false)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_s!(17, 6, [], [0]))
-                    };
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_g!(3), k7=bimg_g!(7),
+                    k2=bimg_s!(17, 2, [], [0]), k6=bimg_s!(17, 6, [], [0]),
+                    k1=bimg_g!(1), k5=bimg_g!(5),
+                    k0=bimg_g!(0), k4=bimg_g!(4),
+                    ss=(6, 1, false)
+                )
             }
             18 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(2) & 0x00ffffffffffffff) | (!bw!(6) & 0x0000ffffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_s!(18, 2, [], [7]));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_s!(18, 6, [(6, 7)], []));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_g7!(5));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_s!(18, 2, [], [7]));
-                    let o6 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(6, 2, true)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_s!(18, 6, [(6, 7)], []))
-                    };
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g7!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_g!(3), k7=bimg_g!(7),
+                    k2=bimg_s!(18, 2, [], [7]), k6=bimg_s!(18, 6, [(6, 7)], []),
+                    k1=bimg_g!(1), k5=bimg_g7!(5),
+                    k0=bimg_g!(0), k4=bimg_g!(4),
+                    ss=(6, 2, true)
+                )
             }
             19 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(1) & 0xffff000000000000) | (!bw!(2) & 0x000000ffffffffff) | (!bw!(5) & 0xffff000000000000) | (!bw!(6) & 0x000000ffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_s!(19, 2, [(5, 6)], [7]));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_s!(19, 6, [(5, 6)], [7]));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_sk!(19, 1, [(0, 1), (2, 3), (4, 5)], []));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_sk!(19, 5, [(0, 1), (2, 3), (4, 5)], []));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_s!(19, 2, [(5, 6)], [7]));
-                    let o6 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(6, 3, true)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_s!(19, 6, [(5, 6)], [7]))
-                    };
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_sk!(19, 1, [(0, 1), (2, 3), (4, 5)], []));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_sk!(19, 5, [(0, 1), (2, 3), (4, 5)], []));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_g!(3), k7=bimg_g!(7),
+                    k2=bimg_s!(19, 2, [(5, 6)], [7]), k6=bimg_s!(19, 6, [(5, 6)], [7]),
+                    k1=bimg_sk!(19, 1, [(0, 1), (2, 3), (4, 5)], []), k5=bimg_sk!(19, 5, [(0, 1), (2, 3), (4, 5)], []),
+                    k0=bimg_g!(0), k4=bimg_g!(4),
+                    ss=(6, 3, true)
+                )
             }
             20 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(1) & 0xffffff0000000000) | (!bw!(2) & 0x00000000ffffffff) | (!bw!(5) & 0xffffffff00000000) | (!bw!(6) & 0x0000000000ffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_sk!(20, 2, [(4, 5), (6, 7)], []));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_sk!(20, 6, [(3, 4), (5, 6)], [7]));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_sk!(20, 1, [(0, 1), (2, 3)], [4]));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_lz!(20, 5, 4, bimg_sk!(20, 5, [(0, 1), (2, 3)], [])));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_sk!(20, 2, [(4, 5), (6, 7)], []));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_sk!(20, 6, [(3, 4), (5, 6)], [7]));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_sk!(20, 1, [(0, 1), (2, 3)], [4]));
-                    let o5 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(5, 4, false)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_lz!(20, 5, 4, bimg_sk!(20, 5, [(0, 1), (2, 3)], [])))
-                    };
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_g!(3), k7=bimg_g!(7),
+                    k2=bimg_sk!(20, 2, [(4, 5), (6, 7)], []), k6=bimg_sk!(20, 6, [(3, 4), (5, 6)], [7]),
+                    k1=bimg_sk!(20, 1, [(0, 1), (2, 3)], [4]), k5=bimg_lz!(20, 5, 4, bimg_sk!(20, 5, [(0, 1), (2, 3)], [])),
+                    k0=bimg_g!(0), k4=bimg_g!(4),
+                    ss=(5, 4, false)
+                )
             }
             21 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(1) & 0xffffffffff000000) | (!bw!(2) & 0x000000000000ffff) | (!bw!(5) & 0xffffffffff000000) | (!bw!(6) & 0x000000000000ffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_sk!(21, 2, [(2, 3), (4, 5), (6, 7)], []));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_sk!(21, 6, [(2, 3), (4, 5), (6, 7)], []));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_lz!(21, 1, 3, bimg_s!(21, 1, [(0, 1)], [2])));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_lz!(21, 5, 3, bimg_s!(21, 5, [(0, 1)], [2])));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_sk!(21, 2, [(2, 3), (4, 5), (6, 7)], []));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_sk!(21, 6, [(2, 3), (4, 5), (6, 7)], []));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_lz!(21, 1, 3, bimg_s!(21, 1, [(0, 1)], [2])));
-                    let o5 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(5, 3, false)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_lz!(21, 5, 3, bimg_s!(21, 5, [(0, 1)], [2])))
-                    };
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_g!(3), k7=bimg_g!(7),
+                    k2=bimg_sk!(21, 2, [(2, 3), (4, 5), (6, 7)], []), k6=bimg_sk!(21, 6, [(2, 3), (4, 5), (6, 7)], []),
+                    k1=bimg_lz!(21, 1, 3, bimg_s!(21, 1, [(0, 1)], [2])), k5=bimg_lz!(21, 5, 3, bimg_s!(21, 5, [(0, 1)], [2])),
+                    k0=bimg_g!(0), k4=bimg_g!(4),
+                    ss=(5, 3, false)
+                )
             }
             22 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(1) & 0xffffffffffff0000) | (!bw!(5) & 0xffffffffffffff00)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_lz!(22, 1, 2, bimg_s!(22, 1, [(0, 1)], [])));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_s!(22, 5, [], [0]));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_lz!(22, 1, 2, bimg_s!(22, 1, [(0, 1)], [])));
-                    let o5 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(5, 1, false)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_s!(22, 5, [], [0]))
-                    };
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_g!(3), k7=bimg_g!(7),
+                    k2=bimg_g!(2), k6=bimg_g!(6),
+                    k1=bimg_lz!(22, 1, 2, bimg_s!(22, 1, [(0, 1)], [])), k5=bimg_s!(22, 5, [], [0]),
+                    k0=bimg_g!(0), k4=bimg_g!(4),
+                    ss=(5, 1, false)
+                )
             }
             23 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(1) & 0x00ffffffffffffff) | (!bw!(5) & 0x00ffffffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_s!(23, 1, [], [7]));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_s!(23, 5, [], [7]));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_s!(23, 1, [], [7]));
-                    let o5 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(5, 1, true)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_s!(23, 5, [], [7]))
-                    };
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_g!(3), k7=bimg_g!(7),
+                    k2=bimg_g!(2), k6=bimg_g!(6),
+                    k1=bimg_s!(23, 1, [], [7]), k5=bimg_s!(23, 5, [], [7]),
+                    k0=bimg_g!(0), k4=bimg_g!(4),
+                    ss=(5, 1, true)
+                )
             }
             24 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(1) & 0x0000ffffffffffff) | (!bw!(4) & 0xffff000000000000) | (!bw!(5) & 0x000000ffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_s!(24, 1, [(6, 7)], []));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_s!(24, 5, [(5, 6)], [7]));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_g7!(0));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_sk!(24, 4, [(0, 1), (2, 3), (4, 5)], []));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_s!(24, 1, [(6, 7)], []));
-                    let o5 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(5, 3, true)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_s!(24, 5, [(5, 6)], [7]))
-                    };
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g7!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_sk!(24, 4, [(0, 1), (2, 3), (4, 5)], []));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_g!(3), k7=bimg_g!(7),
+                    k2=bimg_g!(2), k6=bimg_g!(6),
+                    k1=bimg_s!(24, 1, [(6, 7)], []), k5=bimg_s!(24, 5, [(5, 6)], [7]),
+                    k0=bimg_g7!(0), k4=bimg_sk!(24, 4, [(0, 1), (2, 3), (4, 5)], []),
+                    ss=(5, 3, true)
+                )
             }
             25 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0xffffff0000000000) | (!bw!(1) & 0x00000000ffffffff) | (!bw!(4) & 0xffffff0000000000) | (!bw!(5) & 0x00000000ffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_sk!(25, 1, [(4, 5), (6, 7)], []));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_sk!(25, 5, [(4, 5), (6, 7)], []));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_sk!(25, 0, [(0, 1), (2, 3)], [4]));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_sk!(25, 4, [(0, 1), (2, 3)], [4]));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_sk!(25, 1, [(4, 5), (6, 7)], []));
-                    let o5 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(5, 4, true)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_sk!(25, 5, [(4, 5), (6, 7)], []))
-                    };
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_sk!(25, 0, [(0, 1), (2, 3)], [4]));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_sk!(25, 4, [(0, 1), (2, 3)], [4]));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_g!(3), k7=bimg_g!(7),
+                    k2=bimg_g!(2), k6=bimg_g!(6),
+                    k1=bimg_sk!(25, 1, [(4, 5), (6, 7)], []), k5=bimg_sk!(25, 5, [(4, 5), (6, 7)], []),
+                    k0=bimg_sk!(25, 0, [(0, 1), (2, 3)], [4]), k4=bimg_sk!(25, 4, [(0, 1), (2, 3)], [4]),
+                    ss=(5, 4, true)
+                )
             }
             26 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0xffffffff00000000) | (!bw!(1) & 0x0000000000ffffff) | (!bw!(4) & 0xffffffffff000000) | (!bw!(5) & 0x000000000000ffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_sk!(26, 1, [(3, 4), (5, 6)], [7]));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_sk!(26, 5, [(2, 3), (4, 5), (6, 7)], []));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_lz!(26, 0, 4, bimg_sk!(26, 0, [(0, 1), (2, 3)], [])));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_lz!(26, 4, 3, bimg_s!(26, 4, [(0, 1)], [2])));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_sk!(26, 1, [(3, 4), (5, 6)], [7]));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_sk!(26, 5, [(2, 3), (4, 5), (6, 7)], []));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_lz!(26, 0, 4, bimg_sk!(26, 0, [(0, 1), (2, 3)], [])));
-                    let o4 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(4, 3, false)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_lz!(26, 4, 3, bimg_s!(26, 4, [(0, 1)], [2])))
-                    };
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_g!(3), k7=bimg_g!(7),
+                    k2=bimg_g!(2), k6=bimg_g!(6),
+                    k1=bimg_sk!(26, 1, [(3, 4), (5, 6)], [7]), k5=bimg_sk!(26, 5, [(2, 3), (4, 5), (6, 7)], []),
+                    k0=bimg_lz!(26, 0, 4, bimg_sk!(26, 0, [(0, 1), (2, 3)], [])), k4=bimg_lz!(26, 4, 3, bimg_s!(26, 4, [(0, 1)], [2])),
+                    ss=(4, 3, false)
+                )
             }
             27 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0xffffffffffff0000) | (!bw!(4) & 0xffffffffffff0000)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_lz!(27, 0, 2, bimg_s!(27, 0, [(0, 1)], [])));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_lz!(27, 4, 2, bimg_s!(27, 4, [(0, 1)], [])));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_lz!(27, 0, 2, bimg_s!(27, 0, [(0, 1)], [])));
-                    let o4 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(4, 2, false)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_lz!(27, 4, 2, bimg_s!(27, 4, [(0, 1)], [])))
-                    };
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_g!(3), k7=bimg_g!(7),
+                    k2=bimg_g!(2), k6=bimg_g!(6),
+                    k1=bimg_g!(1), k5=bimg_g!(5),
+                    k0=bimg_lz!(27, 0, 2, bimg_s!(27, 0, [(0, 1)], [])), k4=bimg_lz!(27, 4, 2, bimg_s!(27, 4, [(0, 1)], [])),
+                    ss=(4, 2, false)
+                )
             }
             28 => {
                 if V & ABV_BSTATIC_CERTIFIED == 0 && ((!bw!(0) & 0xffffffffffffff00) | (!bw!(4) & 0x00ffffffffffffff)) != 0 {
                     bstatic_horner_fallback(a_packed, b_packed, inv_table, chunk_byte_base, b_med, out, nt_store);
                     return;
                 }
-                if V & ABV_FUSE == 0 {
-                    let lo3 = prods!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let hi3 = prods!(scaled, scaled_sw, kscaled, 7, bimg_g7!(7));
-                    let mut acc = seed!(lo3, hi3);
-                    let lo2 = prods!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let hi2 = prods!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    horner_absorb_first(&mut acc, &lo2, &hi2);
-                    let lo1 = prods!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let hi1 = prods!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
-                    let lo0 = prods!(plain, plain_sw, kplain, 0, bimg_s!(28, 0, [], [0]));
-                    let hi0 = prods!(scaled, scaled_sw, kscaled, 4, bimg_s!(28, 4, [], [7]));
-                    horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
-                    acc
-                } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g7!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_s!(28, 0, [], [0]));
-                    let o4 = if V & ABV_SPARSE_SCALE != 0 {
-                        opnds_ss!(4, 1, true)
-                    } else {
-                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_s!(28, 4, [], [7]))
-                    };
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
-                }
+                eval_row!(
+                    k3=bimg_g!(3), k7=bimg_g7!(7),
+                    k2=bimg_g!(2), k6=bimg_g!(6),
+                    k1=bimg_g!(1), k5=bimg_g!(5),
+                    k0=bimg_s!(28, 0, [], [0]), k4=bimg_s!(28, 4, [], [7]),
+                    ss=(4, 1, true)
+                )
             }
             _ => unreachable!("no static-B Horner plan for this arm"),
         };
@@ -1508,7 +893,7 @@ pub(crate) fn bstatic_horner_window_rows_impl<const V: u32, const HOIST: bool>(
         assert!(end <= a_packed.len() && end <= b_packed.len());
     }
     let out = out_outer.as_mut_ptr();
-    let kara = if V & ABV_KARA != 0 {
+    let kara = if V & (ABV_KARA | ABV_Z) != 0 {
         ab_kara_tables(inv_table)
     } else if V & ABV_HZ != 0 {
         ab_hz_tables(inv_table)
@@ -1772,7 +1157,7 @@ fn bstatic_horner_window_unit_flag<const V: u32, const HOIST: bool>(
     out_unit: &mut [u8],
     nt_store: bool,
 ) {
-    let kara = if V & ABV_KARA != 0 {
+    let kara = if V & (ABV_KARA | ABV_Z) != 0 {
         ab_kara_tables(inv_table)
     } else if V & ABV_HZ != 0 {
         ab_hz_tables(inv_table)
@@ -1829,43 +1214,71 @@ fn bstatic_horner_window_unit_nt<const V: u32, const HOIST: bool, const NT: bool
     partials: [&'static [[u8; 64]; 248]; 2],
     out_unit: &mut [u8],
 ) {
-    let kara = if V & ABV_KARA != 0 {
+    if window_mask > 1 {
+        bstatic_horner_window_unit_per_chunk::<V, HOIST>(
+            x_outer, window_mask, a_packed, b_packed, inv_table, chunk_byte_base, partials, out_unit, NT,
+        );
+        return;
+    }
+    let kara = if V & (ABV_KARA | ABV_Z) != 0 {
         ab_kara_tables(inv_table)
     } else if V & ABV_HZ != 0 {
         ab_hz_tables(inv_table)
     } else {
         core::ptr::null()
     };
-    for (i, out_outer) in out_unit.chunks_exact_mut(16 * 64).enumerate() {
-        let w = (x_outer + i) & window_mask;
-        let chunk_byte_base = chunk_byte_base + i * 16 * 64;
-        assert!(w <= 1);
-        let partials = partials[w];
+    let n_chunks = out_unit.len() / (16 * 64);
+    let out_base = out_unit.as_mut_ptr();
+    let step = 1usize + window_mask;
+    let (start0, start1) = if window_mask == 1 {
+        let s0 = x_outer & 1;
+        (s0, s0 ^ 1)
+    } else {
+        (0usize, n_chunks)
+    };
+    macro_rules! rows {
+        ($out:expr, $cbb:expr, $part:expr; $($blk:literal),*) => {{
+            $(
+                // SAFETY: `$blk % 16 < 16` and `$out` points to 16 rows of 64 bytes.
+                let dst = unsafe { &mut *$out.add(($blk % 16) * 64).cast::<[u8; 64]>() };
+                if V & ABV_INLINE_WINDOW != 0 {
+                    bstatic_horner_blk_body::<$blk, V, HOIST>(
+                        a_packed, b_packed, inv_table, $cbb, $part, kara, dst, NT,
+                    );
+                } else {
+                    bstatic_horner_blk::<$blk, V>(a_packed, b_packed, inv_table, $cbb, $part, kara, dst, NT);
+                }
+            )*
+        }};
+    }
+    // Pass 1: all window-0 chunks (rows 3..=15) back-to-back, halving active
+    // instruction, `partials`, and `a/b` scratch footprint per pass.
+    let partials0 = partials[0];
+    let mut i = start0;
+    while i < n_chunks {
+        let cbb = chunk_byte_base + i * 16 * 64;
         if HOIST {
-            let end = chunk_byte_base + BSTATIC_HORNER_WINDOW_ROWS[w].1 * N_CHUNKS * 8;
+            let end = cbb + BSTATIC_HORNER_WINDOW_ROWS[0].1 * N_CHUNKS * 8;
             assert!(end <= a_packed.len() && end <= b_packed.len());
         }
-        let out = out_outer.as_mut_ptr();
-        macro_rules! rows {
-            ($($blk:literal),*) => {{
-                $(
-                    // SAFETY: `$blk % 16 < 16` and `out_outer` holds 16 rows of 64 bytes.
-                    let dst = unsafe { &mut *out.add(($blk % 16) * 64).cast::<[u8; 64]>() };
-                    if V & ABV_INLINE_WINDOW != 0 {
-                        bstatic_horner_blk_body::<$blk, V, HOIST>(
-                            a_packed, b_packed, inv_table, chunk_byte_base, partials, kara, dst, NT,
-                        );
-                    } else {
-                        bstatic_horner_blk::<$blk, V>(a_packed, b_packed, inv_table, chunk_byte_base, partials, kara, dst, NT);
-                    }
-                )*
-            }};
+        // SAFETY: `i < n_chunks = out_unit.len() / (16 * 64)`.
+        let out = unsafe { out_base.add(i * 16 * 64) };
+        rows!(out, cbb, partials0; 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        i += step;
+    }
+    // Pass 2: all window-1 chunks (rows 16..=28) back-to-back.
+    let partials1 = partials[1];
+    let mut i = start1;
+    while i < n_chunks {
+        let cbb = chunk_byte_base + i * 16 * 64;
+        if HOIST {
+            let end = cbb + BSTATIC_HORNER_WINDOW_ROWS[1].1 * N_CHUNKS * 8;
+            assert!(end <= a_packed.len() && end <= b_packed.len());
         }
-        if w == 0 {
-            rows!(3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-        } else {
-            rows!(16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28);
-        }
+        // SAFETY: `i < n_chunks = out_unit.len() / (16 * 64)`.
+        let out = unsafe { out_base.add(i * 16 * 64) };
+        rows!(out, cbb, partials1; 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28);
+        i += step;
     }
 }
 
