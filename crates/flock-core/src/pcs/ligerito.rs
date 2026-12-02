@@ -11972,12 +11972,6 @@ fn materialize_direct_fold8(
     };
     let z_rebuild_p_only = z_rebuild.is_some() && super::open_z_rebuild_p_only();
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-    #[inline]
-    fn w6_soa_il_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W6_SOA_IL").is_none())
-    }
-    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     let prep_weight_soa = if z_rebuild.as_ref().is_some_and(|r| r.has_soa())
         && super::open_z_soa_enabled()
         && prep_weight.is_some()
@@ -12003,28 +11997,7 @@ fn materialize_direct_fold8(
         let mut slot = 0usize;
         #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
         if let Some(ref pw_soa) = prep_weight_soa {
-            let soa_il = w6_soa_il_enabled();
-            if soa_il && odd_slot_lo_tail {
-                while slot < block_len {
-                    unsafe { zr.produce_quad_soa(q0 + slot / 8, zs.as_mut_ptr()) };
-                    crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, true>(
-                        pw_soa,
-                        &zs[..512],
-                        &mut f_out[slot..slot + 8],
-                    );
-                    slot += 8;
-                }
-            } else if soa_il {
-                while slot < block_len {
-                    unsafe { zr.produce_quad_soa(q0 + slot / 8, zs.as_mut_ptr()) };
-                    crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, false>(
-                        pw_soa,
-                        &zs[..512],
-                        &mut f_out[slot..slot + 8],
-                    );
-                    slot += 8;
-                }
-            } else if odd_slot_lo_tail {
+            if odd_slot_lo_tail {
                 while slot < block_len {
                     unsafe { zr.produce_quad_soa(q0 + slot / 8, zs.as_mut_ptr()) };
                     crate::field::f128_slice::fold_banked_slots8_soa_prep64_into::<57, true>(
@@ -12181,28 +12154,7 @@ fn materialize_direct_fold8(
         let mut s = 0usize;
         #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
         if let Some(ref pw_soa) = prep_weight_soa {
-            let soa_il = w6_soa_il_enabled();
-            if soa_il && odd_slot_lo_tail {
-                while s < len {
-                    unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
-                    crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, true>(
-                        pw_soa,
-                        &zs[..512],
-                        &mut f_out[s..s + 8],
-                    );
-                    s += 8;
-                }
-            } else if soa_il {
-                while s < len {
-                    unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
-                    crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, false>(
-                        pw_soa,
-                        &zs[..512],
-                        &mut f_out[s..s + 8],
-                    );
-                    s += 8;
-                }
-            } else if odd_slot_lo_tail {
+            if odd_slot_lo_tail {
                 while s < len {
                     unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
                     crate::field::f128_slice::fold_banked_slots8_soa_prep64_into::<57, true>(
@@ -14615,39 +14567,21 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         } else {
             2
         };
-        if c2::w6_c2_open_enabled() {
-            let ((dual, enforced, opened_rows), merkle_proof) = rayon::join(
-                || {
-                    c2::Dual::new_sync_with_opened_rows(
-                        l0_depth,
-                        n1 + log_inv_rate_0,
-                        log_inv_rate_0,
-                        &r_lane_fold,
-                        &queries_0,
-                        &alpha_0,
-                        l0_row,
-                    )
-                },
-                || merkle_multi_proof_for(l0_tree, l0_block_len, &queries_0),
-            );
-            ((merkle_proof, opened_rows), Some((dual, enforced)), None)
-        } else {
-            let (dual, opened) = rayon::join(
-                || {
-                    c2::Dual::new_sync(
-                        l0_depth,
-                        n1 + log_inv_rate_0,
-                        log_inv_rate_0,
-                        &r_lane_fold,
-                        &queries_0,
-                        &alpha_0,
-                        l0_row,
-                    )
-                },
-                open_l0,
-            );
-            (opened, Some(dual), None)
-        }
+        let (dual, opened) = rayon::join(
+            || {
+                c2::Dual::new_sync(
+                    l0_depth,
+                    n1 + log_inv_rate_0,
+                    log_inv_rate_0,
+                    &r_lane_fold,
+                    &queries_0,
+                    &alpha_0,
+                    l0_row,
+                )
+            },
+            open_l0,
+        );
+        (opened, Some(dual), None)
     } else {
         let opened = open_l0();
         if trace {

@@ -9827,15 +9827,20 @@ kernel void parent_top(device uint* tree             [[buffer(0)]],
                 read_len = write3_len;
             }
             gpu.set_pipeline(enc, gpu.pso_parent);
-            while read_len > 1 {
-                let write_start = read_start + read_len;
-                let n_out = read_len / 2;
-                gpu.set_buffer(enc, tree_buf, read_start * 32, 0);
-                gpu.set_buffer(enc, tree_buf, write_start * 32, 1);
-                let tpg = 256u64.min(n_out as u64);
-                gpu.dispatch(enc, n_out as u64 / tpg, tpg);
-                read_start = write_start;
-                read_len = n_out;
+            if read_len > 1 {
+                // Fused tail: one `parent_top` dispatch walks the small
+                // remaining levels instead of one dispatch per level.
+                if read_len > 128 {
+                    let write_start = read_start + read_len;
+                    let n_out = read_len / 2;
+                    gpu.set_buffer(enc, tree_buf, read_start * 32, 0);
+                    gpu.set_buffer(enc, tree_buf, write_start * 32, 1);
+                    let tpg = 256u64.min(n_out as u64);
+                    gpu.dispatch(enc, n_out as u64 / tpg, tpg);
+                    read_start = write_start;
+                    read_len = n_out;
+                }
+                encode_merkle_tops(gpu, enc, tree_buf, gpu.pso_parent, &[(read_start, read_len, 0, read_len)]);
             }
         }
     }

@@ -28,14 +28,6 @@ fn blake3_hybrid_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FLOCK_NO_BLAKE3_HYBRID").as_deref() != Some(std::ffi::OsStr::new("1")))
 }
 
-/// Kill switch: `FLOCK_NO_BLAKE3_HYBRID_OPT=1` restores the original inlined
-/// hybrid 8N+2S BLAKE3 kernels.
-#[inline]
-fn blake3_hybrid_opt_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_BLAKE3_HYBRID_OPT").as_deref() != Some(std::ffi::OsStr::new("1")))
-}
-
 /// Hash as many complete groups of 1 KiB leaves as fit in `out`.
 ///
 /// With hybrid NEON+scalar enabled (default), processes 10 leaves per iteration
@@ -49,10 +41,7 @@ pub(super) fn hash_complete_groups(data: &[u8], out: &mut [[u8; 32]]) -> usize {
         return 0;
     }
     if blake3_hybrid_enabled() {
-        if blake3_hybrid_opt_enabled() {
-            return hash_leaf1024_hybrid::<true>(data, out);
-        }
-        return hash_leaf1024_hybrid::<false>(data, out);
+        return hash_leaf1024_hybrid(data, out);
     }
     let groups = out.len() / 8;
     if groups == 0 {
@@ -523,440 +512,6 @@ unsafe fn g3s_c_only(
     }
 }
 
-/// Kill switch: `FLOCK_NO_POW_HYBRID=1` restores the pure-NEON 12-way PoW scan
-/// (`pow_scan_reg_inner`).
-#[inline]
-fn pow_hybrid_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_POW_HYBRID").as_deref() != Some(std::ffi::OsStr::new("1")))
-}
-
-#[inline(always)]
-unsafe fn add_pow_neon<const M: usize>(
-    acc: uint32x4_t,
-    dv_ptr: *const uint32x4_t,
-    n8: uint32x4_t,
-) -> uint32x4_t {
-    unsafe {
-        if M < 8 {
-            vaddq_u32(acc, load_v4_opaque::<M>(dv_ptr))
-        } else if M == 8 {
-            vaddq_u32(acc, n8)
-        } else {
-            acc
-        }
-    }
-}
-
-#[inline(always)]
-fn add_pow_scalar<const M: usize>(a: u32, b: u32, d64: &[u64; 4], n: u32) -> u32 {
-    let ab = a.wrapping_add(b);
-    if M < 8 {
-        let m = d64[M >> 1];
-        unsafe {
-            if M & 1 == 0 {
-                let out: u32;
-                core::arch::asm!(
-                    "add {out:w}, {ab:w}, {m:w}",
-                    out = lateout(reg) out, ab = in(reg) ab, m = in(reg) m,
-                    options(pure, nomem, nostack, preserves_flags),
-                );
-                out
-            } else {
-                let ab64: u64 = ab as u64;
-                let out64: u64;
-                core::arch::asm!(
-                    "add {out:x}, {ab:x}, {m:x}, lsr #32",
-                    out = lateout(reg) out64, ab = in(reg) ab64, m = in(reg) m,
-                    options(pure, nomem, nostack, preserves_flags),
-                );
-                out64 as u32
-            }
-        }
-    } else if M == 8 {
-        ab.wrapping_add(n)
-    } else {
-        ab
-    }
-}
-
-#[inline(always)]
-unsafe fn nhalf_pow<
-    const A0: usize, const B0: usize, const C0: usize, const D0: usize,
-    const A1: usize, const B1: usize, const C1: usize, const D1: usize,
-    const A2: usize, const B2: usize, const C2: usize, const D2: usize,
-    const A3: usize, const B3: usize, const C3: usize, const D3: usize,
-    const X0: usize, const Y0: usize, const X1: usize, const Y1: usize,
-    const X2: usize, const Y2: usize, const X3: usize, const Y3: usize,
->(
-    v: &mut [uint32x4_t; 16],
-    dv: *const uint32x4_t,
-    n8: uint32x4_t,
-    tbl: uint8x16_t,
-) {
-    unsafe {
-        v[A0] = add_pow_neon::<X0>(vaddq_u32(v[A0], v[B0]), dv, n8);
-        v[A1] = add_pow_neon::<X1>(vaddq_u32(v[A1], v[B1]), dv, n8);
-        v[A2] = add_pow_neon::<X2>(vaddq_u32(v[A2], v[B2]), dv, n8);
-        v[A3] = add_pow_neon::<X3>(vaddq_u32(v[A3], v[B3]), dv, n8);
-        v[D0] = rotate16(veorq_u32(v[D0], v[A0]));
-        v[D1] = rotate16(veorq_u32(v[D1], v[A1]));
-        v[D2] = rotate16(veorq_u32(v[D2], v[A2]));
-        v[D3] = rotate16(veorq_u32(v[D3], v[A3]));
-        v[C0] = vaddq_u32(v[C0], v[D0]);
-        v[C1] = vaddq_u32(v[C1], v[D1]);
-        v[C2] = vaddq_u32(v[C2], v[D2]);
-        v[C3] = vaddq_u32(v[C3], v[D3]);
-        v[B0] = rotate12(veorq_u32(v[B0], v[C0]));
-        v[B1] = rotate12(veorq_u32(v[B1], v[C1]));
-        v[B2] = rotate12(veorq_u32(v[B2], v[C2]));
-        v[B3] = rotate12(veorq_u32(v[B3], v[C3]));
-        v[A0] = add_pow_neon::<Y0>(vaddq_u32(v[A0], v[B0]), dv, n8);
-        v[A1] = add_pow_neon::<Y1>(vaddq_u32(v[A1], v[B1]), dv, n8);
-        v[A2] = add_pow_neon::<Y2>(vaddq_u32(v[A2], v[B2]), dv, n8);
-        v[A3] = add_pow_neon::<Y3>(vaddq_u32(v[A3], v[B3]), dv, n8);
-        v[D0] = rotate8_tbl(veorq_u32(v[D0], v[A0]), tbl);
-        v[D1] = rotate8_tbl(veorq_u32(v[D1], v[A1]), tbl);
-        v[D2] = rotate8_tbl(veorq_u32(v[D2], v[A2]), tbl);
-        v[D3] = rotate8_tbl(veorq_u32(v[D3], v[A3]), tbl);
-        v[C0] = vaddq_u32(v[C0], v[D0]);
-        v[C1] = vaddq_u32(v[C1], v[D1]);
-        v[C2] = vaddq_u32(v[C2], v[D2]);
-        v[C3] = vaddq_u32(v[C3], v[D3]);
-        v[B0] = rotate7(veorq_u32(v[B0], v[C0]));
-        v[B1] = rotate7(veorq_u32(v[B1], v[C1]));
-        v[B2] = rotate7(veorq_u32(v[B2], v[C2]));
-        v[B3] = rotate7(veorq_u32(v[B3], v[C3]));
-    }
-}
-
-#[inline(always)]
-unsafe fn nhalf_pow_r7_trunc(
-    v: &mut [uint32x4_t; 16],
-    dv: *const uint32x4_t,
-    tbl: uint8x16_t,
-) {
-    unsafe {
-        // Only output word 0 = v[0] ^ v[8] is live: G(0,5,10,15: Z, Z) -> a only;
-        // G(2,7,8,13: d3, d4) -> c only.
-        v[0] = vaddq_u32(v[0], v[5]);
-        v[2] = vaddq_u32(vaddq_u32(v[2], v[7]), load_v4_opaque::<3>(dv));
-        v[15] = rotate16(veorq_u32(v[15], v[0]));
-        v[13] = rotate16(veorq_u32(v[13], v[2]));
-        v[10] = vaddq_u32(v[10], v[15]);
-        v[8] = vaddq_u32(v[8], v[13]);
-        v[5] = rotate12(veorq_u32(v[5], v[10]));
-        v[7] = rotate12(veorq_u32(v[7], v[8]));
-        v[0] = vaddq_u32(v[0], v[5]);
-        v[2] = vaddq_u32(vaddq_u32(v[2], v[7]), load_v4_opaque::<4>(dv));
-        v[13] = rotate8_tbl(veorq_u32(v[13], v[2]), tbl);
-        v[8] = vaddq_u32(v[8], v[13]);
-    }
-}
-
-#[inline(always)]
-fn shalf_pow<
-    const A0: usize, const B0: usize, const C0: usize, const D0: usize,
-    const A1: usize, const B1: usize, const C1: usize, const D1: usize,
-    const A2: usize, const B2: usize, const C2: usize, const D2: usize,
-    const A3: usize, const B3: usize, const C3: usize, const D3: usize,
-    const X0: usize, const Y0: usize, const X1: usize, const Y1: usize,
-    const X2: usize, const Y2: usize, const X3: usize, const Y3: usize,
->(
-    s: &mut [u32; 16],
-    d64: &[u64; 4],
-    n: u32,
-) {
-    s[A0] = add_pow_scalar::<X0>(s[A0], s[B0], d64, n);
-    s[A1] = add_pow_scalar::<X1>(s[A1], s[B1], d64, n);
-    s[A2] = add_pow_scalar::<X2>(s[A2], s[B2], d64, n);
-    s[A3] = add_pow_scalar::<X3>(s[A3], s[B3], d64, n);
-    s[D0] = (s[D0] ^ s[A0]).rotate_right(16);
-    s[D1] = (s[D1] ^ s[A1]).rotate_right(16);
-    s[D2] = (s[D2] ^ s[A2]).rotate_right(16);
-    s[D3] = (s[D3] ^ s[A3]).rotate_right(16);
-    s[C0] = s[C0].wrapping_add(s[D0]);
-    s[C1] = s[C1].wrapping_add(s[D1]);
-    s[C2] = s[C2].wrapping_add(s[D2]);
-    s[C3] = s[C3].wrapping_add(s[D3]);
-    s[B0] = (s[B0] ^ s[C0]).rotate_right(12);
-    s[B1] = (s[B1] ^ s[C1]).rotate_right(12);
-    s[B2] = (s[B2] ^ s[C2]).rotate_right(12);
-    s[B3] = (s[B3] ^ s[C3]).rotate_right(12);
-    s[A0] = add_pow_scalar::<Y0>(s[A0], s[B0], d64, n);
-    s[A1] = add_pow_scalar::<Y1>(s[A1], s[B1], d64, n);
-    s[A2] = add_pow_scalar::<Y2>(s[A2], s[B2], d64, n);
-    s[A3] = add_pow_scalar::<Y3>(s[A3], s[B3], d64, n);
-    s[D0] = (s[D0] ^ s[A0]).rotate_right(8);
-    s[D1] = (s[D1] ^ s[A1]).rotate_right(8);
-    s[D2] = (s[D2] ^ s[A2]).rotate_right(8);
-    s[D3] = (s[D3] ^ s[A3]).rotate_right(8);
-    s[C0] = s[C0].wrapping_add(s[D0]);
-    s[C1] = s[C1].wrapping_add(s[D1]);
-    s[C2] = s[C2].wrapping_add(s[D2]);
-    s[C3] = s[C3].wrapping_add(s[D3]);
-    s[B0] = (s[B0] ^ s[C0]).rotate_right(7);
-    s[B1] = (s[B1] ^ s[C1]).rotate_right(7);
-    s[B2] = (s[B2] ^ s[C2]).rotate_right(7);
-    s[B3] = (s[B3] ^ s[C3]).rotate_right(7);
-}
-
-#[inline(always)]
-fn shalf_pow_r7_trunc(s: &mut [u32; 16], d64: &[u64; 4], n: u32) -> u32 {
-    s[0] = s[0].wrapping_add(s[5]);
-    s[2] = add_pow_scalar::<3>(s[2], s[7], d64, n);
-    s[15] = (s[15] ^ s[0]).rotate_right(16);
-    s[13] = (s[13] ^ s[2]).rotate_right(16);
-    s[10] = s[10].wrapping_add(s[15]);
-    s[8] = s[8].wrapping_add(s[13]);
-    s[5] = (s[5] ^ s[10]).rotate_right(12);
-    s[7] = (s[7] ^ s[8]).rotate_right(12);
-    s[0] = s[0].wrapping_add(s[5]);
-    s[2] = add_pow_scalar::<4>(s[2], s[7], d64, n);
-    s[13] = (s[13] ^ s[2]).rotate_right(8);
-    s[8] = s[8].wrapping_add(s[13]);
-    s[0] ^ s[8]
-}
-
-#[inline(always)]
-fn s_init_pow_r1(fx: &PowFixed, n: u32) -> [u32; 16] {
-    let mut s = fx.c;
-    let mut a = fx.p05.wrapping_add(n);
-    let mut d = (s[15] ^ a).rotate_right(16);
-    let mut c = s[10].wrapping_add(d);
-    let mut b = (s[5] ^ c).rotate_right(12);
-    a = a.wrapping_add(b);
-    d = (d ^ a).rotate_right(8);
-    c = c.wrapping_add(d);
-    b = (b ^ c).rotate_right(7);
-    s[0] = a;
-    s[5] = b;
-    s[10] = c;
-    s[15] = d;
-    s
-}
-
-/// Hybrid 8-NEON + 2-Scalar (10-way) PoW scanner for `start + len <= u32::MAX`:
-/// - Eliminates `12N`'s 735 Q-reg stack spills via 2 NEON states + `load_v4_opaque`
-///   constants + pinned `ROT8_TBL_BYTES` + zero `nonce_hi` (`n9 == 0`) elision.
-/// - Fills the idle 6 integer ALU pipes (4 on E-cores) with 2 interleaved scalar
-///   lanes whose 8 digest words pack into 4 `u64` GPRs (`add x, x, x, lsr #32`,
-///   zero GPR spills).
-#[inline(never)]
-unsafe fn pow_scan_reg_8n2s_u32(
-    fx: &PowFixed,
-    start: u64,
-    len: u64,
-    mask: u32,
-) -> Option<u64> {
-    unsafe {
-        let tbl = vld1q_u8(ROT8_TBL_BYTES.as_ptr());
-        let dv: [uint32x4_t; 8] = core::array::from_fn(|j| vdupq_n_u32(fx.dw[j]));
-        let cb: [uint32x4_t; 16] = core::array::from_fn(|i| vdupq_n_u32(fx.c[i]));
-        let dv_ptr = dv.as_ptr();
-        let cb_ptr = cb.as_ptr();
-        let p05 = vdupq_n_u32(fx.p05);
-        let maskv = vdupq_n_u32(mask);
-        let step10 = vdupq_n_u32(10);
-        let d64: [u64; 4] = [
-            (fx.dw[0] as u64) | ((fx.dw[1] as u64) << 32),
-            (fx.dw[2] as u64) | ((fx.dw[3] as u64) << 32),
-            (fx.dw[4] as u64) | ((fx.dw[5] as u64) << 32),
-            (fx.dw[6] as u64) | ((fx.dw[7] as u64) << 32),
-        ];
-
-        let end = start + len;
-        let mut base = start;
-        let b0 = base as u32;
-        let init_n0: [u32; 4] = [b0, b0.wrapping_add(1), b0.wrapping_add(2), b0.wrapping_add(3)];
-        let init_n1: [u32; 4] = [b0.wrapping_add(4), b0.wrapping_add(5), b0.wrapping_add(6), b0.wrapping_add(7)];
-        let mut n8_0 = vld1q_u32(init_n0.as_ptr());
-        let mut n8_1 = vld1q_u32(init_n1.as_ptr());
-
-        const Z: usize = 9;
-        const N: usize = 8;
-
-        while base + 10 <= end {
-            #[cfg(feature = "hash-count")]
-            crate::challenger::fs_count::POW_SHA256
-                .fetch_add(10, std::sync::atomic::Ordering::Relaxed);
-
-            // Init v0, v1 from stack-resident cb via opaque loads + Round 1 nonce G(0,5,10,15).
-            let c1 = load_v4_opaque::<1>(cb_ptr);
-            let c2 = load_v4_opaque::<2>(cb_ptr);
-            let c3 = load_v4_opaque::<3>(cb_ptr);
-            let c4 = load_v4_opaque::<4>(cb_ptr);
-            let c5 = load_v4_opaque::<5>(cb_ptr);
-            let c6 = load_v4_opaque::<6>(cb_ptr);
-            let c7 = load_v4_opaque::<7>(cb_ptr);
-            let c8 = load_v4_opaque::<8>(cb_ptr);
-            let c9 = load_v4_opaque::<9>(cb_ptr);
-            let c10 = load_v4_opaque::<10>(cb_ptr);
-            let c11 = load_v4_opaque::<11>(cb_ptr);
-            let c12 = load_v4_opaque::<12>(cb_ptr);
-            let c13 = load_v4_opaque::<13>(cb_ptr);
-            let c14 = load_v4_opaque::<14>(cb_ptr);
-            let c15 = load_v4_opaque::<15>(cb_ptr);
-
-            let mut a0 = vaddq_u32(p05, n8_0);
-            let mut a1 = vaddq_u32(p05, n8_1);
-            let mut d0 = rotate16(veorq_u32(c15, a0));
-            let mut d1 = rotate16(veorq_u32(c15, a1));
-            let mut cc0 = vaddq_u32(c10, d0);
-            let mut cc1 = vaddq_u32(c10, d1);
-            let mut bb0 = rotate12(veorq_u32(c5, cc0));
-            let mut bb1 = rotate12(veorq_u32(c5, cc1));
-            a0 = vaddq_u32(a0, bb0);
-            a1 = vaddq_u32(a1, bb1);
-            d0 = rotate8_tbl(veorq_u32(d0, a0), tbl);
-            d1 = rotate8_tbl(veorq_u32(d1, a1), tbl);
-            cc0 = vaddq_u32(cc0, d0);
-            cc1 = vaddq_u32(cc1, d1);
-            bb0 = rotate7(veorq_u32(bb0, cc0));
-            bb1 = rotate7(veorq_u32(bb1, cc1));
-
-            let mut v0 = [a0, c1, c2, c3, c4, bb0, c6, c7, c8, c9, cc0, c11, c12, c13, c14, d0];
-            let mut v1 = [a1, c1, c2, c3, c4, bb1, c6, c7, c8, c9, cc1, c11, c12, c13, c14, d1];
-
-            // Scalar A (nonce = base + 8) interleaved across v0/v1 Rounds 2..4.
-            let na = (base as u32).wrapping_add(8);
-            let mut s = s_init_pow_r1(fx, na);
-            // Step 1..2: NEON R2_col (v0, v1) + SA R2_col, R2_diag
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 2,6, 3,Z, 7,0, 4,Z>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 2,6, 3,Z, 7,0, 4,Z>(&mut s, &d64, na);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 2,6, 3,Z, 7,0, 4,Z>(&mut v1, dv_ptr, n8_1, tbl);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 1,Z, Z,5, Z,Z, Z,N>(&mut s, &d64, na);
-            hybrid_fence(&mut v1[0], &mut s[0]);
-            // Step 3..4: NEON R2_diag (v0, v1) + SA R3_col, R3_diag
-            nhalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 1,Z, Z,5, Z,Z, Z,N>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 3,4, Z,Z, Z,2, 7,Z>(&mut s, &d64, na);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 1,Z, Z,5, Z,Z, Z,N>(&mut v1, dv_ptr, n8_1, tbl);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 6,5, Z,0, Z,Z, N,1>(&mut s, &d64, na);
-            hybrid_fence(&mut v1[0], &mut s[0]);
-            // Step 5..6: NEON R3_col (v0, v1) + SA R4_col, R4_diag
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 3,4, Z,Z, Z,2, 7,Z>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,7, Z,Z, Z,3, Z,Z>(&mut s, &d64, na);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 3,4, Z,Z, Z,2, 7,Z>(&mut v1, dv_ptr, n8_1, tbl);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 4,0, Z,2, 5,N, 1,6>(&mut s, &d64, na);
-            hybrid_fence(&mut v1[0], &mut s[0]);
-            // Step 7..8: NEON R3_diag (v0, v1) + SA R5_col, R5_diag
-            nhalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 6,5, Z,0, Z,Z, N,1>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, Z,Z, Z,Z, Z,N>(&mut s, &d64, na);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 6,5, Z,0, Z,Z, N,1>(&mut v1, dv_ptr, n8_1, tbl);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 7,2, 5,3, 0,1, 6,4>(&mut s, &d64, na);
-            hybrid_fence(&mut v1[0], &mut s[0]);
-            // Step 9..10: NEON R4_col (v0, v1) + SA R6_col, R6_diag
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,7, Z,Z, Z,3, Z,Z>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, Z,5, N,Z, Z,1>(&mut s, &d64, na);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,7, Z,Z, Z,3, Z,Z>(&mut v1, dv_ptr, n8_1, tbl);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, Z,3, 0,Z, 2,6, 4,7>(&mut s, &d64, na);
-            hybrid_fence(&mut v1[0], &mut s[0]);
-            // Step 11..12: NEON R4_diag (v0, v1) + SA R7_col, R7_trunc
-            nhalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 4,0, Z,2, 5,N, 1,6>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, 5,0, 1,Z, N,6>(&mut s, &d64, na);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 4,0, Z,2, 5,N, 1,6>(&mut v1, dv_ptr, n8_1, tbl);
-            let mut ta = shalf_pow_r7_trunc(&mut s, &d64, na) & mask;
-            hybrid_fence(&mut v1[0], &mut ta);
-
-            // Scalar B (nonce = base + 9) interleaved across v0/v1 Rounds 5..7.
-            let nb = na.wrapping_add(1);
-            s = s_init_pow_r1(fx, nb);
-            // Step 13..14: NEON R5_col (v0, v1) + SB R2_col, R2_diag
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, Z,Z, Z,Z, Z,N>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 2,6, 3,Z, 7,0, 4,Z>(&mut s, &d64, nb);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, Z,Z, Z,Z, Z,N>(&mut v1, dv_ptr, n8_1, tbl);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 1,Z, Z,5, Z,Z, Z,N>(&mut s, &d64, nb);
-            hybrid_fence(&mut v1[0], &mut s[0]);
-            // Step 15..16: NEON R5_diag (v0, v1) + SB R3_col, R3_diag
-            nhalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 7,2, 5,3, 0,1, 6,4>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 3,4, Z,Z, Z,2, 7,Z>(&mut s, &d64, nb);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 7,2, 5,3, 0,1, 6,4>(&mut v1, dv_ptr, n8_1, tbl);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 6,5, Z,0, Z,Z, N,1>(&mut s, &d64, nb);
-            hybrid_fence(&mut v1[0], &mut s[0]);
-            // Step 17..18: NEON R6_col (v0, v1) + SB R4_col, R4_diag
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, Z,5, N,Z, Z,1>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,7, Z,Z, Z,3, Z,Z>(&mut s, &d64, nb);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, Z,5, N,Z, Z,1>(&mut v1, dv_ptr, n8_1, tbl);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 4,0, Z,2, 5,N, 1,6>(&mut s, &d64, nb);
-            hybrid_fence(&mut v1[0], &mut s[0]);
-            // Step 19..20: NEON R6_diag (v0, v1) + SB R5_col, R5_diag
-            nhalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, Z,3, 0,Z, 2,6, 4,7>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, Z,Z, Z,Z, Z,N>(&mut s, &d64, nb);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, Z,3, 0,Z, 2,6, 4,7>(&mut v1, dv_ptr, n8_1, tbl);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 7,2, 5,3, 0,1, 6,4>(&mut s, &d64, nb);
-            hybrid_fence(&mut v1[0], &mut s[0]);
-            // Step 21..22: NEON R7_col (v0, v1) + SB R6_col, R6_diag
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, 5,0, 1,Z, N,6>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, Z,5, N,Z, Z,1>(&mut s, &d64, nb);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, 5,0, 1,Z, N,6>(&mut v1, dv_ptr, n8_1, tbl);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, Z,3, 0,Z, 2,6, 4,7>(&mut s, &d64, nb);
-            hybrid_fence(&mut v1[0], &mut s[0]);
-            // Step 23..24: NEON R7_trunc (v0, v1) + SB R7_col, R7_trunc
-            nhalf_pow_r7_trunc(&mut v0, dv_ptr, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, 5,0, 1,Z, N,6>(&mut s, &d64, nb);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow_r7_trunc(&mut v1, dv_ptr, tbl);
-            let mut tb = shalf_pow_r7_trunc(&mut s, &d64, nb) & mask;
-            hybrid_fence(&mut v1[0], &mut tb);
-
-            let t0 = vandq_u32(veorq_u32(v0[0], v0[8]), maskv);
-            let t1 = vandq_u32(veorq_u32(v1[0], v1[8]), maskv);
-            if vminvq_u32(vminq_u32(t0, t1)) == 0 || ta == 0 || tb == 0 {
-                let mut words = [0u32; 8];
-                vst1q_u32(words[0..4].as_mut_ptr(), t0);
-                vst1q_u32(words[4..8].as_mut_ptr(), t1);
-                for (i, w) in words.iter().enumerate() {
-                    if *w == 0 {
-                        return Some(base + i as u64);
-                    }
-                }
-                if ta == 0 {
-                    return Some(base + 8);
-                }
-                return Some(base + 9);
-            }
-            n8_0 = vaddq_u32(n8_0, step10);
-            n8_1 = vaddq_u32(n8_1, step10);
-            base += 10;
-        }
-        // Tail (< 10 lanes): exact scalar check.
-        while base < end {
-            #[cfg(feature = "hash-count")]
-            crate::challenger::fs_count::POW_SHA256
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let n = base as u32;
-            let mut s = s_init_pow_r1(fx, n);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 2,6, 3,Z, 7,0, 4,Z>(&mut s, &d64, n);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 1,Z, Z,5, Z,Z, Z,N>(&mut s, &d64, n);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 3,4, Z,Z, Z,2, 7,Z>(&mut s, &d64, n);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 6,5, Z,0, Z,Z, N,1>(&mut s, &d64, n);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,7, Z,Z, Z,3, Z,Z>(&mut s, &d64, n);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 4,0, Z,2, 5,N, 1,6>(&mut s, &d64, n);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, Z,Z, Z,Z, Z,N>(&mut s, &d64, n);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 7,2, 5,3, 0,1, 6,4>(&mut s, &d64, n);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, Z,5, N,Z, Z,1>(&mut s, &d64, n);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, Z,3, 0,Z, 2,6, 4,7>(&mut s, &d64, n);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, 5,0, 1,Z, N,6>(&mut s, &d64, n);
-            if (shalf_pow_r7_trunc(&mut s, &d64, n) & mask) == 0 {
-                return Some(base);
-            }
-            base += 1;
-        }
-        None
-    }
-}
-
 /// Smallest nonce in `start .. start + len` whose BLAKE3 PoW hash has `bits`
 /// leading zero bits, or `None` — the register-resident specialization of
 /// `blake3_pow_scan` for `1 <= bits <= 32`. Byte-exact against `blake3::hash`
@@ -973,13 +528,9 @@ pub(crate) fn pow_scan_reg(
     debug_assert!((1..=32).contains(&bits));
     let fx = pow_fixed(state_digest);
     let mask = word0_mask(bits);
-    if pow_hybrid_enabled() && start.checked_add(len).is_some_and(|e| e <= u32::MAX as u64) {
-        return unsafe { pow_scan_reg_8n2s_u32(&fx, start, len, mask) };
-    }
     unsafe { pow_scan_reg_inner(&fx, start, len, mask) }
 }
 
-#[inline(never)]
 unsafe fn pow_scan_reg_inner(fx: &PowFixed, start: u64, len: u64, mask: u32) -> Option<u64> {
     unsafe {
         // Broadcast the grind-invariant state once; these stay live across
@@ -1169,10 +720,7 @@ pub(super) fn hash_complete_leaf128_groups(data: &[u8], out: &mut [[u8; 32]]) ->
         return 0;
     }
     if blake3_hybrid_enabled() {
-        if blake3_hybrid_opt_enabled() {
-            return hash_leaf128_hybrid::<true>(data, out);
-        }
-        return hash_leaf128_hybrid::<false>(data, out);
+        return hash_leaf128_hybrid(data, out);
     }
     let groups = out.len() / 16;
     if groups == 0 {
@@ -1278,10 +826,7 @@ fn hash_complete_groups_flags(data: &[u8], out: &mut [[u8; 32]], flags: u32) -> 
         return 0;
     }
     if blake3_hybrid_enabled() {
-        if blake3_hybrid_opt_enabled() {
-            return hash_block64_hybrid::<true>(data, out, flags);
-        }
-        return hash_block64_hybrid::<false>(data, out, flags);
+        return hash_block64_hybrid(data, out, flags);
     }
     let groups = out.len() / 16;
     if groups == 0 {
@@ -1614,315 +1159,6 @@ unsafe fn compress_8n_2s_blocks(
     }
 }
 
-#[inline(always)]
-unsafe fn load_v4_opaque<const IDX: usize>(base: *const uint32x4_t) -> uint32x4_t {
-    let val: uint32x4_t;
-    unsafe {
-        core::arch::asm!(
-            "ldr {val:q}, [{base}, #{off}]",
-            base = in(reg) base,
-            off = const IDX * 16,
-            val = lateout(vreg) val,
-            options(readonly, nostack, preserves_flags),
-        );
-    }
-    val
-}
-
-#[inline(always)]
-unsafe fn read_m64(base: *const u8) -> [u64; 8] {
-    unsafe {
-        let p = base.cast::<u64>();
-        [
-            core::ptr::read_unaligned(p).to_le(),
-            core::ptr::read_unaligned(p.add(1)).to_le(),
-            core::ptr::read_unaligned(p.add(2)).to_le(),
-            core::ptr::read_unaligned(p.add(3)).to_le(),
-            core::ptr::read_unaligned(p.add(4)).to_le(),
-            core::ptr::read_unaligned(p.add(5)).to_le(),
-            core::ptr::read_unaligned(p.add(6)).to_le(),
-            core::ptr::read_unaligned(p.add(7)).to_le(),
-        ]
-    }
-}
-
-#[inline(always)]
-fn add_mword<const IDX: usize>(a: u32, b: u32, m64: &[u64; 8]) -> u32 {
-    let m = m64[IDX >> 1];
-    let ab = a.wrapping_add(b);
-    unsafe {
-        if IDX & 1 == 0 {
-            let out: u32;
-            core::arch::asm!(
-                "add {out:w}, {ab:w}, {m:w}",
-                out = lateout(reg) out,
-                ab = in(reg) ab,
-                m = in(reg) m,
-                options(pure, nomem, nostack, preserves_flags),
-            );
-            out
-        } else {
-            let ab64: u64 = ab as u64;
-            let out64: u64;
-            core::arch::asm!(
-                "add {out:x}, {ab:x}, {m:x}, lsr #32",
-                out = lateout(reg) out64,
-                ab = in(reg) ab64,
-                m = in(reg) m,
-                options(pure, nomem, nostack, preserves_flags),
-            );
-            out64 as u32
-        }
-    }
-}
-
-#[inline(always)]
-fn shalf_opt<
-    const A0: usize, const B0: usize, const C0: usize, const D0: usize,
-    const A1: usize, const B1: usize, const C1: usize, const D1: usize,
-    const A2: usize, const B2: usize, const C2: usize, const D2: usize,
-    const A3: usize, const B3: usize, const C3: usize, const D3: usize,
-    const X0: usize, const Y0: usize, const X1: usize, const Y1: usize,
-    const X2: usize, const Y2: usize, const X3: usize, const Y3: usize,
->(
-    s: &mut [u32; 16],
-    m64: &[u64; 8],
-) {
-    s[A0] = add_mword::<X0>(s[A0], s[B0], m64);
-    s[A1] = add_mword::<X1>(s[A1], s[B1], m64);
-    s[A2] = add_mword::<X2>(s[A2], s[B2], m64);
-    s[A3] = add_mword::<X3>(s[A3], s[B3], m64);
-    s[D0] = (s[D0] ^ s[A0]).rotate_right(16);
-    s[D1] = (s[D1] ^ s[A1]).rotate_right(16);
-    s[D2] = (s[D2] ^ s[A2]).rotate_right(16);
-    s[D3] = (s[D3] ^ s[A3]).rotate_right(16);
-    s[C0] = s[C0].wrapping_add(s[D0]);
-    s[C1] = s[C1].wrapping_add(s[D1]);
-    s[C2] = s[C2].wrapping_add(s[D2]);
-    s[C3] = s[C3].wrapping_add(s[D3]);
-    s[B0] = (s[B0] ^ s[C0]).rotate_right(12);
-    s[B1] = (s[B1] ^ s[C1]).rotate_right(12);
-    s[B2] = (s[B2] ^ s[C2]).rotate_right(12);
-    s[B3] = (s[B3] ^ s[C3]).rotate_right(12);
-    s[A0] = add_mword::<Y0>(s[A0], s[B0], m64);
-    s[A1] = add_mword::<Y1>(s[A1], s[B1], m64);
-    s[A2] = add_mword::<Y2>(s[A2], s[B2], m64);
-    s[A3] = add_mword::<Y3>(s[A3], s[B3], m64);
-    s[D0] = (s[D0] ^ s[A0]).rotate_right(8);
-    s[D1] = (s[D1] ^ s[A1]).rotate_right(8);
-    s[D2] = (s[D2] ^ s[A2]).rotate_right(8);
-    s[D3] = (s[D3] ^ s[A3]).rotate_right(8);
-    s[C0] = s[C0].wrapping_add(s[D0]);
-    s[C1] = s[C1].wrapping_add(s[D1]);
-    s[C2] = s[C2].wrapping_add(s[D2]);
-    s[C3] = s[C3].wrapping_add(s[D3]);
-    s[B0] = (s[B0] ^ s[C0]).rotate_right(7);
-    s[B1] = (s[B1] ^ s[C1]).rotate_right(7);
-    s[B2] = (s[B2] ^ s[C2]).rotate_right(7);
-    s[B3] = (s[B3] ^ s[C3]).rotate_right(7);
-}
-
-#[inline(always)]
-unsafe fn nhalf_opt<
-    const A0: usize, const B0: usize, const C0: usize, const D0: usize,
-    const A1: usize, const B1: usize, const C1: usize, const D1: usize,
-    const A2: usize, const B2: usize, const C2: usize, const D2: usize,
-    const A3: usize, const B3: usize, const C3: usize, const D3: usize,
-    const X0: usize, const Y0: usize, const X1: usize, const Y1: usize,
-    const X2: usize, const Y2: usize, const X3: usize, const Y3: usize,
->(
-    v: &mut [uint32x4_t; 16],
-    m: *const uint32x4_t,
-    tbl: uint8x16_t,
-) {
-    unsafe {
-        v[A0] = vaddq_u32(vaddq_u32(v[A0], v[B0]), load_v4_opaque::<X0>(m));
-        v[A1] = vaddq_u32(vaddq_u32(v[A1], v[B1]), load_v4_opaque::<X1>(m));
-        v[A2] = vaddq_u32(vaddq_u32(v[A2], v[B2]), load_v4_opaque::<X2>(m));
-        v[A3] = vaddq_u32(vaddq_u32(v[A3], v[B3]), load_v4_opaque::<X3>(m));
-        v[D0] = rotate16(veorq_u32(v[D0], v[A0]));
-        v[D1] = rotate16(veorq_u32(v[D1], v[A1]));
-        v[D2] = rotate16(veorq_u32(v[D2], v[A2]));
-        v[D3] = rotate16(veorq_u32(v[D3], v[A3]));
-        v[C0] = vaddq_u32(v[C0], v[D0]);
-        v[C1] = vaddq_u32(v[C1], v[D1]);
-        v[C2] = vaddq_u32(v[C2], v[D2]);
-        v[C3] = vaddq_u32(v[C3], v[D3]);
-        v[B0] = rotate12(veorq_u32(v[B0], v[C0]));
-        v[B1] = rotate12(veorq_u32(v[B1], v[C1]));
-        v[B2] = rotate12(veorq_u32(v[B2], v[C2]));
-        v[B3] = rotate12(veorq_u32(v[B3], v[C3]));
-        v[A0] = vaddq_u32(vaddq_u32(v[A0], v[B0]), load_v4_opaque::<Y0>(m));
-        v[A1] = vaddq_u32(vaddq_u32(v[A1], v[B1]), load_v4_opaque::<Y1>(m));
-        v[A2] = vaddq_u32(vaddq_u32(v[A2], v[B2]), load_v4_opaque::<Y2>(m));
-        v[A3] = vaddq_u32(vaddq_u32(v[A3], v[B3]), load_v4_opaque::<Y3>(m));
-        v[D0] = rotate8_tbl(veorq_u32(v[D0], v[A0]), tbl);
-        v[D1] = rotate8_tbl(veorq_u32(v[D1], v[A1]), tbl);
-        v[D2] = rotate8_tbl(veorq_u32(v[D2], v[A2]), tbl);
-        v[D3] = rotate8_tbl(veorq_u32(v[D3], v[A3]), tbl);
-        v[C0] = vaddq_u32(v[C0], v[D0]);
-        v[C1] = vaddq_u32(v[C1], v[D1]);
-        v[C2] = vaddq_u32(v[C2], v[D2]);
-        v[C3] = vaddq_u32(v[C3], v[D3]);
-        v[B0] = rotate7(veorq_u32(v[B0], v[C0]));
-        v[B1] = rotate7(veorq_u32(v[B1], v[C1]));
-        v[B2] = rotate7(veorq_u32(v[B2], v[C2]));
-        v[B3] = rotate7(veorq_u32(v[B3], v[C3]));
-    }
-}
-
-#[inline(always)]
-unsafe fn step_col_1sr_opt<
-    const N0: usize, const N1: usize, const N2: usize, const N3: usize,
-    const N4: usize, const N5: usize, const N6: usize, const N7: usize,
-    const C0: usize, const C1: usize, const C2: usize, const C3: usize,
-    const C4: usize, const C5: usize, const C6: usize, const C7: usize,
-    const C8: usize, const C9: usize, const C10: usize, const C11: usize,
-    const C12: usize, const C13: usize, const C14: usize, const C15: usize,
->(
-    v0: &mut [uint32x4_t; 16],
-    v1: &mut [uint32x4_t; 16],
-    m0: *const uint32x4_t,
-    m1: *const uint32x4_t,
-    s: &mut [u32; 16],
-    m64: &[u64; 8],
-    tbl: uint8x16_t,
-) {
-    unsafe {
-        nhalf_opt::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, N0,N1,N2,N3,N4,N5,N6,N7>(v0, m0, tbl);
-        shalf_opt::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, C0,C1,C2,C3,C4,C5,C6,C7>(s, m64);
-        hybrid_fence(&mut v0[0], &mut s[0]);
-        nhalf_opt::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, N0,N1,N2,N3,N4,N5,N6,N7>(v1, m1, tbl);
-        shalf_opt::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, C8,C9,C10,C11,C12,C13,C14,C15>(s, m64);
-        hybrid_fence(&mut v1[0], &mut s[0]);
-    }
-}
-
-#[inline(always)]
-unsafe fn step_diag_1sr_opt<
-    const N8: usize, const N9: usize, const N10: usize, const N11: usize,
-    const N12: usize, const N13: usize, const N14: usize, const N15: usize,
-    const C0: usize, const C1: usize, const C2: usize, const C3: usize,
-    const C4: usize, const C5: usize, const C6: usize, const C7: usize,
-    const C8: usize, const C9: usize, const C10: usize, const C11: usize,
-    const C12: usize, const C13: usize, const C14: usize, const C15: usize,
->(
-    v0: &mut [uint32x4_t; 16],
-    v1: &mut [uint32x4_t; 16],
-    m0: *const uint32x4_t,
-    m1: *const uint32x4_t,
-    s: &mut [u32; 16],
-    m64: &[u64; 8],
-    tbl: uint8x16_t,
-) {
-    unsafe {
-        nhalf_opt::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, N8,N9,N10,N11,N12,N13,N14,N15>(v0, m0, tbl);
-        shalf_opt::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, C0,C1,C2,C3,C4,C5,C6,C7>(s, m64);
-        hybrid_fence(&mut v0[0], &mut s[0]);
-        nhalf_opt::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, N8,N9,N10,N11,N12,N13,N14,N15>(v1, m1, tbl);
-        shalf_opt::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, C8,C9,C10,C11,C12,C13,C14,C15>(s, m64);
-        hybrid_fence(&mut v1[0], &mut s[0]);
-    }
-}
-
-/// Spill-reduced half-round-alternating 8N+2S BLAKE3 block compressor:
-/// - Preserves exact half-round `v0`/`v1` alternation (full 2x NEON ILP).
-/// - Uses `load_v4_opaque` on transposed NEON message blocks `m0`/`m1` so
-///   message vectors never compete with `v0`/`v1`/`tbl` for Q-registers.
-/// - Packs all 16 scalar message words into 8 `u64` GPRs via single-insn
-///   `add w, w, w` / `add x, x, x, lsr #32`, fitting `s[0..16]` + `m64[0..8]`
-///   + `m0`/`m1` pointers simultaneously inside 29 AArch64 GPRs (zero GPR spills).
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn compress_8n_2s_blocks_opt(
-    v0: &mut [uint32x4_t; 16],
-    v1: &mut [uint32x4_t; 16],
-    m0: *const uint32x4_t,
-    m1: *const uint32x4_t,
-    cva: &mut [u32; 8],
-    pa: *const u8,
-    fla: u32,
-    cvb: &mut [u32; 8],
-    pb: *const u8,
-    flb: u32,
-    tbl: uint8x16_t,
-) {
-    unsafe {
-        let ma = read_m64(pa);
-        let mut s = [
-            cva[0], cva[1], cva[2], cva[3], cva[4], cva[5], cva[6], cva[7],
-            IV[0], IV[1], IV[2], IV[3], 0, 0, 64, fla,
-        ];
-        step_col_1sr_opt::<0,1,2,3,4,5,6,7, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15>(v0, v1, m0, m1, &mut s, &ma, tbl);
-        step_diag_1sr_opt::<8,9,10,11,12,13,14,15, 2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8>(v0, v1, m0, m1, &mut s, &ma, tbl);
-        step_col_1sr_opt::<2,6,3,10,7,0,4,13, 3,4,10,12,13,2,7,14,6,5,9,0,11,15,8,1>(v0, v1, m0, m1, &mut s, &ma, tbl);
-        step_diag_1sr_opt::<1,11,12,5,9,14,15,8, 10,7,12,9,14,3,13,15,4,0,11,2,5,8,1,6>(v0, v1, m0, m1, &mut s, &ma, tbl);
-        step_col_1sr_opt::<3,4,10,12,13,2,7,14, 12,13,9,11,15,10,14,8,7,2,5,3,0,1,6,4>(v0, v1, m0, m1, &mut s, &ma, tbl);
-        step_diag_1sr_opt::<6,5,9,0,11,15,8,1, 9,14,11,5,8,12,15,1,13,3,0,10,2,6,4,7>(v0, v1, m0, m1, &mut s, &ma, tbl);
-        step_col_1sr_opt::<10,7,12,9,14,3,13,15, 11,15,5,0,1,9,8,6,14,10,2,12,3,4,7,13>(v0, v1, m0, m1, &mut s, &ma, tbl);
-        for i in 0..8 {
-            cva[i] = s[i] ^ s[i + 8];
-        }
-
-        let mb = read_m64(pb);
-        s = [
-            cvb[0], cvb[1], cvb[2], cvb[3], cvb[4], cvb[5], cvb[6], cvb[7],
-            IV[0], IV[1], IV[2], IV[3], 0, 0, 64, flb,
-        ];
-        step_diag_1sr_opt::<4,0,11,2,5,8,1,6, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15>(v0, v1, m0, m1, &mut s, &mb, tbl);
-        step_col_1sr_opt::<12,13,9,11,15,10,14,8, 2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8>(v0, v1, m0, m1, &mut s, &mb, tbl);
-        step_diag_1sr_opt::<7,2,5,3,0,1,6,4, 3,4,10,12,13,2,7,14,6,5,9,0,11,15,8,1>(v0, v1, m0, m1, &mut s, &mb, tbl);
-        step_col_1sr_opt::<9,14,11,5,8,12,15,1, 10,7,12,9,14,3,13,15,4,0,11,2,5,8,1,6>(v0, v1, m0, m1, &mut s, &mb, tbl);
-        step_diag_1sr_opt::<13,3,0,10,2,6,4,7, 12,13,9,11,15,10,14,8,7,2,5,3,0,1,6,4>(v0, v1, m0, m1, &mut s, &mb, tbl);
-        step_col_1sr_opt::<11,15,5,0,1,9,8,6, 9,14,11,5,8,12,15,1,13,3,0,10,2,6,4,7>(v0, v1, m0, m1, &mut s, &mb, tbl);
-        step_diag_1sr_opt::<14,10,2,12,3,4,7,13, 11,15,5,0,1,9,8,6,14,10,2,12,3,4,7,13>(v0, v1, m0, m1, &mut s, &mb, tbl);
-        for i in 0..8 {
-            cvb[i] = s[i] ^ s[i + 8];
-        }
-    }
-}
-
-/// Outlined block compressor for `hash_leaf1024_hybrid` so its 16-block loop's
-/// live `cv0`/`cv1`/`iv`/`cva`/`cvb` never evict `ROT8_TBL_BYTES` (eliminates
-/// 109 per-block `tbl` stack reloads).
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn compress_8n_2s_block_opt(
-    cv0: &mut [uint32x4_t; 8],
-    cv1: &mut [uint32x4_t; 8],
-    m0: *const uint32x4_t,
-    m1: *const uint32x4_t,
-    cva: &mut [u32; 8],
-    pa: *const u8,
-    cvb: &mut [u32; 8],
-    pb: *const u8,
-    flags: u32,
-) {
-    unsafe {
-        let tbl = vld1q_u8(ROT8_TBL_BYTES.as_ptr());
-        let zero = vdupq_n_u32(0);
-        let blen = vdupq_n_u32(64);
-        let fl = vdupq_n_u32(flags);
-        let iv0 = vdupq_n_u32(IV[0]);
-        let iv1 = vdupq_n_u32(IV[1]);
-        let iv2 = vdupq_n_u32(IV[2]);
-        let iv3 = vdupq_n_u32(IV[3]);
-        let mut v0 = [
-            cv0[0], cv0[1], cv0[2], cv0[3], cv0[4], cv0[5], cv0[6], cv0[7],
-            iv0, iv1, iv2, iv3, zero, zero, blen, fl,
-        ];
-        let mut v1 = [
-            cv1[0], cv1[1], cv1[2], cv1[3], cv1[4], cv1[5], cv1[6], cv1[7],
-            iv0, iv1, iv2, iv3, zero, zero, blen, fl,
-        ];
-        compress_8n_2s_blocks_opt(&mut v0, &mut v1, m0, m1, cva, pa, flags, cvb, pb, flags, tbl);
-        for i in 0..8 {
-            cv0[i] = veorq_u32(v0[i], v0[i + 8]);
-            cv1[i] = veorq_u32(v1[i], v1[i + 8]);
-        }
-    }
-}
-
 #[inline(never)]
 unsafe fn compress_1n_7r(v: &mut [uint32x4_t; 16], m: &[uint32x4_t; 16], tbl: uint8x16_t) {
     unsafe {
@@ -1999,7 +1235,7 @@ unsafe fn compress_scalar_block(cv: &mut [u32; 8], ptr: *const u8, flags: u32) {
 }
 
 #[inline(never)]
-fn hash_leaf1024_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]]) -> usize {
+fn hash_leaf1024_hybrid(data: &[u8], out: &mut [[u8; 32]]) -> usize {
     let n = out.len();
     let mut done = 0usize;
     unsafe {
@@ -2025,33 +1261,24 @@ fn hash_leaf1024_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]]) -> u
                 transpose_block4_strided(in0.add(b * 64), 1024, &mut m0);
                 transpose_block4_strided(in1.add(b * 64), 1024, &mut m1);
                 let fls = if b == 0 { 1u32 } else if b == 15 { 2u32 } else { 0u32 };
-                if OPT {
-                    compress_8n_2s_block_opt(
-                        &mut cv0, &mut cv1, m0.as_ptr(), m1.as_ptr(),
-                        &mut cva, pa.add(b * 64),
-                        &mut cvb, pb.add(b * 64),
-                        fls,
-                    );
-                } else {
-                    let fl = vdupq_n_u32(fls);
-                    let mut v0 = [
-                        cv0[0], cv0[1], cv0[2], cv0[3], cv0[4], cv0[5], cv0[6], cv0[7],
-                        iv[0], iv[1], iv[2], iv[3], zero, zero, blen, fl,
-                    ];
-                    let mut v1 = [
-                        cv1[0], cv1[1], cv1[2], cv1[3], cv1[4], cv1[5], cv1[6], cv1[7],
-                        iv[0], iv[1], iv[2], iv[3], zero, zero, blen, fl,
-                    ];
-                    compress_8n_2s_blocks(
-                        &mut v0, &mut v1, &m0, &m1,
-                        &mut cva, pa.add(b * 64), fls,
-                        &mut cvb, pb.add(b * 64), fls,
-                        tbl,
-                    );
-                    for i in 0..8 {
-                        cv0[i] = veorq_u32(v0[i], v0[i + 8]);
-                        cv1[i] = veorq_u32(v1[i], v1[i + 8]);
-                    }
+                let fl = vdupq_n_u32(fls);
+                let mut v0 = [
+                    cv0[0], cv0[1], cv0[2], cv0[3], cv0[4], cv0[5], cv0[6], cv0[7],
+                    iv[0], iv[1], iv[2], iv[3], zero, zero, blen, fl,
+                ];
+                let mut v1 = [
+                    cv1[0], cv1[1], cv1[2], cv1[3], cv1[4], cv1[5], cv1[6], cv1[7],
+                    iv[0], iv[1], iv[2], iv[3], zero, zero, blen, fl,
+                ];
+                compress_8n_2s_blocks(
+                    &mut v0, &mut v1, &m0, &m1,
+                    &mut cva, pa.add(b * 64), fls,
+                    &mut cvb, pb.add(b * 64), fls,
+                    tbl,
+                );
+                for i in 0..8 {
+                    cv0[i] = veorq_u32(v0[i], v0[i + 8]);
+                    cv1[i] = veorq_u32(v1[i], v1[i + 8]);
                 }
             }
             let out_ptr = out.as_mut_ptr().cast::<u8>().add(done * 32);
@@ -2103,7 +1330,7 @@ fn hash_leaf1024_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]]) -> u
 }
 
 #[inline(never)]
-fn hash_leaf128_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]]) -> usize {
+fn hash_leaf128_hybrid(data: &[u8], out: &mut [[u8; 32]]) -> usize {
     let n = out.len();
     let mut done = 0usize;
     unsafe {
@@ -2130,21 +1357,12 @@ fn hash_leaf128_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]]) -> us
             let mut v1 = init0;
             let mut cva = IV;
             let mut cvb = IV;
-            if OPT {
-                compress_8n_2s_blocks_opt(
-                    &mut v0, &mut v1, m0.as_ptr(), m1.as_ptr(),
-                    &mut cva, inp.add(8 * 128), 1,
-                    &mut cvb, inp.add(9 * 128), 1,
-                    tbl,
-                );
-            } else {
-                compress_8n_2s_blocks(
-                    &mut v0, &mut v1, &m0, &m1,
-                    &mut cva, inp.add(8 * 128), 1,
-                    &mut cvb, inp.add(9 * 128), 1,
-                    tbl,
-                );
-            }
+            compress_8n_2s_blocks(
+                &mut v0, &mut v1, &m0, &m1,
+                &mut cva, inp.add(8 * 128), 1,
+                &mut cvb, inp.add(9 * 128), 1,
+                tbl,
+            );
             for i in 0..8 {
                 v0[i] = veorq_u32(v0[i], v0[i + 8]);
                 v1[i] = veorq_u32(v1[i], v1[i + 8]);
@@ -2155,21 +1373,12 @@ fn hash_leaf128_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]]) -> us
             v1[12] = zero; v1[13] = zero; v1[14] = blen; v1[15] = f2;
             transpose_block4_strided(inp.add(64), 128, &mut m0);
             transpose_block4_strided(inp.add(4 * 128 + 64), 128, &mut m1);
-            if OPT {
-                compress_8n_2s_blocks_opt(
-                    &mut v0, &mut v1, m0.as_ptr(), m1.as_ptr(),
-                    &mut cva, inp.add(8 * 128 + 64), 2,
-                    &mut cvb, inp.add(9 * 128 + 64), 2,
-                    tbl,
-                );
-            } else {
-                compress_8n_2s_blocks(
-                    &mut v0, &mut v1, &m0, &m1,
-                    &mut cva, inp.add(8 * 128 + 64), 2,
-                    &mut cvb, inp.add(9 * 128 + 64), 2,
-                    tbl,
-                );
-            }
+            compress_8n_2s_blocks(
+                &mut v0, &mut v1, &m0, &m1,
+                &mut cva, inp.add(8 * 128 + 64), 2,
+                &mut cvb, inp.add(9 * 128 + 64), 2,
+                tbl,
+            );
             let out_ptr = out.as_mut_ptr().cast::<u8>().add(done * 32);
             store_cv4(&mut v0, out_ptr);
             store_cv4(&mut v1, out_ptr.add(4 * 32));
@@ -2231,7 +1440,7 @@ fn hash_leaf128_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]]) -> us
 }
 
 #[inline(never)]
-fn hash_block64_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]], flags: u32) -> usize {
+fn hash_block64_hybrid(data: &[u8], out: &mut [[u8; 32]], flags: u32) -> usize {
     let n = out.len();
     let mut done = 0usize;
     unsafe {
@@ -2257,21 +1466,12 @@ fn hash_block64_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]], flags
             let mut v1 = init;
             let mut cva = IV;
             let mut cvb = IV;
-            if OPT {
-                compress_8n_2s_blocks_opt(
-                    &mut v0, &mut v1, m0.as_ptr(), m1.as_ptr(),
-                    &mut cva, inp.add(8 * 64), flags,
-                    &mut cvb, inp.add(9 * 64), flags,
-                    tbl,
-                );
-            } else {
-                compress_8n_2s_blocks(
-                    &mut v0, &mut v1, &m0, &m1,
-                    &mut cva, inp.add(8 * 64), flags,
-                    &mut cvb, inp.add(9 * 64), flags,
-                    tbl,
-                );
-            }
+            compress_8n_2s_blocks(
+                &mut v0, &mut v1, &m0, &m1,
+                &mut cva, inp.add(8 * 64), flags,
+                &mut cvb, inp.add(9 * 64), flags,
+                tbl,
+            );
             let out_ptr = out.as_mut_ptr().cast::<u8>().add(done * 32);
             store_cv4(&mut v0, out_ptr);
             store_cv4(&mut v1, out_ptr.add(4 * 32));

@@ -263,25 +263,7 @@ pub(crate) fn fold_banked_slots8_soa_prep64_into<const ODD_LIVE: usize, const OD
     out: &mut [F128],
 ) {
     assert!(soa.len() >= 512 && out.len() >= 8);
-    unsafe {
-        aarch64::fold_banked_slots8_soa_prep64_into::<ODD_LIVE, ODD_LO_TAIL, false>(prep, soa, out)
-    }
-}
-
-#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-#[inline(always)]
-pub(crate) fn fold_banked_slots8_soa_il_prep64_into<
-    const ODD_LIVE: usize,
-    const ODD_LO_TAIL: bool,
->(
-    prep: &PreparedFoldWeight64Soa,
-    soa: &[F128],
-    out: &mut [F128],
-) {
-    assert!(soa.len() >= 512 && out.len() >= 8);
-    unsafe {
-        aarch64::fold_banked_slots8_soa_prep64_into::<ODD_LIVE, ODD_LO_TAIL, true>(prep, soa, out)
-    }
+    unsafe { aarch64::fold_banked_slots8_soa_prep64_into::<ODD_LIVE, ODD_LO_TAIL>(prep, soa, out) }
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]

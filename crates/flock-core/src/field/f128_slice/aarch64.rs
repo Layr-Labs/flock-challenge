@@ -3509,7 +3509,6 @@ unsafe fn fused_pmull_soa_pair4(
 pub(super) unsafe fn fold_banked_slots8_soa_prep64_into<
     const ODD_LIVE: usize,
     const ODD_LO_TAIL: bool,
-    const LIMB_IL: bool,
 >(
     prep: &PreparedFoldWeight64Soa,
     soa: &[F128],
@@ -3532,16 +3531,10 @@ pub(super) unsafe fn fold_banked_slots8_soa_prep64_into<
                 let (a0, a1) = load_pair_off::<0>($sp);
                 let (b0, b1) = load_pair_off::<64>($sp);
                 let (w0_lo, w1_lo) = load_pair_off::<0>($wp);
-                let (lo0_01, lo0_23, lo1_01, lo1_23) = if LIMB_IL {
-                    (a0, a1, b0, b1)
-                } else {
-                    (
-                        vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(a0), vreinterpretq_u32_u64(a1))),
-                        vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(a0), vreinterpretq_u32_u64(a1))),
-                        vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(b0), vreinterpretq_u32_u64(b1))),
-                        vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(b0), vreinterpretq_u32_u64(b1))),
-                    )
-                };
+                let lo0_01 = vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(a0), vreinterpretq_u32_u64(a1)));
+                let lo0_23 = vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(a0), vreinterpretq_u32_u64(a1)));
+                let lo1_01 = vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(b0), vreinterpretq_u32_u64(b1)));
+                let lo1_23 = vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(b0), vreinterpretq_u32_u64(b1)));
                 fused_pmull_soa_pair4(
                     &mut $a0.ll, &mut $a1.ll, &mut $a2.ll, &mut $a3.ll,
                     lo0_01, lo0_23, lo1_01, lo1_23, w0_lo, w1_lo,
@@ -3549,16 +3542,10 @@ pub(super) unsafe fn fold_banked_slots8_soa_prep64_into<
                 let (a2, a3) = load_pair_off::<32>($sp);
                 let (b2, b3) = load_pair_off::<96>($sp);
                 let (w0_hi, w1_hi) = load_pair_off::<32>($wp);
-                let (hi0_01, hi0_23, hi1_01, hi1_23) = if LIMB_IL {
-                    (a2, a3, b2, b3)
-                } else {
-                    (
-                        vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(a2), vreinterpretq_u32_u64(a3))),
-                        vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(a2), vreinterpretq_u32_u64(a3))),
-                        vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(b2), vreinterpretq_u32_u64(b3))),
-                        vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(b2), vreinterpretq_u32_u64(b3))),
-                    )
-                };
+                let hi0_01 = vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(a2), vreinterpretq_u32_u64(a3)));
+                let hi0_23 = vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(a2), vreinterpretq_u32_u64(a3)));
+                let hi1_01 = vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(b2), vreinterpretq_u32_u64(b3)));
+                let hi1_23 = vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(b2), vreinterpretq_u32_u64(b3)));
                 fused_pmull_soa_pair4(
                     &mut $a0.hh, &mut $a1.hh, &mut $a2.hh, &mut $a3.hh,
                     hi0_01, hi0_23, hi1_01, hi1_23, w0_hi, w1_hi,
@@ -3615,16 +3602,10 @@ pub(super) unsafe fn fold_banked_slots8_soa_prep64_into<
                 let w_lo = load_whole(wp);
                 let w_mid = load_whole(wp.add(4));
                 let (v0, v1) = load_pair_off::<0>(sp);
-                let (lo01, lo23) = if LIMB_IL {
-                    (v0, v1)
-                } else {
-                    let v0u = vreinterpretq_u32_u64(v0);
-                    let v1u = vreinterpretq_u32_u64(v1);
-                    (
-                        vreinterpretq_u64_u32(vzip1q_u32(v0u, v1u)),
-                        vreinterpretq_u64_u32(vzip2q_u32(v0u, v1u)),
-                    )
-                };
+                let v0u = vreinterpretq_u32_u64(v0);
+                let v1u = vreinterpretq_u32_u64(v1);
+                let lo01 = vreinterpretq_u64_u32(vzip1q_u32(v0u, v1u));
+                let lo23 = vreinterpretq_u64_u32(vzip2q_u32(v0u, v1u));
                 acc0.ll = fused_pmull_lo_acc(acc0.ll, lo01, w_lo);
                 acc1.ll = fused_pmull_hi_acc(acc1.ll, lo01, w_lo);
                 acc2.ll = fused_pmull_lo_acc(acc2.ll, lo23, w_lo);
@@ -3639,16 +3620,10 @@ pub(super) unsafe fn fold_banked_slots8_soa_prep64_into<
                 let w_mid = load_whole(wp.add(4));
                 let (v0, v1) = load_pair_off::<0>(sp);
                 let (v2, v3) = load_pair_off::<32>(sp);
-                let (lo01, lo23, hi01, hi23) = if LIMB_IL {
-                    (v0, v1, v2, v3)
-                } else {
-                    (
-                        vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(v0), vreinterpretq_u32_u64(v1))),
-                        vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(v0), vreinterpretq_u32_u64(v1))),
-                        vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(v2), vreinterpretq_u32_u64(v3))),
-                        vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(v2), vreinterpretq_u32_u64(v3))),
-                    )
-                };
+                let lo01 = vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(v0), vreinterpretq_u32_u64(v1)));
+                let lo23 = vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(v0), vreinterpretq_u32_u64(v1)));
+                let hi01 = vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(v2), vreinterpretq_u32_u64(v3)));
+                let hi23 = vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(v2), vreinterpretq_u32_u64(v3)));
                 let mid01 = veorq_u64(lo01, hi01);
                 let mid23 = veorq_u64(lo23, hi23);
                 acc0.ll = fused_pmull_lo_acc(acc0.ll, lo01, w_lo);
@@ -3722,17 +3697,17 @@ fn fold_banked_slots8_soa_matches_row_major_prep64() {
                 (57, true) => {
                     fold_banked_slots4_prep64_into::<57, true>(&prep, &rows[0..256], &mut want[0..4]);
                     fold_banked_slots4_prep64_into::<57, true>(&prep, &rows[256..512], &mut want[4..8]);
-                    fold_banked_slots8_soa_prep64_into::<57, true, false>(&prep_soa, &soa, &mut got);
+                    fold_banked_slots8_soa_prep64_into::<57, true>(&prep_soa, &soa, &mut got);
                 }
                 (57, false) => {
                     fold_banked_slots4_prep64_into::<57, false>(&prep, &rows[0..256], &mut want[0..4]);
                     fold_banked_slots4_prep64_into::<57, false>(&prep, &rows[256..512], &mut want[4..8]);
-                    fold_banked_slots8_soa_prep64_into::<57, false, false>(&prep_soa, &soa, &mut got);
+                    fold_banked_slots8_soa_prep64_into::<57, false>(&prep_soa, &soa, &mut got);
                 }
                 _ => {
                     fold_banked_slots4_prep64_into::<64, false>(&prep, &rows[0..256], &mut want[0..4]);
                     fold_banked_slots4_prep64_into::<64, false>(&prep, &rows[256..512], &mut want[4..8]);
-                    fold_banked_slots8_soa_prep64_into::<64, false, false>(&prep_soa, &soa, &mut got);
+                    fold_banked_slots8_soa_prep64_into::<64, false>(&prep_soa, &soa, &mut got);
                 }
             }
         }
