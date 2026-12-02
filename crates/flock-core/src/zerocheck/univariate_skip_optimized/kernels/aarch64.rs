@@ -2737,6 +2737,27 @@ unsafe fn fuse_absorb_k1_one(
     }
 }
 
+/// [`ABV_FUSE`] form of the [`ABV_HORNER2`] K1 fold given `p = P1 ^ P5'`:
+/// `acc = (acc << 2) ^ fold(acc >> 14) ^ (p << 1)`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn fuse_fold_k1(
+    acc: &mut [core::arch::aarch64::uint16x8_t; 8],
+    p: &[core::arch::aarch64::uint16x8_t; 8],
+) {
+    use core::arch::aarch64::*;
+    unsafe {
+        let fold = vld1q_u8(HORNER2_FOLD.as_ptr());
+        for i in 0..8 {
+            let t = acc[i];
+            let s2 = vreinterpretq_u8_u16(vshlq_n_u16::<2>(t));
+            let f = vqtbl1q_u8(fold, vreinterpretq_u8_u16(vshrq_n_u16::<14>(t)));
+            let p1 = vreinterpretq_u8_u16(vshlq_n_u16::<1>(p[i]));
+            acc[i] = vreinterpretq_u16_u8(xor3_u8(s2, f, p1));
+        }
+    }
+}
+
 /// [`ABV_FUSE`] form of the [`ABV_HORNER2`] K1 step:
 /// `acc = (acc << 2) ^ fold(acc >> 14) ^ ((P1 ^ P5') << 1)`.
 #[cfg(target_arch = "aarch64")]
@@ -2746,17 +2767,9 @@ unsafe fn fuse_absorb_k1(
     lo: &AbKOperands,
     hi: &AbKOperands,
 ) {
-    use core::arch::aarch64::*;
     unsafe {
         let p = fuse_acc(&fuse_products(lo), hi);
-        let fold = vld1q_u8(HORNER2_FOLD.as_ptr());
-        for i in 0..8 {
-            let t = acc[i];
-            let s2 = vreinterpretq_u8_u16(vshlq_n_u16::<2>(t));
-            let f = vqtbl1q_u8(fold, vreinterpretq_u8_u16(vshrq_n_u16::<14>(t)));
-            let p1 = vreinterpretq_u8_u16(vshlq_n_u16::<1>(p[i]));
-            acc[i] = vreinterpretq_u16_u8(xor3_u8(s2, f, p1));
-        }
+        fuse_fold_k1(acc, &p);
     }
 }
 
@@ -4240,7 +4253,7 @@ pub(crate) fn ab_kara_tables(inv_table: &InvNttTableByteSingleGf8) -> *const u8 
     }
     static TABLES: std::sync::OnceLock<Tables> = std::sync::OnceLock::new();
     let tables = TABLES.get_or_init(|| {
-        let mut storage = vec![0u8; 2 * AB_KARA_IMAGE_BYTES + 2 * AB_Z_IMAGE_BYTES + 127];
+        let mut storage = vec![0u8; 2 * AB_KARA_IMAGE_BYTES + 2 * AB_Z_HOT_BYTES + 2 * AB_Z_IMAGE_BYTES + 127];
         let offset = storage.as_ptr().align_offset(128);
         assert!(offset < 128);
         for (image, src) in [inv_table.data_ptr(), inv_table.scaled_x4_data_ptr()]
@@ -4266,7 +4279,13 @@ pub(crate) fn ab_kara_tables(inv_table: &InvNttTableByteSingleGf8) -> *const u8 
                     dst[AB_KARA_NINTH + x * 16 + i] = c0 ^ c1 ^ c2 ^ c3;
                 }
             }
-            let zdst = &mut storage[offset + 2 * AB_KARA_IMAGE_BYTES + image * AB_Z_IMAGE_BYTES..]
+            let zhot = &mut storage[offset + 2 * AB_KARA_IMAGE_BYTES + image * AB_Z_HOT_BYTES..]
+                [..AB_Z_HOT_BYTES];
+            for x in 0..256 {
+                ab_z_fill_hot_entry(&rows[x * 64..(x + 1) * 64], x, zhot);
+            }
+            let zdst = &mut storage
+                [offset + 2 * AB_KARA_IMAGE_BYTES + 2 * AB_Z_HOT_BYTES + image * AB_Z_IMAGE_BYTES..]
                 [..AB_Z_IMAGE_BYTES];
             for x in 0..256 {
                 ab_z_fill_entry(&rows[x * 64..(x + 1) * 64], x, zdst);
@@ -4957,7 +4976,7 @@ unsafe fn apply_word_z_low<const NB: u32>(
         let (l0, l1, l2, l3) = (ld(r0, 0), ld(r0, 16), ld(r0, 32), ld(r0, 48));
         let rec = |i: usize| -> *const u8 {
             let a: usize;
-            core::arch::asm!("add {a}, {b}, {i}", a = lateout(reg) a, b = in(reg) z.add(AB_Z_REC), i = in(reg) i,
+            core::arch::asm!("add {a}, {b}, {i}", a = lateout(reg) a, b = in(reg) z.add(AB_Z_HOT_REC), i = in(reg) i,
                 options(pure, nomem, nostack, preserves_flags));
             a as *const u8
         };
@@ -5120,7 +5139,7 @@ unsafe fn apply_word_z_sparse<const NB: u32, const HIGH: bool, const XOR_ONE: bo
         let (l0, l1, l2, l3) = (ld(r0, 0), ld(r0, 16), ld(r0, 32), ld(r0, 48));
         let rec = |i: usize| -> *const u8 {
             let a: usize;
-            core::arch::asm!("add {a}, {b}, {i}", a = lateout(reg) a, b = in(reg) z.add(AB_Z_REC), i = in(reg) i,
+            core::arch::asm!("add {a}, {b}, {i}", a = lateout(reg) a, b = in(reg) z.add(AB_Z_HOT_REC), i = in(reg) i,
                 options(pure, nomem, nostack, preserves_flags));
             a as *const u8
         };
@@ -5155,7 +5174,7 @@ unsafe fn apply_word_z_sparse<const NB: u32, const HIGH: bool, const XOR_ONE: bo
             // NB == 6 or 7: {3,7} = b3 and {5,7} = b5 (b7 == 0).
             let a = rec(ab_z_idx::<3, 7>(v));
             let (e0, e2) = (ld(a, 96), ld(a, 112));
-            let f = ld(z.add(AB_Z_SL2), ab_z_idx::<5, 4>(v));
+            let f = ld(z.add(AB_Z_HOT_SL2), ab_z_idx::<5, 4>(v));
             let f1 = if XOR_ONE { veorq_u8(f, one) } else { f };
             (xor3_u8(d01, e0, f1), xor3_u8(d23, e2, f1))
         };
@@ -5194,7 +5213,7 @@ unsafe fn apply_word_z_sparse<const NB: u32, const HIGH: bool, const XOR_ONE: bo
             let (m0, m2) = (ld(a, 0), ld(a, 16));
             let a = rec(ab_z_idx::<4, 7>(ysl1));
             let (n0, n1) = (ld(a, 32), ld(a, 48));
-            let k = ld(z.add(AB_Z_L12), ab_z_idx::<6, 4>(v));
+            let k = ld(z.add(AB_Z_HOT_L12), ab_z_idx::<6, 4>(v));
             (
                 xor3_u8(xor3_u8(m0, k, n0), l0, b0),
                 xor3_u8(xor3_u8(m0, k, n1), l1, b1),
@@ -5500,6 +5519,71 @@ pub(crate) fn ab_bstatic_z_low_forms<const NB: u32>(
 #[cfg(target_arch = "aarch64")]
 pub(crate) const ABV_Z_SCALED: u32 = 16;
 
+/// Row-body variant bit (with [`ABV_Z`]): compute `x^4 * T(a)` in-register from
+/// the plain z-basis image (`shl #4 ^ tbl(X8_MOD_P, ushr #4)`), keeping total
+/// table working set at `60 KiB` (`16 KiB plain + 44 KiB z_hot_plain`) so even
+/// 64 KiB E-core L1D runs the 15-load z-basis apply instead of 24-load `hz`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const ABV_Z_MULX4: u32 = 1 << 25;
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn mul_x4_vec16(v: core::arch::aarch64::uint8x16_t) -> core::arch::aarch64::uint8x16_t {
+    use core::arch::aarch64::*;
+    const X8_MOD_P: [u8; 16] = [
+        0x00, 0x1b, 0x36, 0x2d, 0x6c, 0x77, 0x5a, 0x41,
+        0xd8, 0xc3, 0xee, 0xf5, 0xb4, 0xaf, 0x82, 0x99,
+    ];
+    unsafe {
+        let hi_tab = vld1q_u8(X8_MOD_P.as_ptr());
+        veorq_u8(vshlq_n_u8::<4>(v), vqtbl1q_u8(hi_tab, vshrq_n_u8::<4>(v)))
+    }
+}
+
+/// Compact hot z-basis layout (`44 KiB` contiguous per image: `88 KiB` for
+/// plain + `x^4`-scaled side by side, fitting alongside `16 + 16 = 32 KiB`
+/// plain + scaled rows inside the 128 KiB P-core L1D with zero dead padding).
+#[cfg(target_arch = "aarch64")]
+const AB_Z_HOT_REC: usize = 0; // 256 x 128: [M0 M2 | N0 N1 | d01 d23 | e0e0 e2e2]
+#[cfg(target_arch = "aarch64")]
+const AB_Z_HOT_L12: usize = 32768; // 256 x 16: lane K of R^{l1 l2}
+#[cfg(target_arch = "aarch64")]
+const AB_Z_HOT_SL2: usize = 36864; // 256 x 16: [f0|f1]
+#[cfg(target_arch = "aarch64")]
+const AB_Z_HOT_ALL: usize = 40960; // 256 x 16: [g|g]
+#[cfg(target_arch = "aarch64")]
+pub(crate) const AB_Z_HOT_BYTES: usize = 45056;
+
+#[cfg(target_arch = "aarch64")]
+fn ab_z_fill_hot_entry(row: &[u8], x: usize, dst: &mut [u8]) {
+    let blk = |c: usize| -> u64 { u64::from_le_bytes(row[8 * c..8 * c + 8].try_into().unwrap()) };
+    let rt = |t: usize, n: usize| -> u64 {
+        let mut v = 0u64;
+        for u in 0..8usize {
+            if u & !t == 0 {
+                v ^= blk(n ^ u);
+            }
+        }
+        v
+    };
+    let mut put = |off: usize, stride: usize, vals: &[u64]| {
+        for (i, v) in vals.iter().enumerate() {
+            dst[off + x * stride + 8 * i..off + x * stride + 8 * i + 8].copy_from_slice(&v.to_le_bytes());
+        }
+    };
+    put(
+        AB_Z_HOT_REC,
+        128,
+        &[
+            rt(2, 0), rt(2, 1), rt(2, 4), rt(2, 5), rt(4, 0), rt(4, 1), rt(4, 2), rt(4, 3),
+            rt(1, 0), rt(1, 2), rt(1, 4), rt(1, 6), rt(3, 0), rt(3, 0), rt(3, 4), rt(3, 4),
+        ],
+    );
+    put(AB_Z_HOT_L12, 16, &[rt(6, 0), rt(6, 1)]);
+    put(AB_Z_HOT_SL2, 16, &[rt(5, 0), rt(5, 2)]);
+    put(AB_Z_HOT_ALL, 16, &[rt(7, 0), rt(7, 0)]);
+}
+
 #[cfg(target_arch = "aarch64")]
 const AB_Z_L1: usize = 0; // 256 x 32: lanes M0, M2 of R^{l1}
 #[cfg(target_arch = "aarch64")]
@@ -5638,7 +5722,7 @@ unsafe fn apply_word_z<const PACK: bool, const REC: bool, const OUT3: bool>(
         // An opaque base + offset add, so the two loads become one `ldp`.
         let rec = |i: usize| -> *const u8 {
             let a: usize;
-            core::arch::asm!("add {a}, {b}, {i}", a = lateout(reg) a, b = in(reg) z.add(if PACK { AB_Z_REC2 } else { AB_Z_REC }), i = in(reg) i,
+            core::arch::asm!("add {a}, {b}, {i}", a = lateout(reg) a, b = in(reg) z.add(if PACK { AB_Z_REC2 } else { AB_Z_HOT_REC }), i = in(reg) i,
                 options(pure, nomem, nostack, preserves_flags));
             a as *const u8
         };
@@ -5659,7 +5743,7 @@ unsafe fn apply_word_z<const PACK: bool, const REC: bool, const OUT3: bool>(
                 g = vreinterpretq_u8_u64(vld1q_dup_u64(a.add(112).cast::<u64>()));
             } else {
                 (e0, e2) = (ld(a, 96), ld(a, 112));
-                g = ld(z.add(AB_Z_ALL), ab_z_idx::<7, 4>(w));
+                g = ld(z.add(AB_Z_HOT_ALL), ab_z_idx::<7, 4>(w));
             }
         } else {
             let i = ab_z_idx::<2, 5>(ysl2);
@@ -5679,8 +5763,8 @@ unsafe fn apply_word_z<const PACK: bool, const REC: bool, const OUT3: bool>(
                 g = ld(z.add(AB_Z_ALL), ab_z_idx::<7, 4>(w));
             }
         }
-        let k = ld(z.add(AB_Z_L12), ab_z_idx::<6, 4>(ys));
-        let f = ld(z.add(AB_Z_SL2), ab_z_idx::<5, 4>(yl1));
+        let k = ld(z.add(if REC && !PACK { AB_Z_HOT_L12 } else { AB_Z_L12 }), ab_z_idx::<6, 4>(ys));
+        let f = ld(z.add(if REC && !PACK { AB_Z_HOT_SL2 } else { AB_Z_SL2 }), ab_z_idx::<5, 4>(yl1));
         let fg = veorq_u8(f, g);
         let p = vreinterpretq_u64_u8(xor3_u8(d01, e0, fg));
         let q = vreinterpretq_u64_u8(xor3_u8(d23, e2, fg));
@@ -5846,7 +5930,7 @@ unsafe fn apply_word_z_mt(
         let (l0, l1, l2, l3) = (ld(r0, 0), ld(r0, 16), ld(r0, 32), ld(r0, 48));
         let rec = |i: usize| -> *const u8 {
             let a: usize;
-            core::arch::asm!("add {a}, {b}, {i}", a = lateout(reg) a, b = in(reg) z.add(AB_Z_REC), i = in(reg) i,
+            core::arch::asm!("add {a}, {b}, {i}", a = lateout(reg) a, b = in(reg) z.add(AB_Z_HOT_REC), i = in(reg) i,
                 options(pure, nomem, nostack, preserves_flags));
             a as *const u8
         };
@@ -5858,9 +5942,9 @@ unsafe fn apply_word_z_mt(
         let (d01, d23) = (ld(a, 64), ld(a, 80));
         let a = rec(ab_z_idx::<3, 7>(y));
         let (e0, e2) = (ld(a, 96), ld(a, 112));
-        let g = ld(z.add(AB_Z_ALL), ab_z_idx::<7, 4>(y));
-        let k = ld(z.add(AB_Z_L12), ab_z_idx::<6, 4>(y));
-        let f = ld(z.add(AB_Z_SL2), ab_z_idx::<5, 4>(y));
+        let g = ld(z.add(AB_Z_HOT_ALL), ab_z_idx::<7, 4>(y));
+        let k = ld(z.add(AB_Z_HOT_L12), ab_z_idx::<6, 4>(y));
+        let f = ld(z.add(AB_Z_HOT_SL2), ab_z_idx::<5, 4>(y));
         let fg = veorq_u8(f, g);
         let p = vreinterpretq_u64_u8(xor3_u8(d01, e0, fg));
         let q = vreinterpretq_u64_u8(xor3_u8(d23, e2, fg));
@@ -6310,10 +6394,17 @@ unsafe fn apply_word_into_4_regs_v<const V: u32, const SCALED: bool>(
 ) {
     unsafe {
         if V & ABV_Z != 0 && (!SCALED || V & ABV_Z_SCALED != 0) {
-            let z = if SCALED {
-                kara.add(AB_KARA_IMAGE_BYTES + AB_Z_IMAGE_BYTES)
+            let use_hot = V & ABV_Z_REC != 0 && V & ABV_Z_PACK == 0;
+            let z = if use_hot {
+                if SCALED {
+                    kara.add(AB_KARA_IMAGE_BYTES + AB_Z_HOT_BYTES)
+                } else {
+                    kara.add(2 * AB_KARA_IMAGE_BYTES)
+                }
+            } else if SCALED {
+                kara.add(AB_KARA_IMAGE_BYTES + 2 * AB_Z_HOT_BYTES + AB_Z_IMAGE_BYTES)
             } else {
-                kara.add(2 * AB_KARA_IMAGE_BYTES)
+                kara.add(2 * AB_KARA_IMAGE_BYTES + 2 * AB_Z_HOT_BYTES)
             };
             if V & ABV_Z_REC != 0 && V & ABV_Z_PACK != 0 {
                 apply_word_z::<true, true, false>(table_base, z, word)
@@ -7117,11 +7208,13 @@ fn ab_mixed_rows_residual_unit_certified(
                 }};
             }
             let o3 = op_plain!(3);
+            let mut acc = fuse_products(&o3);
             let o7 = op_scaled!(7);
-            let mut acc = fuse_seed(&o3, &o7);
+            acc = fuse_acc(&acc, &o7);
             let o2 = op_plain!(2);
+            fuse_absorb_first_one(&mut acc, &o2);
             let o6 = op_scaled!(6);
-            fuse_absorb_first(&mut acc, &o2, &o6);
+            acc = fuse_acc(&acc, &o6);
             // BLK 2 K5: B5 has static 0xFF in bytes 0..=6 (vary=[7]). Move x^4 onto B5
             // via 4-load `apply_word_sparse_x4::<1, true>` and apply plain z-basis to A5!
             let bw5 = bw!(5);
@@ -7196,11 +7289,9 @@ fn ab_mixed_rows_residual_unit_certified(
     }
 }
 
-/// E-core certified fused residual mixed-row unit kernel (`ABV_HZ` +
-/// `ABV_HZ_SPARSE`): hoists `ab_hz_tables`, table bases, and `nt_store = true`
-/// once per unit and uses sparse static-B on `BLK 2 K5` (`vary=[7]`, 4 vs 24
-/// loads), `BLK 29 K0` (`vary=[6,7]`, 6 vs 24 loads), and `BLK 29 K3`
-/// (`vary=[0..7]`, 22 vs 24 loads).
+/// E-core certified fused residual mixed-row unit kernel (`ABV_Z_MULX4`):
+/// stays 100% inside the 60 KiB `plain + z_hot_plain` tables shared with
+/// `bstatic_horner_window_unit_nt` so E-cores never evict L1D between units.
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -7214,12 +7305,12 @@ fn ab_mixed_rows_residual_unit_hz_certified(
 ) {
     use crate::field::gf2_8::neon::gf8_reduce_vec16;
     use core::arch::aarch64::*;
+    const MAIN: u32 = AB_MIXED_H2_VARIANT | ABV_FUSE | ABV_OMIT_MIXED_ONES;
     const ROW_BYTES: usize = N_CHUNKS * 8;
     const OUTER_BYTES: usize = 16 * ROW_BYTES;
     let plain = inv_table.data_ptr();
-    let scaled = inv_table.scaled_x4_data_ptr();
-    let hz_plain = ab_hz_tables(inv_table);
-    let hz_scaled = hz_plain.wrapping_add(AB_HZ_IMAGE_BYTES);
+    let plain_sw = inv_table.half_swapped_data_ptr();
+    let kplain = ab_kara_tables(inv_table);
     let a_ptr = a_packed.as_ptr();
     let b_ptr = b_packed.as_ptr();
     let out_ptr = out_unit.as_mut_ptr();
@@ -7242,29 +7333,31 @@ fn ab_mixed_rows_residual_unit_hz_certified(
             }
             macro_rules! op_p {
                 ($k:literal) => {{
-                    let (a0, a1, a2, a3) = apply_word_hz(plain, hz_plain, aw!($k));
-                    let (b0, b1, b2, b3) = apply_word_hz(plain, hz_plain, bw!($k));
+                    let (a0, a1, a2, a3) = apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, aw!($k));
+                    let (b0, b1, b2, b3) = apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, bw!($k));
                     ([a0, a1, a2, a3], [b0, b1, b2, b3])
                 }};
             }
             macro_rules! op_s {
                 ($k:literal) => {{
-                    let (a0, a1, a2, a3) = apply_word_hz(scaled, hz_scaled, aw!($k));
-                    let (b0, b1, b2, b3) = apply_word_hz(plain, hz_plain, bw!($k));
-                    ([a0, a1, a2, a3], [b0, b1, b2, b3])
+                    let (a0, a1, a2, a3) = apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, aw!($k));
+                    let (b0, b1, b2, b3) = apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, bw!($k));
+                    ([mul_x4_vec16(a0), mul_x4_vec16(a1), mul_x4_vec16(a2), mul_x4_vec16(a3)], [b0, b1, b2, b3])
                 }};
             }
             let o3 = op_p!(3);
+            let mut acc = fuse_products(&o3);
             let o7 = op_s!(7);
-            let mut acc = fuse_seed(&o3, &o7);
+            acc = fuse_acc(&acc, &o7);
             let o2 = op_p!(2);
+            fuse_absorb_first_one(&mut acc, &o2);
             let o6 = op_s!(6);
-            fuse_absorb_first(&mut acc, &o2, &o6);
-            // BLK 2 K5: B5 has vary=[7] (4 loads vs 24 loads).
+            acc = fuse_acc(&acc, &o6);
+            // BLK 2 K5: B5 has vary=[7] (4 loads from plain).
             let bw5 = bw!(5);
             debug_assert_eq!(!bw5 & 0x00ff_ffff_ffff_ffff, 0);
             let o5 = {
-                let (a0, a1, a2, a3) = apply_word_hz(scaled, hz_scaled, aw!(5));
+                let (a0, a1, a2, a3) = apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, aw!(5));
                 let r = plain.add(ab_z_idx::<7, 6>(!bw5));
                 let (l0, l1, l2, l3) = (vld1q_u8(r), vld1q_u8(r.add(16)), vld1q_u8(r.add(32)), vld1q_u8(r.add(48)));
                 let b = [
@@ -7273,7 +7366,7 @@ fn ab_mixed_rows_residual_unit_hz_certified(
                     veorq_u8(one, vextq_u8::<8>(l1, l1)),
                     veorq_u8(one, vextq_u8::<8>(l0, l0)),
                 ];
-                ([a0, a1, a2, a3], b)
+                ([mul_x4_vec16(a0), mul_x4_vec16(a1), mul_x4_vec16(a2), mul_x4_vec16(a3)], b)
             };
             fuse_absorb_k1_one(&mut acc, &o5);
             let o4 = op_s!(4);
@@ -7291,24 +7384,24 @@ fn ab_mixed_rows_residual_unit_hz_certified(
             debug_assert_eq!(!bw3 & 0xff00_0000_0000_0000, 0);
             let o3 = {
                 let aw3 = u64::from_le(core::ptr::read_unaligned(a_base.add(3 * N_CHUNKS).cast::<u64>()));
-                let (a0, a1, a2, a3) = apply_word_hz(plain, hz_plain, aw3);
-                let (b0, b1, b2, b3) = apply_word_hz_sparse::<7, false, true>(plain, hz_plain, !bw3);
+                let (a0, a1, a2, a3) = apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, aw3);
+                let (b0, b1, b2, b3) = apply_word_z_sparse::<7, false, true>(plain, kplain, !bw3);
                 ([a0, a1, a2, a3], [b0, b1, b2, b3])
             };
             let mut acc = fuse_products(&o3);
             let o2 = {
                 let aw2 = u64::from_le(core::ptr::read_unaligned(a_base.add(2 * N_CHUNKS).cast::<u64>()));
                 let bw2 = u64::from_le(core::ptr::read_unaligned(b_base.add(2 * N_CHUNKS).cast::<u64>()));
-                let (a0, a1, a2, a3) = apply_word_hz(plain, hz_plain, aw2);
-                let (b0, b1, b2, b3) = apply_word_hz(plain, hz_plain, bw2);
+                let (a0, a1, a2, a3) = apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, aw2);
+                let (b0, b1, b2, b3) = apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, bw2);
                 ([a0, a1, a2, a3], [b0, b1, b2, b3])
             };
             fuse_absorb_first_one(&mut acc, &o2);
             let o1 = {
                 let aw1 = u64::from_le(core::ptr::read_unaligned(a_base.add(N_CHUNKS).cast::<u64>()));
                 let bw1 = u64::from_le(core::ptr::read_unaligned(b_base.add(N_CHUNKS).cast::<u64>()));
-                let (a0, a1, a2, a3) = apply_word_hz(plain, hz_plain, aw1);
-                let (b0, b1, b2, b3) = apply_word_hz(plain, hz_plain, bw1);
+                let (a0, a1, a2, a3) = apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, aw1);
+                let (b0, b1, b2, b3) = apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, bw1);
                 ([a0, a1, a2, a3], [b0, b1, b2, b3])
             };
             fuse_absorb_k1_one(&mut acc, &o1);
@@ -7316,8 +7409,8 @@ fn ab_mixed_rows_residual_unit_hz_certified(
             debug_assert_eq!(!bw0 & 0x0000_ffff_ffff_ffff, 0);
             let o0 = {
                 let aw0 = u64::from_le(core::ptr::read_unaligned(a_base.cast::<u64>()));
-                let (a0, a1, a2, a3) = apply_word_hz(plain, hz_plain, aw0);
-                let (b0, b1, b2, b3) = apply_word_hz_sparse::<2, true, true>(plain, hz_plain, !bw0);
+                let (a0, a1, a2, a3) = apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, aw0);
+                let (b0, b1, b2, b3) = apply_word_z_sparse::<2, true, true>(plain, kplain, !bw0);
                 ([a0, a1, a2, a3], [b0, b1, b2, b3])
             };
             acc = fuse_acc(&acc, &o0);

@@ -34,16 +34,15 @@ static inline uint zc_r2_cs_leaf3_u16(ushort a0, ushort a1, ushort a2, ushort b0
 }
 
 static inline uint2 zc_r2_cs_clmul32_u16(uint a, uint b) {
-    const ushort m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
-    ushort al = ushort(a), ah = ushort(a >> 16);
-    ushort bl = ushort(b), bh = ushort(b >> 16);
-    ushort al0 = al & m0, al1 = al & m1, al2 = al & m2;
-    ushort ah0 = ah & m0, ah1 = ah & m1, ah2 = ah & m2;
-    ushort bl0 = bl & m0, bl1 = bl & m1, bl2 = bl & m2;
-    ushort bh0 = bh & m0, bh1 = bh & m1, bh2 = bh & m2;
-    uint lo = zc_r2_cs_leaf3_u16(al0, al1, al2, bl0, bl1, bl2);
-    uint hi = zc_r2_cs_leaf3_u16(ah0, ah1, ah2, bh0, bh1, bh2);
-    uint mid = zc_r2_cs_leaf3_u16(al0 ^ ah0, al1 ^ ah1, al2 ^ ah2, bl0 ^ bh0, bl1 ^ bh1, bl2 ^ bh2) ^ lo ^ hi;
+    ushort2 a0 = as_type<ushort2>(a & 0x92499249u);
+    ushort2 a1 = as_type<ushort2>(a & 0x24922492u);
+    ushort2 a2 = as_type<ushort2>(a & 0x49244924u);
+    ushort2 b0 = as_type<ushort2>(b & 0x92499249u);
+    ushort2 b1 = as_type<ushort2>(b & 0x24922492u);
+    ushort2 b2 = as_type<ushort2>(b & 0x49244924u);
+    uint lo = zc_r2_cs_leaf3_u16(a0.x, a1.x, a2.x, b0.x, b1.x, b2.x);
+    uint hi = zc_r2_cs_leaf3_u16(a0.y, a1.y, a2.y, b0.y, b1.y, b2.y);
+    uint mid = zc_r2_cs_leaf3_u16(a0.x ^ a0.y, a1.x ^ a1.y, a2.x ^ a2.y, b0.x ^ b0.y, b1.x ^ b1.y, b2.x ^ b2.y) ^ lo ^ hi;
     return uint2(lo ^ (mid << 16), hi ^ (mid >> 16));
 }
 
@@ -54,7 +53,7 @@ static inline uint4 zc_r2_cs_clmul64_u16(uint2 a, uint2 b) {
     return uint4(p0.x, p0.y ^ pm.x, p2.x ^ pm.y, p2.y);
 }
 
-static inline U256u zc_r2_cs_clmul128_u16(uint4 a, uint4 b) {
+static __attribute__((noinline)) U256u zc_r2_cs_clmul128_u16(uint4 a, uint4 b) {
     uint4 p0 = zc_r2_cs_clmul64_u16(a.xy, b.xy);
     uint4 p2 = zc_r2_cs_clmul64_u16(a.zw, b.zw);
     uint4 pm = zc_r2_cs_clmul64_u16(a.xy ^ a.zw, b.xy ^ b.zw) ^ p0 ^ p2;
@@ -89,7 +88,7 @@ static inline U256k zc_r2_cs_u8_to_k(U256u u) {
 // entries (tab[1792..1824]): 29,184 B total, leaving headroom below Apple
 // Silicon's 32,768 B threadgroup memory cap for r2steal's claim word while
 // cutting SRAM loads per fold from 16 to 9 (-44%).
-static inline uint4 zc_r2_cs_fold7b_1n(uint lo, uint hi, threadgroup const uint4* tab) {
+static __attribute__((noinline)) uint4 zc_r2_cs_fold7b_1n(uint lo, uint hi, threadgroup const uint4* tab) {
     uchar4 a = as_type<uchar4>(lo);
     uchar4 b = as_type<uchar4>(hi);
     return tab[a.x]
@@ -101,6 +100,44 @@ static inline uint4 zc_r2_cs_fold7b_1n(uint lo, uint hi, threadgroup const uint4
          ^ tab[1536u + b.z]
          ^ tab[1792u + (b.w & 15u)]
          ^ tab[1808u + (b.w >> 4u)];
+}
+
+// 8-byte constant-cache table lookup (32 KiB pre-expanded byte table in
+// constant buffer past the 256-entry nibble prefix). Eliminates the 29 KiB
+// threadgroup table and raises Apple Silicon occupancy from 1 to 4 TG/core.
+static __attribute__((noinline)) uint4 zc_r2_cs_fold8_const(uint lo, uint hi, constant uint4* tab) {
+    uchar4 a = as_type<uchar4>(lo);
+    uchar4 b = as_type<uchar4>(hi);
+    return tab[a.x]
+         ^ tab[256u  + a.y]
+         ^ tab[512u  + a.z]
+         ^ tab[768u  + a.w]
+         ^ tab[1024u + b.x]
+         ^ tab[1280u + b.y]
+         ^ tab[1536u + b.z]
+         ^ tab[1792u + b.w];
+}
+
+// 16-nibble threadgroup fallback used only when the caller supplies the
+// 256-entry nibble prefix alone (`cl.pad1 == 0`).
+static __attribute__((noinline)) uint4 zc_r2_cs_fold16_nib(uint lo, uint hi, threadgroup const uint4* nib) {
+    uint4 r = nib[lo & 15u]
+            ^ nib[16u  + ((lo >>  4u) & 15u)]
+            ^ nib[32u  + ((lo >>  8u) & 15u)]
+            ^ nib[48u  + ((lo >> 12u) & 15u)]
+            ^ nib[64u  + ((lo >> 16u) & 15u)]
+            ^ nib[80u  + ((lo >> 20u) & 15u)]
+            ^ nib[96u  + ((lo >> 24u) & 15u)]
+            ^ nib[112u + (lo >> 28u)];
+    r ^= nib[128u + (hi & 15u)]
+       ^ nib[144u + ((hi >>  4u) & 15u)]
+       ^ nib[160u + ((hi >>  8u) & 15u)]
+       ^ nib[176u + ((hi >> 12u) & 15u)]
+       ^ nib[192u + ((hi >> 16u) & 15u)]
+       ^ nib[208u + ((hi >> 20u) & 15u)]
+       ^ nib[224u + ((hi >> 24u) & 15u)]
+       ^ nib[240u + (hi >> 28u)];
+    return r;
 }
 
 // Nine products of the bit-position-mod-3 planes of two 16-bit values
