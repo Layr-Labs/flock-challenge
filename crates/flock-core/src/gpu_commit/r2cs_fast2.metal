@@ -22,12 +22,13 @@
 // whose pairs are all padded (the lean form's skip) as a b == 1 step with no
 // live pair.
 
+[[max_total_threads_per_threadgroup(256)]]
 kernel void zc_r2_products_horner_cs(
     device const uint4* a_in  [[buffer(0)]],
     device const uint4* b_in  [[buffer(1)]],
     device const uint4* eq_lo [[buffer(2)]],
     device const uint4* eq_hi [[buffer(3)]],
-    device const uint4* nib_tab_dev [[buffer(4)]],
+    constant uint4*     nib_tab_dev [[buffer(4)]],
     device uint4*       partials    [[buffer(5)]],
     constant ZcR2Params& p          [[buffer(6)]],
     device uint4*       cs_anchors  [[buffer(7)]],
@@ -40,28 +41,19 @@ kernel void zc_r2_products_horner_cs(
     ushort simd_group [[simdgroup_index_in_threadgroup]],
     ushort simd_lane  [[thread_index_in_simdgroup]])
 {
-    threadgroup uint4 tab8[1824];
+    threadgroup uint4 tab8[256];
     threadgroup ulong4* red = reinterpret_cast<threadgroup ulong4*>(tab8);
     threadgroup uint4* nib = tab8;
     nib[lid] = nib_tab_dev[lid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    {
-        uint lo_n = lid & 15u;
-        uint hi_n = lid >> 4u;
-        uint4 b0 = nib[lo_n] ^ nib[16u + hi_n];
-        if (lid < 32u) {
-            tab8[1792u + lid] = nib[224u + lid];
-        }
-        for (uint b = 1u; b < 7u; b++) {
-            tab8[b * 256u + lid] = nib[b * 32u + lo_n] ^ nib[b * 32u + 16u + hi_n];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        tab8[lid] = b0;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool use_const8 = cl.pad1 != 0u;
+    constant uint4* byte_tab = nib_tab_dev + 256u;
     // Whether the all-ones row folds to exactly ONE (the table is a
     // partition of unity): the premise of the b == 1 step for live pairs.
-    bool c_one = all(zc_r2_cs_fold7b_1n(0xffffffffu, 0xffffffffu, tab8) == uint4(1u, 0u, 0u, 0u));
+    uint4 one_chk = use_const8
+        ? zc_r2_cs_fold8_const(0xffffffffu, 0xffffffffu, byte_tab)
+        : zc_r2_cs_fold16_nib(0xffffffffu, 0xffffffffu, tab8);
+    bool c_one = all(one_chk == uint4(1u, 0u, 0u, 0u));
 
     uint hi_chunk = tgid >> 2;
     // lid bits -> window bit 0 = bit 5, window bits 1..4 = bits 1..4,
@@ -105,7 +97,8 @@ kernel void zc_r2_products_horner_cs(
             uint pib = pair_idx & 127u;
             if (cl.pad0 != 0u && (pib < 8u || pib == 118u || pib == 119u)) {
                 if (!pad) {
-                    a0 = zc_r2_cs_fold7b_1n(ar.x, ar.y, tab8);
+                    a0 = use_const8 ? zc_r2_cs_fold8_const(ar.x, ar.y, byte_tab)
+                                    : zc_r2_cs_fold16_nib(ar.x, ar.y, tab8);
                     zc_r2_cs_store(pair_idx, ar, br, a0, uint4(1u, 0u, 0u, 0u), cs_anchors, cs_deltas, cl);
                 }
                 zc_r2_cs_horner_shift_u8(h1);
@@ -115,8 +108,13 @@ kernel void zc_r2_products_horner_cs(
                 continue;
             }
             if (!pad) {
-                a0 = zc_r2_cs_fold7b_1n(ar.x, ar.y, tab8);
-                a1 = zc_r2_cs_fold7b_1n(ar.z, ar.w, tab8);
+                if (use_const8) {
+                    a0 = zc_r2_cs_fold8_const(ar.x, ar.y, byte_tab);
+                    a1 = zc_r2_cs_fold8_const(ar.z, ar.w, byte_tab);
+                } else {
+                    a0 = zc_r2_cs_fold16_nib(ar.x, ar.y, tab8);
+                    a1 = zc_r2_cs_fold16_nib(ar.z, ar.w, tab8);
+                }
                 zc_r2_cs_store(pair_idx, ar, br, a0, uint4(1u, 0u, 0u, 0u), cs_anchors, cs_deltas, cl);
             }
             // Group partners are lanes lid and lid ^ 1, pairs pair_idx and
@@ -136,10 +134,17 @@ kernel void zc_r2_products_horner_cs(
             continue;
         }
         if (!pad) {
-            a0 = zc_r2_cs_fold7b_1n(ar.x, ar.y, tab8);
-            a1 = zc_r2_cs_fold7b_1n(ar.z, ar.w, tab8);
-            b0 = zc_r2_cs_fold7b_1n(br.x, br.y, tab8);
-            b1 = zc_r2_cs_fold7b_1n(br.z, br.w, tab8);
+            if (use_const8) {
+                a0 = zc_r2_cs_fold8_const(ar.x, ar.y, byte_tab);
+                a1 = zc_r2_cs_fold8_const(ar.z, ar.w, byte_tab);
+                b0 = zc_r2_cs_fold8_const(br.x, br.y, byte_tab);
+                b1 = zc_r2_cs_fold8_const(br.z, br.w, byte_tab);
+            } else {
+                a0 = zc_r2_cs_fold16_nib(ar.x, ar.y, tab8);
+                a1 = zc_r2_cs_fold16_nib(ar.z, ar.w, tab8);
+                b0 = zc_r2_cs_fold16_nib(br.x, br.y, tab8);
+                b1 = zc_r2_cs_fold16_nib(br.z, br.w, tab8);
+            }
             zc_r2_cs_store(pair_idx, ar, br, a0, b0, cs_anchors, cs_deltas, cl);
             // Head-compacted state: a head pair's b rows must be all ones.
             if (cl.hc != 0u && (pair_idx & 127u) < 8u) {
