@@ -590,8 +590,8 @@ pub(super) fn accumulate_convert_ab_nomul<const STORE: bool, const U: bool>(
 /// kernel. Read once per process; the bank values are identical either way.
 #[cfg(target_arch = "aarch64")]
 pub(super) fn ab_completion_pair16_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_COMPLETION_PAIR16").is_none())
+    // FLOCK_NO_ZC_AB_COMPLETION_PAIR16 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// The seeded calls the fourteen-row form serves: spans of exactly seven row

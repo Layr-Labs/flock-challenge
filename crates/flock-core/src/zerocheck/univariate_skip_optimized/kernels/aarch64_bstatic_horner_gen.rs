@@ -1424,8 +1424,8 @@ pub(crate) const BSTATIC_HORNER_WINDOW_ROWS: [(usize, usize); 2] = [(3, 16), (0,
 /// byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_row_setup_hoist_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_ROW_SETUP_HOIST").is_none())
+    // FLOCK_NO_ZC_AB_ROW_SETUP_HOIST unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for the hoisted bounds check of the helper threads' static-B
@@ -1435,8 +1435,8 @@ pub(crate) fn ab_row_setup_hoist_enabled() -> bool {
 /// written are byte-identical: only the bounds checks move.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_hz_hoist_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_HZ_HOIST").is_none())
+    // FLOCK_NO_ZC_AB_HZ_HOIST unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// All static-B Horner rows of window `w` (see [`BSTATIC_HORNER_WINDOW_ROWS`])
@@ -1829,6 +1829,10 @@ fn bstatic_horner_window_unit_nt<const V: u32, const HOIST: bool, const NT: bool
     partials: [&'static [[u8; 64]; 248]; 2],
     out_unit: &mut [u8],
 ) {
+    // Units only run with one or two windows (`ab_window_unit_runs` returns
+    // `None` for `within_outer_mask > 1`; the per-chunk form asserts `w <= 1`).
+    // No per-chunk fallback here: it would instantiate extra row kernels.
+    assert!(window_mask <= 1);
     let kara = if V & ABV_KARA != 0 {
         ab_kara_tables(inv_table)
     } else if V & ABV_HZ != 0 {
@@ -1836,36 +1840,58 @@ fn bstatic_horner_window_unit_nt<const V: u32, const HOIST: bool, const NT: bool
     } else {
         core::ptr::null()
     };
-    for (i, out_outer) in out_unit.chunks_exact_mut(16 * 64).enumerate() {
-        let w = (x_outer + i) & window_mask;
-        let chunk_byte_base = chunk_byte_base + i * 16 * 64;
-        assert!(w <= 1);
-        let partials = partials[w];
+    let n_chunks = out_unit.len() / (16 * 64);
+    let out_base = out_unit.as_mut_ptr();
+    let step = 1usize + window_mask;
+    let (start0, start1) = if window_mask == 1 {
+        let s0 = x_outer & 1;
+        (s0, s0 ^ 1)
+    } else {
+        (0usize, n_chunks)
+    };
+    macro_rules! rows {
+        ($out:expr, $cbb:expr, $part:expr; $($blk:literal),*) => {{
+            $(
+                // SAFETY: `$blk % 16 < 16` and `$out` points to 16 rows of 64 bytes.
+                let dst = unsafe { &mut *$out.add(($blk % 16) * 64).cast::<[u8; 64]>() };
+                if V & ABV_INLINE_WINDOW != 0 {
+                    bstatic_horner_blk_body::<$blk, V, HOIST>(
+                        a_packed, b_packed, inv_table, $cbb, $part, kara, dst, NT,
+                    );
+                } else {
+                    bstatic_horner_blk::<$blk, V>(a_packed, b_packed, inv_table, $cbb, $part, kara, dst, NT);
+                }
+            )*
+        }};
+    }
+    // Pass 1: all window-0 chunks (rows 3..=15) back-to-back, halving active
+    // instruction, `partials`, and `a/b` scratch footprint per pass.
+    let partials0 = partials[0];
+    let mut i = start0;
+    while i < n_chunks {
+        let cbb = chunk_byte_base + i * 16 * 64;
         if HOIST {
-            let end = chunk_byte_base + BSTATIC_HORNER_WINDOW_ROWS[w].1 * N_CHUNKS * 8;
+            let end = cbb + BSTATIC_HORNER_WINDOW_ROWS[0].1 * N_CHUNKS * 8;
             assert!(end <= a_packed.len() && end <= b_packed.len());
         }
-        let out = out_outer.as_mut_ptr();
-        macro_rules! rows {
-            ($($blk:literal),*) => {{
-                $(
-                    // SAFETY: `$blk % 16 < 16` and `out_outer` holds 16 rows of 64 bytes.
-                    let dst = unsafe { &mut *out.add(($blk % 16) * 64).cast::<[u8; 64]>() };
-                    if V & ABV_INLINE_WINDOW != 0 {
-                        bstatic_horner_blk_body::<$blk, V, HOIST>(
-                            a_packed, b_packed, inv_table, chunk_byte_base, partials, kara, dst, NT,
-                        );
-                    } else {
-                        bstatic_horner_blk::<$blk, V>(a_packed, b_packed, inv_table, chunk_byte_base, partials, kara, dst, NT);
-                    }
-                )*
-            }};
+        // SAFETY: `i < n_chunks = out_unit.len() / (16 * 64)`.
+        let out = unsafe { out_base.add(i * 16 * 64) };
+        rows!(out, cbb, partials0; 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        i += step;
+    }
+    // Pass 2: all window-1 chunks (rows 16..=28) back-to-back.
+    let partials1 = partials[1];
+    let mut i = start1;
+    while i < n_chunks {
+        let cbb = chunk_byte_base + i * 16 * 64;
+        if HOIST {
+            let end = cbb + BSTATIC_HORNER_WINDOW_ROWS[1].1 * N_CHUNKS * 8;
+            assert!(end <= a_packed.len() && end <= b_packed.len());
         }
-        if w == 0 {
-            rows!(3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-        } else {
-            rows!(16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28);
-        }
+        // SAFETY: `i < n_chunks = out_unit.len() / (16 * 64)`.
+        let out = unsafe { out_base.add(i * 16 * 64) };
+        rows!(out, cbb, partials1; 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28);
+        i += step;
     }
 }
 

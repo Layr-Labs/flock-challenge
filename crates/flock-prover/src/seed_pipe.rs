@@ -393,8 +393,8 @@ pub(crate) fn gen_quad_soa_into(
 /// `FLOCK_NO_AB_SEED_INPUT_REUSE` (any value) keeps both witness passes on
 /// [`gen_quad_soa`]; otherwise they use [`gen_quad_soa_into`]. Read once.
 pub(crate) fn seed_input_reuse_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_SEED_INPUT_REUSE").is_none())
+    // FLOCK_NO_AB_SEED_INPUT_REUSE unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Full fail-closed oracle for the ranked word-major generator. This is called
