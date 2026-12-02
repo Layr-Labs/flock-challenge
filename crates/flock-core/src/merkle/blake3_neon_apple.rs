@@ -901,19 +901,12 @@ fn hash_complete_groups_flags(data: &[u8], out: &mut [[u8; 32]], flags: u32) -> 
 //
 // On Apple P-cores (4 NEON pipes, 6 int ALU pipes, 8/10-wide dispatch) and
 // E-cores (2 NEON pipes, 4 int ALU pipes, 4-wide dispatch), pure NEON BLAKE3
-// saturates the vector pipes while leaving the integer pipes ~99% idle.
-// Interleaving two independent 1-lane scalar integer states (one live at a
-// time -> 16 w-regs, zero GPR state spills) with two 4-lane NEON states
-// (8 NEON + 2 scalar = 10 hashes/group) keeps both execution engines busy in
-// the same OoO window via zero-instruction compiler scheduling fences.
+// exercises the vector pipes while leaving much of the integer capacity idle.
+// Each half of a ten-input group mixes one scalar integer state with one
+// four-lane NEON state. Both engines can work within the same OoO window.
 // ---------------------------------------------------------------------------
 
 const ROT8_TBL_BYTES: [u8; 16] = [1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12];
-
-#[inline(always)]
-unsafe fn rotate8_tbl(x: uint32x4_t, tbl: uint8x16_t) -> uint32x4_t {
-    unsafe { vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(x), tbl)) }
-}
 
 /// Zero-instruction compiler scheduling fence keeping NEON and scalar
 /// half-rounds interleaved in the hardware ROB instead of separated by LLVM.
@@ -929,9 +922,34 @@ unsafe fn hybrid_fence(nv: &mut uint32x4_t, sv: &mut u32) {
     }
 }
 
-#[inline(always)]
-unsafe fn read_u32_le(base: *const u8, word_idx: usize) -> u32 {
-    unsafe { core::ptr::read_unaligned(base.add(word_idx * 4).cast::<u32>()).to_le() }
+// Two little-endian message words share each register. A shifted-register
+// add consumes the high word directly, leaving all 32 result bits exact.
+struct ScalarWords([u64; 8]);
+
+impl ScalarWords {
+    #[inline(always)]
+    unsafe fn load(block: *const u8) -> Self {
+        // Every caller supplies a complete 64-byte block on little-endian Apple ARM.
+        Self(unsafe { core::ptr::read_unaligned(block.cast::<[u64; 8]>()) })
+    }
+
+    #[inline(always)]
+    fn add<const WORD: usize>(&self, x: u32) -> u32 {
+        let pair = self.0[WORD / 2];
+        if WORD % 2 == 0 {
+            x.wrapping_add(pair as u32)
+        } else {
+            let sum: u32;
+            unsafe {
+                core::arch::asm!(
+                    "add {sum:x}, {x:x}, {pair:x}, lsr #32",
+                    sum = lateout(reg) sum, x = in(reg) x, pair = in(reg) pair,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+            }
+            sum
+        }
+    }
 }
 
 #[inline(always)]
@@ -962,7 +980,7 @@ unsafe fn store_cv4_arr(cv: &[uint32x4_t; 8], out: *mut u8) {
 }
 
 #[inline(always)]
-unsafe fn shalf<
+fn shalf<
     const A0: usize, const B0: usize, const C0: usize, const D0: usize,
     const A1: usize, const B1: usize, const C1: usize, const D1: usize,
     const A2: usize, const B2: usize, const C2: usize, const D2: usize,
@@ -971,42 +989,40 @@ unsafe fn shalf<
     const X2: usize, const Y2: usize, const X3: usize, const Y3: usize,
 >(
     s: &mut [u32; 16],
-    m: *const u8,
+    m: &ScalarWords,
 ) {
-    unsafe {
-        s[A0] = s[A0].wrapping_add(s[B0]).wrapping_add(read_u32_le(m, X0));
-        s[A1] = s[A1].wrapping_add(s[B1]).wrapping_add(read_u32_le(m, X1));
-        s[A2] = s[A2].wrapping_add(s[B2]).wrapping_add(read_u32_le(m, X2));
-        s[A3] = s[A3].wrapping_add(s[B3]).wrapping_add(read_u32_le(m, X3));
-        s[D0] = (s[D0] ^ s[A0]).rotate_right(16);
-        s[D1] = (s[D1] ^ s[A1]).rotate_right(16);
-        s[D2] = (s[D2] ^ s[A2]).rotate_right(16);
-        s[D3] = (s[D3] ^ s[A3]).rotate_right(16);
-        s[C0] = s[C0].wrapping_add(s[D0]);
-        s[C1] = s[C1].wrapping_add(s[D1]);
-        s[C2] = s[C2].wrapping_add(s[D2]);
-        s[C3] = s[C3].wrapping_add(s[D3]);
-        s[B0] = (s[B0] ^ s[C0]).rotate_right(12);
-        s[B1] = (s[B1] ^ s[C1]).rotate_right(12);
-        s[B2] = (s[B2] ^ s[C2]).rotate_right(12);
-        s[B3] = (s[B3] ^ s[C3]).rotate_right(12);
-        s[A0] = s[A0].wrapping_add(s[B0]).wrapping_add(read_u32_le(m, Y0));
-        s[A1] = s[A1].wrapping_add(s[B1]).wrapping_add(read_u32_le(m, Y1));
-        s[A2] = s[A2].wrapping_add(s[B2]).wrapping_add(read_u32_le(m, Y2));
-        s[A3] = s[A3].wrapping_add(s[B3]).wrapping_add(read_u32_le(m, Y3));
-        s[D0] = (s[D0] ^ s[A0]).rotate_right(8);
-        s[D1] = (s[D1] ^ s[A1]).rotate_right(8);
-        s[D2] = (s[D2] ^ s[A2]).rotate_right(8);
-        s[D3] = (s[D3] ^ s[A3]).rotate_right(8);
-        s[C0] = s[C0].wrapping_add(s[D0]);
-        s[C1] = s[C1].wrapping_add(s[D1]);
-        s[C2] = s[C2].wrapping_add(s[D2]);
-        s[C3] = s[C3].wrapping_add(s[D3]);
-        s[B0] = (s[B0] ^ s[C0]).rotate_right(7);
-        s[B1] = (s[B1] ^ s[C1]).rotate_right(7);
-        s[B2] = (s[B2] ^ s[C2]).rotate_right(7);
-        s[B3] = (s[B3] ^ s[C3]).rotate_right(7);
-    }
+    s[A0] = m.add::<X0>(s[A0]).wrapping_add(s[B0]);
+    s[A1] = m.add::<X1>(s[A1]).wrapping_add(s[B1]);
+    s[A2] = m.add::<X2>(s[A2]).wrapping_add(s[B2]);
+    s[A3] = m.add::<X3>(s[A3]).wrapping_add(s[B3]);
+    s[D0] = (s[D0] ^ s[A0]).rotate_right(16);
+    s[D1] = (s[D1] ^ s[A1]).rotate_right(16);
+    s[D2] = (s[D2] ^ s[A2]).rotate_right(16);
+    s[D3] = (s[D3] ^ s[A3]).rotate_right(16);
+    s[C0] = s[C0].wrapping_add(s[D0]);
+    s[C1] = s[C1].wrapping_add(s[D1]);
+    s[C2] = s[C2].wrapping_add(s[D2]);
+    s[C3] = s[C3].wrapping_add(s[D3]);
+    s[B0] = (s[B0] ^ s[C0]).rotate_right(12);
+    s[B1] = (s[B1] ^ s[C1]).rotate_right(12);
+    s[B2] = (s[B2] ^ s[C2]).rotate_right(12);
+    s[B3] = (s[B3] ^ s[C3]).rotate_right(12);
+    s[A0] = m.add::<Y0>(s[A0]).wrapping_add(s[B0]);
+    s[A1] = m.add::<Y1>(s[A1]).wrapping_add(s[B1]);
+    s[A2] = m.add::<Y2>(s[A2]).wrapping_add(s[B2]);
+    s[A3] = m.add::<Y3>(s[A3]).wrapping_add(s[B3]);
+    s[D0] = (s[D0] ^ s[A0]).rotate_right(8);
+    s[D1] = (s[D1] ^ s[A1]).rotate_right(8);
+    s[D2] = (s[D2] ^ s[A2]).rotate_right(8);
+    s[D3] = (s[D3] ^ s[A3]).rotate_right(8);
+    s[C0] = s[C0].wrapping_add(s[D0]);
+    s[C1] = s[C1].wrapping_add(s[D1]);
+    s[C2] = s[C2].wrapping_add(s[D2]);
+    s[C3] = s[C3].wrapping_add(s[D3]);
+    s[B0] = (s[B0] ^ s[C0]).rotate_right(7);
+    s[B1] = (s[B1] ^ s[C1]).rotate_right(7);
+    s[B2] = (s[B2] ^ s[C2]).rotate_right(7);
+    s[B3] = (s[B3] ^ s[C3]).rotate_right(7);
 }
 
 #[inline(always)]
@@ -1043,10 +1059,25 @@ unsafe fn nhalf<
         v[A1] = vaddq_u32(vaddq_u32(v[A1], v[B1]), m[Y1]);
         v[A2] = vaddq_u32(vaddq_u32(v[A2], v[B2]), m[Y2]);
         v[A3] = vaddq_u32(vaddq_u32(v[A3], v[B3]), m[Y3]);
-        v[D0] = rotate8_tbl(veorq_u32(v[D0], v[A0]), tbl);
-        v[D1] = rotate8_tbl(veorq_u32(v[D1], v[A1]), tbl);
-        v[D2] = rotate8_tbl(veorq_u32(v[D2], v[A2]), tbl);
-        v[D3] = rotate8_tbl(veorq_u32(v[D3], v[A3]), tbl);
+        // Issue the four independent byte rotations against one mask operand.
+        // Otherwise register allocation reloads that mask between TBLs.
+        let mut x0 = veorq_u32(v[D0], v[A0]);
+        let mut x1 = veorq_u32(v[D1], v[A1]);
+        let mut x2 = veorq_u32(v[D2], v[A2]);
+        let mut x3 = veorq_u32(v[D3], v[A3]);
+        core::arch::asm!(
+            "tbl {x0:v}.16b, {{{x0:v}.16b}}, {tbl:v}.16b",
+            "tbl {x1:v}.16b, {{{x1:v}.16b}}, {tbl:v}.16b",
+            "tbl {x2:v}.16b, {{{x2:v}.16b}}, {tbl:v}.16b",
+            "tbl {x3:v}.16b, {{{x3:v}.16b}}, {tbl:v}.16b",
+            x0 = inout(vreg) x0, x1 = inout(vreg) x1,
+            x2 = inout(vreg) x2, x3 = inout(vreg) x3, tbl = in(vreg) tbl,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+        v[D0] = x0;
+        v[D1] = x1;
+        v[D2] = x2;
+        v[D3] = x3;
         v[C0] = vaddq_u32(v[C0], v[D0]);
         v[C1] = vaddq_u32(v[C1], v[D1]);
         v[C2] = vaddq_u32(v[C2], v[D2]);
@@ -1058,105 +1089,89 @@ unsafe fn nhalf<
     }
 }
 
+// One four-lane vector state and one integer state share the round schedule.
+// Finishing each pair before starting the second keeps both execution engines
+// active without spilling a second vector state throughout all seven rounds.
 #[inline(always)]
-unsafe fn step_col_1sr<
-    const N0: usize, const N1: usize, const N2: usize, const N3: usize,
-    const N4: usize, const N5: usize, const N6: usize, const N7: usize,
-    const C0: usize, const C1: usize, const C2: usize, const C3: usize,
-    const C4: usize, const C5: usize, const C6: usize, const C7: usize,
-    const C8: usize, const C9: usize, const C10: usize, const C11: usize,
-    const C12: usize, const C13: usize, const C14: usize, const C15: usize,
->(
-    v0: &mut [uint32x4_t; 16],
-    v1: &mut [uint32x4_t; 16],
-    m0: &[uint32x4_t; 16],
-    m1: &[uint32x4_t; 16],
-    s: &mut [u32; 16],
-    sm: *const u8,
-    tbl: uint8x16_t,
+unsafe fn compress_4n_1s(
+    v: &mut [uint32x4_t; 16], m: &[uint32x4_t; 16],
+    cv: &mut [u32; 8], ptr: *const u8, flags: u32, tbl: uint8x16_t,
 ) {
     unsafe {
-        nhalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, N0,N1,N2,N3,N4,N5,N6,N7>(v0, m0, tbl);
-        shalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, C0,C1,C2,C3,C4,C5,C6,C7>(s, sm);
-        hybrid_fence(&mut v0[0], &mut s[0]);
-        nhalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, N0,N1,N2,N3,N4,N5,N6,N7>(v1, m1, tbl);
-        shalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, C8,C9,C10,C11,C12,C13,C14,C15>(s, sm);
-        hybrid_fence(&mut v1[0], &mut s[0]);
-    }
-}
-
-#[inline(always)]
-unsafe fn step_diag_1sr<
-    const N8: usize, const N9: usize, const N10: usize, const N11: usize,
-    const N12: usize, const N13: usize, const N14: usize, const N15: usize,
-    const C0: usize, const C1: usize, const C2: usize, const C3: usize,
-    const C4: usize, const C5: usize, const C6: usize, const C7: usize,
-    const C8: usize, const C9: usize, const C10: usize, const C11: usize,
-    const C12: usize, const C13: usize, const C14: usize, const C15: usize,
->(
-    v0: &mut [uint32x4_t; 16],
-    v1: &mut [uint32x4_t; 16],
-    m0: &[uint32x4_t; 16],
-    m1: &[uint32x4_t; 16],
-    s: &mut [u32; 16],
-    sm: *const u8,
-    tbl: uint8x16_t,
-) {
-    unsafe {
-        nhalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, N8,N9,N10,N11,N12,N13,N14,N15>(v0, m0, tbl);
-        shalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, C0,C1,C2,C3,C4,C5,C6,C7>(s, sm);
-        hybrid_fence(&mut v0[0], &mut s[0]);
-        nhalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, N8,N9,N10,N11,N12,N13,N14,N15>(v1, m1, tbl);
-        shalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, C8,C9,C10,C11,C12,C13,C14,C15>(s, sm);
-        hybrid_fence(&mut v1[0], &mut s[0]);
-    }
-}
-
-#[inline(always)]
-unsafe fn compress_8n_2s_blocks(
-    v0: &mut [uint32x4_t; 16],
-    v1: &mut [uint32x4_t; 16],
-    m0: &[uint32x4_t; 16],
-    m1: &[uint32x4_t; 16],
-    cva: &mut [u32; 8],
-    pa: *const u8,
-    fla: u32,
-    cvb: &mut [u32; 8],
-    pb: *const u8,
-    flb: u32,
-    tbl: uint8x16_t,
-) {
-    unsafe {
+        let words = ScalarWords::load(ptr);
         let mut s = [
-            cva[0], cva[1], cva[2], cva[3], cva[4], cva[5], cva[6], cva[7],
-            IV[0], IV[1], IV[2], IV[3], 0, 0, 64, fla,
+            cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+            IV[0], IV[1], IV[2], IV[3], 0, 0, 64, flags,
         ];
-        step_col_1sr::<0,1,2,3,4,5,6,7, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15>(v0, v1, m0, m1, &mut s, pa, tbl);
-        step_diag_1sr::<8,9,10,11,12,13,14,15, 2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8>(v0, v1, m0, m1, &mut s, pa, tbl);
-        step_col_1sr::<2,6,3,10,7,0,4,13, 3,4,10,12,13,2,7,14,6,5,9,0,11,15,8,1>(v0, v1, m0, m1, &mut s, pa, tbl);
-        step_diag_1sr::<1,11,12,5,9,14,15,8, 10,7,12,9,14,3,13,15,4,0,11,2,5,8,1,6>(v0, v1, m0, m1, &mut s, pa, tbl);
-        step_col_1sr::<3,4,10,12,13,2,7,14, 12,13,9,11,15,10,14,8,7,2,5,3,0,1,6,4>(v0, v1, m0, m1, &mut s, pa, tbl);
-        step_diag_1sr::<6,5,9,0,11,15,8,1, 9,14,11,5,8,12,15,1,13,3,0,10,2,6,4,7>(v0, v1, m0, m1, &mut s, pa, tbl);
-        step_col_1sr::<10,7,12,9,14,3,13,15, 11,15,5,0,1,9,8,6,14,10,2,12,3,4,7,13>(v0, v1, m0, m1, &mut s, pa, tbl);
-        for i in 0..8 {
-            cva[i] = s[i] ^ s[i + 8];
+        macro_rules! half {
+            ([$($state:literal),+], [$($word:expr),+]) => {{
+                nhalf::<$($state,)+ $({ $word as usize }),+>(v, m, tbl);
+                shalf::<$($state,)+ $({ $word as usize }),+>(&mut s, &words);
+                hybrid_fence(&mut v[0], &mut s[0]);
+            }};
         }
-
-        s = [
-            cvb[0], cvb[1], cvb[2], cvb[3], cvb[4], cvb[5], cvb[6], cvb[7],
-            IV[0], IV[1], IV[2], IV[3], 0, 0, 64, flb,
-        ];
-        step_diag_1sr::<4,0,11,2,5,8,1,6, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15>(v0, v1, m0, m1, &mut s, pb, tbl);
-        step_col_1sr::<12,13,9,11,15,10,14,8, 2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8>(v0, v1, m0, m1, &mut s, pb, tbl);
-        step_diag_1sr::<7,2,5,3,0,1,6,4, 3,4,10,12,13,2,7,14,6,5,9,0,11,15,8,1>(v0, v1, m0, m1, &mut s, pb, tbl);
-        step_col_1sr::<9,14,11,5,8,12,15,1, 10,7,12,9,14,3,13,15,4,0,11,2,5,8,1,6>(v0, v1, m0, m1, &mut s, pb, tbl);
-        step_diag_1sr::<13,3,0,10,2,6,4,7, 12,13,9,11,15,10,14,8,7,2,5,3,0,1,6,4>(v0, v1, m0, m1, &mut s, pb, tbl);
-        step_col_1sr::<11,15,5,0,1,9,8,6, 9,14,11,5,8,12,15,1,13,3,0,10,2,6,4,7>(v0, v1, m0, m1, &mut s, pb, tbl);
-        step_diag_1sr::<14,10,2,12,3,4,7,13, 11,15,5,0,1,9,8,6,14,10,2,12,3,4,7,13>(v0, v1, m0, m1, &mut s, pb, tbl);
+        macro_rules! round {
+            ($r:literal) => {{
+                const M: [u8; 16] = MSG_SCHEDULE[$r];
+                half!([0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15],
+                      [M[0], M[1], M[2], M[3], M[4], M[5], M[6], M[7]]);
+                half!([0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14],
+                      [M[8], M[9], M[10], M[11], M[12], M[13], M[14], M[15]]);
+            }};
+        }
+        round!(0);
+        round!(1);
+        round!(2);
+        round!(3);
+        round!(4);
+        round!(5);
+        round!(6);
         for i in 0..8 {
-            cvb[i] = s[i] ^ s[i + 8];
+            cv[i] = s[i] ^ s[i + 8];
         }
     }
+}
+
+/// Hash the complete ten-input groups. Their two five-input halves each use
+/// both the vector and scalar pipelines and have consecutive inputs and outputs.
+#[inline(never)]
+fn hash_tens<const BYTES: usize>(data: &[u8], out: &mut [[u8; 32]], flags: u32) -> usize {
+    let count = out.len() / 10 * 10;
+    let input = &data[..count * BYTES];
+    unsafe {
+        let iv = IV.map(|x| vdupq_n_u32(x));
+        let zero = vdupq_n_u32(0);
+        let tbl = vld1q_u8(ROT8_TBL_BYTES.as_ptr());
+        for (rows, hashes) in input.chunks_exact(5 * BYTES).zip(out.chunks_exact_mut(5)) {
+            let mut cv = iv;
+            let mut scalar_cv = IV;
+            for offset in (0..BYTES).step_by(64) {
+                let block_flags = if BYTES == 64 {
+                    flags
+                } else if offset == 0 {
+                    1 // CHUNK_START
+                } else if offset + 64 == BYTES {
+                    2 // CHUNK_END
+                } else {
+                    0
+                };
+                let mut v = [
+                    cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+                    iv[0], iv[1], iv[2], iv[3], zero, zero, vdupq_n_u32(64), vdupq_n_u32(block_flags),
+                ];
+                let block = rows.as_ptr().add(offset);
+                let mut m = [zero; 16];
+                transpose_block4_strided(block, BYTES, &mut m);
+                compress_4n_1s(&mut v, &m, &mut scalar_cv, block.add(4 * BYTES), block_flags, tbl);
+                for i in 0..8 {
+                    cv[i] = veorq_u32(v[i], v[i + 8]);
+                }
+            }
+            store_cv4_arr(&cv, hashes.as_mut_ptr().cast());
+            write_cv_scalar(&scalar_cv, hashes[4].as_mut_ptr());
+        }
+    }
+    count
 }
 
 #[inline(never)]
@@ -1210,26 +1225,114 @@ unsafe fn compress_2n_7r(
 #[inline(never)]
 unsafe fn compress_scalar_block(cv: &mut [u32; 8], ptr: *const u8, flags: u32) {
     unsafe {
+        let words = ScalarWords::load(ptr);
         let mut s = [
             cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
             IV[0], IV[1], IV[2], IV[3], 0, 0, 64, flags,
         ];
-        shalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 0,1,2,3,4,5,6,7>(&mut s, ptr);
-        shalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 8,9,10,11,12,13,14,15>(&mut s, ptr);
-        shalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 2,6,3,10,7,0,4,13>(&mut s, ptr);
-        shalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 1,11,12,5,9,14,15,8>(&mut s, ptr);
-        shalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 3,4,10,12,13,2,7,14>(&mut s, ptr);
-        shalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 6,5,9,0,11,15,8,1>(&mut s, ptr);
-        shalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 10,7,12,9,14,3,13,15>(&mut s, ptr);
-        shalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 4,0,11,2,5,8,1,6>(&mut s, ptr);
-        shalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 12,13,9,11,15,10,14,8>(&mut s, ptr);
-        shalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 7,2,5,3,0,1,6,4>(&mut s, ptr);
-        shalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 9,14,11,5,8,12,15,1>(&mut s, ptr);
-        shalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 13,3,0,10,2,6,4,7>(&mut s, ptr);
-        shalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 11,15,5,0,1,9,8,6>(&mut s, ptr);
-        shalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 14,10,2,12,3,4,7,13>(&mut s, ptr);
+        shalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 0,1,2,3,4,5,6,7>(&mut s, &words);
+        shalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 8,9,10,11,12,13,14,15>(&mut s, &words);
+        shalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 2,6,3,10,7,0,4,13>(&mut s, &words);
+        shalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 1,11,12,5,9,14,15,8>(&mut s, &words);
+        shalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 3,4,10,12,13,2,7,14>(&mut s, &words);
+        shalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 6,5,9,0,11,15,8,1>(&mut s, &words);
+        shalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 10,7,12,9,14,3,13,15>(&mut s, &words);
+        shalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 4,0,11,2,5,8,1,6>(&mut s, &words);
+        shalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 12,13,9,11,15,10,14,8>(&mut s, &words);
+        shalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 7,2,5,3,0,1,6,4>(&mut s, &words);
+        shalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 9,14,11,5,8,12,15,1>(&mut s, &words);
+        shalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 13,3,0,10,2,6,4,7>(&mut s, &words);
+        shalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 11,15,5,0,1,9,8,6>(&mut s, &words);
+        shalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 14,10,2,12,3,4,7,13>(&mut s, &words);
         for i in 0..8 {
             cv[i] = s[i] ^ s[i + 8];
+        }
+    }
+}
+
+// Each 64-bit lane holds two copies of one message word. ADD.4S keeps
+// the copies equal modulo 2^32; XAR.2D then XORs and rotates both copies
+// by the required 32-bit distance in a single instruction.
+#[cfg(target_feature = "sha3")]
+#[inline(always)]
+unsafe fn pair_g(v: &mut [uint32x4_t; 16], a: usize, b: usize, c: usize, d: usize,
+                 x: uint32x4_t, y: uint32x4_t) {
+    #[inline(always)]
+    unsafe fn xr<const R: i32>(x: uint32x4_t, y: uint32x4_t) -> uint32x4_t {
+        unsafe { vreinterpretq_u32_u64(vxarq_u64::<R>(vreinterpretq_u64_u32(x), vreinterpretq_u64_u32(y))) }
+    }
+    unsafe {
+        v[a] = vaddq_u32(vaddq_u32(v[a], x), v[b]);
+        v[d] = xr::<16>(v[d], v[a]);
+        v[c] = vaddq_u32(v[c], v[d]);
+        v[b] = xr::<12>(v[b], v[c]);
+        v[a] = vaddq_u32(vaddq_u32(v[a], y), v[b]);
+        v[d] = xr::<8>(v[d], v[a]);
+        v[c] = vaddq_u32(v[c], v[d]);
+        v[b] = xr::<7>(v[b], v[c]);
+    }
+}
+
+/// Hash two complete adjacent inputs, writing their two 32-byte CVs.
+#[cfg(target_feature = "sha3")]
+#[inline(never)]
+unsafe fn hash_two<const BYTES: usize>(inp: *const u8, out: *mut u8, flags: u32) {
+    unsafe {
+        let iv = IV.map(|x| vdupq_n_u32(x));
+        let mut cv = iv;
+        let zero = vdupq_n_u32(0);
+        for offset in (0..BYTES).step_by(64) {
+            let f = if BYTES == 64 {
+                flags
+            } else if offset == 0 {
+                1
+            } else if offset + 64 == BYTES {
+                2
+            } else {
+                0
+            };
+            let mut v = [cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+                iv[0], iv[1], iv[2], iv[3], zero, zero, vdupq_n_u32(64), vdupq_n_u32(f)];
+            let mut m = [zero; 16];
+            for (i, words) in m.chunks_exact_mut(4).enumerate() {
+                let p = inp.add(offset + i * 16);
+                let a = vreinterpretq_u32_u8(vld1q_u8(p));
+                let b = vreinterpretq_u32_u8(vld1q_u8(p.add(BYTES)));
+                let lo = vzip1q_u32(a, b);
+                let hi = vzip2q_u32(a, b);
+                words.copy_from_slice(&[vzip1q_u32(lo, lo), vzip2q_u32(lo, lo),
+                                        vzip1q_u32(hi, hi), vzip2q_u32(hi, hi)]);
+            }
+            macro_rules! round {
+                ($r:literal) => {{
+                    const S: [u8; 16] = MSG_SCHEDULE[$r];
+                    macro_rules! g {
+                        ($a:literal, $b:literal, $c:literal, $d:literal, $i:literal) => {
+                            pair_g(&mut v, $a, $b, $c, $d, m[S[$i] as usize], m[S[$i + 1] as usize])
+                        };
+                    }
+                    g!(0, 4, 8, 12, 0);  g!(1, 5, 9, 13, 2);
+                    g!(2, 6, 10, 14, 4); g!(3, 7, 11, 15, 6);
+                    g!(0, 5, 10, 15, 8); g!(1, 6, 11, 12, 10);
+                    g!(2, 7, 8, 13, 12); g!(3, 4, 9, 14, 14);
+                }};
+            }
+            round!(0);
+            round!(1);
+            round!(2);
+            round!(3);
+            round!(4);
+            round!(5);
+            round!(6);
+            for i in 0..8 {
+                cv[i] = veorq_u32(v[i], v[i + 8]);
+            }
+        }
+        for (i, words) in cv.chunks_exact(4).enumerate() {
+            let ab = vuzp1q_u32(words[0], words[1]);
+            let cd = vuzp1q_u32(words[2], words[3]);
+            vst1q_u8(out.add(i * 16), vreinterpretq_u8_u32(vuzp1q_u32(ab, cd)));
+            vst1q_u8(out.add(32 + i * 16), vreinterpretq_u8_u32(vuzp2q_u32(ab, cd)));
         }
     }
 }
@@ -1237,7 +1340,7 @@ unsafe fn compress_scalar_block(cv: &mut [u32; 8], ptr: *const u8, flags: u32) {
 #[inline(never)]
 fn hash_leaf1024_hybrid(data: &[u8], out: &mut [[u8; 32]]) -> usize {
     let n = out.len();
-    let mut done = 0usize;
+    let mut done = if n >= 10 { hash_tens::<1024>(data, out, 0) } else { 0 };
     unsafe {
         let tbl = vld1q_u8(ROT8_TBL_BYTES.as_ptr());
         let zero = vdupq_n_u32(0);
@@ -1246,48 +1349,6 @@ fn hash_leaf1024_hybrid(data: &[u8], out: &mut [[u8; 32]]) -> usize {
             vdupq_n_u32(IV[0]), vdupq_n_u32(IV[1]), vdupq_n_u32(IV[2]), vdupq_n_u32(IV[3]),
             vdupq_n_u32(IV[4]), vdupq_n_u32(IV[5]), vdupq_n_u32(IV[6]), vdupq_n_u32(IV[7]),
         ];
-        while done + 10 <= n {
-            let in0 = data.as_ptr().add(done * 1024);
-            let in1 = in0.add(4 * 1024);
-            let pa = in0.add(8 * 1024);
-            let pb = in0.add(9 * 1024);
-            let mut cv0 = iv;
-            let mut cv1 = iv;
-            let mut cva = IV;
-            let mut cvb = IV;
-            for b in 0..16usize {
-                let mut m0 = [zero; 16];
-                let mut m1 = [zero; 16];
-                transpose_block4_strided(in0.add(b * 64), 1024, &mut m0);
-                transpose_block4_strided(in1.add(b * 64), 1024, &mut m1);
-                let fls = if b == 0 { 1u32 } else if b == 15 { 2u32 } else { 0u32 };
-                let fl = vdupq_n_u32(fls);
-                let mut v0 = [
-                    cv0[0], cv0[1], cv0[2], cv0[3], cv0[4], cv0[5], cv0[6], cv0[7],
-                    iv[0], iv[1], iv[2], iv[3], zero, zero, blen, fl,
-                ];
-                let mut v1 = [
-                    cv1[0], cv1[1], cv1[2], cv1[3], cv1[4], cv1[5], cv1[6], cv1[7],
-                    iv[0], iv[1], iv[2], iv[3], zero, zero, blen, fl,
-                ];
-                compress_8n_2s_blocks(
-                    &mut v0, &mut v1, &m0, &m1,
-                    &mut cva, pa.add(b * 64), fls,
-                    &mut cvb, pb.add(b * 64), fls,
-                    tbl,
-                );
-                for i in 0..8 {
-                    cv0[i] = veorq_u32(v0[i], v0[i + 8]);
-                    cv1[i] = veorq_u32(v1[i], v1[i + 8]);
-                }
-            }
-            let out_ptr = out.as_mut_ptr().cast::<u8>().add(done * 32);
-            store_cv4_arr(&cv0, out_ptr);
-            store_cv4_arr(&cv1, out_ptr.add(4 * 32));
-            write_cv_scalar(&cva, out_ptr.add(8 * 32));
-            write_cv_scalar(&cvb, out_ptr.add(9 * 32));
-            done += 10;
-        }
         if done + 8 <= n {
             flock_blake3_hash8_neon_1024(
                 data.as_ptr().add(done * 1024),
@@ -1315,6 +1376,11 @@ fn hash_leaf1024_hybrid(data: &[u8], out: &mut [[u8; 32]]) -> usize {
             store_cv4_arr(&cv, out.as_mut_ptr().cast::<u8>().add(done * 32));
             done += 4;
         }
+        #[cfg(target_feature = "sha3")]
+        if n - done >= 2 {
+            hash_two::<1024>(data.as_ptr().add(done * 1024), out.as_mut_ptr().add(done).cast(), 0);
+            done += 2;
+        }
         while done < n {
             let inp = data.as_ptr().add(done * 1024);
             let mut cv = IV;
@@ -1332,7 +1398,7 @@ fn hash_leaf1024_hybrid(data: &[u8], out: &mut [[u8; 32]]) -> usize {
 #[inline(never)]
 fn hash_leaf128_hybrid(data: &[u8], out: &mut [[u8; 32]]) -> usize {
     let n = out.len();
-    let mut done = 0usize;
+    let mut done = if n >= 10 { hash_tens::<128>(data, out, 0) } else { 0 };
     unsafe {
         let tbl = vld1q_u8(ROT8_TBL_BYTES.as_ptr());
         let zero = vdupq_n_u32(0);
@@ -1347,45 +1413,6 @@ fn hash_leaf128_hybrid(data: &[u8], out: &mut [[u8; 32]]) -> usize {
             iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7],
             iv[0], iv[1], iv[2], iv[3], zero, zero, blen, f1,
         ];
-        while done + 10 <= n {
-            let inp = data.as_ptr().add(done * 128);
-            let mut m0 = [zero; 16];
-            let mut m1 = [zero; 16];
-            transpose_block4_strided(inp, 128, &mut m0);
-            transpose_block4_strided(inp.add(4 * 128), 128, &mut m1);
-            let mut v0 = init0;
-            let mut v1 = init0;
-            let mut cva = IV;
-            let mut cvb = IV;
-            compress_8n_2s_blocks(
-                &mut v0, &mut v1, &m0, &m1,
-                &mut cva, inp.add(8 * 128), 1,
-                &mut cvb, inp.add(9 * 128), 1,
-                tbl,
-            );
-            for i in 0..8 {
-                v0[i] = veorq_u32(v0[i], v0[i + 8]);
-                v1[i] = veorq_u32(v1[i], v1[i + 8]);
-            }
-            v0[8] = iv[0]; v0[9] = iv[1]; v0[10] = iv[2]; v0[11] = iv[3];
-            v0[12] = zero; v0[13] = zero; v0[14] = blen; v0[15] = f2;
-            v1[8] = iv[0]; v1[9] = iv[1]; v1[10] = iv[2]; v1[11] = iv[3];
-            v1[12] = zero; v1[13] = zero; v1[14] = blen; v1[15] = f2;
-            transpose_block4_strided(inp.add(64), 128, &mut m0);
-            transpose_block4_strided(inp.add(4 * 128 + 64), 128, &mut m1);
-            compress_8n_2s_blocks(
-                &mut v0, &mut v1, &m0, &m1,
-                &mut cva, inp.add(8 * 128 + 64), 2,
-                &mut cvb, inp.add(9 * 128 + 64), 2,
-                tbl,
-            );
-            let out_ptr = out.as_mut_ptr().cast::<u8>().add(done * 32);
-            store_cv4(&mut v0, out_ptr);
-            store_cv4(&mut v1, out_ptr.add(4 * 32));
-            write_cv_scalar(&cva, out_ptr.add(8 * 32));
-            write_cv_scalar(&cvb, out_ptr.add(9 * 32));
-            done += 10;
-        }
         if done + 8 <= n {
             let inp = data.as_ptr().add(done * 128);
             let mut m0 = [zero; 16];
@@ -1427,6 +1454,11 @@ fn hash_leaf128_hybrid(data: &[u8], out: &mut [[u8; 32]]) -> usize {
             store_cv4(&mut v, out.as_mut_ptr().cast::<u8>().add(done * 32));
             done += 4;
         }
+        #[cfg(target_feature = "sha3")]
+        if n - done >= 2 {
+            hash_two::<128>(data.as_ptr().add(done * 128), out.as_mut_ptr().add(done).cast(), 0);
+            done += 2;
+        }
         while done < n {
             let inp = data.as_ptr().add(done * 128);
             let mut cv = IV;
@@ -1442,7 +1474,7 @@ fn hash_leaf128_hybrid(data: &[u8], out: &mut [[u8; 32]]) -> usize {
 #[inline(never)]
 fn hash_block64_hybrid(data: &[u8], out: &mut [[u8; 32]], flags: u32) -> usize {
     let n = out.len();
-    let mut done = 0usize;
+    let mut done = if n >= 10 { hash_tens::<64>(data, out, flags) } else { 0 };
     unsafe {
         let tbl = vld1q_u8(ROT8_TBL_BYTES.as_ptr());
         let zero = vdupq_n_u32(0);
@@ -1456,29 +1488,6 @@ fn hash_block64_hybrid(data: &[u8], out: &mut [[u8; 32]], flags: u32) -> usize {
             iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7],
             iv[0], iv[1], iv[2], iv[3], zero, zero, blen, fl_v,
         ];
-        while done + 10 <= n {
-            let inp = data.as_ptr().add(done * 64);
-            let mut m0 = [zero; 16];
-            let mut m1 = [zero; 16];
-            transpose_parent4(inp, &mut m0);
-            transpose_parent4(inp.add(4 * 64), &mut m1);
-            let mut v0 = init;
-            let mut v1 = init;
-            let mut cva = IV;
-            let mut cvb = IV;
-            compress_8n_2s_blocks(
-                &mut v0, &mut v1, &m0, &m1,
-                &mut cva, inp.add(8 * 64), flags,
-                &mut cvb, inp.add(9 * 64), flags,
-                tbl,
-            );
-            let out_ptr = out.as_mut_ptr().cast::<u8>().add(done * 32);
-            store_cv4(&mut v0, out_ptr);
-            store_cv4(&mut v1, out_ptr.add(4 * 32));
-            write_cv_scalar(&cva, out_ptr.add(8 * 32));
-            write_cv_scalar(&cvb, out_ptr.add(9 * 32));
-            done += 10;
-        }
         if done + 8 <= n {
             let inp = data.as_ptr().add(done * 64);
             let mut m0 = [zero; 16];
@@ -1501,6 +1510,11 @@ fn hash_block64_hybrid(data: &[u8], out: &mut [[u8; 32]], flags: u32) -> usize {
             compress_1n_7r(&mut v, &m, tbl);
             store_cv4(&mut v, out.as_mut_ptr().cast::<u8>().add(done * 32));
             done += 4;
+        }
+        #[cfg(target_feature = "sha3")]
+        if n - done >= 2 {
+            hash_two::<64>(data.as_ptr().add(done * 64), out.as_mut_ptr().add(done).cast(), flags);
+            done += 2;
         }
         while done < n {
             let inp = data.as_ptr().add(done * 64);
