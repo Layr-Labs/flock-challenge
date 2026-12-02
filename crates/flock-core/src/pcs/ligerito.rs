@@ -4427,15 +4427,17 @@ fn transform_active_window(
     window_index: usize,
     prefix_k: usize,
     log_d: usize,
+    sorted_positions: Option<&[usize]>,
 ) {
     #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
     let use_neon = pcs_c2_neon_enabled();
+    let window_len = window.len();
     for s in 0..prefix_k {
         let layer = log_d - 1 - s;
         let half = 1usize << s;
         let block_size = half << 1;
         let nblocks = window.len() / block_size;
-        for block in 0..nblocks {
+        let mut transform_block = |block: usize| {
             let twiddle = ntt.twiddle(layer, (window_index << (prefix_k - s - 1)) + block);
             let base = block * block_size;
             #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
@@ -4472,7 +4474,7 @@ fn transform_active_window(
                         row += 4;
                     }
                 }
-                continue;
+                return;
             }
             for row in 0..half {
                 let top = window[base + row];
@@ -4481,6 +4483,20 @@ fn transform_active_window(
                 window[base + row] = sum;
                 window[base + row + half] = twiddle * sum + bottom;
             }
+        };
+        if let Some(positions) = sorted_positions {
+            // Earlier layers only mix entries inside this block. A block
+            // without a scattered input still consists entirely of zeros.
+            let mut previous = None;
+            for &position in positions {
+                let block = (position & (window_len - 1)) >> (s + 1);
+                if previous != Some(block) {
+                    transform_block(block);
+                    previous = Some(block);
+                }
+            }
+        } else {
+            (0..nblocks).for_each(transform_block);
         }
     }
 }
@@ -4550,7 +4566,7 @@ fn transform_active_windows(
                     values[input],
                 );
             } else {
-                transform_active_window(ntt, window, group.window_index, prefix_k, log_d);
+                transform_active_window(ntt, window, group.window_index, prefix_k, log_d, None);
             }
         });
 }
@@ -4626,6 +4642,10 @@ fn densify_active_windows_fused_first_3layer(
     log_d: usize,
     prefix_k: usize,
 ) -> Vec<F128> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if crate::env_once_sweep!(std::env::var_os("FLOCK_NO_DENSIFY_PREP").is_none()) {
+        return densify_c2_windows_prepared_first_3layer(ntt, arena, groups, log_d, prefix_k);
+    }
     // Off AES aarch64 the kept prepared rows are these plain rows.
     #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
     let kept = log_d
@@ -6340,15 +6360,9 @@ fn give_c2_window_arena(mut arena: Vec<F128>) {
     }
 }
 
-/// [`expand_singleton_window`] without the zero-filled window: at layer `s`
-/// the seed's `2^(s+1)` block holds the previous layer's values in the half
-/// that contains the seed and (logically) zeros in the other half, so each
-/// butterfly has one zero input. With a zero bottom, `top + 0 = top` and
-/// `twiddle * top + 0 = twiddle * top`; with a zero top, `0 + bottom = bottom`
-/// and the bottom output is `twiddle * bottom + bottom`. Writing exactly
-/// those values produces the incumbent window bit for bit, reads only
-/// elements written earlier in this call, and writes every element of the
-/// window by the last layer (whose block is the whole window).
+/// Grow the live half in the final prefix. Either singleton input side
+/// produces the original value on top. Only the appended bottom half needs
+/// writing, with the original seed position determining its twiddle and side.
 fn expand_singleton_window_lean(
     ntt: &AdditiveNttF128,
     window: &mut [F128],
@@ -6360,15 +6374,14 @@ fn expand_singleton_window_lean(
 ) {
     #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
     let use_neon = pcs_c2_neon_enabled();
-    window[local_pos] = value;
+    window[0] = value;
+    let position = (window_index << prefix_k) + local_pos;
     for s in 0..prefix_k {
         let layer = log_d - 1 - s;
         let half = 1usize << s;
-        let block_size = half << 1;
-        let block = local_pos / block_size;
-        let twiddle = ntt.twiddle(layer, (window_index << (prefix_k - s - 1)) + block);
-        let base = block * block_size;
-        let (top, bottom) = window[base..base + block_size].split_at_mut(half);
+        let twiddle = ntt.twiddle(layer, position >> (s + 1));
+        let (top, rest) = window.split_at_mut(half);
+        let bottom = &mut rest[..half];
         #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
         if use_neon && half >= 4 {
             if local_pos & half == 0 {
@@ -6381,18 +6394,14 @@ fn expand_singleton_window_lean(
                 // SAFETY: `top` and `bottom` are disjoint slices of length `half` (multiple of 4).
                 unsafe {
                     let p = const_prep(core::mem::transmute::<F128, uint64x2_t>(tw1));
-                    let tp = top.as_mut_ptr();
+                    let tp = top.as_ptr();
                     let bp = bottom.as_mut_ptr();
                     let mut i = 0usize;
                     while i < half {
-                        let v0 = vld1q_u64(bp.add(i).cast::<u64>());
-                        let v1 = vld1q_u64(bp.add(i + 1).cast::<u64>());
-                        let v2 = vld1q_u64(bp.add(i + 2).cast::<u64>());
-                        let v3 = vld1q_u64(bp.add(i + 3).cast::<u64>());
-                        vst1q_u64(tp.add(i).cast::<u64>(), v0);
-                        vst1q_u64(tp.add(i + 1).cast::<u64>(), v1);
-                        vst1q_u64(tp.add(i + 2).cast::<u64>(), v2);
-                        vst1q_u64(tp.add(i + 3).cast::<u64>(), v3);
+                        let v0 = vld1q_u64(tp.add(i).cast::<u64>());
+                        let v1 = vld1q_u64(tp.add(i + 1).cast::<u64>());
+                        let v2 = vld1q_u64(tp.add(i + 2).cast::<u64>());
+                        let v3 = vld1q_u64(tp.add(i + 3).cast::<u64>());
                         vst1q_u64(bp.add(i).cast::<u64>(), mul_const_prep(p, v0));
                         vst1q_u64(bp.add(i + 1).cast::<u64>(), mul_const_prep(p, v1));
                         vst1q_u64(bp.add(i + 2).cast::<u64>(), mul_const_prep(p, v2));
@@ -6408,9 +6417,7 @@ fn expand_singleton_window_lean(
                 *b = twiddle * *t;
             }
         } else {
-            for (t, b) in top.iter_mut().zip(bottom.iter_mut()) {
-                let v = *b;
-                *t = v;
+            for (&v, b) in top.iter().zip(bottom.iter_mut()) {
                 *b = twiddle * v + v;
             }
         }
@@ -6453,7 +6460,14 @@ fn transform_active_windows_lean(
             for input_index in group.input_start..group.input_end {
                 window[positions[input_index] & window_mask] += values[input_index];
             }
-            transform_active_window(ntt, window, group.window_index, prefix_k, log_d);
+            transform_active_window(
+                ntt,
+                window,
+                group.window_index,
+                prefix_k,
+                log_d,
+                Some(&positions[group.input_start..group.input_end]),
+            );
         }
     };
     if pcs_slice4_enabled() {
@@ -6944,7 +6958,7 @@ fn transpose_forward_ntt_sparse_hashmap_impl(
         .into_par_iter()
         .with_min_len(small_ntt_min_jobs(window_len))
         .map(|(window_index, mut window)| {
-            transform_active_window(ntt, &mut window, window_index, prefix_k, log_d);
+            transform_active_window(ntt, &mut window, window_index, prefix_k, log_d, None);
             (window_index, window)
         })
         .collect();
@@ -7730,19 +7744,6 @@ mod l1_l2_ntt {
     }
 
     #[inline(always)]
-    unsafe fn store_pair_q(ptr: *mut F128, a: uint64x2_t, b: uint64x2_t) {
-        unsafe {
-            core::arch::asm!(
-                "stp {a:q}, {b:q}, [{ptr}]",
-                ptr = in(reg) ptr,
-                a = in(vreg) a,
-                b = in(vreg) b,
-                options(nostack, preserves_flags),
-            );
-        }
-    }
-
-    #[inline(always)]
     unsafe fn store_pair_q_adv(ptr: &mut *mut F128, a: uint64x2_t, b: uint64x2_t) {
         unsafe {
             core::arch::asm!(
@@ -7755,17 +7756,32 @@ mod l1_l2_ntt {
         }
     }
 
+    // Both ranges hold one disjoint eight-lane row. Encode the offsets in
+    // the pairs themselves. Only the write into the codeword is non-temporal.
     #[inline(always)]
-    unsafe fn store_pair_nt(dst: *mut F128, x: uint64x2_t, y: uint64x2_t) {
-        unsafe {
-            core::arch::asm!(
-                "stnp {x:q}, {y:q}, [{dst}]",
-                dst = in(reg) dst,
-                x = in(vreg) x,
-                y = in(vreg) y,
-                options(nostack, preserves_flags),
-            );
+    unsafe fn copy_staged_row<const NT: bool>(src: *const F128, dst: *mut F128) {
+        macro_rules! copy_with {
+            ($store:literal) => {
+                unsafe {
+                    core::arch::asm!(
+                        "ldp {a:q}, {b:q}, [{src}]",
+                        concat!($store, " {a:q}, {b:q}, [{dst}]"),
+                        "ldp {a:q}, {b:q}, [{src}, #32]",
+                        concat!($store, " {a:q}, {b:q}, [{dst}, #32]"),
+                        "ldp {a:q}, {b:q}, [{src}, #64]",
+                        concat!($store, " {a:q}, {b:q}, [{dst}, #64]"),
+                        "ldp {a:q}, {b:q}, [{src}, #96]",
+                        concat!($store, " {a:q}, {b:q}, [{dst}, #96]"),
+                        src = in(reg) src,
+                        dst = in(reg) dst,
+                        a = out(vreg) _,
+                        b = out(vreg) _,
+                        options(nostack, preserves_flags),
+                    );
+                }
+            };
         }
+        if NT { copy_with!("stnp"); } else { copy_with!("stp"); }
     }
 
     #[inline(always)]
@@ -7829,14 +7845,7 @@ mod l1_l2_ntt {
                 for i in 0..8usize {
                     let sr = out_buf.as_ptr().add(i * 8).cast::<F128>();
                     let dr = dst_b.add(off + i * step);
-                    let (a0, a1) = load_pair_q(sr);
-                    store_pair_nt(dr, a0, a1);
-                    let (a2, a3) = load_pair_q(sr.add(2));
-                    store_pair_nt(dr.add(2), a2, a3);
-                    let (a4, a5) = load_pair_q(sr.add(4));
-                    store_pair_nt(dr.add(4), a4, a5);
-                    let (a6, a7) = load_pair_q(sr.add(6));
-                    store_pair_nt(dr.add(6), a6, a7);
+                    copy_staged_row::<true>(sr, dr);
                 }
             }
         }
@@ -7865,14 +7874,7 @@ mod l1_l2_ntt {
                     for i in 0..8usize {
                         let s = src.add(off + i * step);
                         let d = in_buf.as_mut_ptr().add(rr * 64 + i * 8).cast::<F128>();
-                        let (a0, a1) = load_pair_q(s);
-                        store_pair_q(d, a0, a1);
-                        let (a2, a3) = load_pair_q(s.add(2));
-                        store_pair_q(d.add(2), a2, a3);
-                        let (a4, a5) = load_pair_q(s.add(4));
-                        store_pair_q(d.add(4), a4, a5);
-                        let (a6, a7) = load_pair_q(s.add(6));
-                        store_pair_q(d.add(6), a6, a7);
+                        copy_staged_row::<false>(s, d);
                     }
                 }
                 eval_staged_block::<true>(in_buf.as_ptr().cast(), dst_base, step, r0, &preps[0]);
@@ -11556,9 +11558,15 @@ fn direct_fold8_rest_claims_round0_range(
         #[cfg(target_feature = "sha3")]
         if super::ring_switch::rs_dual_eor3_enabled() {
             let banks = super::ring_switch::table_bank_ptrs(tables);
+            if super::ring_switch::rs_unscaled_enabled() {
+                return crate::field::f128_slice::round0_add_basis(f_out, b_out, |slot| {
+                    let elem = unsafe { *eq_lo.get_unchecked(slot) };
+                    unsafe { super::ring_switch::fold_one_slot_banks_mode::<true>(elem, &banks) }
+                });
+            }
             return crate::field::f128_slice::round0_add_basis(f_out, b_out, |slot| {
                 let elem = unsafe { *eq_lo.get_unchecked(slot) };
-                unsafe { super::ring_switch::fold_one_slot_banks(elem, &banks) }
+                unsafe { super::ring_switch::fold_one_slot_banks_mode::<false>(elem, &banks) }
             });
         }
         return crate::field::f128_slice::round0_add_basis(f_out, b_out, |slot| {
@@ -11972,6 +11980,12 @@ fn materialize_direct_fold8(
     };
     let z_rebuild_p_only = z_rebuild.is_some() && super::open_z_rebuild_p_only();
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    #[inline]
+    fn w6_soa_il_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W6_SOA_IL").is_none())
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     let prep_weight_soa = if z_rebuild.as_ref().is_some_and(|r| r.has_soa())
         && super::open_z_soa_enabled()
         && prep_weight.is_some()
@@ -11997,7 +12011,28 @@ fn materialize_direct_fold8(
         let mut slot = 0usize;
         #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
         if let Some(ref pw_soa) = prep_weight_soa {
-            if odd_slot_lo_tail {
+            let soa_il = w6_soa_il_enabled();
+            if soa_il && odd_slot_lo_tail {
+                while slot < block_len {
+                    unsafe { zr.produce_quad_soa(q0 + slot / 8, zs.as_mut_ptr()) };
+                    crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, true>(
+                        pw_soa,
+                        &zs[..512],
+                        &mut f_out[slot..slot + 8],
+                    );
+                    slot += 8;
+                }
+            } else if soa_il {
+                while slot < block_len {
+                    unsafe { zr.produce_quad_soa(q0 + slot / 8, zs.as_mut_ptr()) };
+                    crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, false>(
+                        pw_soa,
+                        &zs[..512],
+                        &mut f_out[slot..slot + 8],
+                    );
+                    slot += 8;
+                }
+            } else if odd_slot_lo_tail {
                 while slot < block_len {
                     unsafe { zr.produce_quad_soa(q0 + slot / 8, zs.as_mut_ptr()) };
                     crate::field::f128_slice::fold_banked_slots8_soa_prep64_into::<57, true>(
@@ -12154,7 +12189,28 @@ fn materialize_direct_fold8(
         let mut s = 0usize;
         #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
         if let Some(ref pw_soa) = prep_weight_soa {
-            if odd_slot_lo_tail {
+            let soa_il = w6_soa_il_enabled();
+            if soa_il && odd_slot_lo_tail {
+                while s < len {
+                    unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
+                    crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, true>(
+                        pw_soa,
+                        &zs[..512],
+                        &mut f_out[s..s + 8],
+                    );
+                    s += 8;
+                }
+            } else if soa_il {
+                while s < len {
+                    unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
+                    crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, false>(
+                        pw_soa,
+                        &zs[..512],
+                        &mut f_out[s..s + 8],
+                    );
+                    s += 8;
+                }
+            } else if odd_slot_lo_tail {
                 while s < len {
                     unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
                     crate::field::f128_slice::fold_banked_slots8_soa_prep64_into::<57, true>(
@@ -14567,21 +14623,39 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         } else {
             2
         };
-        let (dual, opened) = rayon::join(
-            || {
-                c2::Dual::new_sync(
-                    l0_depth,
-                    n1 + log_inv_rate_0,
-                    log_inv_rate_0,
-                    &r_lane_fold,
-                    &queries_0,
-                    &alpha_0,
-                    l0_row,
-                )
-            },
-            open_l0,
-        );
-        (opened, Some(dual), None)
+        if c2::w6_c2_open_enabled() {
+            let ((dual, enforced, opened_rows), merkle_proof) = rayon::join(
+                || {
+                    c2::Dual::new_sync_with_opened_rows(
+                        l0_depth,
+                        n1 + log_inv_rate_0,
+                        log_inv_rate_0,
+                        &r_lane_fold,
+                        &queries_0,
+                        &alpha_0,
+                        l0_row,
+                    )
+                },
+                || merkle_multi_proof_for(l0_tree, l0_block_len, &queries_0),
+            );
+            ((merkle_proof, opened_rows), Some((dual, enforced)), None)
+        } else {
+            let (dual, opened) = rayon::join(
+                || {
+                    c2::Dual::new_sync(
+                        l0_depth,
+                        n1 + log_inv_rate_0,
+                        log_inv_rate_0,
+                        &r_lane_fold,
+                        &queries_0,
+                        &alpha_0,
+                        l0_row,
+                    )
+                },
+                open_l0,
+            );
+            (opened, Some(dual), None)
+        }
     } else {
         let opened = open_l0();
         if trace {
@@ -14647,6 +14721,9 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     let mut wtns_prev = wtns_1;
     let mut recursive_roots: Vec<Hash> = vec![wtns_prev.root()];
     let mut recursive_proofs: Vec<RecursiveProof> = Vec::new();
+    // The L0 induction consumed the lane-fold challenges. Recursive levels
+    // borrow their own challenges only until the end of the same iteration.
+    let mut level_rs = r_lane_fold;
 
     for i in 0..r {
         if i + 3 == r || (r < 3 && i == 0) {
@@ -14659,7 +14736,8 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             crate::spawn_publish_warm_hook();
         }
         let k_i = config.recursive_ks[i];
-        let mut level_rs = Vec::with_capacity(k_i);
+        level_rs.clear();
+        level_rs.reserve(k_i);
         let _t = std::time::Instant::now();
         for j in 0..k_i {
             // These folds fold level i+1's commitment — fold-challenge

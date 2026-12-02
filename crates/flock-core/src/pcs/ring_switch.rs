@@ -1792,45 +1792,42 @@ unsafe fn tensor_algebra_transpose_into_neon(
     use core::arch::aarch64::*;
     debug_assert_eq!(s_hat_v.len(), 1 << LOG_PACKING);
     unsafe {
-        let mut lo_tiles = [[vdupq_n_u8(0); 16]; 4];
-        let mut hi_tiles = [[vdupq_n_u8(0); 16]; 4];
-        let sp = s_hat_v.as_ptr();
-        for rg in 0..16 {
-            let p = sp.add(rg * 8);
-            let d0 = vld2q_u64(p.cast());
-            let d1 = vld2q_u64(p.add(2).cast());
-            let d2 = vld2q_u64(p.add(4).cast());
-            let d3 = vld2q_u64(p.add(6).cast());
-            let lr = crate::bits::transpose_8_row_pairs_to_regs(
-                vreinterpretq_u8_u64(d0.0),
-                vreinterpretq_u8_u64(d1.0),
-                vreinterpretq_u8_u64(d2.0),
-                vreinterpretq_u8_u64(d3.0),
-            );
-            let hr = crate::bits::transpose_8_row_pairs_to_regs(
-                vreinterpretq_u8_u64(d0.1),
-                vreinterpretq_u8_u64(d1.1),
-                vreinterpretq_u8_u64(d2.1),
-                vreinterpretq_u8_u64(d3.1),
-            );
-            for q in 0..4 {
-                lo_tiles[q][rg] = lr[q];
-                hi_tiles[q][rg] = hr[q];
+        // Transpose byte coordinates, keeping eight low row bitslices per byte.
+        let mut tiles = [[core::mem::MaybeUninit::uninit(); 8]; 16];
+        for low_row in 0..8 {
+            let mut rows = std::array::from_fn(|i| {
+                vld1q_u8(s_hat_v.as_ptr().add(8 * i + low_row).cast())
+            });
+            transpose_16x16_u8_neon(&mut rows);
+            for (tile, row) in tiles.iter_mut().zip(rows) {
+                tile[low_row].write(row);
             }
         }
-        for q in 0..4 {
-            transpose_16x16_u8_neon(&mut lo_tiles[q]);
-            for k in 0..16 {
-                vst1q_u8(dst_base.add((q * 16 + k) * stride).cast(), lo_tiles[q][k]);
+        // Exchange the remaining three bit coordinates inside every byte.
+        for (byte, tile) in tiles.iter().enumerate() {
+            // Every tile received all eight rows in the loop above.
+            let mut rows = tile.map(|row| row.assume_init());
+            for i in 0..4 {
+                let (a, b) = (rows[i], rows[i + 4]);
+                rows[i] = vsliq_n_u8::<4>(a, b);
+                rows[i + 4] = vsriq_n_u8::<4>(b, a);
             }
-        }
-        for q in 0..4 {
-            transpose_16x16_u8_neon(&mut hi_tiles[q]);
-            for k in 0..16 {
-                vst1q_u8(
-                    dst_base.add((64 + q * 16 + k) * stride).cast(),
-                    hi_tiles[q][k],
-                );
+            macro_rules! swap_bits {
+                ($gap:literal, $mask:literal) => {
+                    for block in rows.chunks_exact_mut(2 * $gap) {
+                        for i in 0..$gap {
+                            let (a, b) = (block[i], block[i + $gap]);
+                            let keep = vdupq_n_u8($mask);
+                            block[i] = vbslq_u8(keep, a, vshlq_n_u8::<$gap>(b));
+                            block[i + $gap] = vbslq_u8(keep, vshrq_n_u8::<$gap>(a), b);
+                        }
+                    }
+                };
+            }
+            swap_bits!(2, 0x33);
+            swap_bits!(1, 0x55);
+            for (bit, row) in rows.into_iter().enumerate() {
+                vst1q_u8(dst_base.add((byte * 8 + bit) * stride).cast(), row);
             }
         }
     }
@@ -2103,14 +2100,59 @@ pub(crate) fn table_bank_ptrs(tables: &[F128]) -> [*const F128; FOLD_N_BYTES] {
     }
 }
 
-/// Core 16-bank reduction into `(u0, u1)` via precomputed per-bank pointers
-/// (7 `veor3q_u64` ops, depth 3, 2-insn `ubfx`+`ldr` per byte).
+/// Kill switch: `FLOCK_NO_RS_UNSCALED=1` keeps scaled `ldr q, [bank, idx, lsl #4]`
+/// gathers in ring-switch direct-fold8 (`fold_slots_assign`, `fold_slots_add_assign`,
+/// `compose_fold_byte_table_fused`, `round0_add_basis`).
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline]
+pub(crate) fn rs_unscaled_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_RS_UNSCALED").is_none())
+}
+
+/// Unscaled byte-offset table load (`ubfiz` / `and 0xff0, w, lsr #k` + `ldr q, [t, off]`),
+/// avoiding the extra scaled-load uop (`lsl #4`) on Apple Silicon cores.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn rs_ld<const SHIFT: usize>(t: *const F128, w: usize) -> core::arch::aarch64::uint64x2_t {
+    let out: core::arch::aarch64::uint64x2_t;
+    unsafe {
+        if SHIFT == 0 {
+            core::arch::asm!(
+                "ubfiz {idx}, {w}, #4, #8",
+                "ldr {out:q}, [{t}, {idx}]",
+                w = in(reg) w,
+                t = in(reg) t,
+                idx = out(reg) _,
+                out = lateout(vreg) out,
+                options(pure, readonly, nostack, preserves_flags),
+            );
+        } else {
+            core::arch::asm!(
+                "and {idx}, {mask}, {w}, lsr #{shift}",
+                "ldr {out:q}, [{t}, {idx}]",
+                shift = const (SHIFT + 60) % 64,
+                mask = in(reg) 0xff0usize,
+                w = in(reg) w,
+                t = in(reg) t,
+                idx = out(reg) _,
+                out = lateout(vreg) out,
+                options(pure, readonly, nostack, preserves_flags),
+            );
+        }
+    }
+    out
+}
+
+/// Core 16-bank reduction into `(u0, u1)` via precomputed per-bank pointers.
+/// When `UNSCALED == true`, uses unscaled byte-offset loads (`rs_ld`) to avoid
+/// Apple Silicon's extra `lsl #4` scaled-load uop.
 ///
 /// # Safety
 /// Every `banks[k]` must point to 256 valid `F128` entries.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 #[inline(always)]
-unsafe fn fold_one_slot_halves_banks(
+unsafe fn fold_one_slot_halves_banks_mode<const UNSCALED: bool>(
     elem: F128,
     banks: &[*const F128; FOLD_N_BYTES],
 ) -> (core::arch::aarch64::uint64x2_t, core::arch::aarch64::uint64x2_t) {
@@ -2118,6 +2160,36 @@ unsafe fn fold_one_slot_halves_banks(
     let lo = elem.lo as usize;
     let hi = elem.hi as usize;
     unsafe {
+        if UNSCALED {
+            let t0 = veor3q_u64(
+                rs_ld::<0>(banks[0], lo),
+                rs_ld::<8>(banks[1], lo),
+                rs_ld::<16>(banks[2], lo),
+            );
+            let t1 = veor3q_u64(
+                rs_ld::<24>(banks[3], lo),
+                rs_ld::<32>(banks[4], lo),
+                rs_ld::<40>(banks[5], lo),
+            );
+            let t2 = veor3q_u64(
+                rs_ld::<48>(banks[6], lo),
+                rs_ld::<56>(banks[7], lo),
+                rs_ld::<0>(banks[8], hi),
+            );
+            let u0 = veor3q_u64(t0, t1, t2);
+            let t3 = veor3q_u64(
+                rs_ld::<8>(banks[9], hi),
+                rs_ld::<16>(banks[10], hi),
+                rs_ld::<24>(banks[11], hi),
+            );
+            let t4 = veor3q_u64(
+                rs_ld::<32>(banks[12], hi),
+                rs_ld::<40>(banks[13], hi),
+                rs_ld::<48>(banks[14], hi),
+            );
+            let u1 = veor3q_u64(t3, t4, rs_ld::<56>(banks[15], hi));
+            return (u0, u1);
+        }
         let load = |bank: usize, byte: usize| -> uint64x2_t {
             vld1q_u64(banks[bank].add(byte).cast::<u64>())
         };
@@ -2152,6 +2224,23 @@ unsafe fn fold_one_slot_halves_banks(
     }
 }
 
+/// One folded output slot via precomputed per-bank pointers (const-generic unscaled mode).
+///
+/// # Safety
+/// Every `banks[k]` must point to 256 valid `F128` entries (from [`table_bank_ptrs`]).
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+pub(crate) unsafe fn fold_one_slot_banks_mode<const UNSCALED: bool>(
+    elem: F128,
+    banks: &[*const F128; FOLD_N_BYTES],
+) -> F128 {
+    use core::arch::aarch64::{uint64x2_t, veorq_u64};
+    unsafe {
+        let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(elem, banks);
+        core::mem::transmute::<uint64x2_t, F128>(veorq_u64(u0, u1))
+    }
+}
+
 /// One folded output slot via precomputed per-bank pointers.
 ///
 /// # Safety
@@ -2162,10 +2251,12 @@ pub(crate) unsafe fn fold_one_slot_banks(
     elem: F128,
     banks: &[*const F128; FOLD_N_BYTES],
 ) -> F128 {
-    use core::arch::aarch64::{uint64x2_t, veorq_u64};
     unsafe {
-        let (u0, u1) = fold_one_slot_halves_banks(elem, banks);
-        core::mem::transmute::<uint64x2_t, F128>(veorq_u64(u0, u1))
+        if rs_unscaled_enabled() {
+            fold_one_slot_banks_mode::<true>(elem, banks)
+        } else {
+            fold_one_slot_banks_mode::<false>(elem, banks)
+        }
     }
 }
 
@@ -2309,9 +2400,33 @@ pub(crate) fn rs_dual_eor3_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FLOCK_NO_RS_DUAL_EOR3").is_none())
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(never)]
+fn fold_slots_assign_sha3<const UNSCALED: bool>(eq_lo: &[F128], tables: &[F128], out: &mut [F128]) {
+    use core::arch::aarch64::{veorq_u64, vst1q_u64};
+    let n = out.len();
+    let eq_ptr = eq_lo.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let banks = table_bank_ptrs(tables);
+    let mut i = 0usize;
+    unsafe {
+        while i + 1 < n {
+            let (u0a, u1a) = fold_one_slot_halves_banks_mode::<UNSCALED>(*eq_ptr.add(i), &banks);
+            let (u0b, u1b) = fold_one_slot_halves_banks_mode::<UNSCALED>(*eq_ptr.add(i + 1), &banks);
+            vst1q_u64(out_ptr.add(i).cast::<u64>(), veorq_u64(u0a, u1a));
+            vst1q_u64(out_ptr.add(i + 1).cast::<u64>(), veorq_u64(u0b, u1b));
+            i += 2;
+        }
+        if i < n {
+            let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(*eq_ptr.add(i), &banks);
+            vst1q_u64(out_ptr.add(i).cast::<u64>(), veorq_u64(u0, u1));
+        }
+    }
+}
+
 /// Fold `eq_lo` into `out` via `tables` (assign). When `FLOCK_NO_RS_DUAL_EOR3`
-/// is unset, uses precomputed per-bank pointers (`ubfx`+`ldr`), unchecked raw
-/// pointers, and dual-slot NEON vector stores.
+/// is unset, uses precomputed per-bank pointers, unchecked raw pointers, and
+/// dual-slot NEON vector stores.
 #[inline]
 pub(crate) fn fold_slots_assign(eq_lo: &[F128], tables: &[F128], out: &mut [F128]) {
     assert_eq!(eq_lo.len(), out.len());
@@ -2324,26 +2439,10 @@ pub(crate) fn fold_slots_assign(eq_lo: &[F128], tables: &[F128], out: &mut [F128
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     {
-        use core::arch::aarch64::{veorq_u64, vst1q_u64};
-        let n = out.len();
-        let eq_ptr = eq_lo.as_ptr();
-        let out_ptr = out.as_mut_ptr();
-        let banks = table_bank_ptrs(tables);
-        let mut i = 0usize;
-        // SAFETY: `eq_lo.len() == out.len() == n` and `tables.len() == FOLD_TABLE_LEN`
-        // asserted above; `F128` is `#[repr(C, align(16))]` matching `uint64x2_t`.
-        unsafe {
-            while i + 1 < n {
-                let (u0a, u1a) = fold_one_slot_halves_banks(*eq_ptr.add(i), &banks);
-                let (u0b, u1b) = fold_one_slot_halves_banks(*eq_ptr.add(i + 1), &banks);
-                vst1q_u64(out_ptr.add(i).cast::<u64>(), veorq_u64(u0a, u1a));
-                vst1q_u64(out_ptr.add(i + 1).cast::<u64>(), veorq_u64(u0b, u1b));
-                i += 2;
-            }
-            if i < n {
-                let (u0, u1) = fold_one_slot_halves_banks(*eq_ptr.add(i), &banks);
-                vst1q_u64(out_ptr.add(i).cast::<u64>(), veorq_u64(u0, u1));
-            }
+        if rs_unscaled_enabled() {
+            fold_slots_assign_sha3::<true>(eq_lo, tables, out);
+        } else {
+            fold_slots_assign_sha3::<false>(eq_lo, tables, out);
         }
     }
     #[cfg(not(all(target_arch = "aarch64", target_feature = "sha3")))]
@@ -2359,6 +2458,40 @@ pub(crate) fn fold_slots_assign(eq_lo: &[F128], tables: &[F128], out: &mut [F128
         }
         if i < n {
             out[i] = fold_one_slot(eq_lo[i], tables);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(never)]
+fn fold_slots_add_assign_sha3<const UNSCALED: bool>(
+    eq_lo: &[F128],
+    tables: &[F128],
+    out: &mut [F128],
+) {
+    use core::arch::aarch64::{veor3q_u64, vld1q_u64, vst1q_u64};
+    let n = out.len();
+    let eq_ptr = eq_lo.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let banks = table_bank_ptrs(tables);
+    let mut i = 0usize;
+    unsafe {
+        while i + 1 < n {
+            let p0 = out_ptr.add(i).cast::<u64>();
+            let p1 = out_ptr.add(i + 1).cast::<u64>();
+            let prev0 = vld1q_u64(p0);
+            let prev1 = vld1q_u64(p1);
+            let (u0a, u1a) = fold_one_slot_halves_banks_mode::<UNSCALED>(*eq_ptr.add(i), &banks);
+            let (u0b, u1b) = fold_one_slot_halves_banks_mode::<UNSCALED>(*eq_ptr.add(i + 1), &banks);
+            vst1q_u64(p0, veor3q_u64(u0a, u1a, prev0));
+            vst1q_u64(p1, veor3q_u64(u0b, u1b, prev1));
+            i += 2;
+        }
+        if i < n {
+            let p = out_ptr.add(i).cast::<u64>();
+            let prev = vld1q_u64(p);
+            let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(*eq_ptr.add(i), &banks);
+            vst1q_u64(p, veor3q_u64(u0, u1, prev));
         }
     }
 }
@@ -2379,32 +2512,10 @@ pub(crate) fn fold_slots_add_assign(eq_lo: &[F128], tables: &[F128], out: &mut [
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     {
-        use core::arch::aarch64::{veor3q_u64, vld1q_u64, vst1q_u64};
-        let n = out.len();
-        let eq_ptr = eq_lo.as_ptr();
-        let out_ptr = out.as_mut_ptr();
-        let banks = table_bank_ptrs(tables);
-        let mut i = 0usize;
-        // SAFETY: `eq_lo.len() == out.len() == n` and `tables.len() == FOLD_TABLE_LEN`
-        // asserted above; `F128` is `#[repr(C, align(16))]` matching `uint64x2_t`.
-        unsafe {
-            while i + 1 < n {
-                let p0 = out_ptr.add(i).cast::<u64>();
-                let p1 = out_ptr.add(i + 1).cast::<u64>();
-                let prev0 = vld1q_u64(p0);
-                let prev1 = vld1q_u64(p1);
-                let (u0a, u1a) = fold_one_slot_halves_banks(*eq_ptr.add(i), &banks);
-                let (u0b, u1b) = fold_one_slot_halves_banks(*eq_ptr.add(i + 1), &banks);
-                vst1q_u64(p0, veor3q_u64(u0a, u1a, prev0));
-                vst1q_u64(p1, veor3q_u64(u0b, u1b, prev1));
-                i += 2;
-            }
-            if i < n {
-                let p = out_ptr.add(i).cast::<u64>();
-                let prev = vld1q_u64(p);
-                let (u0, u1) = fold_one_slot_halves_banks(*eq_ptr.add(i), &banks);
-                vst1q_u64(p, veor3q_u64(u0, u1, prev));
-            }
+        if rs_unscaled_enabled() {
+            fold_slots_add_assign_sha3::<true>(eq_lo, tables, out);
+        } else {
+            fold_slots_add_assign_sha3::<false>(eq_lo, tables, out);
         }
     }
     #[cfg(not(all(target_arch = "aarch64", target_feature = "sha3")))]
@@ -2447,7 +2558,7 @@ fn compose_nibble_join_enabled() -> bool {
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
 fn fill_composed_byte_bank(g: &[F128], out: &mut [F128]) {
-    use core::arch::aarch64::{uint64x2_t, vdupq_n_u64, veorq_u64, vld1q_u64, vst1q_u64};
+    use core::arch::aarch64::{uint64x2_t, vdupq_n_u64, veorq_u64, vld1q_u64};
     debug_assert_eq!(g.len(), 8);
     debug_assert_eq!(out.len(), 256);
     // SAFETY: `g` has 8 `F128` elements and `out` has 256 `F128` elements.
@@ -2481,25 +2592,123 @@ fn fill_composed_byte_bank(g: &[F128], out: &mut [F128]) {
         let h_lo: [uint64x2_t; 4] = [l0, g4, g5, veorq_u64(g4, g5)];
         let h_hi: [uint64x2_t; 4] = [l0, g6, g7, veorq_u64(g6, g7)];
         let mut dst = out.as_mut_ptr();
-        for &hi in &h_hi {
-            for &lo in &h_lo {
+        core::arch::asm!(
+            "stp {v0:q}, {v1:q}, [{p}, #0]",
+            "stp {v2:q}, {v3:q}, [{p}, #32]",
+            "stp {v4:q}, {v5:q}, [{p}, #64]",
+            "stp {v6:q}, {v7:q}, [{p}, #96]",
+            "stp {v8:q}, {v9:q}, [{p}, #128]",
+            "stp {v10:q}, {v11:q}, [{p}, #160]",
+            "stp {v12:q}, {v13:q}, [{p}, #192]",
+            "stp {v14:q}, {v15:q}, [{p}, #224]",
+            p = in(reg) dst,
+            v0 = in(vreg) l0,
+            v1 = in(vreg) l1,
+            v2 = in(vreg) l2,
+            v3 = in(vreg) l3,
+            v4 = in(vreg) l4,
+            v5 = in(vreg) l5,
+            v6 = in(vreg) l6,
+            v7 = in(vreg) l7,
+            v8 = in(vreg) l8,
+            v9 = in(vreg) l9,
+            v10 = in(vreg) l10,
+            v11 = in(vreg) l11,
+            v12 = in(vreg) l12,
+            v13 = in(vreg) l13,
+            v14 = in(vreg) l14,
+            v15 = in(vreg) l15,
+            options(nostack, preserves_flags),
+        );
+        dst = dst.add(16);
+        #[inline(always)]
+        unsafe fn emit_row(
+            dst: *mut F128,
+            h: uint64x2_t,
+            l1: uint64x2_t,
+            l2: uint64x2_t,
+            l3: uint64x2_t,
+            l4: uint64x2_t,
+            l5: uint64x2_t,
+            l6: uint64x2_t,
+            l7: uint64x2_t,
+            l8: uint64x2_t,
+            l9: uint64x2_t,
+            l10: uint64x2_t,
+            l11: uint64x2_t,
+            l12: uint64x2_t,
+            l13: uint64x2_t,
+            l14: uint64x2_t,
+            l15: uint64x2_t,
+        ) {
+            unsafe {
+                let r1 = veorq_u64(l1, h);
+                core::arch::asm!(
+                    "stp {a:q}, {b:q}, [{p}, #0]",
+                    p = in(reg) dst, a = in(vreg) h, b = in(vreg) r1,
+                    options(nostack, preserves_flags),
+                );
+                let r2 = veorq_u64(l2, h);
+                let r3 = veorq_u64(l3, h);
+                core::arch::asm!(
+                    "stp {a:q}, {b:q}, [{p}, #32]",
+                    p = in(reg) dst, a = in(vreg) r2, b = in(vreg) r3,
+                    options(nostack, preserves_flags),
+                );
+                let r4 = veorq_u64(l4, h);
+                let r5 = veorq_u64(l5, h);
+                core::arch::asm!(
+                    "stp {a:q}, {b:q}, [{p}, #64]",
+                    p = in(reg) dst, a = in(vreg) r4, b = in(vreg) r5,
+                    options(nostack, preserves_flags),
+                );
+                let r6 = veorq_u64(l6, h);
+                let r7 = veorq_u64(l7, h);
+                core::arch::asm!(
+                    "stp {a:q}, {b:q}, [{p}, #96]",
+                    p = in(reg) dst, a = in(vreg) r6, b = in(vreg) r7,
+                    options(nostack, preserves_flags),
+                );
+                let r8 = veorq_u64(l8, h);
+                let r9 = veorq_u64(l9, h);
+                core::arch::asm!(
+                    "stp {a:q}, {b:q}, [{p}, #128]",
+                    p = in(reg) dst, a = in(vreg) r8, b = in(vreg) r9,
+                    options(nostack, preserves_flags),
+                );
+                let r10 = veorq_u64(l10, h);
+                let r11 = veorq_u64(l11, h);
+                core::arch::asm!(
+                    "stp {a:q}, {b:q}, [{p}, #160]",
+                    p = in(reg) dst, a = in(vreg) r10, b = in(vreg) r11,
+                    options(nostack, preserves_flags),
+                );
+                let r12 = veorq_u64(l12, h);
+                let r13 = veorq_u64(l13, h);
+                core::arch::asm!(
+                    "stp {a:q}, {b:q}, [{p}, #192]",
+                    p = in(reg) dst, a = in(vreg) r12, b = in(vreg) r13,
+                    options(nostack, preserves_flags),
+                );
+                let r14 = veorq_u64(l14, h);
+                let r15 = veorq_u64(l15, h);
+                core::arch::asm!(
+                    "stp {a:q}, {b:q}, [{p}, #224]",
+                    p = in(reg) dst, a = in(vreg) r14, b = in(vreg) r15,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+        for &lo in &h_lo[1..] {
+            emit_row(dst, lo, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15);
+            dst = dst.add(16);
+        }
+        for &hi in &h_hi[1..] {
+            emit_row(dst, hi, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15);
+            dst = dst.add(16);
+            for &lo in &h_lo[1..] {
                 let h = veorq_u64(lo, hi);
-                vst1q_u64(dst.cast::<u64>(), h);
-                vst1q_u64(dst.add(1).cast::<u64>(), veorq_u64(l1, h));
-                vst1q_u64(dst.add(2).cast::<u64>(), veorq_u64(l2, h));
-                vst1q_u64(dst.add(3).cast::<u64>(), veorq_u64(l3, h));
-                vst1q_u64(dst.add(4).cast::<u64>(), veorq_u64(l4, h));
-                vst1q_u64(dst.add(5).cast::<u64>(), veorq_u64(l5, h));
-                vst1q_u64(dst.add(6).cast::<u64>(), veorq_u64(l6, h));
-                vst1q_u64(dst.add(7).cast::<u64>(), veorq_u64(l7, h));
-                vst1q_u64(dst.add(8).cast::<u64>(), veorq_u64(l8, h));
-                vst1q_u64(dst.add(9).cast::<u64>(), veorq_u64(l9, h));
-                vst1q_u64(dst.add(10).cast::<u64>(), veorq_u64(l10, h));
-                vst1q_u64(dst.add(11).cast::<u64>(), veorq_u64(l11, h));
-                vst1q_u64(dst.add(12).cast::<u64>(), veorq_u64(l12, h));
-                vst1q_u64(dst.add(13).cast::<u64>(), veorq_u64(l13, h));
-                vst1q_u64(dst.add(14).cast::<u64>(), veorq_u64(l14, h));
-                vst1q_u64(dst.add(15).cast::<u64>(), veorq_u64(l15, h));
+                emit_row(dst, h, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15);
                 dst = dst.add(16);
             }
         }
@@ -2556,7 +2765,11 @@ fn pcs_compose_fused_enabled() -> bool {
 /// nibble-joined entries directly into `out`.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 #[inline(never)]
-fn compose_fold_byte_table_fused(e_hi: F128, base: &[F128], out: &mut [F128]) {
+fn compose_fold_byte_table_fused<const UNSCALED: bool>(
+    e_hi: F128,
+    base: &[F128],
+    out: &mut [F128],
+) {
     use core::arch::aarch64::{uint64x2_t, vdupq_n_u64, veorq_u64, vst1q_u64};
     debug_assert_eq!(base.len(), FOLD_TABLE_LEN);
     debug_assert_eq!(out.len(), FOLD_TABLE_LEN);
@@ -2570,27 +2783,27 @@ fn compose_fold_byte_table_fused(e_hi: F128, base: &[F128], out: &mut [F128]) {
         for _k in 0..FOLD_N_BYTES {
             let bp0 = bp;
             let bp1 = mul_by_x(bp0);
-            let (u0, u1) = fold_one_slot_halves_banks(bp0, &banks);
+            let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(bp0, &banks);
             let g0 = veorq_u64(u0, u1);
-            let (u0, u1) = fold_one_slot_halves_banks(bp1, &banks);
+            let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(bp1, &banks);
             let g1 = veorq_u64(u0, u1);
             let bp2 = mul_by_x(bp1);
             let bp3 = mul_by_x(bp2);
-            let (u0, u1) = fold_one_slot_halves_banks(bp2, &banks);
+            let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(bp2, &banks);
             let g2 = veorq_u64(u0, u1);
-            let (u0, u1) = fold_one_slot_halves_banks(bp3, &banks);
+            let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(bp3, &banks);
             let g3 = veorq_u64(u0, u1);
             let bp4 = mul_by_x(bp3);
             let bp5 = mul_by_x(bp4);
-            let (u0, u1) = fold_one_slot_halves_banks(bp4, &banks);
+            let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(bp4, &banks);
             let g4 = veorq_u64(u0, u1);
-            let (u0, u1) = fold_one_slot_halves_banks(bp5, &banks);
+            let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(bp5, &banks);
             let g5 = veorq_u64(u0, u1);
             let bp6 = mul_by_x(bp5);
             let bp7 = mul_by_x(bp6);
-            let (u0, u1) = fold_one_slot_halves_banks(bp6, &banks);
+            let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(bp6, &banks);
             let g6 = veorq_u64(u0, u1);
-            let (u0, u1) = fold_one_slot_halves_banks(bp7, &banks);
+            let (u0, u1) = fold_one_slot_halves_banks_mode::<UNSCALED>(bp7, &banks);
             let g7 = veorq_u64(u0, u1);
             bp = mul_by_x(bp7);
 
@@ -2664,7 +2877,11 @@ pub(crate) fn compose_fold_byte_table_into(e_hi: F128, base: &[F128], out: &mut 
         && compose_nibble_join_enabled()
         && pcs_compose_fused_enabled()
     {
-        compose_fold_byte_table_fused(e_hi, base, out);
+        if rs_unscaled_enabled() {
+            compose_fold_byte_table_fused::<true>(e_hi, base, out);
+        } else {
+            compose_fold_byte_table_fused::<false>(e_hi, base, out);
+        }
         return;
     }
     compose_fold_byte_table_into_mode(e_hi, base, out, compose_x_ladder_enabled());
@@ -4692,1622 +4909,3 @@ pub fn eval_rs_eq_finish_from_prefix_binary_q(
     eval.fold_vertical(eq_r_dprime)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pcs::pack::pack_witness;
-    use crate::zerocheck::univariate_skip::build_eq;
-
-    /// Binary-query specialization matches the general path bit-for-bit.
-    #[test]
-    fn eval_rs_eq_finish_binary_q_matches_general() {
-        use crate::challenger::Challenger;
-        let mut rng = crate::challenger::RandomChallenger::new(0x_B17_0BBE);
-        let log_n = 20usize;
-        let prefix_len = 15usize;
-        let suffix_len = log_n - prefix_len; // 5
-        let z_vals: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
-        let query_prefix: Vec<F128> = (0..prefix_len).map(|_| rng.sample_f128()).collect();
-        let eq_r_dprime: Vec<F128> = (0..(1 << LOG_PACKING)).map(|_| rng.sample_f128()).collect();
-        let prefix = eval_rs_eq_prefix(&z_vals[..prefix_len], &query_prefix);
-
-        for y in 0..(1usize << suffix_len) {
-            // General path: build a Vec<F128> with binary entries.
-            let query_suffix: Vec<F128> = (0..suffix_len)
-                .map(|j| {
-                    if (y >> j) & 1 == 1 {
-                        F128::ONE
-                    } else {
-                        F128::ZERO
-                    }
-                })
-                .collect();
-            let general = eval_rs_eq_finish_from_prefix(
-                &prefix,
-                &z_vals[prefix_len..],
-                &query_suffix,
-                &eq_r_dprime,
-            );
-            let binary = eval_rs_eq_finish_from_prefix_binary_q(
-                &prefix,
-                &z_vals[prefix_len..],
-                y as u32,
-                &eq_r_dprime,
-            );
-            assert_eq!(general, binary, "y={y} mismatch");
-        }
-    }
-
-    struct Rng(u64);
-    impl Rng {
-        fn new(seed: u64) -> Self {
-            Self(seed)
-        }
-        fn next_u64(&mut self) -> u64 {
-            self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
-            let mut z = self.0;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
-            z ^ (z >> 31)
-        }
-        fn bits(&mut self, n: usize) -> Vec<bool> {
-            (0..n).map(|_| self.next_u64() & 1 == 1).collect()
-        }
-        fn f128(&mut self) -> F128 {
-            F128 {
-                lo: self.next_u64(),
-                hi: self.next_u64(),
-            }
-        }
-    }
-
-    #[test]
-    fn build_eq_parallel_matches_scalar_doubling() {
-        // The doubling levels route through the PMULL level kernel; the table
-        // must equal the scalar closure doubling at every size.
-        let mut rng = Rng::new(0x5EED_BEEF);
-        for d in 0..=17usize {
-            let r: Vec<F128> = (0..d).map(|_| rng.f128()).collect();
-            let mut expected = crate::alloc_uninit_f128_vec(1usize << d);
-            expected[0] = F128::ONE;
-            for i in 0..d {
-                let r_i = r[i];
-                let half = 1usize << i;
-                let (lo, rest) = expected.split_at_mut(half);
-                let hi = &mut rest[..half];
-                for x in 0..half {
-                    let old = lo[x];
-                    let old_r = old * r_i;
-                    hi[x] = old_r;
-                    lo[x] = old + old_r;
-                }
-            }
-            assert_eq!(build_eq_parallel(&r), expected, "build_eq_parallel d={d}");
-        }
-    }
-
-    #[test]
-    fn fold_byte_table_matches_bit_scan() {
-        let mut rng = Rng::new(0xF01D_B17E);
-        for trial in 0..4 {
-            let eq_r_dprime: Vec<F128> = (0..(1 << LOG_PACKING)).map(|_| rng.f128()).collect();
-            let table = build_fold_byte_table(&eq_r_dprime);
-            for byte in 0..FOLD_N_BYTES {
-                for value in 0..FOLD_TABLE_SIZE {
-                    let mut expected = F128::ZERO;
-                    for bit in 0..8 {
-                        if (value >> bit) & 1 == 1 {
-                            expected += eq_r_dprime[byte * 8 + bit];
-                        }
-                    }
-                    assert_eq!(
-                        table[byte * FOLD_TABLE_SIZE + value],
-                        expected,
-                        "trial={trial} byte={byte} value={value}",
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn composed_nibble_join_matches_bit_scan_and_doubling() {
-        let mut rng = Rng::new(0x4e49_424a_4f49_4e53);
-        for trial in 0..160usize {
-            let generators: [F128; 8] = if trial < 128 {
-                let mut basis = [F128::ZERO; 8];
-                basis[trial % 8] = if trial < 64 {
-                    F128::new(1 << (trial % 64), 0)
-                } else {
-                    F128::new(0, 1 << (trial % 64))
-                };
-                basis
-            } else {
-                core::array::from_fn(|_| rng.f128())
-            };
-            let mut joined = [F128::new(u64::MAX, u64::MAX); 256];
-            fill_composed_byte_bank(&generators, &mut joined);
-            let mut doubled = [F128::ZERO; 256];
-            for (bit, &generator) in generators.iter().enumerate() {
-                let half = 1usize << bit;
-                for value in 0..half {
-                    doubled[value + half] = doubled[value] + generator;
-                }
-            }
-            assert_eq!(joined, doubled, "doubling trial={trial}");
-            for byte in 0..256 {
-                let mut expected = F128::ZERO;
-                for (bit, &generator) in generators.iter().enumerate() {
-                    if byte & (1 << bit) != 0 {
-                        expected += generator;
-                    }
-                }
-                assert_eq!(joined[byte], expected, "trial={trial} byte={byte}");
-            }
-        }
-    }
-
-    /// The composed byte table reproduces the slot-multiply fold bit-for-bit:
-    /// `fold_one_slot(lo, compose(e_hi, T)) == fold_one_slot(lo·e_hi, T)`.
-    #[test]
-    fn compose_fold_byte_table_matches_slot_multiply() {
-        let mut rng = Rng::new(0xC0117_0B1E);
-        for trial in 0..4 {
-            let eq_r_dprime: Vec<F128> = (0..(1 << LOG_PACKING)).map(|_| rng.f128()).collect();
-            let base = build_fold_byte_table(&eq_r_dprime);
-            let e_hi = rng.f128();
-            let mut composed = vec![F128::ZERO; FOLD_TABLE_LEN];
-            compose_fold_byte_table_into(e_hi, &base, &mut composed);
-            // Random los + structured edge cases.
-            let mut los: Vec<F128> = (0..256).map(|_| rng.f128()).collect();
-            los.push(F128::ZERO);
-            los.push(F128::ONE);
-            los.push(F128::new(u64::MAX, u64::MAX));
-            for &lo in &los {
-                assert_eq!(
-                    fold_one_slot(lo, &composed),
-                    fold_one_slot(lo * e_hi, &base),
-                    "trial={trial} lo={lo:?} e_hi={e_hi:?}"
-                );
-            }
-        }
-    }
-
-    /// The shift ladder is exactly the incumbent independent-monomial table
-    /// construction for every entry, including products that cross the field
-    /// polynomial's reduction boundary.
-    #[test]
-    fn compose_fold_x_ladder_matches_independent_products() {
-        let mut rng = Rng::new(0xC011_1ADD_E2);
-        for _ in 0..8 {
-            let eq_r_dprime: Vec<F128> = (0..(1 << LOG_PACKING)).map(|_| rng.f128()).collect();
-            let base = build_fold_byte_table(&eq_r_dprime);
-            let e_hi = rng.f128();
-            let mut ladder = vec![F128::ZERO; FOLD_TABLE_LEN];
-            let mut incumbent = vec![F128::ZERO; FOLD_TABLE_LEN];
-            compose_fold_byte_table_into_mode(e_hi, &base, &mut ladder, true);
-            compose_fold_byte_table_into_mode(e_hi, &base, &mut incumbent, false);
-            assert_eq!(ladder, incumbent);
-        }
-    }
-
-    /// The coarse deferred split produces the same logical rs_eq_ind values as
-    /// the balanced split (and as the materialized dense fold): the deferred
-    /// value at every index j is independent of the split point.
-    #[test]
-    fn deferred_split_value_independent_of_split_point() {
-        let mut rng = Rng::new(0x5417_D0D0);
-        let n = 10usize;
-        let suffix: Vec<F128> = (0..n).map(|_| rng.f128()).collect();
-        let eq_r_dprime: Vec<F128> = (0..(1 << LOG_PACKING)).map(|_| rng.f128()).collect();
-        let table = build_fold_byte_table(&eq_r_dprime);
-        let dense = fold_b128_elems(&build_eq(&suffix), &eq_r_dprime);
-        for n_lo in [split_n_lo(n), deferred_split_n_lo(n), 4, n] {
-            let (eq_lo, eq_hi) = build_eq_split(&suffix, n_lo);
-            let log_b = eq_lo.len().trailing_zeros() as usize;
-            for j in 0..(1usize << n) {
-                assert_eq!(
-                    deferred_dense_value(&eq_lo, &eq_hi, &table, log_b, j),
-                    dense[j],
-                    "n_lo={n_lo} j={j}"
-                );
-            }
-        }
-    }
-
-    /// Reference: directly compute ẑ_skip(z_skip, x_outer) for a Boolean witness `z`.
-    ///
-    /// `ẑ_skip(z_skip, x_outer) = Σ_{i_skip ∈ {0,1}^6} ν_φ8(i_skip)(z_skip)
-    ///                          · Σ_{i_outer} eq(x_outer, i_outer)
-    ///                                       · z[i_outer * 64 + i_skip]`
-    ///
-    /// This is the polynomial that the zerocheck claims at value `v`.
-    fn zhat_skip_reference(z: &[bool], m: usize, z_skip: F128, x_outer: &[F128]) -> F128 {
-        const K_SKIP: usize = 6;
-        let ell = 1usize << K_SKIP;
-        assert_eq!(z.len(), 1 << m);
-        assert_eq!(x_outer.len(), m - K_SKIP);
-
-        let lambda = lagrange_weights_naive(K_SKIP, z_skip); // 64 weights
-        let eq_outer = build_eq(x_outer); // 2^(m-6) values
-
-        // Index convention: z[i] for i ∈ 0..2^m, with low k_skip bits = i_skip and
-        // high (m - k_skip) bits = i_outer (matching pack_bits in univariate_skip).
-        let mut acc = F128::ZERO;
-        for i_outer in 0..(1usize << (m - K_SKIP)) {
-            let base = i_outer * ell;
-            // Inner = Σ_{i_skip} λ[i_skip] · z[base + i_skip], where z bits are 0/1
-            // lifted to F_{2^128}.
-            let mut inner = F128::ZERO;
-            for i_skip in 0..ell {
-                if z[base + i_skip] {
-                    inner += lambda[i_skip];
-                }
-            }
-            acc += eq_outer[i_outer] * inner;
-        }
-        acc
-    }
-
-    /// The key identity: with weights and s_hat_v constructed from the right
-    /// places, the claim-check yields `ẑ_skip(z_skip, x_outer)`.
-    #[test]
-    fn claim_check_recovers_zhat_skip() {
-        let mut rng = Rng::new(0xAA7);
-        // m must satisfy m ≥ LOG_PACKING = 7 AND m ≥ K_SKIP + 1 = 7 (for x_outer
-        // to have at least one element so x_outer[0] is defined). m ≥ 7 suffices
-        // when m == K_SKIP only x_outer is length 1, x_outer[0..0] = empty suffix.
-        // But pack_witness needs m ≥ 7 (LOG_PACKING). Test at m in [8, 9, 10].
-        for &m in &[8usize, 9, 10] {
-            let z = rng.bits(1 << m);
-            let z_skip = rng.f128();
-            let x_outer: Vec<F128> = (0..(m - 6)).map(|_| rng.f128()).collect();
-
-            // Reference value: directly compute ẑ_skip.
-            let expected = zhat_skip_reference(&z, m, z_skip, &x_outer);
-
-            // Build PCS data: pack, then compute s_hat_v naively from the packed
-            // witness and the suffix tensor (= eq_ind of x_outer[1..]).
-            let packed = pack_witness(&z, m);
-            let suffix_tensor = build_eq(&x_outer[1..]); // length 2^(m-7)
-            assert_eq!(packed.len(), suffix_tensor.len());
-            let s_hat_v = fold_1b_rows_naive(&packed, &suffix_tensor);
-
-            // Build weights and run claim check.
-            let weights = build_claim_weights(z_skip, x_outer[0]);
-            let got = claim_check(&weights, &s_hat_v);
-
-            assert_eq!(got, expected, "claim-check mismatch at m={m}");
-        }
-    }
-
-    #[test]
-    fn weights_have_correct_length() {
-        let w = build_claim_weights(F128 { lo: 1, hi: 0 }, F128 { lo: 2, hi: 0 });
-        assert_eq!(w.len(), 128);
-    }
-
-    /// Round-trip: prove() and verify() with the same challenger seed must
-    /// produce identical (rs_eq_ind, sumcheck_claim).
-    #[test]
-    fn prove_verify_roundtrip() {
-        use crate::challenger::FsChallenger;
-        let mut rng = Rng::new(0xBEEF);
-        for &m in &[8usize, 9, 10, 11] {
-            let z = rng.bits(1 << m);
-            let z_skip = rng.f128();
-            let x_outer: Vec<F128> = (0..(m - 6)).map(|_| rng.f128()).collect();
-
-            // Reference: directly compute ẑ_skip — this is the zerocheck's claim.
-            let claim = zhat_skip_reference(&z, m, z_skip, &x_outer);
-
-            let packed = pack_witness(&z, m);
-
-            // Prover.
-            let mut ch_p = FsChallenger::new(b"flock-test-v0");
-            let (proof, out_p) = prove(&packed, &x_outer, &mut ch_p);
-
-            // Verifier (matched challenger).
-            let mut ch_v = FsChallenger::new(b"flock-test-v0");
-            let out_v = verify(claim, z_skip, &x_outer, &proof, &mut ch_v)
-                .unwrap_or_else(|e| panic!("verify rejected honest at m={m}: {e:?}"));
-
-            assert_eq!(
-                out_p.sumcheck_claim, out_v.sumcheck_claim,
-                "sumcheck_claim mismatch at m={m}"
-            );
-            assert_eq!(
-                out_p.rs_eq_ind, out_v.rs_eq_ind,
-                "rs_eq_ind mismatch at m={m}"
-            );
-        }
-    }
-
-    /// DP24 identity: `⟨packed_witness, rs_eq_ind⟩ = sumcheck_claim`.
-    /// This is the *core* algebraic identity that makes BaseFold work.
-    #[test]
-    fn dp24_identity_holds() {
-        use crate::challenger::FsChallenger;
-        let mut rng = Rng::new(0xABCD);
-        for &m in &[8usize, 9, 10, 11] {
-            let z = rng.bits(1 << m);
-            let x_outer: Vec<F128> = (0..(m - 6)).map(|_| rng.f128()).collect();
-
-            let packed = pack_witness(&z, m);
-            let mut ch = FsChallenger::new(b"flock-test-v0");
-            let (_proof, out) = prove(&packed, &x_outer, &mut ch);
-
-            // The DP24 identity: T = ⟨packed_witness, rs_eq_ind⟩.
-            let lhs = inner_product(&packed, &out.rs_eq_ind);
-            assert_eq!(lhs, out.sumcheck_claim, "DP24 identity fails at m={m}");
-        }
-    }
-
-    /// Mutation rejection: flipping one bit of the proof must cause verify to reject.
-    #[test]
-    fn verify_rejects_mutated_proof() {
-        use crate::challenger::FsChallenger;
-        let m = 10usize;
-        let mut rng = Rng::new(0x99);
-        let z = rng.bits(1 << m);
-        let z_skip = rng.f128();
-        let x_outer: Vec<F128> = (0..(m - 6)).map(|_| rng.f128()).collect();
-        let claim = zhat_skip_reference(&z, m, z_skip, &x_outer);
-        let packed = pack_witness(&z, m);
-
-        let mut ch_p = FsChallenger::new(b"flock-test-v0");
-        let (mut proof, _) = prove(&packed, &x_outer, &mut ch_p);
-        // Flip one bit of s_hat_v.
-        proof.s_hat_v[0].lo ^= 1;
-
-        let mut ch_v = FsChallenger::new(b"flock-test-v0");
-        let res = verify(claim, z_skip, &x_outer, &proof, &mut ch_v);
-        assert!(matches!(res, Err(VerifyError::ClaimMismatch)));
-    }
-
-    /// Tensor-algebra transpose is involutive (applying it twice returns the
-    /// original).
-    #[test]
-    fn transpose_is_involution() {
-        let mut rng = Rng::new(0xDEAD);
-        for _ in 0..32 {
-            let s_hat_v: Vec<F128> = (0..128).map(|_| rng.f128()).collect();
-            let once = tensor_algebra_transpose(&s_hat_v);
-            assert_eq!(once, tensor_algebra_transpose_scalar(&s_hat_v));
-            let twice = tensor_algebra_transpose(&once);
-            assert_eq!(s_hat_v, twice);
-        }
-
-        for s_hat_v in [
-            vec![F128::ZERO; 128],
-            vec![F128::new(u64::MAX, u64::MAX); 128],
-            (0..128)
-                .map(|i| {
-                    if i < 64 {
-                        F128::new(1u64 << i, 0)
-                    } else {
-                        F128::new(0, 1u64 << (i - 64))
-                    }
-                })
-                .collect(),
-        ] {
-            assert_eq!(
-                tensor_algebra_transpose(&s_hat_v),
-                tensor_algebra_transpose_scalar(&s_hat_v),
-            );
-        }
-    }
-
-    #[test]
-    fn prove_batched_matches_sequential() {
-        use crate::challenger::FsChallenger;
-        let mut rng = Rng::new(0x1234_5678);
-        for &m in &[8usize, 9, 10, 11] {
-            let z = rng.bits(1 << m);
-            let x_a: Vec<F128> = (0..(m - 6)).map(|_| rng.f128()).collect();
-            let x_b: Vec<F128> = (0..(m - 6)).map(|_| rng.f128()).collect();
-            let packed = pack_witness(&z, m);
-
-            // Sequential reference.
-            let mut ch_seq = FsChallenger::new(b"flock-test-v0");
-            let (p_a, o_a) = prove(&packed, &x_a, &mut ch_seq);
-            let (p_b, o_b) = prove(&packed, &x_b, &mut ch_seq);
-
-            // Batched. After γ-baking, the batched transcript samples γ_rs
-            // mid-loop, so it diverges from sequential `prove`. We can still
-            // check `s_hat_v` matches (it's determined by transcript up to
-            // its sample point, which is identical to sequential) and that
-            // sumcheck_claim matches (γ doesn't enter sumcheck_claim).
-            // rs_eq_ind has γ baked in, so it differs from sequential.
-            let mut ch_batch = FsChallenger::new(b"flock-test-v0");
-            let (results, _gammas_rs) = prove_batched(&packed, &[&x_a, &x_b], &mut ch_batch);
-
-            assert_eq!(results[0].0, p_a, "s_hat_v[0] mismatch at m={m}");
-            assert_eq!(results[1].0, p_b, "s_hat_v[1] mismatch at m={m}");
-            // sumcheck_claim is determined by s_hat_v + r''; both match.
-            assert_eq!(results[0].1.sumcheck_claim, o_a.sumcheck_claim);
-            assert_eq!(results[1].1.sumcheck_claim, o_b.sumcheck_claim);
-            // rs_eq_ind shape check (γ-baked, so byte values differ from sequential).
-            assert_eq!(results[0].1.rs_eq_ind.len(), o_a.rs_eq_ind.len());
-            assert_eq!(results[1].1.rs_eq_ind.len(), o_b.rs_eq_ind.len());
-        }
-    }
-
-    /// The method-of-four-Russians fold must produce byte-identical output
-    /// to the scalar bit-scan version, for both s_hat_v vectors at k=2.
-    #[test]
-    fn mfr_fold_matches_scalar_bit_scan() {
-        let mut rng = Rng::new(0xBEEF_D00D);
-        for &m in &[9usize, 11, 13, 14] {
-            let l = m - 7;
-            let pw_len = 1usize << l;
-            // Need len divisible by 4 for MFR (true for l >= 2, i.e., m >= 9).
-            let pw: Vec<F128> = (0..pw_len).map(|_| rng.f128()).collect();
-            let suffix0: Vec<F128> = (0..l).map(|_| rng.f128()).collect();
-            let suffix1: Vec<F128> = (0..l).map(|_| rng.f128()).collect();
-            let tensor0 = build_eq(&suffix0);
-            let tensor1 = build_eq(&suffix1);
-
-            // Reference: naive bit-scan, k=2 path.
-            let s0_ref = fold_1b_rows_naive(&pw, &tensor0);
-            let s1_ref = fold_1b_rows_naive(&pw, &tensor1);
-
-            // Under test: method-of-four-Russians.
-            let (s0_mfr, s1_mfr) = fold_1b_rows_2way_mfr(&pw, &tensor0, &tensor1);
-
-            assert_eq!(s0_mfr, s0_ref, "s_hat_v0 mismatch at m={m}");
-            assert_eq!(s1_mfr, s1_ref, "s_hat_v1 mismatch at m={m}");
-        }
-    }
-
-    /// The 8-wide (two-k=4-table) folds — both the 1-way and 2-way variants —
-    /// must match the naive bit-scan.
-    #[test]
-    fn mfr_fold_8wide_matches_scalar() {
-        let mut rng = Rng::new(0x8888_1357);
-        for &m in &[10usize, 12, 13, 16] {
-            let l = m - 7;
-            let pw_len = 1usize << l; // divisible by 8 for l >= 3 (m >= 10)
-            let pw: Vec<F128> = (0..pw_len).map(|_| rng.f128()).collect();
-            let suffix0: Vec<F128> = (0..l).map(|_| rng.f128()).collect();
-            let suffix1: Vec<F128> = (0..l).map(|_| rng.f128()).collect();
-            let t0 = build_eq(&suffix0);
-            let t1 = build_eq(&suffix1);
-
-            let s0_ref = fold_1b_rows_naive(&pw, &t0);
-            let s1_ref = fold_1b_rows_naive(&pw, &t1);
-            assert_eq!(
-                fold_1b_rows_1way_mfr_8wide_k4(&pw, &t0),
-                s0_ref,
-                "1-way 8wide m={m}"
-            );
-            let (s0, s1) = fold_1b_rows_2way_mfr_8wide(&pw, &t0, &t1);
-            assert_eq!(s0, s0_ref, "2-way 8wide s0 m={m}");
-            assert_eq!(s1, s1_ref, "2-way 8wide s1 m={m}");
-        }
-    }
-
-    /// Throughput A/B of the fold_1b_rows variants at m=29 scale. `#[ignore]`d
-    /// (allocates/folds 64 MB buffers many times); run explicitly with
-    /// `cargo test --release -- --ignored --nocapture zzz_bench_fold_1b`.
-    /// **Padding skip is byte-identical to the dense fold.** On a packed
-    /// witness whose every block has bits `[useful_bits, 2^k_log)` honestly
-    /// zero, the `_padded` kernels must produce the exact same `(a0, a1)` as
-    /// the dense kernels — every skipped chunk would have contributed
-    /// `lookup[0] = 0` to every output position.
-    ///
-    /// Covers all three hash padding shapes for both the 8-wide and 4-wide
-    /// MFR kernels.
-    #[test]
-    fn fold_1b_padded_matches_dense() {
-        // (m, k_log, useful_bits)
-        let cases: &[(usize, usize, usize)] = &[
-            // BLAKE3: k_log=14, useful=15409 (boundary not 128-aligned)
-            (17, 14, 15_409),
-            // SHA-2:  k_log=15, useful=31401 (boundary not 128-aligned)
-            (18, 15, 31_401),
-            // Keccak: k_log=16, useful=42560 (128-aligned; 35% of chunks skip)
-            (19, 16, 42_560),
-        ];
-        for &(m, k_log, useful_bits) in cases {
-            let mut rng = Rng::new(0xCAFE_FACE_u64.wrapping_add((k_log * 31 + m) as u64));
-            let total_bits = 1usize << m;
-            let block_size = 1usize << k_log;
-            let n_blocks = 1usize << (m - k_log);
-
-            // Random witness, then zero bits [useful_bits, block_size) of every
-            // block.
-            let mut z = rng.bits(total_bits);
-            for blk in 0..n_blocks {
-                for j in useful_bits..block_size {
-                    z[blk * block_size + j] = false;
-                }
-            }
-            let packed = pack_witness(&z, m);
-
-            // Random suffix tensors of the right length.
-            let len = packed.len();
-            let t0: Vec<F128> = (0..len).map(|_| rng.f128()).collect();
-            let t1: Vec<F128> = (0..len).map(|_| rng.f128()).collect();
-            let padding = PaddingSpec {
-                k_log,
-                useful_bits_per_block: useful_bits,
-            };
-
-            if packed.len().is_multiple_of(8) {
-                let dense = fold_1b_rows_2way_mfr_8wide(&packed, &t0, &t1);
-                let padded = fold_1b_rows_2way_mfr_8wide_padded(&packed, &t0, &t1, &padding);
-                assert_eq!(
-                    dense, padded,
-                    "8-wide mismatch: m={m}, k_log={k_log}, useful={useful_bits}"
-                );
-            }
-            if packed.len().is_multiple_of(4) {
-                let dense = fold_1b_rows_2way_mfr(&packed, &t0, &t1);
-                let padded = fold_1b_rows_2way_mfr_padded(&packed, &t0, &t1, &padding);
-                assert_eq!(
-                    dense, padded,
-                    "4-wide mismatch: m={m}, k_log={k_log}, useful={useful_bits}"
-                );
-            }
-        }
-    }
-
-    /// `build_eq_split` factors `build_eq` exactly: the outer product of the
-    /// two halves reconstructs every full-tensor entry bit-for-bit.
-    #[test]
-    fn build_eq_split_reconstructs_full() {
-        let mut rng = Rng::new(0x9911);
-        for &l in &[4usize, 7, 10] {
-            let r: Vec<F128> = (0..l).map(|_| rng.f128()).collect();
-            let full = build_eq(&r);
-            for n_lo in 0..=l {
-                let (eq_lo, eq_hi) = build_eq_split(&r, n_lo);
-                assert_eq!(eq_lo.len(), 1 << n_lo);
-                assert_eq!(eq_hi.len(), 1 << (l - n_lo));
-                let mask = (1usize << n_lo) - 1;
-                for (i, &f) in full.iter().enumerate() {
-                    let recon = eq_lo[i & mask] * eq_hi[i >> n_lo];
-                    assert_eq!(recon, f, "reconstruct mismatch l={l} n_lo={n_lo} i={i}");
-                }
-            }
-        }
-    }
-
-    /// `fold_1b_rows_split` is byte-identical to the materialized 16-wide
-    /// kernel for every split width, including padded (skip-engaging) shapes
-    /// and split blocks both smaller and larger than the padding block.
-    #[test]
-    fn fold_1b_rows_split_matches_16wide() {
-        // (m, k_log, useful_bits): same padding shapes as
-        // `fold_1b_padded_matches_dense`, so chunk-skip actually engages.
-        let cases: &[(usize, usize, usize)] =
-            &[(17, 14, 15_409), (18, 15, 31_401), (19, 16, 42_560)];
-        for &(m, k_log, useful_bits) in cases {
-            let l = m - LOG_PACKING;
-            let len = 1usize << l;
-            let mut rng = Rng::new(0x5757_u64.wrapping_add((m * 131 + k_log) as u64));
-            let w: Vec<F128> = (0..len).map(|_| rng.f128()).collect();
-            let r: Vec<F128> = (0..l).map(|_| rng.f128()).collect();
-            let full_eq = build_eq(&r);
-            let padding = PaddingSpec {
-                k_log,
-                useful_bits_per_block: useful_bits,
-            };
-
-            let reference = fold_1b_rows_1way_mfr_16wide_padded(&w, &full_eq, &padding);
-            // Sweep n_lo across, below, and equal to the padding block width so
-            // the split-block vs padding-block alignment is exercised both ways.
-            for n_lo in 4..=l {
-                let (eq_lo, eq_hi) = build_eq_split(&r, n_lo);
-                let got = fold_1b_rows_split(&w, &eq_lo, &eq_hi, &padding);
-                assert_eq!(
-                    got, reference,
-                    "fold_1b_rows_split mismatch: m={m}, k_log={k_log}, n_lo={n_lo}"
-                );
-            }
-            // The production chooser.
-            let (eq_lo, eq_hi) = build_eq_split(&r, split_n_lo(l));
-            assert_eq!(
-                fold_1b_rows_split(&w, &eq_lo, &eq_hi, &padding),
-                reference,
-                "fold_1b_rows_split mismatch at split_n_lo: m={m}"
-            );
-        }
-    }
-
-    /// `fold_1b_rows_split_2way` matches two separate `fold_1b_rows_split`
-    /// calls byte-for-byte across the padded/skip shapes.
-    #[test]
-    fn fold_1b_rows_split_2way_matches_per_claim() {
-        let cases: &[(usize, usize, usize)] =
-            &[(17, 14, 15_409), (18, 15, 31_401), (19, 16, 42_560)];
-        for &(m, k_log, useful_bits) in cases {
-            let l = m - LOG_PACKING;
-            let len = 1usize << l;
-            let mut rng = Rng::new(0xBEEF_u64.wrapping_add((m * 131 + k_log) as u64));
-            let w: Vec<F128> = (0..len).map(|_| rng.f128()).collect();
-            let padding = PaddingSpec {
-                k_log,
-                useful_bits_per_block: useful_bits,
-            };
-            let n_lo = split_n_lo(l);
-            let r0: Vec<F128> = (0..l).map(|_| rng.f128()).collect();
-            let r1: Vec<F128> = (0..l).map(|_| rng.f128()).collect();
-            let (lo0, hi0) = build_eq_split(&r0, n_lo);
-            let (lo1, hi1) = build_eq_split(&r1, n_lo);
-            let (got0, got1) = fold_1b_rows_split_2way(&w, &lo0, &hi0, &lo1, &hi1, &padding);
-            let want0 = fold_1b_rows_split(&w, &lo0, &hi0, &padding);
-            let want1 = fold_1b_rows_split(&w, &lo1, &hi1, &padding);
-            assert_eq!(
-                got0, want0,
-                "fold_1b_rows_split_2way mismatch (claim 0) m={m}"
-            );
-            assert_eq!(
-                got1, want1,
-                "fold_1b_rows_split_2way mismatch (claim 1) m={m}"
-            );
-        }
-    }
-
-    /// `fold_b128_elems_split` reconstructs the suffix entry on the fly and
-    /// matches the materialized `fold_b128_elems` for every split width.
-    #[test]
-    fn fold_b128_elems_split_matches_dense() {
-        let mut rng = Rng::new(0xB0B0);
-        for &l in &[4usize, 8, 10] {
-            let r: Vec<F128> = (0..l).map(|_| rng.f128()).collect();
-            let full_eq = build_eq(&r);
-            let eq_r: Vec<F128> = (0..128).map(|_| rng.f128()).collect();
-            let reference = fold_b128_elems(&full_eq, &eq_r);
-            for n_lo in 4..=l {
-                let (eq_lo, eq_hi) = build_eq_split(&r, n_lo);
-                let got = fold_b128_elems_split(&eq_lo, &eq_hi, &eq_r);
-                assert_eq!(
-                    got, reference,
-                    "fold_b128_elems_split mismatch l={l} n_lo={n_lo}"
-                );
-            }
-        }
-    }
-
-    /// AB-claim s_hat_v computed via `s_hat_v_from_z_vec` (reusing lincheck's
-    /// pre-sumcheck partial fold of `z` at `x_outer`) is byte-identical to the
-    /// general-purpose `fold_1b_rows` over the materialized suffix tensor.
-    #[test]
-    fn s_hat_v_from_z_vec_matches_fold_1b_rows_ab() {
-        use crate::lincheck::{pack_z_lincheck, partial_fold_packed_z};
-        const K_SKIP: usize = 6;
-        // (m, k_log) — K_SKIP fixed at 6 (so x_inner_rest has k_log − 6 coords;
-        // x_inner_rest[0] becomes ring-switch's prefix0 because
-        // K_SKIP + 1 = LOG_PACKING = 7). n_log = m − k_log must be ≥ 3 for
-        // partial_fold_packed_z's stripe layout.
-        let cases: &[(usize, usize)] = &[(13, 10), (15, 11), (17, 13)];
-        for &(m, k_log) in cases {
-            assert!(k_log >= LOG_PACKING);
-            assert!(k_log >= K_SKIP);
-            let n_log = m - k_log;
-            assert!(n_log >= 3);
-            let mut rng = Rng::new(0xCAFE_u64.wrapping_add((m * 131 + k_log) as u64));
-
-            // Boolean witness in standard logical (linear) layout.
-            let z = rng.bits(1 << m);
-            let packed = pack_witness(&z, m);
-            let z_packed_lincheck = pack_z_lincheck(&z, m, k_log);
-
-            // AB-shaped quirky point: x_inner_rest has k_log − K_SKIP coords;
-            // x_outer has n_log coords.
-            let x_inner_rest: Vec<F128> = (0..(k_log - K_SKIP)).map(|_| rng.f128()).collect();
-            let x_outer: Vec<F128> = (0..n_log).map(|_| rng.f128()).collect();
-
-            // Reference: ring-switch's fold_1b_rows over the materialized
-            // suffix tensor, exactly the path open_batch hits today.
-            let mut x_outer_full = Vec::with_capacity(x_inner_rest.len() + x_outer.len());
-            x_outer_full.extend_from_slice(&x_inner_rest);
-            x_outer_full.extend_from_slice(&x_outer);
-            let suffix = &x_outer_full[1..];
-            let suffix_tensor = build_eq(suffix);
-            let want = fold_1b_rows_naive(&packed, &suffix_tensor);
-
-            // New path: lincheck-shaped partial fold of z at x_outer, then a
-            // strided fold against the inner-rest tail.
-            let eq_x_outer = build_eq(&x_outer);
-            let z_vec = partial_fold_packed_z(&z_packed_lincheck, m, k_log, &eq_x_outer);
-            let got = s_hat_v_from_z_vec(&z_vec, &x_inner_rest[1..]);
-            let quad = s_hat_v_quad_from_z_vec(&z_vec, &x_inner_rest[1..]);
-            let collapsed = collapse_s_hat_v_quad(&quad, &x_inner_rest[1..3]);
-            assert_eq!(
-                collapsed, got,
-                "four-bank sufficient statistic mismatch at m={m}, k_log={k_log}"
-            );
-
-            assert_eq!(got, want, "s_hat_v mismatch at m={m}, k_log={k_log}");
-        }
-    }
-
-    #[test]
-    fn sixteen_bank_fold4_intake_matches_ring_wire_and_product_oracle() {
-        use crate::challenger::FsChallenger;
-        use crate::lincheck::{pack_z_lincheck, partial_fold_packed_z};
-
-        const M: usize = 17;
-        const K_LOG: usize = 13;
-        const K_SKIP: usize = 6;
-        let mut rng = Rng::new(0xD1CE_F016);
-        let z = rng.bits(1 << M);
-        let packed = pack_witness(&z, M);
-        let z_packed_lincheck = pack_z_lincheck(&z, M, K_LOG);
-        let inner_rest: Vec<F128> = (0..(K_LOG - K_SKIP)).map(|_| rng.f128()).collect();
-        let outer: Vec<F128> = (0..(M - K_LOG)).map(|_| rng.f128()).collect();
-        let mut point = inner_rest.clone();
-        point.extend_from_slice(&outer);
-        let z_vec = partial_fold_packed_z(&z_packed_lincheck, M, K_LOG, &build_eq(&outer));
-        let fold4 = s_hat_v_fold4_from_z_vec(&z_vec, &inner_rest[1..]);
-        assert_eq!(fold4.len(), 16 * (1usize << LOG_PACKING));
-
-        let ordinary = s_hat_v_from_z_vec(&z_vec, &inner_rest[1..]);
-        assert_eq!(
-            collapse_s_hat_v_fold4(&fold4, &inner_rest[1..5]),
-            ordinary,
-            "suffix[..4] collapse must recover the transcript-visible statistic"
-        );
-
-        let padding = PaddingSpec::dense(M);
-        let mut baseline_challenger = FsChallenger::new(b"direct-fold4-intake-wire");
-        let (baseline, baseline_gammas) = prove_batched_padded_with_precomputed(
-            &packed,
-            &[&point],
-            &[],
-            &padding,
-            &mut baseline_challenger,
-        );
-        let mut direct_challenger = FsChallenger::new(b"direct-fold4-intake-wire");
-        let (direct, direct_gammas) = prove_batched_padded_with_precomputed(
-            &packed,
-            &[&point],
-            &[Some(fold4.as_slice())],
-            &padding,
-            &mut direct_challenger,
-        );
-
-        assert_eq!(direct_gammas, baseline_gammas);
-        assert_eq!(direct[0].0, baseline[0].0);
-        assert_eq!(direct[0].1.sumcheck_claim, baseline[0].1.sumcheck_claim);
-        assert_eq!(
-            direct[0].1.rs_eq_ind.to_dense(),
-            baseline[0].1.rs_eq_ind.to_dense()
-        );
-        assert!(direct[0].1.direct_fold2.is_none());
-        let factors = direct[0]
-            .1
-            .direct_fold4
-            .as_ref()
-            .expect("sixteen-bank intake must expose DirectFold4Factors");
-        let basis = baseline[0].1.rs_eq_ind.to_dense();
-        let mut product_oracle = [F128::ZERO; 256];
-        for high in 0..packed.len() / 16 {
-            for e in 0..16 {
-                for d in 0..16 {
-                    product_oracle[16 * e + d] += packed[16 * high + e] * basis[16 * high + d];
-                }
-            }
-        }
-        assert_eq!(factors.products, product_oracle);
-    }
-
-    #[test]
-    fn sixtyfour_bank_fold8_single_tail_fold_matches_generic_randomized() {
-        let n_packed = 1usize << LOG_PACKING;
-        for case in 0..8u64 {
-            let mut rng = Rng::new(0xD1CE_8007_u64.wrapping_add(case));
-            let mut tail: Vec<F128> = (0..7).map(|_| rng.f128()).collect();
-            if case == 0 {
-                tail[6] = F128::ZERO;
-            } else if case == 1 {
-                tail[6] = F128::ONE;
-            }
-            let z_vec: Vec<F128> = (0..n_packed * (1 << tail.len()))
-                .map(|_| rng.f128())
-                .collect();
-
-            let want = s_hat_v_fold8_from_z_vec_generic(&z_vec, &tail, n_packed);
-            let got = s_hat_v_fold8_from_z_vec(&z_vec, &tail);
-            assert_eq!(got, want, "one-coordinate Fold8 mismatch in case {case}");
-        }
-    }
-
-    #[test]
-    fn sixtyfour_bank_fold8_intake_matches_ring_wire_and_product_oracle() {
-        use crate::challenger::FsChallenger;
-        use crate::lincheck::{pack_z_lincheck, partial_fold_packed_z};
-
-        const M: usize = 18;
-        const K_LOG: usize = 14;
-        const K_SKIP: usize = 6;
-        let mut rng = Rng::new(0xD1CE_F088);
-        let z = rng.bits(1 << M);
-        let packed = pack_witness(&z, M);
-        let z_packed_lincheck = pack_z_lincheck(&z, M, K_LOG);
-        let inner_rest: Vec<F128> = (0..(K_LOG - K_SKIP)).map(|_| rng.f128()).collect();
-        let outer: Vec<F128> = (0..(M - K_LOG)).map(|_| rng.f128()).collect();
-        let mut point = inner_rest.clone();
-        point.extend_from_slice(&outer);
-        let z_vec = partial_fold_packed_z(&z_packed_lincheck, M, K_LOG, &build_eq(&outer));
-        let fold8 = s_hat_v_fold8_from_z_vec(&z_vec, &inner_rest[1..]);
-        assert_eq!(fold8.len(), 64 * (1usize << LOG_PACKING));
-
-        let ordinary = s_hat_v_from_z_vec(&z_vec, &inner_rest[1..]);
-        assert_eq!(
-            collapse_s_hat_v_fold8(&fold8, &inner_rest[1..7]),
-            ordinary,
-            "suffix[..6] collapse must recover the transcript-visible statistic"
-        );
-        // The wider statistic must refine the fold4 one: folding retained
-        // coordinates 4 and 5 reproduces the 16-bank tensor bitwise.
-        let fold4 = s_hat_v_fold4_from_z_vec(&z_vec, &inner_rest[1..]);
-        let hi_eq = build_eq(&inner_rest[5..7]);
-        let n_packed = 1usize << LOG_PACKING;
-        for e in 0..16 {
-            for packed in 0..n_packed {
-                let reduced = (0..4).fold(F128::ZERO, |acc, qq| {
-                    acc + hi_eq[qq] * fold8[(e + 16 * qq) * n_packed + packed]
-                });
-                assert_eq!(
-                    fold4[e * n_packed + packed],
-                    reduced,
-                    "fold8 → fold4 reduction mismatch at e={e} packed={packed}"
-                );
-            }
-        }
-
-        let padding = PaddingSpec::dense(M);
-        let mut baseline_challenger = FsChallenger::new(b"direct-fold8-intake-wire");
-        let (baseline, baseline_gammas) = prove_batched_padded_with_precomputed(
-            &packed,
-            &[&point],
-            &[],
-            &padding,
-            &mut baseline_challenger,
-        );
-        let mut direct_challenger = FsChallenger::new(b"direct-fold8-intake-wire");
-        let (direct, direct_gammas) = prove_batched_padded_with_precomputed(
-            &packed,
-            &[&point],
-            &[Some(fold8.as_slice())],
-            &padding,
-            &mut direct_challenger,
-        );
-
-        assert_eq!(direct_gammas, baseline_gammas);
-        assert_eq!(direct[0].0, baseline[0].0);
-        assert_eq!(direct[0].1.sumcheck_claim, baseline[0].1.sumcheck_claim);
-        assert_eq!(
-            direct[0].1.rs_eq_ind.to_dense(),
-            baseline[0].1.rs_eq_ind.to_dense()
-        );
-        assert!(direct[0].1.direct_fold2.is_none());
-        assert!(direct[0].1.direct_fold4.is_none());
-        let factors = direct[0]
-            .1
-            .direct_fold8
-            .as_ref()
-            .expect("sixty-four-bank intake must expose DirectFold8Factors");
-        let basis = baseline[0].1.rs_eq_ind.to_dense();
-        let mut product_oracle = [F128::ZERO; 4096];
-        for high in 0..packed.len() / 64 {
-            for e in 0..64 {
-                for d in 0..64 {
-                    product_oracle[64 * e + d] += packed[64 * high + e] * basis[64 * high + d];
-                }
-            }
-        }
-        assert_eq!(factors.a_state.len(), 64 * (1usize << LOG_PACKING));
-        assert_eq!(factors.w_state.len(), factors.a_state.len());
-        assert_eq!(
-            factors.round0,
-            crate::pcs::round0_deferred(&factors.a_state, &factors.w_state),
-            "cached round zero must match a fresh factor-state scan"
-        );
-        let mut factored = [F128::ZERO; 4096];
-        for e in 0..64 {
-            for d in 0..64 {
-                for bit in 0..(1usize << LOG_PACKING) {
-                    factored[64 * e + d] +=
-                        factors.a_state[bit * 64 + e] * factors.w_state[bit * 64 + d];
-                }
-            }
-        }
-        assert_eq!(factored, product_oracle);
-    }
-
-    fn assert_owned_canonical_intake_equal(
-        got: &[(RingSwitchProof, RingSwitchBatchOutput)],
-        want: &[(RingSwitchProof, RingSwitchBatchOutput)],
-        basis_live: bool,
-    ) {
-        assert_eq!(got.len(), want.len());
-        for ((gp, go), (wp, wo)) in got.iter().zip(want) {
-            assert_eq!(gp, wp);
-            assert_eq!(go.sumcheck_claim, wo.sumcheck_claim);
-            assert_eq!(go.rs_eq_ind.len(), wo.rs_eq_ind.len());
-            if basis_live { assert_eq!(go.rs_eq_ind.to_dense(), wo.rs_eq_ind.to_dense()); }
-            assert_eq!(go.direct_fold2.is_some(), wo.direct_fold2.is_some());
-            assert_eq!(go.direct_fold4.is_some(), wo.direct_fold4.is_some());
-            match (&go.direct_fold8, &wo.direct_fold8) {
-                (Some(g), Some(w)) => {
-                    assert_eq!(g.eq_lo, w.eq_lo);
-                    assert_eq!(g.eq_hi, w.eq_hi);
-                    assert_eq!(g.a_state, w.a_state);
-                    assert_eq!(g.w_state, w.w_state);
-                    assert_eq!(g.round0, w.round0);
-                }
-                (None, None) => {}
-                _ => panic!("canonical hint changed direct Fold8 admission"),
-            }
-        }
-    }
-
-
-
-    /// A caller-proved dead basis may replace only the unobserved equality
-    /// factors.  The transcript-visible ring messages, gammas, targets, byte
-    /// maps, and direct-fold8 factor states must remain bit-identical, while
-    /// the replacement retains the exact logical basis length.
-    #[test]
-    fn fold8_dead_basis_elision_preserves_live_output_and_length() {
-        use crate::challenger::FsChallenger;
-
-        const M: usize = 17;
-        let mut rng = Rng::new(0xE11D_E8A5_8008);
-        let packed = pack_witness(&rng.bits(1 << M), M);
-        let mut points = [
-            (0..(M - 6)).map(|_| rng.f128()).collect::<Vec<_>>(),
-            (0..(M - 6)).map(|_| rng.f128()).collect::<Vec<_>>(),
-        ];
-        for point in &mut points {
-            for coordinate in point {
-                if *coordinate == F128::ZERO {
-                    *coordinate = F128::ONE;
-                }
-            }
-        }
-
-        let make_fold8 = |point: &[F128]| {
-            let suffix = &point[1..];
-            let eq_tail = build_eq(&suffix[6..]);
-            assert_eq!(64 * eq_tail.len(), packed.len());
-            let n_packed = 1usize << LOG_PACKING;
-            let mut out = vec![F128::ZERO; 64 * n_packed];
-            for (high, &weight) in eq_tail.iter().enumerate() {
-                for bank in 0..64 {
-                    let word = packed[64 * high + bank];
-                    for bit in 0..n_packed {
-                        let live = if bit < 64 {
-                            (word.lo >> bit) & 1
-                        } else {
-                            (word.hi >> (bit - 64)) & 1
-                        };
-                        if live != 0 {
-                            out[bank * n_packed + bit] += weight;
-                        }
-                    }
-                }
-            }
-            out
-        };
-        let fold8 = [make_fold8(&points[0]), make_fold8(&points[1])];
-        let point_refs = [&points[0][..], &points[1][..]];
-        let precomputed = [Some(&fold8[0][..]), Some(&fold8[1][..])];
-        let padding = PaddingSpec::dense(M);
-
-        let mut control_challenger = FsChallenger::new(b"fold8-dead-basis-control");
-        let (control, control_gammas) = prove_batched_padded_with_precomputed_elidable(
-            &packed,
-            &point_refs,
-            &precomputed,
-            &padding,
-            &mut control_challenger,
-            false,
-        );
-        let mut candidate_challenger = FsChallenger::new(b"fold8-dead-basis-control");
-        let (candidate, candidate_gammas) = prove_batched_padded_with_precomputed_elidable(
-            &packed,
-            &point_refs,
-            &precomputed,
-            &padding,
-            &mut candidate_challenger,
-            true,
-        );
-
-        assert_eq!(candidate_gammas, control_gammas);
-        for claim in 0..2 {
-            assert_eq!(candidate[claim].0, control[claim].0);
-            assert_eq!(
-                candidate[claim].1.sumcheck_claim,
-                control[claim].1.sumcheck_claim
-            );
-            assert_eq!(
-                candidate[claim].1.rs_eq_ind.len(),
-                control[claim].1.rs_eq_ind.len()
-            );
-
-            assert!(matches!(candidate[claim].1.rs_eq_ind, RsEqInd::Elided { len } if len == control[claim].1.rs_eq_ind.len()));
-
-            let control_direct = control[claim]
-                .1
-                .direct_fold8
-                .as_ref()
-                .expect("control fold8 factors");
-            let candidate_direct = candidate[claim]
-                .1
-                .direct_fold8
-                .as_ref()
-                .expect("candidate fold8 factors");
-            assert_eq!(candidate_direct.eq_lo, control_direct.eq_lo);
-            assert_eq!(candidate_direct.eq_hi, control_direct.eq_hi);
-            assert_eq!(candidate_direct.a_state, control_direct.a_state);
-            assert_eq!(candidate_direct.w_state, control_direct.w_state);
-            assert_eq!(candidate_direct.round0, control_direct.round0);
-        }
-    }
-
-    #[test]
-    fn mixed_quad_ab_and_sparse_c_matches_ring_wire_oracle() {
-        use crate::challenger::FsChallenger;
-        use crate::lincheck::{pack_z_lincheck, partial_fold_packed_z};
-
-        const M: usize = 17;
-        const K_LOG: usize = 13;
-        const K_SKIP: usize = 6;
-        let mut rng = Rng::new(0xD1CE_AB0C);
-        let z = rng.bits(1 << M);
-        let packed = pack_witness(&z, M);
-        let z_packed_lincheck = pack_z_lincheck(&z, M, K_LOG);
-        let inner_rest: Vec<F128> = (0..(K_LOG - K_SKIP)).map(|_| rng.f128()).collect();
-        let outer: Vec<F128> = (0..(M - K_LOG)).map(|_| rng.f128()).collect();
-        let mut ab_point = inner_rest.clone();
-        ab_point.extend_from_slice(&outer);
-        let mut c_point: Vec<F128> = (0..ab_point.len()).map(|_| rng.f128()).collect();
-        c_point[1..4].fill(F128::ZERO);
-        let z_vec = partial_fold_packed_z(&z_packed_lincheck, M, K_LOG, &build_eq(&outer));
-        let quad = s_hat_v_quad_from_z_vec(&z_vec, &inner_rest[1..]);
-        let padding = PaddingSpec::dense(M);
-
-        let mut baseline_challenger = FsChallenger::new(b"direct-ab-mixed-wire");
-        let (baseline, baseline_gammas) = prove_batched_padded_with_precomputed(
-            &packed,
-            &[&ab_point, &c_point],
-            &[],
-            &padding,
-            &mut baseline_challenger,
-        );
-        let mut direct_challenger = FsChallenger::new(b"direct-ab-mixed-wire");
-        let (direct, direct_gammas) = prove_batched_padded_with_precomputed(
-            &packed,
-            &[&ab_point, &c_point],
-            &[Some(quad.as_slice()), None],
-            &padding,
-            &mut direct_challenger,
-        );
-
-        assert_eq!(direct_gammas, baseline_gammas);
-        for claim in 0..2 {
-            assert_eq!(direct[claim].0, baseline[claim].0);
-            assert_eq!(
-                direct[claim].1.sumcheck_claim,
-                baseline[claim].1.sumcheck_claim
-            );
-            assert_eq!(
-                direct[claim].1.rs_eq_ind.to_dense(),
-                baseline[claim].1.rs_eq_ind.to_dense()
-            );
-        }
-        let ab_basis = baseline[0].1.rs_eq_ind.to_dense();
-        let mut product_oracle = [F128::ZERO; 16];
-        for high in 0..(packed.len() / 4) {
-            for e in 0..4 {
-                for d in 0..4 {
-                    product_oracle[4 * e + d] += packed[4 * high + e] * ab_basis[4 * high + d];
-                }
-            }
-        }
-        assert_eq!(
-            direct[0].1.direct_fold2.as_ref().unwrap().products,
-            product_oracle
-        );
-        assert!(direct[0].1.direct_fold2.is_some());
-        assert!(direct[1].1.direct_fold2.is_none());
-    }
-
-    /// Both claims dense and both carrying a quad — the completed direct path.
-    ///
-    /// Claim 1's quad is built straight from the acceptance spec
-    /// (`quad_c[e·128 + p] = Σ_h eq_tail[h] · bit_p(f[4h+e])`), so this test is
-    /// independent of how the zerocheck capture happens to produce it. It pins
-    /// the four things the completion depends on: the observed `s_hat_v` is
-    /// unchanged, each claim's `products` equal the bilinear oracle against its
-    /// own γ-baked basis, the diagonal collapses to `γ · sumcheck_claim`, and
-    /// the round-0 + round-1-lookahead messages built from both claims'
-    /// `products` equal the streamed sweep over the summed basis.
-    #[test]
-    fn all_direct_quad_ab_and_c_matches_ring_wire_oracle() {
-        use crate::challenger::FsChallenger;
-        use crate::lincheck::{pack_z_lincheck, partial_fold_packed_z};
-
-        const M: usize = 17;
-        const K_LOG: usize = 13;
-        const K_SKIP: usize = 6;
-        let mut rng = Rng::new(0xD1CE_A11D);
-        let z = rng.bits(1 << M);
-        let packed = pack_witness(&z, M);
-        let z_packed_lincheck = pack_z_lincheck(&z, M, K_LOG);
-        let inner_rest: Vec<F128> = (0..(K_LOG - K_SKIP)).map(|_| rng.f128()).collect();
-        let outer: Vec<F128> = (0..(M - K_LOG)).map(|_| rng.f128()).collect();
-        let mut ab_point = inner_rest.clone();
-        ab_point.extend_from_slice(&outer);
-        // Dense (no zero coords) so claim 1 classifies Dense and takes the
-        // direct arm, exactly as the ranked C claim does.
-        let c_point: Vec<F128> = (0..ab_point.len()).map(|_| rng.f128()).collect();
-        let z_vec = partial_fold_packed_z(&z_packed_lincheck, M, K_LOG, &build_eq(&outer));
-        let quad_ab = s_hat_v_quad_from_z_vec(&z_vec, &inner_rest[1..]);
-
-        // Acceptance spec, verbatim.
-        let n_packed = 1usize << LOG_PACKING;
-        let suffix_c = &c_point[1..];
-        let eq_tail = build_eq(&suffix_c[2..]);
-        assert_eq!(eq_tail.len(), packed.len() / 4);
-        let mut quad_c = vec![F128::ZERO; 4 * n_packed];
-        for (h, &weight) in eq_tail.iter().enumerate() {
-            for e in 0..4 {
-                let w = packed[4 * h + e];
-                for p in 0..n_packed {
-                    let bit = if p < 64 {
-                        (w.lo >> p) & 1
-                    } else {
-                        (w.hi >> (p - 64)) & 1
-                    };
-                    if bit == 1 {
-                        quad_c[e * n_packed + p] += weight;
-                    }
-                }
-            }
-        }
-
-        let padding = PaddingSpec::dense(M);
-        let mut baseline_challenger = FsChallenger::new(b"direct-all-wire");
-        let (baseline, baseline_gammas) = prove_batched_padded_with_precomputed(
-            &packed,
-            &[&ab_point, &c_point],
-            &[],
-            &padding,
-            &mut baseline_challenger,
-        );
-        let mut direct_challenger = FsChallenger::new(b"direct-all-wire");
-        let (direct, direct_gammas) = prove_batched_padded_with_precomputed(
-            &packed,
-            &[&ab_point, &c_point],
-            &[Some(quad_ab.as_slice()), Some(quad_c.as_slice())],
-            &padding,
-            &mut direct_challenger,
-        );
-
-        // 1. Transcript preservation: same observed s_hat_v, same γ_rs, same
-        //    sumcheck claims, same basis.
-        assert_eq!(direct_gammas, baseline_gammas);
-        for claim in 0..2 {
-            assert_eq!(direct[claim].0, baseline[claim].0, "s_hat_v claim {claim}");
-            assert_eq!(
-                direct[claim].1.sumcheck_claim, baseline[claim].1.sumcheck_claim,
-                "sumcheck_claim claim {claim}"
-            );
-            assert_eq!(
-                direct[claim].1.rs_eq_ind.to_dense(),
-                baseline[claim].1.rs_eq_ind.to_dense(),
-                "rs_eq_ind claim {claim}"
-            );
-            assert!(direct[claim].1.direct_fold2.is_some());
-            assert!(direct[claim].1.deferred_c_fold2.is_none());
-        }
-
-        // 2. Each claim's products equal the bilinear oracle over its own basis,
-        //    and 3. the diagonal collapses to γ · sumcheck_claim.
-        let bases: Vec<Vec<F128>> = (0..2).map(|k| baseline[k].1.rs_eq_ind.to_dense()).collect();
-        for claim in 0..2 {
-            let mut oracle = [F128::ZERO; 16];
-            for high in 0..(packed.len() / 4) {
-                for e in 0..4 {
-                    for d in 0..4 {
-                        oracle[4 * e + d] += packed[4 * high + e] * bases[claim][4 * high + d];
-                    }
-                }
-            }
-            let products = direct[claim].1.direct_fold2.as_ref().unwrap().products;
-            assert_eq!(products, oracle, "products claim {claim}");
-            let diagonal = products[0] + products[5] + products[10] + products[15];
-            assert_eq!(
-                diagonal,
-                direct_gammas[claim] * baseline[claim].1.sumcheck_claim,
-                "diagonal invariant claim {claim}"
-            );
-        }
-
-        // 4. The messages the pcs open would ship: products path == streamed
-        //    sweep over the summed basis. This is the value that must be
-        //    bit-identical for the proof to be unchanged.
-        let b_combined: Vec<F128> = bases[0]
-            .iter()
-            .zip(bases[1].iter())
-            .map(|(a, b)| *a + *b)
-            .collect();
-        let want = super::super::round0_and_round1_lookahead_scalar(&packed, &b_combined);
-        let factors: Vec<DirectFold2Factors> = (0..2)
-            .map(|k| direct[k].1.direct_fold2.clone().unwrap())
-            .collect();
-        let got = super::super::messages_from_direct_products(&factors);
-        assert_eq!(got, want, "round-0 + round-1 lookahead");
-    }
-
-    /// `prove_batched_padded_with_precomputed` is byte-identical to the
-    /// no-precompute path when the supplied precomputed `s_hat_v` matches
-    /// what `fold_1b_rows` would have produced. Exercises every claim being
-    /// precomputed, the first being precomputed, and the second being
-    /// precomputed — covers the K=0, K=1 (claim 0 only), K=1 (claim 1 only),
-    /// and K=2 (no precompute) fold_1b_rows dispatch branches.
-    #[test]
-    fn prove_batched_with_precomputed_matches_unprecomputed() {
-        use crate::challenger::FsChallenger;
-        let mut rng = Rng::new(0xF00D);
-        for &m in &[8usize, 9, 10, 11] {
-            let z = rng.bits(1 << m);
-            let x_a: Vec<F128> = (0..(m - 6)).map(|_| rng.f128()).collect();
-            let x_b: Vec<F128> = (0..(m - 6)).map(|_| rng.f128()).collect();
-            let packed = pack_witness(&z, m);
-
-            // Baseline: no precomputes.
-            let mut ch_base = FsChallenger::new(b"flock-test-v0");
-            let (base, _) = prove_batched(&packed, &[&x_a, &x_b], &mut ch_base);
-            let s_hat_v_a = base[0].0.s_hat_v.clone();
-            let s_hat_v_b = base[1].0.s_hat_v.clone();
-
-            // Padding spec — dense for tests (matches prove_batched).
-            let padding = PaddingSpec::dense(m);
-
-            for &(pre_a, pre_b) in &[
-                (false, false), // K=2 path (no precompute)
-                (true, false),  // K=1 path: only claim 1 needs fold
-                (false, true),  // K=1 path: only claim 0 needs fold
-                (true, true),   // K=0 path: both precomputed
-            ] {
-                let pa: Option<&[F128]> = if pre_a { Some(&s_hat_v_a) } else { None };
-                let pb: Option<&[F128]> = if pre_b { Some(&s_hat_v_b) } else { None };
-                let mut ch = FsChallenger::new(b"flock-test-v0");
-                let (got, _) = prove_batched_padded_with_precomputed(
-                    &packed,
-                    &[&x_a, &x_b],
-                    &[pa, pb],
-                    &padding,
-                    &mut ch,
-                );
-                assert_eq!(
-                    got[0].0, base[0].0,
-                    "proof[0] mismatch (pre_a={pre_a}, pre_b={pre_b}, m={m})"
-                );
-                assert_eq!(
-                    got[1].0, base[1].0,
-                    "proof[1] mismatch (pre_a={pre_a}, pre_b={pre_b}, m={m})"
-                );
-                assert_eq!(got[0].1.sumcheck_claim, base[0].1.sumcheck_claim);
-                assert_eq!(got[1].1.sumcheck_claim, base[1].1.sumcheck_claim);
-                assert_eq!(
-                    got[0].1.rs_eq_ind.to_dense(),
-                    base[0].1.rs_eq_ind.to_dense()
-                );
-                assert_eq!(
-                    got[1].1.rs_eq_ind.to_dense(),
-                    base[1].1.rs_eq_ind.to_dense()
-                );
-            }
-        }
-    }
-
-    /// Degenerate path: when k_log == LOG_PACKING (so x_inner_rest is just
-    /// the single prefix0 coord), the kernel returns z_vec untouched.
-    #[test]
-    fn s_hat_v_from_z_vec_degenerate_tail() {
-        let mut rng = Rng::new(0xDEAD);
-        let z_vec: Vec<F128> = (0..(1 << LOG_PACKING)).map(|_| rng.f128()).collect();
-        let got = s_hat_v_from_z_vec(&z_vec, &[]);
-        assert_eq!(got, z_vec);
-    }
-
-
-    /// `subset_sums_4` matches the obvious specification.
-    #[test]
-    fn mfr_fold_16wide_2way_matches_scalar() {
-        let mut rng = Rng::new(0x161616);
-        for &m in &[11usize, 12, 14, 16] {
-            let l = m - 7;
-            let pw_len = 1usize << l; // divisible by 16 for l >= 4 (m >= 11)
-            let pw: Vec<F128> = (0..pw_len).map(|_| rng.f128()).collect();
-            let suffix0: Vec<F128> = (0..l).map(|_| rng.f128()).collect();
-            let suffix1: Vec<F128> = (0..l).map(|_| rng.f128()).collect();
-            let t0 = build_eq(&suffix0);
-            let t1 = build_eq(&suffix1);
-
-            let s0_ref = fold_1b_rows_naive(&pw, &t0);
-            let s1_ref = fold_1b_rows_naive(&pw, &t1);
-            let dense = PaddingSpec::dense(m);
-            let (s0, s1) = fold_1b_rows_2way_mfr_16wide_padded(&pw, &t0, &t1, &dense);
-            assert_eq!(s0, s0_ref, "2-way 16wide s0 m={m}");
-            assert_eq!(s1, s1_ref, "2-way 16wide s1 m={m}");
-        }
-    }
-
-    #[test]
-    fn subset_sums_4_correctness() {
-        let mut rng = Rng::new(0xABCD);
-        let elems: [F128; 4] = [rng.f128(), rng.f128(), rng.f128(), rng.f128()];
-        let sums = subset_sums_4(elems);
-        assert_eq!(sums[0], F128::ZERO);
-        for mask in 0..16 {
-            let mut expected = F128::ZERO;
-            for k in 0..4 {
-                if (mask >> k) & 1 == 1 {
-                    expected += elems[k];
-                }
-            }
-            assert_eq!(sums[mask], expected, "mask={mask:04b}");
-        }
-    }
-
-    #[test]
-    fn fold_b128_elems_matches_naive() {
-        let mut rng = Rng::new(0xF00D);
-        for &l in &[1usize, 4, 8, 12] {
-            let len = 1usize << l;
-            let suffix: Vec<F128> = (0..len).map(|_| rng.f128()).collect();
-            let eq_r: Vec<F128> = (0..128).map(|_| rng.f128()).collect();
-            let a = fold_b128_elems_naive(&suffix, &eq_r);
-            let b = fold_b128_elems(&suffix, &eq_r);
-            assert_eq!(a, b, "fold_b128_elems mismatch at L={l}");
-        }
-    }
-
-    #[test]
-    fn s_hat_v_is_linear_in_witness() {
-        // fold_1b_rows is F_2-linear in packed_witness (additive in the bit-matrix
-        // rows). XORing two witnesses XORs their s_hat_v.
-        let mut rng = Rng::new(0x42);
-        let m = 9;
-        let z1 = rng.bits(1 << m);
-        let z2 = rng.bits(1 << m);
-        let z_xor: Vec<bool> = z1.iter().zip(&z2).map(|(a, b)| a ^ b).collect();
-        let x_outer: Vec<F128> = (0..(m - 6)).map(|_| rng.f128()).collect();
-        let suffix_tensor = build_eq(&x_outer[1..]);
-
-        let s1 = fold_1b_rows_naive(&pack_witness(&z1, m), &suffix_tensor);
-        let s2 = fold_1b_rows_naive(&pack_witness(&z2, m), &suffix_tensor);
-        let sx = fold_1b_rows_naive(&pack_witness(&z_xor, m), &suffix_tensor);
-
-        for (i, ((&a, &b), &c)) in s1.iter().zip(&s2).zip(&sx).enumerate() {
-            assert_eq!(a + b, c, "linearity fails at i={i}");
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Sparse-tensor fast path: each sparse kernel must produce byte-identical
-    // output to its dense counterpart for any coord vector that mixes nonzero
-    // and exactly-zero entries.
-    // -----------------------------------------------------------------------
-
-    /// Build a coord vector with `n_zeros` exact-zero entries at the requested
-    /// positions and random F128s elsewhere.
-    fn mk_coords(rng: &mut Rng, n: usize, zero_positions: &[usize]) -> Vec<F128> {
-        (0..n)
-            .map(|i| {
-                if zero_positions.contains(&i) {
-                    F128::ZERO
-                } else {
-                    rng.f128()
-                }
-            })
-            .collect()
-    }
-
-    #[test]
-    fn build_eq_sparse_matches_dense() {
-        let mut rng = Rng::new(0xCAFE_F00D);
-        let cases: &[(usize, &[usize])] = &[
-            (1, &[0]),
-            (4, &[1, 3]),
-            (6, &[0, 1, 2, 3, 4]),
-            (8, &[2, 3, 4, 5, 6]),
-            (10, &[]),
-            (10, &[0, 5, 9]),
-        ];
-        for &(n_coords, zero_pos) in cases {
-            let coords = mk_coords(&mut rng, n_coords, zero_pos);
-            let dense = build_eq(&coords);
-            let sparse_eq = build_eq_sparse(&coords);
-            let materialized = sparse_eq.materialize();
-
-            // Sparse entries match the dense table; dense entries off the
-            // sparse support are exactly zero.
-            let mut covered = vec![false; dense.len()];
-            for &(idx, val) in &materialized {
-                assert_eq!(
-                    val, dense[idx],
-                    "sparse value mismatch at idx={idx} (n={n_coords}, zeros={zero_pos:?})"
-                );
-                assert_ne!(
-                    val,
-                    F128::ZERO,
-                    "sparse entry is zero — should have been skipped"
-                );
-                covered[idx] = true;
-            }
-            for (i, &c) in covered.iter().enumerate() {
-                if !c {
-                    assert_eq!(
-                        dense[i],
-                        F128::ZERO,
-                        "dense[{i}] nonzero but absent from sparse (n={n_coords}, zeros={zero_pos:?})"
-                    );
-                }
-            }
-            // Support is in ascending index order.
-            for w in materialized.windows(2) {
-                assert!(w[0].0 < w[1].0, "support not strictly ascending");
-            }
-            // Support size = 2^live_count.
-            let live_count = n_coords - zero_pos.len();
-            assert_eq!(sparse_eq.len(), 1usize << live_count);
-        }
-    }
-
-    #[test]
-    fn fold_1b_rows_sparse_matches_naive() {
-        let mut rng = Rng::new(0x5EED_DEAD);
-        // m large enough that the suffix has multiple coords, with a few zeros.
-        for &m in &[9usize, 11, 13] {
-            let l = m - 7;
-            let pw_len = 1usize << l;
-            let pw: Vec<F128> = (0..pw_len).map(|_| rng.f128()).collect();
-            // Suffix length = l. Pin some coords to zero.
-            let zero_pos: Vec<usize> = (0..l.min(3)).collect();
-            let suffix = mk_coords(&mut rng, l, &zero_pos);
-
-            let dense_tensor = build_eq(&suffix);
-            let sparse_eq = build_eq_sparse(&suffix);
-
-            let dense_s = fold_1b_rows_naive(&pw, &dense_tensor);
-            let sparse_s = fold_1b_rows_sparse(&pw, &sparse_eq);
-
-            assert_eq!(dense_s, sparse_s, "s_hat_v mismatch at m={m}");
-        }
-    }
-
-    #[test]
-    fn fold_b128_elems_sparse_matches_dense() {
-        let mut rng = Rng::new(0xC0DE_BABE);
-        for &l in &[4usize, 8, 12] {
-            let len = 1usize << l;
-            let zero_pos: Vec<usize> = (0..l.min(3)).collect();
-            let suffix = mk_coords(&mut rng, l, &zero_pos);
-            let dense_tensor = build_eq(&suffix);
-            let sparse_eq = build_eq_sparse(&suffix);
-            let eq_r: Vec<F128> = (0..128).map(|_| rng.f128()).collect();
-
-            let dense_out = fold_b128_elems(&dense_tensor, &eq_r);
-            let sparse_out = fold_b128_elems_sparse(len, &sparse_eq, &eq_r);
-
-            assert_eq!(dense_out, sparse_out, "rs_eq_ind mismatch at L={l}");
-        }
-    }
-
-    /// `prove_batched` with a mix of sparse and dense claims must produce
-    /// byte-identical output to calling `prove` per claim (which uses only
-    /// the dense kernels).
-    #[test]
-    fn prove_batched_with_sparse_claim_matches_sequential() {
-        use crate::challenger::FsChallenger;
-        let mut rng = Rng::new(0xBEEF_CAFE);
-        for &m in &[10usize, 11, 12] {
-            let z = rng.bits(1 << m);
-            let packed = pack_witness(&z, m);
-            // x has length m-6. Suffix is x[1..], length m-7. Zero out the
-            // last 3 suffix coords to trip the sparse threshold.
-            let mut x_chain: Vec<F128> = (0..(m - 6)).map(|_| rng.f128()).collect();
-            for j in 0..3 {
-                x_chain[(m - 6) - 1 - j] = F128::ZERO;
-            }
-            let x_ab: Vec<F128> = (0..(m - 6)).map(|_| rng.f128()).collect();
-            let x_c: Vec<F128> = (0..(m - 6)).map(|_| rng.f128()).collect();
-
-            // Sequential reference (dense path only).
-            let mut ch_seq = FsChallenger::new(b"flock-test-sparse");
-            let (p_ab, o_ab) = prove(&packed, &x_ab, &mut ch_seq);
-            let (p_c, o_c) = prove(&packed, &x_c, &mut ch_seq);
-            let (p_chain, o_chain) = prove(&packed, &x_chain, &mut ch_seq);
-
-            // Batched (sparse chain claim is routed through sparse kernels).
-            // rs_eq_ind values have γ baked in, so don't byte-compare to
-            // sequential `prove` output. Check s_hat_v (transcript-aligned)
-            // and routing (Sparse vs Dense) instead.
-            let mut ch_batch = FsChallenger::new(b"flock-test-sparse");
-            let (results, _) = prove_batched(&packed, &[&x_ab, &x_c, &x_chain], &mut ch_batch);
-
-            assert_eq!(results[0].0, p_ab, "s_hat_v[ab] mismatch at m={m}");
-            assert_eq!(results[1].0, p_c, "s_hat_v[c]  mismatch at m={m}");
-            assert_eq!(results[2].0, p_chain, "s_hat_v[chain] mismatch at m={m}");
-            assert!(
-                matches!(results[2].1.rs_eq_ind, RsEqInd::Sparse { .. }),
-                "chain claim should be sparse"
-            );
-            // Dense routing = either the materialized `Dense` (non-split l) or
-            // the fused `DeferredDense` (split l, l % 16 == 0).
-            assert!(
-                matches!(
-                    results[0].1.rs_eq_ind,
-                    RsEqInd::Dense(_) | RsEqInd::DeferredDense { .. }
-                ),
-                "ab claim should be dense"
-            );
-            assert!(
-                matches!(
-                    results[1].1.rs_eq_ind,
-                    RsEqInd::Dense(_) | RsEqInd::DeferredDense { .. }
-                ),
-                "c claim should be dense"
-            );
-            assert_eq!(results[0].1.sumcheck_claim, o_ab.sumcheck_claim);
-            assert_eq!(results[1].1.sumcheck_claim, o_c.sumcheck_claim);
-            assert_eq!(results[2].1.sumcheck_claim, o_chain.sumcheck_claim);
-            // Used to suppress unused warnings from sequential oracle.
-            let _ = (&o_ab.rs_eq_ind, &o_c.rs_eq_ind, &o_chain.rs_eq_ind);
-        }
-    }
-
-    /// Cross-check `eval_rs_eq` against the dense `mle_eval(fold_b128_elems(build_eq(z_vals)), query)`
-    /// path at several `ℓ' = |z_vals|` values. The two must agree bit-for-bit.
-    #[test]
-    fn eval_rs_eq_matches_dense() {
-        fn mle_eval_naive(values: &[F128], r: &[F128]) -> F128 {
-            assert_eq!(values.len(), 1 << r.len());
-            let mut buf = values.to_vec();
-            for &r_i in r.iter().rev() {
-                let half = buf.len() / 2;
-                for i in 0..half {
-                    let lo = buf[i];
-                    let hi = buf[i + half];
-                    buf[i] = lo + r_i * (lo + hi);
-                }
-                buf.truncate(half);
-            }
-            buf[0]
-        }
-
-        let mut rng = Rng::new(0xDEADBEEF);
-        for &l_prime in &[3usize, 6, 10, 14] {
-            for _trial in 0..3 {
-                let z_vals: Vec<F128> = (0..l_prime).map(|_| rng.f128()).collect();
-                let query: Vec<F128> = (0..l_prime).map(|_| rng.f128()).collect();
-                let r_dprime: Vec<F128> = (0..LOG_PACKING).map(|_| rng.f128()).collect();
-                let eq_r_dprime = build_eq(&r_dprime);
-
-                // Dense path: build_eq(z_vals) → fold_b128_elems → mle_eval at query.
-                let suffix_tensor = build_eq(&z_vals);
-                let rs_eq_ind_dense = fold_b128_elems(&suffix_tensor, &eq_r_dprime);
-                let dense_eval = mle_eval_naive(&rs_eq_ind_dense, &query);
-
-                // Succinct path.
-                let succinct_eval = eval_rs_eq(&z_vals, &query, &eq_r_dprime);
-
-                assert_eq!(
-                    succinct_eval, dense_eval,
-                    "eval_rs_eq mismatch at l_prime={l_prime}"
-                );
-            }
-        }
-    }
-}

@@ -35,6 +35,23 @@ fn c2_shared_tail_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FLOCK_NO_C2_SHARED_TAIL").is_none())
 }
 
+/// Kill switch for Wave 6 C2 optimizations: direct twiddle-table zero-spill
+/// `invert_local_staged_16_neon`, branchless NEON `tail7_eq`, stack-allocated
+/// `Dual::message` eq weights, and 2-query zero-`mov.16b` `message_*` loops.
+#[inline]
+fn w6_c2_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W6_C2").is_none())
+}
+
+/// Kill switch for Wave 6 Slice B2: fuse L1D-hot `opened_rows` capture + next-query
+/// DRAM `prfm` prefetch inside `Dual::new_sync_with_opened_rows`.
+#[inline]
+pub(super) fn w6_c2_open_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W6_C2_OPEN").is_none())
+}
+
 /// The lane dots `[a · w, b · w]` of two adjacent C2 rows. When both have
 /// 64 lanes and agree on lanes 57..64, that tail's seven products are formed
 /// once and added to each row's 57-lane head: the same field sums. At L0
@@ -369,6 +386,25 @@ mod neon_c2 {
         PrepTriples { triples }
     }
 
+    #[inline(always)]
+    unsafe fn tail7_eq_neon(a: *const F128, b: *const F128) -> bool {
+        unsafe {
+            let (a0, a1) = load_pair(a);
+            let (b0, b1) = load_pair(b);
+            let mut acc = vorrq_u64(veorq_u64(a0, b0), veorq_u64(a1, b1));
+            let (a2, a3) = load_pair(a.add(2));
+            let (b2, b3) = load_pair(b.add(2));
+            acc = vorrq_u64(acc, vorrq_u64(veorq_u64(a2, b2), veorq_u64(a3, b3)));
+            let (a4, a5) = load_pair(a.add(4));
+            let (b4, b5) = load_pair(b.add(4));
+            acc = vorrq_u64(acc, vorrq_u64(veorq_u64(a4, b4), veorq_u64(a5, b5)));
+            let a6 = vld1q_u64(a.add(6).cast::<u64>());
+            let b6 = vld1q_u64(b.add(6).cast::<u64>());
+            acc = vorrq_u64(acc, veorq_u64(a6, b6));
+            vmaxvq_u32(vreinterpretq_u32_u64(acc)) == 0
+        }
+    }
+
     #[inline]
     #[target_feature(enable = "aes")]
     pub(super) unsafe fn fold_quad64(
@@ -380,9 +416,18 @@ mod neon_c2 {
         shared_tail: bool,
     ) -> [F128; 4] {
         debug_assert!(r0.len() >= 64 && r1.len() >= 64 && r2.len() >= 64 && r3.len() >= 64);
-        let s01 = shared_tail && r0[ROW_HEAD..] == r1[ROW_HEAD..];
-        let s23 = shared_tail && r2[ROW_HEAD..] == r3[ROW_HEAD..];
-        let both_shared = s01 && s23;
+        let both_shared = if shared_tail {
+            if super::w6_c2_enabled() {
+                unsafe {
+                    tail7_eq_neon(r0.as_ptr().add(ROW_HEAD), r1.as_ptr().add(ROW_HEAD))
+                        && tail7_eq_neon(r2.as_ptr().add(ROW_HEAD), r3.as_ptr().add(ROW_HEAD))
+                }
+            } else {
+                r0[ROW_HEAD..] == r1[ROW_HEAD..] && r2[ROW_HEAD..] == r3[ROW_HEAD..]
+            }
+        } else {
+            false
+        };
         if super::super::pcs_slice4_enabled() {
             return unsafe { fold_quad64_post(prep, r0, r1, r2, r3, both_shared) };
         }
@@ -526,12 +571,52 @@ mod neon_c2 {
         unsafe {
             let mut u0 = Kara::zero();
             let mut u2 = Kara::zero();
-            for ((stage, &c0), &c2) in stages.iter().zip(w0_pows).zip(w2_pows) {
-                let f0 = transmute::<F128, uint64x2_t>(stage[0]);
-                let f1 = transmute::<F128, uint64x2_t>(stage[1]);
-                let c0q = transmute::<F128, uint64x2_t>(c0);
-                let c2q = transmute::<F128, uint64x2_t>(c2);
-                kara_acc_pair(&mut u0, &mut u2, c0q, f0, c2q, veorq_u64(f0, f1));
+            if super::w6_c2_enabled() {
+                let n = stages.len();
+                let main = n & !1;
+                let mut i = 0usize;
+                while i < main {
+                    let s0 = stages.get_unchecked(i);
+                    let s1 = stages.get_unchecked(i + 1);
+                    let f0a = transmute::<F128, uint64x2_t>(s0[0]);
+                    let f1a = transmute::<F128, uint64x2_t>(s0[1]);
+                    let f0b = transmute::<F128, uint64x2_t>(s1[0]);
+                    let f1b = transmute::<F128, uint64x2_t>(s1[1]);
+                    let (c0a, c0b) = load_pair(w0_pows.as_ptr().add(i));
+                    let (c2a, c2b) = load_pair(w2_pows.as_ptr().add(i));
+                    let c0_lo = vuzp1q_u64(c0a, c0b);
+                    let c0_hi = vuzp2q_u64(c0a, c0b);
+                    let c0_mid = veorq_u64(c0_lo, c0_hi);
+                    kara_acc_two(&mut u0, f0a, f0b, c0_lo, c0_hi, c0_mid);
+                    let c2_lo = vuzp1q_u64(c2a, c2b);
+                    let c2_hi = vuzp2q_u64(c2a, c2b);
+                    let c2_mid = veorq_u64(c2_lo, c2_hi);
+                    kara_acc_two(
+                        &mut u2,
+                        veorq_u64(f0a, f1a),
+                        veorq_u64(f0b, f1b),
+                        c2_lo,
+                        c2_hi,
+                        c2_mid,
+                    );
+                    i += 2;
+                }
+                if i < n {
+                    let s = stages.get_unchecked(i);
+                    let f0 = transmute::<F128, uint64x2_t>(s[0]);
+                    let f1 = transmute::<F128, uint64x2_t>(s[1]);
+                    let c0q = transmute::<F128, uint64x2_t>(*w0_pows.get_unchecked(i));
+                    let c2q = transmute::<F128, uint64x2_t>(*w2_pows.get_unchecked(i));
+                    kara_acc_pair(&mut u0, &mut u2, c0q, f0, c2q, veorq_u64(f0, f1));
+                }
+            } else {
+                for ((stage, &c0), &c2) in stages.iter().zip(w0_pows).zip(w2_pows) {
+                    let f0 = transmute::<F128, uint64x2_t>(stage[0]);
+                    let f1 = transmute::<F128, uint64x2_t>(stage[1]);
+                    let c0q = transmute::<F128, uint64x2_t>(c0);
+                    let c2q = transmute::<F128, uint64x2_t>(c2);
+                    kara_acc_pair(&mut u0, &mut u2, c0q, f0, c2q, veorq_u64(f0, f1));
+                }
             }
             let r = reduce_kara_pair(u0, u2);
             (transmute::<uint64x2_t, F128>(r[0]), transmute::<uint64x2_t, F128>(r[1]))
@@ -565,22 +650,83 @@ mod neon_c2 {
             let mut u0 = Kara::zero();
             let mut u2 = Kara::zero();
             let off = size - 2;
-            for (((stage, qscales), w0), w2) in stages
-                .iter()
-                .zip(scales)
-                .zip(w0_pows.iter_mut())
-                .zip(w2_pows.iter_mut())
-            {
-                let [f0, f1] = dot2_prep_q(&stage[off..off + size], &triples[..n_pairs], half);
-                let c0 = mul_const_prep_xor(
-                    p_r,
-                    transmute::<F128, uint64x2_t>(*w2),
-                    transmute::<F128, uint64x2_t>(*w0),
-                );
-                let c2 = mul_binius_q(c0, transmute::<F128, uint64x2_t>(qscales[k - 1]));
-                *w0 = transmute::<uint64x2_t, F128>(c0);
-                *w2 = transmute::<uint64x2_t, F128>(c2);
-                kara_acc_pair(&mut u0, &mut u2, c0, f0, c2, veorq_u64(f0, f1));
+            if super::w6_c2_enabled() {
+                let n = stages.len();
+                let main = n & !1;
+                let mut i = 0usize;
+                let km1 = k - 1;
+                while i < main {
+                    let s0 = stages.get_unchecked(i);
+                    let s1 = stages.get_unchecked(i + 1);
+                    let [f0a, f1a] = dot2_prep_q(&s0[off..off + size], &triples[..n_pairs], half);
+                    let [f0b, f1b] = dot2_prep_q(&s1[off..off + size], &triples[..n_pairs], half);
+                    let (w0a, w0b) = load_pair(w0_pows.as_ptr().add(i));
+                    let (w2a, w2b) = load_pair(w2_pows.as_ptr().add(i));
+                    let c0a = mul_const_prep_xor(p_r, w2a, w0a);
+                    let c0b = mul_const_prep_xor(p_r, w2b, w0b);
+                    let c2a = mul_binius_q(
+                        c0a,
+                        transmute::<F128, uint64x2_t>(scales.get_unchecked(i)[km1]),
+                    );
+                    let c2b = mul_binius_q(
+                        c0b,
+                        transmute::<F128, uint64x2_t>(scales.get_unchecked(i + 1)[km1]),
+                    );
+                    *w0_pows.get_unchecked_mut(i) = transmute::<uint64x2_t, F128>(c0a);
+                    *w0_pows.get_unchecked_mut(i + 1) = transmute::<uint64x2_t, F128>(c0b);
+                    *w2_pows.get_unchecked_mut(i) = transmute::<uint64x2_t, F128>(c2a);
+                    *w2_pows.get_unchecked_mut(i + 1) = transmute::<uint64x2_t, F128>(c2b);
+                    let c0_lo = vuzp1q_u64(c0a, c0b);
+                    let c0_hi = vuzp2q_u64(c0a, c0b);
+                    let c0_mid = veorq_u64(c0_lo, c0_hi);
+                    kara_acc_two(&mut u0, f0a, f0b, c0_lo, c0_hi, c0_mid);
+                    let c2_lo = vuzp1q_u64(c2a, c2b);
+                    let c2_hi = vuzp2q_u64(c2a, c2b);
+                    let c2_mid = veorq_u64(c2_lo, c2_hi);
+                    kara_acc_two(
+                        &mut u2,
+                        veorq_u64(f0a, f1a),
+                        veorq_u64(f0b, f1b),
+                        c2_lo,
+                        c2_hi,
+                        c2_mid,
+                    );
+                    i += 2;
+                }
+                if i < n {
+                    let s = stages.get_unchecked(i);
+                    let [f0, f1] = dot2_prep_q(&s[off..off + size], &triples[..n_pairs], half);
+                    let c0 = mul_const_prep_xor(
+                        p_r,
+                        transmute::<F128, uint64x2_t>(*w2_pows.get_unchecked(i)),
+                        transmute::<F128, uint64x2_t>(*w0_pows.get_unchecked(i)),
+                    );
+                    let c2 = mul_binius_q(
+                        c0,
+                        transmute::<F128, uint64x2_t>(scales.get_unchecked(i)[km1]),
+                    );
+                    *w0_pows.get_unchecked_mut(i) = transmute::<uint64x2_t, F128>(c0);
+                    *w2_pows.get_unchecked_mut(i) = transmute::<uint64x2_t, F128>(c2);
+                    kara_acc_pair(&mut u0, &mut u2, c0, f0, c2, veorq_u64(f0, f1));
+                }
+            } else {
+                for (((stage, qscales), w0), w2) in stages
+                    .iter()
+                    .zip(scales)
+                    .zip(w0_pows.iter_mut())
+                    .zip(w2_pows.iter_mut())
+                {
+                    let [f0, f1] = dot2_prep_q(&stage[off..off + size], &triples[..n_pairs], half);
+                    let c0 = mul_const_prep_xor(
+                        p_r,
+                        transmute::<F128, uint64x2_t>(*w2),
+                        transmute::<F128, uint64x2_t>(*w0),
+                    );
+                    let c2 = mul_binius_q(c0, transmute::<F128, uint64x2_t>(qscales[k - 1]));
+                    *w0 = transmute::<uint64x2_t, F128>(c0);
+                    *w2 = transmute::<uint64x2_t, F128>(c2);
+                    kara_acc_pair(&mut u0, &mut u2, c0, f0, c2, veorq_u64(f0, f1));
+                }
             }
             let r = reduce_kara_pair(u0, u2);
             (transmute::<uint64x2_t, F128>(r[0]), transmute::<uint64x2_t, F128>(r[1]))
@@ -753,6 +899,132 @@ mod neon_c2 {
             }
         }
         stages
+    }
+
+    /// Direct twiddle-table, zero-`bl`, register-resident 16-element (`inv_layers == 4`)
+    /// inverse local NTT + stage capture written directly into `stage_out` (eliminating
+    /// 15 out-of-line `ntt.twiddle` calls, runtime array indexing spills, and 480 B return copy).
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn invert_local_staged_16_direct(
+        tw_table: &[F128],
+        log_d: usize,
+        base: usize,
+        qoff: usize,
+        cache: &[F128; 16],
+        stage_out: &mut [F128; 30],
+    ) {
+        debug_assert!(log_d >= 4 && tw_table.len() >= (1usize << log_d) - 1);
+        debug_assert_eq!(base & 15, 0);
+        debug_assert!(qoff < 16);
+        unsafe {
+            let cp = cache.as_ptr();
+            let (mut v0, mut v1) = load_pair(cp);
+            let (mut v2, mut v3) = load_pair(cp.add(2));
+            let (mut v4, mut v5) = load_pair(cp.add(4));
+            let (mut v6, mut v7) = load_pair(cp.add(6));
+            let (mut v8, mut v9) = load_pair(cp.add(8));
+            let (mut v10, mut v11) = load_pair(cp.add(10));
+            let (mut v12, mut v13) = load_pair(cp.add(12));
+            let (mut v14, mut v15) = load_pair(cp.add(14));
+            let tw_p = tw_table.as_ptr();
+            let out_p = stage_out.as_mut_ptr();
+            let s0 = qoff & !1;
+            let s1 = qoff & !3;
+            let s2 = qoff & !7;
+
+            // Stage 0: size = 2, half = 1, layer = log_d - 1
+            let tw0 = tw_p.add((1usize << (log_d - 1)) - 1 + (base >> 1));
+            macro_rules! st0 {
+                ($a:ident, $b:ident, $idx:expr) => {{
+                    let tw = vld1q_u64(tw0.add($idx).cast::<u64>());
+                    let d = veorq_u64($a, $b);
+                    $a = veorq_u64($a, mul_binius_q(d, tw));
+                    $b = d;
+                    if s0 == 2 * $idx {
+                        vst1q_u64(out_p.cast::<u64>(), $a);
+                        vst1q_u64(out_p.add(1).cast::<u64>(), $b);
+                    }
+                }};
+            }
+            st0!(v0, v1, 0);
+            st0!(v2, v3, 1);
+            st0!(v4, v5, 2);
+            st0!(v6, v7, 3);
+            st0!(v8, v9, 4);
+            st0!(v10, v11, 5);
+            st0!(v12, v13, 6);
+            st0!(v14, v15, 7);
+
+            // Stage 1: size = 4, half = 2, layer = log_d - 2
+            let tw1 = tw_p.add((1usize << (log_d - 2)) - 1 + (base >> 2));
+            macro_rules! st1 {
+                ($a0:ident, $a1:ident, $b0:ident, $b1:ident, $idx:expr) => {{
+                    let p = const_prep(vld1q_u64(tw1.add($idx).cast::<u64>()));
+                    let d0 = veorq_u64($a0, $b0);
+                    let d1 = veorq_u64($a1, $b1);
+                    $a0 = mul_const_prep_xor(p, d0, $a0);
+                    $a1 = mul_const_prep_xor(p, d1, $a1);
+                    $b0 = d0;
+                    $b1 = d1;
+                    if s1 == 4 * $idx {
+                        vst1q_u64(out_p.add(2).cast::<u64>(), $a0);
+                        vst1q_u64(out_p.add(3).cast::<u64>(), $a1);
+                        vst1q_u64(out_p.add(4).cast::<u64>(), $b0);
+                        vst1q_u64(out_p.add(5).cast::<u64>(), $b1);
+                    }
+                }};
+            }
+            st1!(v0, v1, v2, v3, 0);
+            st1!(v4, v5, v6, v7, 1);
+            st1!(v8, v9, v10, v11, 2);
+            st1!(v12, v13, v14, v15, 3);
+
+            // Stage 2: size = 8, half = 4, layer = log_d - 3
+            let tw2 = tw_p.add((1usize << (log_d - 3)) - 1 + (base >> 3));
+            macro_rules! st2 {
+                ($a0:ident, $a1:ident, $a2:ident, $a3:ident, $b0:ident, $b1:ident, $b2:ident, $b3:ident, $idx:expr) => {{
+                    let p = const_prep(vld1q_u64(tw2.add($idx).cast::<u64>()));
+                    let d0 = veorq_u64($a0, $b0); $a0 = mul_const_prep_xor(p, d0, $a0); $b0 = d0;
+                    let d1 = veorq_u64($a1, $b1); $a1 = mul_const_prep_xor(p, d1, $a1); $b1 = d1;
+                    let d2 = veorq_u64($a2, $b2); $a2 = mul_const_prep_xor(p, d2, $a2); $b2 = d2;
+                    let d3 = veorq_u64($a3, $b3); $a3 = mul_const_prep_xor(p, d3, $a3); $b3 = d3;
+                    if s2 == 8 * $idx {
+                        vst1q_u64(out_p.add(6).cast::<u64>(), $a0);
+                        vst1q_u64(out_p.add(7).cast::<u64>(), $a1);
+                        vst1q_u64(out_p.add(8).cast::<u64>(), $a2);
+                        vst1q_u64(out_p.add(9).cast::<u64>(), $a3);
+                        vst1q_u64(out_p.add(10).cast::<u64>(), $b0);
+                        vst1q_u64(out_p.add(11).cast::<u64>(), $b1);
+                        vst1q_u64(out_p.add(12).cast::<u64>(), $b2);
+                        vst1q_u64(out_p.add(13).cast::<u64>(), $b3);
+                    }
+                }};
+            }
+            st2!(v0, v1, v2, v3, v4, v5, v6, v7, 0);
+            st2!(v8, v9, v10, v11, v12, v13, v14, v15, 1);
+
+            // Stage 3: size = 16, half = 8, layer = log_d - 4
+            let p3 = const_prep(vld1q_u64(
+                tw_p.add((1usize << (log_d - 4)) - 1 + (base >> 4)).cast::<u64>(),
+            ));
+            macro_rules! st3 {
+                ($a:ident, $b:ident, $j:expr) => {{
+                    let d = veorq_u64($a, $b);
+                    let na = mul_const_prep_xor(p3, d, $a);
+                    vst1q_u64(out_p.add(14 + $j).cast::<u64>(), na);
+                    vst1q_u64(out_p.add(22 + $j).cast::<u64>(), d);
+                }};
+            }
+            st3!(v0, v8, 0);
+            st3!(v1, v9, 1);
+            st3!(v2, v10, 2);
+            st3!(v3, v11, 3);
+            st3!(v4, v12, 4);
+            st3!(v5, v13, 5);
+            st3!(v6, v14, 6);
+            st3!(v7, v15, 7);
+        }
     }
 
     #[target_feature(enable = "aes")]
@@ -958,6 +1230,51 @@ impl Dual {
         alpha: &[F128],
         row: impl Fn(usize) -> &'a [F128] + Sync,
     ) -> (Self, F128) {
+        let (dual, enforced, _) = Self::new_sync_inner(
+            depth,
+            log_d,
+            log_inv_rate,
+            lane_challenges,
+            queries,
+            alpha,
+            row,
+            false,
+        );
+        (dual, enforced)
+    }
+
+    pub(super) fn new_sync_with_opened_rows<'a>(
+        depth: usize,
+        log_d: usize,
+        log_inv_rate: usize,
+        lane_challenges: &[F128],
+        queries: &[usize],
+        alpha: &[F128],
+        row: impl Fn(usize) -> &'a [F128] + Sync,
+    ) -> (Self, F128, Vec<Vec<F128>>) {
+        Self::new_sync_inner(
+            depth,
+            log_d,
+            log_inv_rate,
+            lane_challenges,
+            queries,
+            alpha,
+            row,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_sync_inner<'a>(
+        depth: usize,
+        log_d: usize,
+        log_inv_rate: usize,
+        lane_challenges: &[F128],
+        queries: &[usize],
+        alpha: &[F128],
+        row: impl Fn(usize) -> &'a [F128] + Sync,
+        capture_rows: bool,
+    ) -> (Self, F128, Vec<Vec<F128>>) {
         assert!((2..=3).contains(&depth));
         assert!(log_inv_rate + depth < log_d);
         assert!(queries.iter().all(|&q| q < 1usize << log_d));
@@ -1067,6 +1384,12 @@ impl Dual {
         };
         assert_eq!(queries.len(), weights.len());
         let ntt = AdditiveNttF128::standard(log_d);
+        let tw_table_opt = if w6_c2_enabled() {
+            ntt.precomputed_twiddle_table()
+                .filter(|t| t.len() >= (1usize << log_d) - 1)
+        } else {
+            None
+        };
         let n_queries = queries.len();
         let mut stages = crate::alloc_uninit_vec::<[F128; 30]>(n_queries);
         let mut scales = crate::alloc_uninit_vec::<[F128; 4]>(n_queries);
@@ -1083,7 +1406,140 @@ impl Dual {
         } else {
             n_queries * lane_weights.len() >= par_floor
         };
-        let enforced = if use_par {
+        let eval_one_query = |q: usize,
+                              w: F128,
+                              stage_out: &mut [F128; 30],
+                              scale_out: &mut [F128; 4],
+                              pos_out: &mut usize,
+                              w2_out: &mut F128,
+                              row_out: Option<&mut Vec<F128>>|
+         -> crate::field::F256Unreduced {
+            let base = q & !mask;
+            let qoff = q - base;
+            let mut cache = [F128::ZERO; 16];
+            fill_cache(base, &mut cache);
+            if let Some(dst) = row_out {
+                *dst = row(q).to_vec();
+            }
+            let enf = w.mul_unreduced(cache[qoff]);
+            #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+            if let Some(tw_table) = tw_table_opt
+                && use_c2_neon
+                && slice4_on
+                && inv_layers == 4
+                && cache_len == 16
+            {
+                unsafe {
+                    neon_c2::invert_local_staged_16_direct(
+                        tw_table, log_d, base, qoff, &cache, stage_out,
+                    );
+                    let tw_p = tw_table.as_ptr();
+                    for s in 0..=depth {
+                        let layer = log_d - 1 - s;
+                        let mut val = *tw_p.add((1usize << layer) - 1 + (q >> (s + 1)));
+                        if (q >> s) & 1 == 0 {
+                            val += F128::ONE;
+                        }
+                        scale_out[s] = val;
+                    }
+                }
+                *pos_out = q >> depth;
+                *w2_out = mul(w, scale_out[0]);
+                return enf;
+            }
+            *stage_out = invert_local_staged(
+                &ntt,
+                log_d,
+                inv_layers,
+                cache_len,
+                base,
+                qoff,
+                &mut cache,
+            );
+            for s in 0..=depth {
+                scale_out[s] = one_plus_scale(&ntt, log_d, s, q);
+            }
+            *pos_out = q >> depth;
+            *w2_out = mul(w, scale_out[0]);
+            enf
+        };
+        let mut opened_rows: Vec<Vec<F128>> = if capture_rows {
+            vec![Vec::new(); n_queries]
+        } else {
+            Vec::new()
+        };
+        let prefetch_64 = lane_weights.len() == 64;
+        let enforced = if capture_rows {
+            if use_par {
+                use rayon::prelude::*;
+                let chunk_sz = if prefetch_64 { 8usize } else { 16usize };
+                queries
+                    .par_chunks(chunk_sz)
+                    .zip(weights.par_chunks(chunk_sz))
+                    .zip(stages.par_chunks_mut(chunk_sz))
+                    .zip(scales.par_chunks_mut(chunk_sz))
+                    .zip(positions.par_chunks_mut(chunk_sz))
+                    .zip(w2_pows.par_chunks_mut(chunk_sz))
+                    .zip(opened_rows.par_chunks_mut(chunk_sz))
+                    .map(|((((((qs, ws), st_c), sc_c), ps_c), w2_c), rw_c)| {
+                        let mut acc = crate::field::F256Unreduced::ZERO;
+                        let m = qs.len();
+                        for idx in 0..m {
+                            #[cfg(target_arch = "aarch64")]
+                            if prefetch_64 && idx + 1 < m {
+                                let next_base = qs[idx + 1] & !mask;
+                                let p = row(next_base).as_ptr().cast::<u8>();
+                                unsafe {
+                                    core::arch::asm!(
+                                        "prfm pldl1keep, [{p}]",
+                                        "prfm pldl1keep, [{p}, #128]",
+                                        "prfm pldl1keep, [{p}, #256]",
+                                        "prfm pldl1keep, [{p}, #384]",
+                                        "prfm pldl1keep, [{p}, #512]",
+                                        "prfm pldl1keep, [{p}, #640]",
+                                        "prfm pldl1keep, [{p}, #768]",
+                                        "prfm pldl1keep, [{p}, #896]",
+                                        p = in(reg) p,
+                                        options(nostack, preserves_flags),
+                                    );
+                                }
+                            }
+                            acc ^= eval_one_query(
+                                qs[idx],
+                                ws[idx],
+                                &mut st_c[idx],
+                                &mut sc_c[idx],
+                                &mut ps_c[idx],
+                                &mut w2_c[idx],
+                                Some(&mut rw_c[idx]),
+                            );
+                        }
+                        acc
+                    })
+                    .reduce(
+                        || crate::field::F256Unreduced::ZERO,
+                        |mut a, b| {
+                            a ^= b;
+                            a
+                        },
+                    )
+                    .reduce()
+            } else {
+                let mut enf_sum = crate::field::F256Unreduced::ZERO;
+                for idx in 0..n_queries {
+                    enf_sum ^= eval_one_query(
+                        queries[idx],
+                        weights[idx],
+                        &mut stages[idx],
+                        &mut scales[idx],
+                        &mut positions[idx],
+                        &mut w2_pows[idx],
+                        Some(&mut opened_rows[idx]),
+                    );
+                }
+                enf_sum.reduce()
+            }
+        } else if use_par {
             use rayon::prelude::*;
             let min_len = if slice4_on { 16 } else { 1 };
             queries
@@ -1095,26 +1551,7 @@ impl Dual {
                 .zip(w2_pows.par_iter_mut())
                 .with_min_len(min_len)
                 .map(|(((((&q, &w), stage_out), scale_out), pos_out), w2_out)| {
-                    let base = q & !mask;
-                    let qoff = q - base;
-                    let mut cache = [F128::ZERO; 16];
-                    fill_cache(base, &mut cache);
-                    let enf = w.mul_unreduced(cache[qoff]);
-                    *stage_out = invert_local_staged(
-                        &ntt,
-                        log_d,
-                        inv_layers,
-                        cache_len,
-                        base,
-                        qoff,
-                        &mut cache,
-                    );
-                    for s in 0..=depth {
-                        scale_out[s] = one_plus_scale(&ntt, log_d, s, q);
-                    }
-                    *pos_out = q >> depth;
-                    *w2_out = mul(w, scale_out[0]);
-                    enf
+                    eval_one_query(q, w, stage_out, scale_out, pos_out, w2_out, None)
                 })
                 .reduce(
                     || crate::field::F256Unreduced::ZERO,
@@ -1134,25 +1571,7 @@ impl Dual {
                 .zip(positions.iter_mut())
                 .zip(w2_pows.iter_mut())
             {
-                let base = q & !mask;
-                let qoff = q - base;
-                let mut cache = [F128::ZERO; 16];
-                fill_cache(base, &mut cache);
-                enf_sum ^= w.mul_unreduced(cache[qoff]);
-                *stage_out = invert_local_staged(
-                    &ntt,
-                    log_d,
-                    inv_layers,
-                    cache_len,
-                    base,
-                    qoff,
-                    &mut cache,
-                );
-                for s in 0..=depth {
-                    scale_out[s] = one_plus_scale(&ntt, log_d, s, q);
-                }
-                *pos_out = q >> depth;
-                *w2_out = mul(w, scale_out[0]);
+                enf_sum ^= eval_one_query(q, w, stage_out, scale_out, pos_out, w2_out, None);
             }
             enf_sum.reduce()
         };
@@ -1172,6 +1591,7 @@ impl Dual {
                 scales,
             },
             enforced,
+            opened_rows,
         )
     }
 
@@ -1201,7 +1621,25 @@ impl Dual {
         let k = rs.len() + 1;
         let size = 1usize << k;
         let half = size / 2;
-        let eq_weights = build_eq_table(rs);
+        let mut eq_stack = [F128::ZERO; 8];
+        let eq_heap: Vec<F128>;
+        let eq_weights: &[F128] = if w6_c2_enabled() && rs.len() <= 3 {
+            eq_stack[0] = F128::ONE;
+            let mut cur = 1usize;
+            for &r in rs {
+                for i in 0..cur {
+                    let v = eq_stack[i];
+                    let hi = mul(v, r);
+                    eq_stack[i] = v + hi;
+                    eq_stack[i + cur] = hi;
+                }
+                cur <<= 1;
+            }
+            &eq_stack[..half]
+        } else {
+            eq_heap = build_eq_table(rs);
+            &eq_heap
+        };
         #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
         if rs.len() == self.step_depth + 1
             && matches!(half, 2 | 4 | 8)

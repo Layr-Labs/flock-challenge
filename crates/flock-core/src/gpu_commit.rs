@@ -23621,14 +23621,17 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
             // Publish every pending chunk's CPU stores to the encode below.
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             inner.pending.sort_unstable();
-            let mut coalesced: Vec<(usize, usize)> = Vec::with_capacity(inner.pending.len());
-            for &(s, n) in inner.pending.iter() {
-                match coalesced.last_mut() {
-                    Some((cs, cn)) if *cs + *cn == s => *cn += n,
-                    _ => coalesced.push((s, n)),
+            let mut merged = 1;
+            for i in 1..inner.pending.len() {
+                let (start, len) = inner.pending[i];
+                let (last_start, last_len) = &mut inner.pending[merged - 1];
+                if *last_start + *last_len == start {
+                    *last_len += len;
+                } else {
+                    inner.pending[merged] = (start, len);
+                    merged += 1;
                 }
             }
-            inner.pending.clear();
             inner.pending_leaves = 0;
             // When this batch completes an exact cover, append the internal
             // levels to the same encoder: within-encoder and cross-buffer
@@ -23648,7 +23651,7 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
                     0
                 }
             };
-            let batch_min = coalesced.iter().map(|&(s, n)| range_levels(s, n)).min();
+            let batch_min = inner.pending[..merged].iter().map(|&(s, n)| range_levels(s, n)).min();
             let local_levels = match (inner.local_levels, batch_min) {
                 (Some(a), Some(b)) => a.min(b),
                 (a, b) => a.or(b).unwrap_or(0),
@@ -23658,7 +23661,7 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
                 let result = (|| -> Result<(Id, Option<DoneSig>), String> {
                     let cb = self.gpu.command_buffer()?;
                     let enc = self.gpu.compute_encoder(cb)?;
-                    for &(leaf_start, n) in &coalesced {
+                    for &(leaf_start, n) in &inner.pending[..merged] {
                         self.gpu.set_pipeline(enc, self.pso_leaf128);
                         // Offsetting both bindings makes local id map to
                         // global leaf `leaf_start + id` in the proven kernel.
@@ -23716,6 +23719,7 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
                 self.gpu.pool_pop(pool);
                 result
             };
+            inner.pending.clear();
             match result {
                 Ok(cb) => {
                     inner.cbs.push(cb);
