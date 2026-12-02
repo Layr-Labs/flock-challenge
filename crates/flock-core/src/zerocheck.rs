@@ -847,8 +847,8 @@ fn prove_packed_padded_inner<C: Challenger>(
     let compact_deltas =
         precomputed_ab.map(univariate_skip_optimized::Round1AbInner::into_scratch_bytes);
     let c_s = c_s_f128();
-    let round1_ab: Vec<F128> = round1_ab_opt.iter().map(|x| c_s * *x).collect();
-    let round1_c: Vec<F128> = round1_c_opt.iter().map(|x| c_s * *x).collect();
+    let round1_ab: Vec<F128> = round1_ab_opt.into_iter().map(|x| c_s * x).collect();
+    let round1_c: Vec<F128> = round1_c_opt.into_iter().map(|x| c_s * x).collect();
     if zc_timing {
         eprintln!(
             "[zc-timing] round1 URM: {:.2} ms cpu={:.1}",

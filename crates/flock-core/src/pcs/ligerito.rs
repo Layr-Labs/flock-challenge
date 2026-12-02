@@ -13998,6 +13998,9 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     let mut wtns_prev = wtns_1;
     let mut recursive_roots: Vec<Hash> = vec![wtns_prev.root()];
     let mut recursive_proofs: Vec<RecursiveProof> = Vec::new();
+    // The L0 induction consumed the lane-fold challenges. Recursive levels
+    // borrow their own challenges only until the end of the same iteration.
+    let mut level_rs = r_lane_fold;
 
     for i in 0..r {
         if i + 3 == r || (r < 3 && i == 0) {
@@ -14010,7 +14013,8 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             crate::spawn_publish_warm_hook();
         }
         let k_i = config.recursive_ks[i];
-        let mut level_rs = Vec::with_capacity(k_i);
+        level_rs.clear();
+        level_rs.reserve(k_i);
         let _t = std::time::Instant::now();
         for j in 0..k_i {
             // These folds fold level i+1's commitment — fold-challenge

@@ -2352,7 +2352,7 @@ unsafe fn mul_prep86_q(
 /// behind the group's other rows.
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 #[inline(always)]
-unsafe fn mul_prep86_seeded_q(
+pub(in crate::zerocheck::multilinear) unsafe fn mul_prep86_seeded_q(
     p0: core::arch::aarch64::uint64x2_t,
     p1: core::arch::aarch64::uint64x2_t,
     x: core::arch::aarch64::uint64x2_t,
