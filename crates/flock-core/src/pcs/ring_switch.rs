@@ -1792,45 +1792,42 @@ unsafe fn tensor_algebra_transpose_into_neon(
     use core::arch::aarch64::*;
     debug_assert_eq!(s_hat_v.len(), 1 << LOG_PACKING);
     unsafe {
-        let mut lo_tiles = [[vdupq_n_u8(0); 16]; 4];
-        let mut hi_tiles = [[vdupq_n_u8(0); 16]; 4];
-        let sp = s_hat_v.as_ptr();
-        for rg in 0..16 {
-            let p = sp.add(rg * 8);
-            let d0 = vld2q_u64(p.cast());
-            let d1 = vld2q_u64(p.add(2).cast());
-            let d2 = vld2q_u64(p.add(4).cast());
-            let d3 = vld2q_u64(p.add(6).cast());
-            let lr = crate::bits::transpose_8_row_pairs_to_regs(
-                vreinterpretq_u8_u64(d0.0),
-                vreinterpretq_u8_u64(d1.0),
-                vreinterpretq_u8_u64(d2.0),
-                vreinterpretq_u8_u64(d3.0),
-            );
-            let hr = crate::bits::transpose_8_row_pairs_to_regs(
-                vreinterpretq_u8_u64(d0.1),
-                vreinterpretq_u8_u64(d1.1),
-                vreinterpretq_u8_u64(d2.1),
-                vreinterpretq_u8_u64(d3.1),
-            );
-            for q in 0..4 {
-                lo_tiles[q][rg] = lr[q];
-                hi_tiles[q][rg] = hr[q];
+        // Transpose byte coordinates, keeping eight low row bitslices per byte.
+        let mut tiles = [[core::mem::MaybeUninit::uninit(); 8]; 16];
+        for low_row in 0..8 {
+            let mut rows = std::array::from_fn(|i| {
+                vld1q_u8(s_hat_v.as_ptr().add(8 * i + low_row).cast())
+            });
+            transpose_16x16_u8_neon(&mut rows);
+            for (tile, row) in tiles.iter_mut().zip(rows) {
+                tile[low_row].write(row);
             }
         }
-        for q in 0..4 {
-            transpose_16x16_u8_neon(&mut lo_tiles[q]);
-            for k in 0..16 {
-                vst1q_u8(dst_base.add((q * 16 + k) * stride).cast(), lo_tiles[q][k]);
+        // Exchange the remaining three bit coordinates inside every byte.
+        for (byte, tile) in tiles.iter().enumerate() {
+            // Every tile received all eight rows in the loop above.
+            let mut rows = tile.map(|row| row.assume_init());
+            for i in 0..4 {
+                let (a, b) = (rows[i], rows[i + 4]);
+                rows[i] = vsliq_n_u8::<4>(a, b);
+                rows[i + 4] = vsriq_n_u8::<4>(b, a);
             }
-        }
-        for q in 0..4 {
-            transpose_16x16_u8_neon(&mut hi_tiles[q]);
-            for k in 0..16 {
-                vst1q_u8(
-                    dst_base.add((64 + q * 16 + k) * stride).cast(),
-                    hi_tiles[q][k],
-                );
+            macro_rules! swap_bits {
+                ($gap:literal, $mask:literal) => {
+                    for block in rows.chunks_exact_mut(2 * $gap) {
+                        for i in 0..$gap {
+                            let (a, b) = (block[i], block[i + $gap]);
+                            let keep = vdupq_n_u8($mask);
+                            block[i] = vbslq_u8(keep, a, vshlq_n_u8::<$gap>(b));
+                            block[i + $gap] = vbslq_u8(keep, vshrq_n_u8::<$gap>(a), b);
+                        }
+                    }
+                };
+            }
+            swap_bits!(2, 0x33);
+            swap_bits!(1, 0x55);
+            for (bit, row) in rows.into_iter().enumerate() {
+                vst1q_u8(dst_base.add((byte * 8 + bit) * stride).cast(), row);
             }
         }
     }
@@ -2541,7 +2538,132 @@ fn fill_composed_byte_bank(g: &[F128], out: &mut [F128]) {
 /// field operation as multiplying by `x`, but avoids a full field multiply for
 /// every generator. The table build is amortized over one 2^(n_lo)-slot block
 /// in pcs's fused combine, where it deletes one field mul per slot.
+/// Kill switch for stack-free fused bank-by-bank `compose_fold_byte_table_into`.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline]
+fn pcs_compose_fused_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_COMPOSE_FUSED").is_none())
+}
+
+/// Fused bank-by-bank composed fold byte table builder: eliminates the 2 KiB
+/// stack generator buffer (`bzero(2048)` + 128 stores + 128 reloads) and 16
+/// `#[inline(never)]` calls to `fill_composed_byte_bank` by generating each
+/// bank's 8 generators in NEON registers and immediately expanding its 256
+/// nibble-joined entries directly into `out`.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(never)]
+fn compose_fold_byte_table_fused(e_hi: F128, base: &[F128], out: &mut [F128]) {
+    use core::arch::aarch64::{uint64x2_t, vdupq_n_u64, veorq_u64, vst1q_u64};
+    debug_assert_eq!(base.len(), FOLD_TABLE_LEN);
+    debug_assert_eq!(out.len(), FOLD_TABLE_LEN);
+    let banks = table_bank_ptrs(base);
+    let mut bp = e_hi;
+    let mut dst = out.as_mut_ptr();
+    // SAFETY: `banks` points to 16 valid 256-entry banks in `base`, and `out`
+    // has `16 * 256` valid `F128` slots (`#[repr(C, align(16))]` matching `uint64x2_t`).
+    unsafe {
+        let zero = vdupq_n_u64(0);
+        for _k in 0..FOLD_N_BYTES {
+            let bp0 = bp;
+            let bp1 = mul_by_x(bp0);
+            let (u0, u1) = fold_one_slot_halves_banks(bp0, &banks);
+            let g0 = veorq_u64(u0, u1);
+            let (u0, u1) = fold_one_slot_halves_banks(bp1, &banks);
+            let g1 = veorq_u64(u0, u1);
+            let bp2 = mul_by_x(bp1);
+            let bp3 = mul_by_x(bp2);
+            let (u0, u1) = fold_one_slot_halves_banks(bp2, &banks);
+            let g2 = veorq_u64(u0, u1);
+            let (u0, u1) = fold_one_slot_halves_banks(bp3, &banks);
+            let g3 = veorq_u64(u0, u1);
+            let bp4 = mul_by_x(bp3);
+            let bp5 = mul_by_x(bp4);
+            let (u0, u1) = fold_one_slot_halves_banks(bp4, &banks);
+            let g4 = veorq_u64(u0, u1);
+            let (u0, u1) = fold_one_slot_halves_banks(bp5, &banks);
+            let g5 = veorq_u64(u0, u1);
+            let bp6 = mul_by_x(bp5);
+            let bp7 = mul_by_x(bp6);
+            let (u0, u1) = fold_one_slot_halves_banks(bp6, &banks);
+            let g6 = veorq_u64(u0, u1);
+            let (u0, u1) = fold_one_slot_halves_banks(bp7, &banks);
+            let g7 = veorq_u64(u0, u1);
+            bp = mul_by_x(bp7);
+
+            let l1 = g0;
+            let l2 = g1;
+            let l3 = veorq_u64(g0, g1);
+            let l4 = g2;
+            let l5 = veorq_u64(l1, g2);
+            let l6 = veorq_u64(l2, g2);
+            let l7 = veorq_u64(l3, g2);
+            let l8 = g3;
+            let l9 = veorq_u64(l1, g3);
+            let l10 = veorq_u64(l2, g3);
+            let l11 = veorq_u64(l3, g3);
+            let l12 = veorq_u64(l4, g3);
+            let l13 = veorq_u64(l5, g3);
+            let l14 = veorq_u64(l6, g3);
+            let l15 = veorq_u64(l7, g3);
+
+            // Row 0 (`h == 0`): store low-nibble sums directly without XOR.
+            vst1q_u64(dst.cast::<u64>(), zero);
+            vst1q_u64(dst.add(1).cast::<u64>(), l1);
+            vst1q_u64(dst.add(2).cast::<u64>(), l2);
+            vst1q_u64(dst.add(3).cast::<u64>(), l3);
+            vst1q_u64(dst.add(4).cast::<u64>(), l4);
+            vst1q_u64(dst.add(5).cast::<u64>(), l5);
+            vst1q_u64(dst.add(6).cast::<u64>(), l6);
+            vst1q_u64(dst.add(7).cast::<u64>(), l7);
+            vst1q_u64(dst.add(8).cast::<u64>(), l8);
+            vst1q_u64(dst.add(9).cast::<u64>(), l9);
+            vst1q_u64(dst.add(10).cast::<u64>(), l10);
+            vst1q_u64(dst.add(11).cast::<u64>(), l11);
+            vst1q_u64(dst.add(12).cast::<u64>(), l12);
+            vst1q_u64(dst.add(13).cast::<u64>(), l13);
+            vst1q_u64(dst.add(14).cast::<u64>(), l14);
+            vst1q_u64(dst.add(15).cast::<u64>(), l15);
+            dst = dst.add(16);
+
+            let h_lo: [uint64x2_t; 4] = [zero, g4, g5, veorq_u64(g4, g5)];
+            let h_hi: [uint64x2_t; 4] = [zero, g6, g7, veorq_u64(g6, g7)];
+            // Rows 1..=3 (`hi == 0, lo in 1..4`) then rows 4..=15 (`hi in 1..4`).
+            for idx in 1..16usize {
+                let h = veorq_u64(h_lo[idx & 3], h_hi[idx >> 2]);
+                vst1q_u64(dst.cast::<u64>(), h);
+                vst1q_u64(dst.add(1).cast::<u64>(), veorq_u64(l1, h));
+                vst1q_u64(dst.add(2).cast::<u64>(), veorq_u64(l2, h));
+                vst1q_u64(dst.add(3).cast::<u64>(), veorq_u64(l3, h));
+                vst1q_u64(dst.add(4).cast::<u64>(), veorq_u64(l4, h));
+                vst1q_u64(dst.add(5).cast::<u64>(), veorq_u64(l5, h));
+                vst1q_u64(dst.add(6).cast::<u64>(), veorq_u64(l6, h));
+                vst1q_u64(dst.add(7).cast::<u64>(), veorq_u64(l7, h));
+                vst1q_u64(dst.add(8).cast::<u64>(), veorq_u64(l8, h));
+                vst1q_u64(dst.add(9).cast::<u64>(), veorq_u64(l9, h));
+                vst1q_u64(dst.add(10).cast::<u64>(), veorq_u64(l10, h));
+                vst1q_u64(dst.add(11).cast::<u64>(), veorq_u64(l11, h));
+                vst1q_u64(dst.add(12).cast::<u64>(), veorq_u64(l12, h));
+                vst1q_u64(dst.add(13).cast::<u64>(), veorq_u64(l13, h));
+                vst1q_u64(dst.add(14).cast::<u64>(), veorq_u64(l14, h));
+                vst1q_u64(dst.add(15).cast::<u64>(), veorq_u64(l15, h));
+                dst = dst.add(16);
+            }
+        }
+    }
+}
+
 pub(crate) fn compose_fold_byte_table_into(e_hi: F128, base: &[F128], out: &mut [F128]) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+    if compose_x_ladder_enabled()
+        && rs_dual_eor3_enabled()
+        && super::ligerito::pcs_slice3_enabled()
+        && compose_nibble_join_enabled()
+        && pcs_compose_fused_enabled()
+    {
+        compose_fold_byte_table_fused(e_hi, base, out);
+        return;
+    }
     compose_fold_byte_table_into_mode(e_hi, base, out, compose_x_ladder_enabled());
 }
 

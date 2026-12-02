@@ -7239,6 +7239,7 @@ fn ligero_commit_impl_view(
     let mut raced_tree: Option<Vec<Hash>> = None;
     let mut race_ran = false;
     let mut overlap_session: Option<crate::gpu_commit::L1MerkleOverlap> = None;
+    let mut fused_merkle_tree: Option<Vec<Hash>> = None;
     match overlap {
         // First eligible L1 commit of the process (the warmup prove):
         // dual-run overlapped-then-incumbent and latch the faster arm. The
@@ -7279,14 +7280,29 @@ fn ligero_commit_impl_view(
             // Write the first nontrivial radix-8 result straight from the
             // compact message into stale codeword storage. This deletes the
             // full replica fill and the first pass's destination reads/RFOs.
-            if !recursive_l1_l2_ntt_from_message_and_then(
-                ntt,
-                poly,
-                &mut mat,
-                num_interleaved,
-                log_inv_rate,
-                |_, _| {},
-            ) {
+            // For ranked L2 (`block_len == 65536`, 128B BLAKE3 leaves), also
+            // hash each 32 KiB quarter straight into the pooled Merkle tree
+            // while 100% L1D-hot (eliminates the second dispatch and 8 MiB SLC
+            // round-trip).
+            if kind == HashKind::Blake3 && leaf_size_bytes == 128 && block_len == 65536 {
+                fused_merkle_tree = recursive_l2_ntt_fused_merkle(
+                    ntt,
+                    poly,
+                    &mut mat,
+                    num_interleaved,
+                    log_inv_rate,
+                );
+            }
+            if fused_merkle_tree.is_none()
+                && !recursive_l1_l2_ntt_from_message_and_then(
+                    ntt,
+                    poly,
+                    &mut mat,
+                    num_interleaved,
+                    log_inv_rate,
+                    |_, _| {},
+                )
+            {
                 ntt.forward_transform_interleaved_from_message_fused3(
                     poly,
                     &mut mat,
@@ -7296,7 +7312,27 @@ fn ligero_commit_impl_view(
             }
         }
         None => {
-            if !recursive_l345_ntt_from_message(ntt, poly, &mut mat, num_interleaved, log_inv_rate) {
+            if kind == HashKind::Blake3
+                && leaf_size_bytes == 128
+                && matches!(block_len, 16384 | 4096 | 1024)
+            {
+                fused_merkle_tree = recursive_l345_ntt_fused_merkle(
+                    ntt,
+                    poly,
+                    &mut mat,
+                    num_interleaved,
+                    log_inv_rate,
+                );
+            }
+            if fused_merkle_tree.is_none()
+                && !recursive_l345_ntt_from_message(
+                    ntt,
+                    poly,
+                    &mut mat,
+                    num_interleaved,
+                    log_inv_rate,
+                )
+            {
                 let fill_start = timing.then(std::time::Instant::now);
                 super::commit::replicate_message_fill(&mut mat, poly);
                 fill_elapsed = fill_start.map_or(std::time::Duration::ZERO, |t| t.elapsed());
@@ -7324,7 +7360,9 @@ fn ligero_commit_impl_view(
     // (kill switch `FLOCK_NO_GPU_RECURSIVE_MERKLE=1`, non-Blake3 hashes,
     // other shapes, and every GPU failure).
     let mut tree_view: Option<(usize, usize)> = None;
-    let gpu_tree = if race_ran {
+    let gpu_tree = if let Some(tree) = fused_merkle_tree {
+        Some(tree)
+    } else if race_ran {
         raced_tree
     } else if let Some(session) = overlap_session {
         // Drain the overlapped leaf pass; any failure falls back to the
@@ -8720,6 +8758,336 @@ mod l1_l2_ntt {
             _ => unreachable!(),
         }
         true
+    }
+    /// Zero-copy L1D-hot fused L2 (`log_d = 16, start_layer = 3`, 8 MiB) NTT + BLAKE3 Merkle.
+    /// Hashes each 32 KiB (256-leaf) quarter straight into the pooled flat tree immediately
+    /// after `run_6layer_8kib` finishes it (100% L1D-hot on both 128 KiB P-cores and 64 KiB
+    /// E-cores), eliminating the second P+E dispatch and 8 MiB SLC round-trip.
+    pub(super) fn try_run_l2_fused_merkle(
+        ntt: &AdditiveNttF128,
+        msg: &[F128],
+        data: &mut [F128],
+        num_ntts: usize,
+        start_layer: usize,
+    ) -> Option<Vec<Hash>> {
+        use rayon::prelude::*;
+
+        if (pcs_fused_l2345_mask() & 1) == 0 || !pcs_l1l2_ntt_enabled() || num_ntts != 8 {
+            return None;
+        }
+        let positions = data.len() / 8;
+        if positions != 65536 || positions * 8 != data.len() || start_layer != 3 {
+            return None;
+        }
+        if ntt.shared_standard_dim() != Some(16) {
+            return None;
+        }
+        let tw_table = ntt.precomputed_twiddle_table()?;
+        if tw_table.len() < (1usize << 16) - 1 {
+            return None;
+        }
+        const NUM_BLOCKS: usize = 8;
+        const BLOCK_POS: usize = 8192;
+        const BLOCK_ELEMS: usize = BLOCK_POS * 8;
+        if msg.len() != BLOCK_ELEMS || data.len() != NUM_BLOCKS * BLOCK_ELEMS {
+            return None;
+        }
+
+        // 1. Top pass (layers 3..6): read each 32-row msg tile ONCE across all 8 blocks via `stnp`.
+        let eighth = BLOCK_POS >> 3;
+        let preps: Vec<[Prep; 7]> = (0..NUM_BLOCKS)
+            .map(|b| unsafe {
+                let tw = tw7(tw_table, 3, b);
+                core::array::from_fn(|i| three_coeffs(transmute(tw[i])))
+            })
+            .collect();
+        const ROWS_PER_TILE: usize = 32;
+        let n_tiles = eighth / ROWS_PER_TILE;
+        let src_addr = msg.as_ptr() as usize;
+        let dst_addr = data.as_mut_ptr() as usize;
+        let top_tile = |tile: usize| {
+            let row_start = tile * ROWS_PER_TILE;
+            let row_end = row_start + ROWS_PER_TILE;
+            unsafe {
+                from_src_staged_8rows_8lanes(
+                    src_addr as *const F128,
+                    dst_addr as *mut F128,
+                    eighth,
+                    BLOCK_ELEMS,
+                    NUM_BLOCKS,
+                    row_start,
+                    row_end,
+                    &preps,
+                );
+            }
+        };
+        let helper = crate::epool::epool();
+        if helper.is_some() {
+            crate::epool::run_hetero_chunks(n_tiles, top_tile);
+        } else {
+            (0..n_tiles).into_par_iter().for_each(top_tile);
+        }
+
+        // 2. Deep pass (layers 6..16) fused with per-128 KiB (1024-leaf) zero-copy BLAKE3 subtree Merkle:
+        // hashing after the full 128 KiB block completes avoids evicting c=1..3 from L1D mid-NTT
+        // and runs 85 full 12-way leaf128 groups with only one 4-leaf tail per 128 KiB block.
+        let mut tree = crate::scratch::take_hash_tree(2 * 65536 - 1);
+        let tree_base = crate::epool::SyncPtr(tree.as_mut_ptr());
+        let base = crate::epool::SyncPtr(data.as_mut_ptr());
+        const NUM_BLOCKS_6: usize = 64;
+        const BLOCK_ELEMS_6: usize = 1024 * 8;
+        let run_b6 = |gb6: usize| unsafe {
+            let p = base.ptr().add(gb6 * BLOCK_ELEMS_6);
+            run_10layer_128kib(p, tw_table, 6, gb6);
+            let bytes = core::slice::from_raw_parts(p.cast::<u8>(), 1024 * 128);
+            merkle::hash_blake3_leaf128_subtree_into(
+                tree_base.ptr(),
+                65536,
+                gb6 * 1024,
+                1024,
+                bytes,
+            );
+        };
+        if helper.is_some() {
+            crate::epool::run_chunks_with_helper(NUM_BLOCKS_6, &run_b6, helper);
+        } else {
+            (0..NUM_BLOCKS_6).into_par_iter().for_each(run_b6);
+        }
+        Some(merkle::merkle_tree_from_prehashed_level(
+            tree,
+            65536,
+            HashKind::Blake3,
+            10,
+        ))
+    }
+
+    /// Zero-copy L1D-hot fused L3 (`log_d=14`), L4 (`log_d=12`), and L5 (`log_d=10`) NTT + BLAKE3 Merkle.
+    pub(super) fn try_run_small_fused_merkle(
+        ntt: &AdditiveNttF128,
+        msg: &[F128],
+        data: &mut [F128],
+        num_ntts: usize,
+        start_layer: usize,
+    ) -> Option<Vec<Hash>> {
+        use rayon::prelude::*;
+
+        if !pcs_l345_ntt_enabled() || num_ntts != 8 {
+            return None;
+        }
+        let positions = data.len() / 8;
+        if !positions.is_power_of_two() || positions * 8 != data.len() {
+            return None;
+        }
+        let log_d = positions.trailing_zeros() as usize;
+        let bit = match (log_d, start_layer) {
+            (14, 4) => 2u8,
+            (12, 5) => 4u8,
+            (10, 6) => 8u8,
+            _ => return None,
+        };
+        if (pcs_fused_l2345_mask() & bit) == 0 {
+            return None;
+        }
+        if ntt.shared_standard_dim() != Some(log_d) {
+            return None;
+        }
+        let tw_table = ntt.precomputed_twiddle_table()?;
+        if tw_table.len() < (1usize << log_d) - 1 {
+            return None;
+        }
+        let num_blocks = 1usize << start_layer;
+        let block_positions = 1usize << (log_d - start_layer);
+        let block_elems = block_positions * 8;
+        if msg.len() != block_elems || data.len() != num_blocks * block_elems {
+            return None;
+        }
+
+        let mut tree = crate::scratch::take_hash_tree(2 * positions - 1);
+        let tree_base = crate::epool::SyncPtr(tree.as_mut_ptr());
+        let src_addr = msg.as_ptr() as usize;
+        let dst_addr = data.as_mut_ptr() as usize;
+        match log_d {
+            14 => {
+                // L3: 16 x 128 KiB blocks; hash full 1024-leaf (128 KiB) block immediately after NTT completes.
+                let run_b = |b: usize| unsafe {
+                    let src = src_addr as *const F128;
+                    let dst = (dst_addr as *mut F128).add(b * block_elems);
+                    rad4_gen_2lane_from_src(
+                        src,
+                        dst,
+                        256,
+                        tw_at(tw_table, 4, b),
+                        tw_at(tw_table, 5, 2 * b),
+                        tw_at(tw_table, 5, 2 * b + 1),
+                    );
+                    run_8layer_inner_128kib(dst, tw_table, 4, b);
+                    let bytes = core::slice::from_raw_parts(dst.cast::<u8>(), 1024 * 128);
+                    merkle::hash_blake3_leaf128_subtree_into(
+                        tree_base.ptr(),
+                        16384,
+                        b * 1024,
+                        1024,
+                        bytes,
+                    );
+                };
+                if rayon::current_num_threads() <= 1 {
+                    for b in 0..16usize {
+                        run_b(b);
+                    }
+                } else if crate::epool::epool().is_some() {
+                    crate::epool::run_hetero_chunks(16, run_b);
+                } else {
+                    (0..16usize).into_par_iter().for_each(run_b);
+                }
+                Some(merkle::merkle_tree_from_prehashed_level(
+                    tree,
+                    16384,
+                    HashKind::Blake3,
+                    10,
+                ))
+            }
+            12 => {
+                // L4: 32 x 16 KiB blocks grouped into 16 x 32 KiB CallerFirst tasks;
+                // each 16 KiB (128-leaf) block hashes L1D-hot straight into `tree`.
+                let run_pair = |pair: usize| unsafe {
+                    let src = src_addr as *const F128;
+                    for b in (2 * pair)..(2 * pair + 2) {
+                        let dst = (dst_addr as *mut F128).add(b * block_elems);
+                        rad2_gen_2lane_from_src(src, dst, 64, tw_at(tw_table, 5, b));
+                        run_6layer_8kib(dst, tw_table, 6, 2 * b);
+                        run_6layer_8kib(dst.add(64 * 8), tw_table, 6, 2 * b + 1);
+                        let bytes = core::slice::from_raw_parts(dst.cast::<u8>(), 128 * 128);
+                        merkle::hash_blake3_leaf128_subtree_into(
+                            tree_base.ptr(),
+                            4096,
+                            b * 128,
+                            128,
+                            bytes,
+                        );
+                    }
+                };
+                if rayon::current_num_threads() <= 1 {
+                    for pair in 0..16usize {
+                        run_pair(pair);
+                    }
+                } else {
+                    crate::epool::run_caller_first_chunks(16, &run_pair);
+                }
+                Some(merkle::merkle_tree_from_prehashed_level(
+                    tree,
+                    4096,
+                    HashKind::Blake3,
+                    7,
+                ))
+            }
+            10 => {
+                // L5: 64 x 2 KiB blocks grouped into 8 x 16 KiB (128-leaf) CallerFirst tasks
+                // so NTT + BLAKE3 run in parallel across P-cores (matching/beating the
+                // incumbent CallerFirst Merkle drain without a second dispatch).
+                let l8_base = (1usize << 8) - 1;
+                let l9_base = (1usize << 9) - 1;
+                let run_g = |g: usize| unsafe {
+                    let src = src_addr as *const F128;
+                    let dst_base = dst_addr as *mut F128;
+                    let g_dst = dst_base.add(g * 8 * block_elems);
+                    for off in 0..8usize {
+                        let b = g * 8 + off;
+                        let dst = dst_base.add(b * block_elems);
+                        rad4_low_all_2lane_from_src(
+                            src,
+                            dst,
+                            4,
+                            tw_at(tw_table, 6, b),
+                            tw_at(tw_table, 7, 2 * b),
+                            tw_at(tw_table, 7, 2 * b + 1),
+                        );
+                        let gb8 = 4 * b;
+                        rad4_low_all_q1_batch(
+                            dst,
+                            4,
+                            tw_table.get_unchecked(l8_base + gb8..l8_base + gb8 + 4),
+                            tw_table.get_unchecked(l9_base + 2 * gb8..l9_base + 2 * gb8 + 8),
+                        );
+                    }
+                    let bytes = core::slice::from_raw_parts(g_dst.cast::<u8>(), 128 * 128);
+                    merkle::hash_blake3_leaf128_subtree_into(
+                        tree_base.ptr(),
+                        1024,
+                        g * 128,
+                        128,
+                        bytes,
+                    );
+                };
+                if rayon::current_num_threads() <= 1 {
+                    for g in 0..8usize {
+                        run_g(g);
+                    }
+                } else {
+                    crate::epool::run_caller_first_chunks(8, &run_g);
+                }
+                Some(merkle::merkle_tree_from_prehashed_level(
+                    tree,
+                    1024,
+                    HashKind::Blake3,
+                    7,
+                ))
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[inline]
+fn pcs_fused_l2345_mask() -> u8 {
+    static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        if std::env::var_os("FLOCK_NO_PCS_FUSED_L2345").is_some() {
+            0
+        } else {
+            std::env::var("FLOCK_FUSED_L2345_MASK")
+                .ok()
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(0b1111)
+        }
+    })
+}
+
+#[inline]
+fn recursive_l2_ntt_fused_merkle(
+    ntt: &AdditiveNttF128,
+    msg: &[F128],
+    data: &mut [F128],
+    num_ntts: usize,
+    start_layer: usize,
+) -> Option<Vec<Hash>> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    {
+        l1_l2_ntt::try_run_l2_fused_merkle(ntt, msg, data, num_ntts, start_layer)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
+    {
+        let _ = (ntt, msg, data, num_ntts, start_layer);
+        None
+    }
+}
+
+#[inline]
+fn recursive_l345_ntt_fused_merkle(
+    ntt: &AdditiveNttF128,
+    msg: &[F128],
+    data: &mut [F128],
+    num_ntts: usize,
+    start_layer: usize,
+) -> Option<Vec<Hash>> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    {
+        l1_l2_ntt::try_run_small_fused_merkle(ntt, msg, data, num_ntts, start_layer)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
+    {
+        let _ = (ntt, msg, data, num_ntts, start_layer);
+        None
     }
 }
 
@@ -11140,16 +11508,25 @@ fn round0_basis_fusion_enabled() -> bool {
 /// (`f128_slice::round0_add_basis`), so the completed basis is not re-read;
 /// every other configuration runs the separate loops and
 /// [`super::round0_deferred`]. Both write the same `b_out` and partial.
+#[inline]
+fn pcs_zfold_tail_split_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_ZFOLD_TAIL").is_none())
+}
+
 #[inline(always)]
-fn direct_fold8_rest_claims_round0(
+fn direct_fold8_rest_claims_round0_range(
     rest_claims: &[super::ring_switch::DirectFold8Factors],
     rest_tables: &[Vec<F128>],
     block: usize,
+    slot_start: usize,
+    slot_end: usize,
     scratch: &mut Vec<F128>,
     b_out: &mut [F128],
     f_out: &[F128],
 ) -> (F128, F128) {
     assert_eq!(f_out.len(), b_out.len());
+    assert_eq!(slot_end - slot_start, b_out.len());
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     if let (Some((last_claim, init_claims)), Some((last_table, init_tables))) =
         (rest_claims.split_last(), rest_tables.split_last())
@@ -11157,11 +11534,15 @@ fn direct_fold8_rest_claims_round0(
         && super::use_fold_deferred_reduce()
         && round0_basis_fusion_enabled()
         && b_out.len().is_multiple_of(2)
-        && last_claim.eq_lo.len() == b_out.len()
+        && slot_end <= last_claim.eq_lo.len()
     {
         for (claim, table) in init_claims.iter().zip(init_tables.iter()) {
             super::ring_switch::compose_fold_byte_table_into(claim.eq_hi[block], table, scratch);
-            super::ring_switch::fold_slots_add_assign(&claim.eq_lo, scratch, b_out);
+            super::ring_switch::fold_slots_add_assign(
+                &claim.eq_lo[slot_start..slot_end],
+                scratch,
+                b_out,
+            );
         }
         super::ring_switch::compose_fold_byte_table_into(
             last_claim.eq_hi[block],
@@ -11169,8 +11550,8 @@ fn direct_fold8_rest_claims_round0(
             scratch,
         );
         let tables: &[F128] = scratch;
-        let eq_lo: &[F128] = &last_claim.eq_lo;
-        // SAFETY: `last_claim.eq_lo.len() == b_out.len()` is checked above and
+        let eq_lo: &[F128] = &last_claim.eq_lo[slot_start..slot_end];
+        // SAFETY: `eq_lo.len() == b_out.len()` is checked above and
         // `round0_add_basis` invokes the closure only for `slot < b_out.len()`.
         #[cfg(target_feature = "sha3")]
         if super::ring_switch::rs_dual_eor3_enabled() {
@@ -11187,9 +11568,34 @@ fn direct_fold8_rest_claims_round0(
     }
     for (claim, table) in rest_claims.iter().zip(rest_tables.iter()) {
         super::ring_switch::compose_fold_byte_table_into(claim.eq_hi[block], table, scratch);
-        super::ring_switch::fold_slots_add_assign(&claim.eq_lo, scratch, b_out);
+        super::ring_switch::fold_slots_add_assign(
+            &claim.eq_lo[slot_start..slot_end],
+            scratch,
+            b_out,
+        );
     }
     super::round0_deferred(f_out, b_out)
+}
+
+#[inline(always)]
+fn direct_fold8_rest_claims_round0(
+    rest_claims: &[super::ring_switch::DirectFold8Factors],
+    rest_tables: &[Vec<F128>],
+    block: usize,
+    scratch: &mut Vec<F128>,
+    b_out: &mut [F128],
+    f_out: &[F128],
+) -> (F128, F128) {
+    direct_fold8_rest_claims_round0_range(
+        rest_claims,
+        rest_tables,
+        block,
+        0,
+        b_out.len(),
+        scratch,
+        b_out,
+        f_out,
+    )
 }
 
 /// Sixty-four-bank materializer. Six challenges are sampled from the direct
@@ -11725,6 +12131,109 @@ fn materialize_direct_fold8(
         }
         fold8_block(&mut st.0, block, b_out, f_out)
     };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let fold8_cpu_range = |st: &mut (Vec<F128>, Vec<F128>),
+                           block: usize,
+                           slot_start: usize,
+                           slot_end: usize,
+                           b_out: &mut [F128],
+                           f_out: &mut [F128]|
+     -> (F128, F128) {
+        let len = slot_end - slot_start;
+        debug_assert_eq!(b_out.len(), len);
+        debug_assert_eq!(f_out.len(), len);
+        debug_assert!(slot_start.is_multiple_of(8) && len.is_multiple_of(8));
+        let zr = z_rebuild.as_ref().expect("tail quarter-split requires z_rebuild");
+        if st.1.len() < 512 {
+            st.1 = crate::alloc_uninit_f128_vec(512);
+        }
+        let (scratch, zs) = (&mut st.0, &mut st.1);
+        let (first_claim, rest_claims) = claims.split_first().unwrap();
+        let (first_table, rest_tables) = direct_tables.split_first().unwrap();
+        let q0 = (block * block_len + slot_start) / 8;
+        let mut s = 0usize;
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        if let Some(ref pw_soa) = prep_weight_soa {
+            if odd_slot_lo_tail {
+                while s < len {
+                    unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
+                    crate::field::f128_slice::fold_banked_slots8_soa_prep64_into::<57, true>(
+                        pw_soa,
+                        &zs[..512],
+                        &mut f_out[s..s + 8],
+                    );
+                    s += 8;
+                }
+            } else {
+                while s < len {
+                    unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
+                    crate::field::f128_slice::fold_banked_slots8_soa_prep64_into::<57, false>(
+                        pw_soa,
+                        &zs[..512],
+                        &mut f_out[s..s + 8],
+                    );
+                    s += 8;
+                }
+            }
+        } else {
+            while s < len {
+                unsafe { zr.produce_quad(q0 + s / 8, zs.as_mut_ptr()) };
+                if let Some(ref pw) = prep_weight {
+                    if odd_slot_live == 57 && odd_slot_lo_tail {
+                        crate::field::f128_slice::fold_banked_slots4_prep64_into::<57, true>(
+                            pw,
+                            &zs[..512],
+                            &mut f_out[s..s + 8],
+                        );
+                    } else if odd_slot_live == 57 {
+                        crate::field::f128_slice::fold_banked_slots4_prep64_into::<57, false>(
+                            pw,
+                            &zs[..512],
+                            &mut f_out[s..s + 8],
+                        );
+                    } else {
+                        crate::field::f128_slice::fold_banked_slots4_prep64_into::<64, false>(
+                            pw,
+                            &zs[..512],
+                            &mut f_out[s..s + 8],
+                        );
+                    }
+                } else {
+                    for half in 0..2 {
+                        let base = 256 * half;
+                        crate::field::f128_slice::fold_banked_slots4_whole_into::<64>(
+                            &fold_weight,
+                            &zs[base..base + 256],
+                            &mut f_out[s + 4 * half..s + 4 * half + 4],
+                            odd_slot_live,
+                            odd_slot_lo_tail,
+                        );
+                    }
+                }
+                s += 8;
+            }
+        }
+        super::ring_switch::compose_fold_byte_table_into(
+            first_claim.eq_hi[block],
+            first_table,
+            scratch,
+        );
+        super::ring_switch::fold_slots_assign(
+            &first_claim.eq_lo[slot_start..slot_end],
+            scratch,
+            b_out,
+        );
+        direct_fold8_rest_claims_round0_range(
+            rest_claims,
+            rest_tables,
+            block,
+            slot_start,
+            slot_end,
+            scratch,
+            b_out,
+            f_out,
+        )
+    };
     // The same block body when `f_out` already holds the GPU's witness fold
     // (an exact field sum, bit-identical to the banked CPU fold): only the
     // direct basis part and the round-0 partial remain. Ranked shape only
@@ -11764,17 +12273,50 @@ fn materialize_direct_fold8(
         // reduced by block index after the join; in char 2 the sum is an
         // XOR multiset, so the message equals the rayon `reduce` bitwise.
         let n_blocks = out_len / block_len;
-        let mut partials = vec![(F128::ZERO, F128::ZERO); n_blocks];
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let tail_split_p = zfold_env_usize("FLOCK_ZF_TAIL_P", 24);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let tail_split_e = zfold_env_usize("FLOCK_ZF_TAIL_E", 36);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let tail_split_on = zf_want
+            && pcs_zfold_tail_split_enabled()
+            && rayon::current_num_threads() > 1
+            && z_rebuild.is_some()
+            && !z_rebuild_p_only
+            && block_len.is_multiple_of(32)
+            && block_len >= 32
+            && (tail_split_p > 0 || tail_split_e > 0);
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let tail_split_on = false;
+        let partials_stride = if tail_split_on { 4usize } else { 1usize };
+        let mut partials = vec![(F128::ZERO, F128::ZERO); n_blocks * partials_stride];
         let f_base = crate::epool::SyncPtr(folded_f.as_mut_ptr());
         let b_base = crate::epool::SyncPtr(folded_b.as_mut_ptr());
         let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
-        // GPU arm claim state: `(lo, hi, from_gpu)`. Blocks `[lo, hi)` are
-        // unclaimed; a claim takes `lo` when its GPU chunk has completed,
-        // otherwise steals `hi - 1` for a full CPU fold. Each of the queue's
-        // `n_blocks` calls claims exactly one block, so every block is
-        // claimed exactly once, and no CPU worker ever waits on the GPU.
+        // GPU arm claim state. Blocks `[lo, hi)` are unclaimed; a claim takes
+        // `lo` when its GPU chunk has completed, else takes a remaining quarter
+        // of the active tail-split block (`split_next_q < 4`), else steals
+        // `hi - 1` (splitting into 4 quarters once `hi - lo <= thresh`).
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let zf_claims = std::sync::Mutex::new((0usize, n_blocks, 0usize));
+        struct ZfQueue {
+            lo: usize,
+            hi: usize,
+            from_gpu: usize,
+            split_blk: usize,
+            split_next_q: usize,
+            split_blocks: usize,
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let zf_claims = std::sync::Mutex::new(ZfQueue {
+            lo: 0,
+            hi: n_blocks,
+            from_gpu: 0,
+            split_blk: 0,
+            split_next_q: 4,
+            split_blocks: 0,
+        });
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let zf_done = std::sync::atomic::AtomicBool::new(false);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let zf_cell: std::sync::OnceLock<Option<crate::gpu_commit::ZFoldJob>> =
             std::sync::OnceLock::new();
@@ -11788,15 +12330,28 @@ fn materialize_direct_fold8(
         let zf_launch_ns = std::sync::atomic::AtomicU64::new(0);
         let zf_t_drain = std::time::Instant::now();
         let zf_setup_ms = zf_t0.elapsed().as_secs_f64() * 1e3;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let n_queue_tasks = if tail_split_on {
+            n_blocks + 3 * tail_split_p.max(tail_split_e).min(n_blocks)
+        } else {
+            n_blocks
+        };
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let n_queue_tasks = n_blocks;
+        let qlen = block_len / 4;
         crate::epool::run_hetero_chunks_stateful(
-            n_blocks,
+            n_queue_tasks,
             || (crate::alloc_uninit_f128_vec(super::ring_switch::FOLD_TABLE_LEN), Vec::new()),
             |st: &mut (Vec<F128>, Vec<F128>), block| {
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 if zf_want {
+                    if tail_split_on && zf_done.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    let is_helper =
+                        crate::epool::epool().is_some_and(|p| p.current_thread_index().is_some());
                     if !zf_launch_claimed.load(std::sync::atomic::Ordering::Relaxed)
-                        && !(zf_launch_main_only
-                            && crate::epool::epool().is_some_and(|p| p.current_thread_index().is_some()))
+                        && !(zf_launch_main_only && is_helper)
                         && !zf_launch_claimed.swap(true, std::sync::atomic::Ordering::AcqRel)
                     {
                         let tl = std::time::Instant::now();
@@ -11813,45 +12368,127 @@ fn materialize_direct_fold8(
                         );
                     }
                     let job = zf_cell.get().and_then(|j| j.as_ref());
-                    let (block, from_gpu) = {
+                    #[derive(Clone, Copy)]
+                    enum ZfWork {
+                        WholeGpu(usize),
+                        WholeCpu(usize),
+                        QuarterCpu(usize, usize),
+                        Done,
+                    }
+                    let work = {
                         let mut g = crate::lock_spin(&zf_claims).unwrap_or_else(|e| e.into_inner());
-                        assert!(g.0 < g.1, "z-fold claim queue overrun");
-                        if job.is_some_and(|job| job.block_ready(g.0)) {
-                            g.0 += 1;
-                            g.2 += 1;
-                            (g.0 - 1, true)
-                        } else {
-                            g.1 -= 1;
-                            if let Some(job) = job {
-                                job.set_cut(g.1);
+                        if g.lo < g.hi && job.is_some_and(|job| job.block_ready(g.lo)) {
+                            let b = g.lo;
+                            g.lo += 1;
+                            g.from_gpu += 1;
+                            if g.lo == g.hi && g.split_next_q >= 4 {
+                                zf_done.store(true, std::sync::atomic::Ordering::Release);
                             }
-                            (g.1, false)
+                            ZfWork::WholeGpu(b)
+                        } else if g.split_next_q < 4 {
+                            let b = g.split_blk;
+                            let q = g.split_next_q;
+                            g.split_next_q += 1;
+                            if g.lo == g.hi && g.split_next_q >= 4 {
+                                zf_done.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            ZfWork::QuarterCpu(b, q)
+                        } else if g.lo < g.hi {
+                            let rem = g.hi - g.lo;
+                            g.hi -= 1;
+                            let b = g.hi;
+                            if let Some(job) = job {
+                                job.set_cut(g.hi);
+                            }
+                            let thresh = if is_helper { tail_split_e } else { tail_split_p };
+                            if tail_split_on && rem <= thresh {
+                                g.split_blk = b;
+                                g.split_next_q = 1;
+                                g.split_blocks += 1;
+                                ZfWork::QuarterCpu(b, 0)
+                            } else {
+                                if g.lo == g.hi && g.split_next_q >= 4 {
+                                    zf_done.store(true, std::sync::atomic::Ordering::Release);
+                                }
+                                ZfWork::WholeCpu(b)
+                            }
+                        } else {
+                            zf_done.store(true, std::sync::atomic::Ordering::Release);
+                            ZfWork::Done
                         }
                     };
-                    // SAFETY: as below — each claimed `block` is unique and
-                    // owns its disjoint output stripes and partial slot.
+                    // SAFETY: each claimed whole block or `(block, quarter)` owns
+                    // its disjoint output stripes and partial slot.
                     unsafe {
-                        let f_out = core::slice::from_raw_parts_mut(
-                            f_base.ptr().add(block * block_len),
-                            block_len,
-                        );
-                        let b_out = core::slice::from_raw_parts_mut(
-                            b_base.ptr().add(block * block_len),
-                            block_len,
-                        );
                         let tb = zfold_debug_any().then(std::time::Instant::now);
-                        let partial = if let (true, Some(job)) = (from_gpu, job) {
-                            f_out.copy_from_slice(job.block_out(block));
-                            fold8_b_only(&mut st.0, block, b_out, f_out)
-                        } else {
-                            fold8_cpu(st, block, b_out, f_out)
-                        };
-                        if let Some(tb) = tb {
-                            let ns = tb.elapsed().as_nanos() as u64;
-                            if from_gpu { &zf_ns_bonly } else { &zf_ns_full }
-                                .fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                        match work {
+                            ZfWork::WholeGpu(blk) => {
+                                let f_out = core::slice::from_raw_parts_mut(
+                                    f_base.ptr().add(blk * block_len),
+                                    block_len,
+                                );
+                                let b_out = core::slice::from_raw_parts_mut(
+                                    b_base.ptr().add(blk * block_len),
+                                    block_len,
+                                );
+                                let job = job.expect("WholeGpu requires active job");
+                                f_out.copy_from_slice(job.block_out(blk));
+                                let partial = fold8_b_only(&mut st.0, blk, b_out, f_out);
+                                if let Some(tb) = tb {
+                                    zf_ns_bonly.fetch_add(
+                                        tb.elapsed().as_nanos() as u64,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                }
+                                partials_base.ptr().add(blk * partials_stride).write(partial);
+                            }
+                            ZfWork::WholeCpu(blk) => {
+                                let f_out = core::slice::from_raw_parts_mut(
+                                    f_base.ptr().add(blk * block_len),
+                                    block_len,
+                                );
+                                let b_out = core::slice::from_raw_parts_mut(
+                                    b_base.ptr().add(blk * block_len),
+                                    block_len,
+                                );
+                                let partial = fold8_cpu(st, blk, b_out, f_out);
+                                if let Some(tb) = tb {
+                                    zf_ns_full.fetch_add(
+                                        tb.elapsed().as_nanos() as u64,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                }
+                                partials_base.ptr().add(blk * partials_stride).write(partial);
+                            }
+                            ZfWork::QuarterCpu(blk, q) => {
+                                let s0 = q * qlen;
+                                let s1 = s0 + qlen;
+                                let f_out = core::slice::from_raw_parts_mut(
+                                    f_base.ptr().add(blk * block_len + s0),
+                                    qlen,
+                                );
+                                let b_out = core::slice::from_raw_parts_mut(
+                                    b_base.ptr().add(blk * block_len + s0),
+                                    qlen,
+                                );
+                                if q == 0 {
+                                    zr_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if is_helper {
+                                        zr_helper_blocks
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                }
+                                let partial = fold8_cpu_range(st, blk, s0, s1, b_out, f_out);
+                                if let Some(tb) = tb {
+                                    zf_ns_full.fetch_add(
+                                        tb.elapsed().as_nanos() as u64,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                }
+                                partials_base.ptr().add(blk * partials_stride + q).write(partial);
+                            }
+                            ZfWork::Done => {}
                         }
-                        partials_base.ptr().add(block).write(partial);
                     }
                     return;
                 }
@@ -11871,7 +12508,7 @@ fn materialize_direct_fold8(
                     let tb = zfold_debug_any().then(std::time::Instant::now);
                     partials_base
                         .ptr()
-                        .add(block)
+                        .add(block * partials_stride)
                         .write(fold8_cpu(st, block, b_out, f_out));
                     if let Some(tb) = tb {
                         zf_ns_full.fetch_add(
@@ -11885,20 +12522,32 @@ fn materialize_direct_fold8(
         let zf_drain_ms = zf_t_drain.elapsed().as_secs_f64() * 1e3;
         let mut zf_used = 0usize;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if let Some(job) = zf_cell.into_inner().flatten() {
-            let gpu_blocks = job.gpu_blocks();
-            // Ranked runs park the buffer (its stolen tail skips at the
-            // boundary; the next launch retires it) instead of waiting.
-            let timing = job.finish(zfold_debug());
+        if zf_want {
             let g = zf_claims.lock().unwrap_or_else(|e| e.into_inner());
-            zf_used = g.2;
-            if zfold_debug() {
-                eprintln!(
-                    "    [zfold] gpu blocks consumed {} / {} offered; gpu start {:?}",
-                    g.2,
-                    gpu_blocks,
-                    timing.map(|(d, b)| format!("delay {d:.3} ms busy {b:.3} ms")),
-                );
+            assert!(
+                g.lo == g.hi && g.split_next_q >= 4,
+                "z-fold claim queue incomplete: lo={} hi={} split_q={}",
+                g.lo,
+                g.hi,
+                g.split_next_q
+            );
+            zf_used = g.from_gpu;
+            let split_blks = g.split_blocks;
+            drop(g);
+            if let Some(job) = zf_cell.into_inner().flatten() {
+                let gpu_blocks = job.gpu_blocks();
+                // Ranked runs park the buffer (its stolen tail skips at the
+                // boundary; the next launch retires it) instead of waiting.
+                let timing = job.finish(zfold_debug());
+                if zfold_debug() {
+                    eprintln!(
+                        "    [zfold] gpu blocks consumed {} / {} offered (tail_split={}); gpu start {:?}",
+                        zf_used,
+                        gpu_blocks,
+                        split_blks,
+                        timing.map(|(d, b)| format!("delay {d:.3} ms busy {b:.3} ms")),
+                    );
+                }
             }
         }
         if zfold_debug_any() && z_rebuild.is_some() {
