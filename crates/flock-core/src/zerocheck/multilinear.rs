@@ -209,10 +209,7 @@ fn zc_k_one_table_enabled() -> bool {
 /// and padded group executes the same arithmetic and stores as the oracle.
 #[cfg(target_arch = "aarch64")]
 fn r2_periodic_padding_enabled() -> bool {
-    if cfg!(test) {
-        return std::env::var_os("FLOCK_NO_ZC_R2_PERIODIC").is_none_or(|v| v != *"1");
-    }
-    crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_R2_PERIODIC").is_none_or(|v| v != *"1"))
+    std::env::var_os("FLOCK_NO_ZC_R2_PERIODIC").is_none_or(|v| v != *"1")
 }
 
 /// Kill switch for the round-two dead-pair skip: `FLOCK_NO_R2_DEADPAIR_SKIP=1`
@@ -221,10 +218,7 @@ fn r2_periodic_padding_enabled() -> bool {
 /// zeros the K pass substitutes exactly. Read once per phase call.
 #[cfg(target_arch = "aarch64")]
 fn r2_dead_pair_skip_enabled() -> bool {
-    if cfg!(test) {
-        return std::env::var_os("FLOCK_NO_R2_DEADPAIR_SKIP").is_none_or(|v| v != *"1");
-    }
-    crate::env_once_sweep!(std::env::var_os("FLOCK_NO_R2_DEADPAIR_SKIP").is_none_or(|v| v != *"1"))
+    std::env::var_os("FLOCK_NO_R2_DEADPAIR_SKIP").is_none_or(|v| v != *"1")
 }
 
 /// Kill switch for the tail-compacted round-two compact state

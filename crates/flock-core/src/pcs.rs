@@ -872,20 +872,9 @@ fn is_ranked_open_mat_hetero_shape(
 /// bit-identical outputs. Read once per process.
 pub const ENV_NO_OPEN_Z_REBUILD: &str = "FLOCK_NO_OPEN_Z_REBUILD";
 
-/// Kill switch for the zero-transpose SOA opening z-rebuild path:
-/// `FLOCK_NO_OPEN_Z_SOA=1` (any value) keeps the incumbent row-major z-rebuild
-/// (`build_quad_z_rows_plain` + `fold_banked_slots4_prep64_into`). Read once
-/// per process. Bit-identical outputs either way.
-pub const ENV_NO_OPEN_Z_SOA: &str = "FLOCK_NO_OPEN_Z_SOA";
-
 pub fn open_z_rebuild_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os(ENV_NO_OPEN_Z_REBUILD).is_none())
-}
-
-pub fn open_z_soa_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_OPEN_Z_SOA).is_none())
 }
 
 /// Diagnostic knob of the z rebuild (not a production path): with
@@ -910,9 +899,6 @@ pub(crate) struct OpenZRebuild {
     n_quads: usize,
     /// Lifetime erased: reachable only while the registering scope lives.
     produce: &'static ZProduceFn,
-    /// Optional zero-transpose SOA producer: writes 484 `uint32x4_t` vectors
-    /// (`word[w][j]` = u32 word `w` of compression `4q + j`, `w = 0..484`).
-    produce_soa: Option<&'static ZProduceFn>,
     id: u64,
 }
 
@@ -920,12 +906,6 @@ impl OpenZRebuild {
     /// Quads of compressions (four 128-word rows each) the producer covers.
     pub(crate) fn n_quads(&self) -> usize {
         self.n_quads
-    }
-
-    /// Whether a zero-transpose SOA producer is available.
-    #[inline(always)]
-    pub(crate) fn has_soa(&self) -> bool {
-        self.produce_soa.is_some()
     }
 
     /// Write quad `q`'s four z rows into `zs` (words `0..122` of each
@@ -938,23 +918,6 @@ impl OpenZRebuild {
     pub(crate) unsafe fn produce_quad(&self, q: usize, zs: *mut F128) {
         debug_assert!(q < self.n_quads);
         (self.produce)(q, zs.cast::<u32>())
-    }
-
-    /// Write quad `q`'s four z compressions in untransposed word-major SOA
-    /// form into `zs` (`zs[w]` as `uint32x4_t` holds u32 word `w` for
-    /// compressions `4q..4q+4`, `w = 0..484`).
-    ///
-    /// # Safety
-    /// `self.has_soa()` is true, `zs` is valid for 512 `F128` writes, and the
-    /// registering scope is alive.
-    #[inline(always)]
-    pub(crate) unsafe fn produce_quad_soa(&self, q: usize, zs: *mut F128) {
-        debug_assert!(q < self.n_quads);
-        if let Some(p) = self.produce_soa {
-            p(q, zs.cast::<u32>());
-        } else {
-            (self.produce)(q, zs.cast::<u32>());
-        }
     }
 }
 
@@ -1002,41 +965,7 @@ pub unsafe fn open_z_rebuild_scope<'a>(
         core::mem::transmute::<&'a (dyn Fn(usize, *mut u32) + Sync + 'a), &'static ZProduceFn>(producer)
     };
     let mut list = OPEN_Z_REBUILDS.lock().unwrap_or_else(|e| e.into_inner());
-    list.push(OpenZRebuild { z: z as usize, len, n_quads, produce, produce_soa: None, id });
-    OpenZRebuildScope { id, _producer: core::marker::PhantomData }
-}
-
-/// Register both the row-major `producer` and the zero-transpose SOA
-/// `producer_soa` for the packed z buffer at `z`.
-///
-/// # Safety
-/// Same lifetime and buffer-immutability contract as [`open_z_rebuild_scope`],
-/// plus `producer_soa(q, zs)` writes words `0..484` of compressions `4q..4q+4`
-/// in word-major `uint32x4_t` layout into `zs` (512 `F128`s = 512 `uint32x4_t`).
-pub unsafe fn open_z_rebuild_scope_with_soa<'a>(
-    z: *const F128,
-    len: usize,
-    n_quads: usize,
-    producer: &'a (dyn Fn(usize, *mut u32) + Sync + 'a),
-    producer_soa: &'a (dyn Fn(usize, *mut u32) + Sync + 'a),
-) -> OpenZRebuildScope<'a> {
-    assert_eq!(len, 128 * 4 * n_quads);
-    let id = OPEN_Z_REBUILD_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let produce: &'static ZProduceFn = unsafe {
-        core::mem::transmute::<&'a (dyn Fn(usize, *mut u32) + Sync + 'a), &'static ZProduceFn>(producer)
-    };
-    let produce_soa: &'static ZProduceFn = unsafe {
-        core::mem::transmute::<&'a (dyn Fn(usize, *mut u32) + Sync + 'a), &'static ZProduceFn>(producer_soa)
-    };
-    let mut list = OPEN_Z_REBUILDS.lock().unwrap_or_else(|e| e.into_inner());
-    list.push(OpenZRebuild {
-        z: z as usize,
-        len,
-        n_quads,
-        produce,
-        produce_soa: Some(produce_soa),
-        id,
-    });
+    list.push(OpenZRebuild { z: z as usize, len, n_quads, produce, id });
     OpenZRebuildScope { id, _producer: core::marker::PhantomData }
 }
 

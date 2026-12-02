@@ -59,37 +59,9 @@ pub fn give_fold8_f128(mut v: Vec<F128>) {
     }
 }
 
-/// Second parking slot for sparse-NTT buffers that lose the main slot's
-/// "largest wins" rule (the C2 dual's retained basis, handed back by the
-/// merge). Same contents contract as the main slot: stale, write-before-read.
-static SPARSE_NTT_SMALL_SCRATCH: Mutex<Option<Vec<F128>>> = Mutex::new(None);
-
-/// Smallest buffer (in elements) the sparse-NTT pools serve. Below the old
-/// 65,536 floor the 2^15 / 2^13 C2 levels of the ranked open allocated and
-/// freed fresh 128-512 KiB blocks every prove (fresh pages + unmap), while a
-/// parked 4 MiB buffer sat unused. `FLOCK_NO_SPARSE_NTT_SMALL_POOL` (any
-/// value) restores the 65,536 floor and the drop-on-lose give. Read once.
-#[inline]
-fn sparse_ntt_pool_floor() -> usize {
-    static FLOOR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *FLOOR.get_or_init(|| {
-        if std::env::var_os("FLOCK_NO_SPARSE_NTT_SMALL_POOL").is_some() {
-            65_536
-        } else {
-            8_192
-        }
-    })
-}
-
-/// Whether the small sparse-NTT pools are on (the rollback is unset).
-#[inline]
-pub fn sparse_ntt_small_pool_enabled() -> bool {
-    sparse_ntt_pool_floor() != 65_536
-}
-
 /// Take an uninitialized `F128` vector of length `len` for `transpose_forward_ntt_sparse_impl`.
 pub fn take_sparse_ntt_data(len: usize) -> Vec<F128> {
-    if len >= sparse_ntt_pool_floor() {
+    if len >= 65_536 {
         if let Ok(mut guard) = SPARSE_NTT_DATA_SCRATCH.lock() {
             if let Some(mut v) = guard.take() {
                 if v.capacity() >= len {
@@ -103,50 +75,15 @@ pub fn take_sparse_ntt_data(len: usize) -> Vec<F128> {
     crate::alloc_uninit_vec(len)
 }
 
-/// Take an uninitialized length-`len` vector from the secondary sparse-NTT
-/// slot (see [`give_sparse_ntt_data`]), or `None` when it is empty, too small,
-/// or the small-pool rollback is set.
-pub fn take_sparse_ntt_small(len: usize) -> Option<Vec<F128>> {
-    let floor = sparse_ntt_pool_floor();
-    if floor == 65_536 || len < floor {
-        return None;
-    }
-    let mut guard = SPARSE_NTT_SMALL_SCRATCH.lock().ok()?;
-    let mut v = guard.take()?;
-    if v.capacity() >= len {
-        unsafe { v.set_len(len) };
-        Some(v)
-    } else {
-        *guard = Some(v);
-        None
-    }
-}
-
 /// Return a `transpose_forward_ntt_sparse_impl` buffer to `SPARSE_NTT_DATA_SCRATCH`.
-/// A buffer that does not beat the parked one parks in the secondary slot
-/// instead of being dropped (unless the rollback is set).
 pub fn give_sparse_ntt_data(mut v: Vec<F128>) {
-    let floor = sparse_ntt_pool_floor();
-    if v.capacity() < floor {
+    if v.capacity() < 65_536 {
         return;
     }
     v.clear();
-    let mut spare = Some(v);
-    if spare.as_ref().is_some_and(|b| b.capacity() >= 65_536) {
-        if let Ok(mut guard) = SPARSE_NTT_DATA_SCRATCH.lock() {
-            let cap = spare.as_ref().unwrap().capacity();
-            if guard.as_ref().map_or(true, |old| cap > old.capacity()) {
-                *guard = spare.take();
-            }
-        }
-    }
-    if floor != 65_536 {
-        if let Some(b) = spare {
-            if let Ok(mut guard) = SPARSE_NTT_SMALL_SCRATCH.lock() {
-                if guard.as_ref().map_or(true, |old| b.capacity() > old.capacity()) {
-                    *guard = Some(b);
-                }
-            }
+    if let Ok(mut guard) = SPARSE_NTT_DATA_SCRATCH.lock() {
+        if guard.as_ref().map_or(true, |old| v.capacity() > old.capacity()) {
+            *guard = Some(v);
         }
     }
 }

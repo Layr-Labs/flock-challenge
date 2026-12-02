@@ -35,21 +35,6 @@ unsafe fn reduce_tri_q(value: TriNeon) -> core::arch::aarch64::uint64x2_t {
     }
 }
 
-/// Reduction of a Karatsuba accumulator stored in [`TriNeon`] layout
-/// `(ll, cross = mm, hh)` where `mm = sum((a.lo ^ a.hi) * (b.lo ^ b.hi))`.
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn reduce_kara_q(value: TriNeon) -> core::arch::aarch64::uint64x2_t {
-    unsafe {
-        let cross = xor3_u64(value.cross, value.ll, value.hh);
-        reduce_tri_q(TriNeon {
-            ll: value.ll,
-            cross,
-            hh: value.hh,
-        })
-    }
-}
-
 // The SHA3 extension includes EOR3; retain the two-EOR form for generic
 // AArch64 builds that do not enable it.
 #[cfg(target_feature = "sha3")]
@@ -8288,558 +8273,6 @@ fn fold_tri_and_message_core<
     )
 }
 
-/// Kill switch for out-of-line 26-accumulator tile reduction in tri passes
-/// (`FLOCK_NO_TRI_TILE_OOL=1` restores the inline accumulator loops).
-#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-fn tri_tile_ool_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_TRI_TILE_OOL").as_deref() != Some(std::ffi::OsStr::new("1"))
-    })
-}
-
-/// Kill switch for packed-mid Karatsuba accumulation in
-/// [`tri_tile_accum_26_kara`] (`FLOCK_NO_TRI_KARA_REG=1` restores the 4-PMULL
-/// `TriNeon` accumulator [`tri_tile_accum_26`]).
-#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-fn tri_kara_reg_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_TRI_KARA_REG").as_deref() != Some(std::ffi::OsStr::new("1"))
-    })
-}
-
-/// `[x0.lo ^ x0.hi, x1.lo ^ x1.hi]` packed into one Q register so every
-/// subsequent linear combination XOR updates two consecutive groups in 1 op.
-#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-#[inline(always)]
-unsafe fn mid_pair_q(
-    x0: core::arch::aarch64::uint64x2_t,
-    x1: core::arch::aarch64::uint64x2_t,
-) -> core::arch::aarch64::uint64x2_t {
-    use core::arch::aarch64::*;
-    unsafe { veorq_u64(vuzp1q_u64(x0, x1), vuzp2q_u64(x0, x1)) }
-}
-
-/// `acc += a * b` in Karatsuba `(ll, cross = mm, hh)` form for a single odd tail
-/// group.
-#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-#[inline(always)]
-unsafe fn kara_acc_one_q(
-    acc: &mut TriNeon,
-    a: core::arch::aarch64::uint64x2_t,
-    b: core::arch::aarch64::uint64x2_t,
-) {
-    use core::arch::aarch64::*;
-    unsafe {
-        let am = veorq_u64(a, swap_halves_q(a));
-        let bm = veorq_u64(b, swap_halves_q(b));
-        #[cfg(target_feature = "sha3")]
-        {
-            acc.ll = fused_pmull_lo_acc(acc.ll, a, b);
-            acc.hh = fused_pmull_hi_acc(acc.hh, a, b);
-            acc.cross = fused_pmull_lo_acc(acc.cross, am, bm);
-        }
-        #[cfg(not(target_feature = "sha3"))]
-        {
-            acc.ll = veorq_u64(
-                acc.ll,
-                pmull_lane(vgetq_lane_u64::<0>(a), vgetq_lane_u64::<0>(b)),
-            );
-            acc.hh = veorq_u64(
-                acc.hh,
-                pmull_lane(vgetq_lane_u64::<1>(a), vgetq_lane_u64::<1>(b)),
-            );
-            acc.cross = veorq_u64(
-                acc.cross,
-                pmull_lane(vgetq_lane_u64::<0>(am), vgetq_lane_u64::<0>(bm)),
-            );
-        }
-    }
-}
-
-/// `acc += a0 * b0 + a1 * b1` in Karatsuba `(ll, cross = mm, hh)` form given
-/// pre-packed mid-sum vectors `ma = [mid(a0), mid(a1)]` and `mb = [mid(b0), mid(b1)]`.
-/// Six macro-fused `pmull+eor` / `pmull2+eor` pairs (3 PMULLs/product, -25% PMULLs),
-/// updating `acc` in-place (`inout`) with zero loop-carried `mov.16b` copies and
-/// only one scratch register.
-#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
-#[inline(always)]
-unsafe fn kara_two_mid_q(
-    acc: &mut TriNeon,
-    a0: core::arch::aarch64::uint64x2_t,
-    b0: core::arch::aarch64::uint64x2_t,
-    a1: core::arch::aarch64::uint64x2_t,
-    b1: core::arch::aarch64::uint64x2_t,
-    ma: core::arch::aarch64::uint64x2_t,
-    mb: core::arch::aarch64::uint64x2_t,
-) {
-    // SAFETY: register-only carry-less multiplies and XORs; `p` is early-clobber
-    // and `ll, mm, hh` are updated in-place.
-    unsafe {
-        core::arch::asm!(
-            "pmull  {p:v}.1q,  {a0:v}.1d, {b0:v}.1d",
-            "eor    {p:v}.16b, {p:v}.16b, {ll:v}.16b",
-            "pmull  {ll:v}.1q, {a1:v}.1d, {b1:v}.1d",
-            "eor    {ll:v}.16b,{ll:v}.16b,{p:v}.16b",
-            "pmull2 {p:v}.1q,  {a0:v}.2d, {b0:v}.2d",
-            "eor    {p:v}.16b, {p:v}.16b, {hh:v}.16b",
-            "pmull2 {hh:v}.1q, {a1:v}.2d, {b1:v}.2d",
-            "eor    {hh:v}.16b,{hh:v}.16b,{p:v}.16b",
-            "pmull  {p:v}.1q,  {ma:v}.1d, {mb:v}.1d",
-            "eor    {p:v}.16b, {p:v}.16b, {mm:v}.16b",
-            "pmull2 {mm:v}.1q, {ma:v}.2d, {mb:v}.2d",
-            "eor    {mm:v}.16b,{mm:v}.16b,{p:v}.16b",
-            a0 = in(vreg) a0,
-            b0 = in(vreg) b0,
-            a1 = in(vreg) a1,
-            b1 = in(vreg) b1,
-            ma = in(vreg) ma,
-            mb = in(vreg) mb,
-            p = out(vreg) _,
-            ll = inout(vreg) acc.ll,
-            mm = inout(vreg) acc.cross,
-            hh = inout(vreg) acc.hh,
-            options(pure, nomem, nostack, preserves_flags),
-        );
-    }
-}
-
-#[cfg(all(target_arch = "aarch64", target_feature = "aes", not(target_feature = "sha3")))]
-#[inline(always)]
-unsafe fn kara_two_mid_q(
-    acc: &mut TriNeon,
-    a0: core::arch::aarch64::uint64x2_t,
-    b0: core::arch::aarch64::uint64x2_t,
-    a1: core::arch::aarch64::uint64x2_t,
-    b1: core::arch::aarch64::uint64x2_t,
-    _ma: core::arch::aarch64::uint64x2_t,
-    _mb: core::arch::aarch64::uint64x2_t,
-) {
-    unsafe {
-        kara_acc_one_q(acc, a0, b0);
-        kara_acc_one_q(acc, a1, b1);
-    }
-}
-
-/// Cold single-group tail for [`tri_tile_accum_26_kara`] when `gn` is odd.
-#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-#[inline(never)]
-#[cold]
-unsafe fn tri_tile_accum_26_kara_one(
-    aw: &mut [core::arch::aarch64::uint64x2_t; 8],
-    b: &mut [core::arch::aarch64::uint64x2_t; 8],
-    acc: &mut [TriNeon; TRI_SLOTS],
-) {
-    use core::arch::aarch64::*;
-    unsafe {
-        for j in 0..4 {
-            kara_acc_one_q(&mut acc[j], aw[2 * j + 1], b[2 * j + 1]);
-            kara_acc_one_q(
-                &mut acc[4 + j],
-                veorq_u64(aw[2 * j], aw[2 * j + 1]),
-                veorq_u64(b[2 * j], b[2 * j + 1]),
-            );
-        }
-        for k in 0..2 {
-            let o = 4 * k;
-            kara_acc_one_q(&mut acc[8 + k], aw[o + 2], b[o + 2]);
-            let (ea, eb) = (veorq_u64(aw[o], aw[o + 2]), veorq_u64(b[o], b[o + 2]));
-            let (oa, ob) = (veorq_u64(aw[o + 1], aw[o + 3]), veorq_u64(b[o + 1], b[o + 3]));
-            kara_acc_one_q(&mut acc[10 + k], ea, eb);
-            kara_acc_one_q(&mut acc[12 + k], oa, ob);
-            kara_acc_one_q(&mut acc[14 + k], veorq_u64(ea, oa), veorq_u64(eb, ob));
-        }
-        kara_acc_one_q(&mut acc[16], aw[4], b[4]);
-        let (s0a, s0b) = (veorq_u64(aw[0], aw[4]), veorq_u64(b[0], b[4]));
-        let (s1a, s1b) = (veorq_u64(aw[1], aw[5]), veorq_u64(b[1], b[5]));
-        let (s2a, s2b) = (veorq_u64(aw[2], aw[6]), veorq_u64(b[2], b[6]));
-        let (s3a, s3b) = (veorq_u64(aw[3], aw[7]), veorq_u64(b[3], b[7]));
-        kara_acc_one_q(&mut acc[17], s0a, s0b);
-        kara_acc_one_q(&mut acc[18], s2a, s2b);
-        kara_acc_one_q(&mut acc[20], s1a, s1b);
-        kara_acc_one_q(&mut acc[21], s3a, s3b);
-        let (s02a, s02b) = (veorq_u64(s0a, s2a), veorq_u64(s0b, s2b));
-        let (s13a, s13b) = (veorq_u64(s1a, s3a), veorq_u64(s1b, s3b));
-        let (s01a, s01b) = (veorq_u64(s0a, s1a), veorq_u64(s0b, s1b));
-        let (s23a, s23b) = (veorq_u64(s2a, s3a), veorq_u64(s2b, s3b));
-        kara_acc_one_q(&mut acc[19], s02a, s02b);
-        kara_acc_one_q(&mut acc[22], s13a, s13b);
-        kara_acc_one_q(&mut acc[23], s01a, s01b);
-        kara_acc_one_q(&mut acc[24], s23a, s23b);
-        kara_acc_one_q(&mut acc[25], veorq_u64(s01a, s23a), veorq_u64(s01b, s23b));
-    }
-}
-
-/// Out-of-line packed-mid Karatsuba 26-accumulator tile reduction for
-/// [`fold_tri_and_message_core_with`]. Pairs consecutive tile groups `(2i, 2i+1)`
-/// so each `mid` vector packs two 64-bit `lo ^ hi` sums into one Q register:
-/// Pass 1 fills `ma/mb` on the fly (no separate pre-loop), and Passes 2/3/4
-/// derive all remaining Karatsuba mids via single `eor` instructions with zero
-/// `uzp1/uzp2`, cutting PMULLs from 104 -> 78/group (-25%), total SIMD µops
-/// from 168 -> 159/group, inner Q-spills to 0, and loop `mov.16b` to 0.
-#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-#[inline(never)]
-unsafe fn tri_tile_accum_26_kara(
-    ta: *mut [core::arch::aarch64::uint64x2_t; 8],
-    tb: *mut [core::arch::aarch64::uint64x2_t; 8],
-    gn: usize,
-    acc: &mut [TriNeon; TRI_SLOTS],
-) {
-    use core::arch::aarch64::*;
-    unsafe {
-        debug_assert!(gn <= 16);
-        let pairs = gn >> 1;
-        if pairs != 0 {
-            let mut ma = [core::mem::MaybeUninit::<[uint64x2_t; 8]>::uninit(); 8];
-            let mut mb = [core::mem::MaybeUninit::<[uint64x2_t; 8]>::uninit(); 8];
-            let ma_p = ma.as_mut_ptr().cast::<[uint64x2_t; 8]>();
-            let mb_p = mb.as_mut_ptr().cast::<[uint64x2_t; 8]>();
-
-            // Pass 1 (half=0: slots 0,1,4,5 on [0..4]; half=1: slots 2,3,6,7 on [4..8]).
-            // Computes and caches packed mids `[mid(t0), mid(t1)]` inline; 4 accs = 12 Q regs.
-            for half in 0..2 {
-                let o = 4 * half;
-                let mut e0 = acc[2 * half];
-                let mut e1 = acc[2 * half + 1];
-                let mut e4 = acc[4 + 2 * half];
-                let mut e5 = acc[5 + 2 * half];
-                for i in 0..pairs {
-                    let (a0, a1) = (&*ta.add(2 * i), &*ta.add(2 * i + 1));
-                    let (b0, b1) = (&*tb.add(2 * i), &*tb.add(2 * i + 1));
-                    let (m_a, m_b) = (&mut *ma_p.add(i), &mut *mb_p.add(i));
-
-                    let (x0, x1, y0, y1) = (a0[o], a0[o + 1], a1[o], a1[o + 1]);
-                    let (u0, u1, v0, v1) = (b0[o], b0[o + 1], b1[o], b1[o + 1]);
-                    let (ma0, ma1) = (mid_pair_q(x0, y0), mid_pair_q(x1, y1));
-                    let (mb0, mb1) = (mid_pair_q(u0, v0), mid_pair_q(u1, v1));
-                    m_a[o] = ma0;
-                    m_a[o + 1] = ma1;
-                    m_b[o] = mb0;
-                    m_b[o + 1] = mb1;
-                    kara_two_mid_q(&mut e0, x1, u1, y1, v1, ma1, mb1);
-                    kara_two_mid_q(
-                        &mut e4,
-                        veorq_u64(x0, x1),
-                        veorq_u64(u0, u1),
-                        veorq_u64(y0, y1),
-                        veorq_u64(v0, v1),
-                        veorq_u64(ma0, ma1),
-                        veorq_u64(mb0, mb1),
-                    );
-
-                    let (x0, x1, y0, y1) = (a0[o + 2], a0[o + 3], a1[o + 2], a1[o + 3]);
-                    let (u0, u1, v0, v1) = (b0[o + 2], b0[o + 3], b1[o + 2], b1[o + 3]);
-                    let (ma0, ma1) = (mid_pair_q(x0, y0), mid_pair_q(x1, y1));
-                    let (mb0, mb1) = (mid_pair_q(u0, v0), mid_pair_q(u1, v1));
-                    m_a[o + 2] = ma0;
-                    m_a[o + 3] = ma1;
-                    m_b[o + 2] = mb0;
-                    m_b[o + 3] = mb1;
-                    kara_two_mid_q(&mut e1, x1, u1, y1, v1, ma1, mb1);
-                    kara_two_mid_q(
-                        &mut e5,
-                        veorq_u64(x0, x1),
-                        veorq_u64(u0, u1),
-                        veorq_u64(y0, y1),
-                        veorq_u64(v0, v1),
-                        veorq_u64(ma0, ma1),
-                        veorq_u64(mb0, mb1),
-                    );
-                }
-                acc[2 * half] = e0;
-                acc[2 * half + 1] = e1;
-                acc[4 + 2 * half] = e4;
-                acc[5 + 2 * half] = e5;
-            }
-
-            // Pass 2 (k=0: slots 8,10,12,14 on [0..4]; k=1: slots 9,11,13,15 on [4..8]).
-            // Zero uzp1/uzp2: derives all mids from ma/mb via 1-op eor.
-            for k in 0..2 {
-                let o = 4 * k;
-                let mut l0 = acc[8 + k];
-                let mut l2 = acc[10 + k];
-                let mut l4 = acc[12 + k];
-                let mut l6 = acc[14 + k];
-                for i in 0..pairs {
-                    let (a0, a1) = (&*ta.add(2 * i), &*ta.add(2 * i + 1));
-                    let (b0, b1) = (&*tb.add(2 * i), &*tb.add(2 * i + 1));
-                    let (m_a, m_b) = (&*ma_p.add(i), &*mb_p.add(i));
-
-                    let (ea0, oa0) = (
-                        veorq_u64(a0[o], a0[o + 2]),
-                        veorq_u64(a0[o + 1], a0[o + 3]),
-                    );
-                    let (ea1, oa1) = (
-                        veorq_u64(a1[o], a1[o + 2]),
-                        veorq_u64(a1[o + 1], a1[o + 3]),
-                    );
-                    let (eb0, ob0) = (
-                        veorq_u64(b0[o], b0[o + 2]),
-                        veorq_u64(b0[o + 1], b0[o + 3]),
-                    );
-                    let (eb1, ob1) = (
-                        veorq_u64(b1[o], b1[o + 2]),
-                        veorq_u64(b1[o + 1], b1[o + 3]),
-                    );
-                    let (mea, moa) = (
-                        veorq_u64(m_a[o], m_a[o + 2]),
-                        veorq_u64(m_a[o + 1], m_a[o + 3]),
-                    );
-                    let (meb, mob) = (
-                        veorq_u64(m_b[o], m_b[o + 2]),
-                        veorq_u64(m_b[o + 1], m_b[o + 3]),
-                    );
-                    kara_two_mid_q(&mut l0, a0[o + 2], b0[o + 2], a1[o + 2], b1[o + 2], m_a[o + 2], m_b[o + 2]);
-                    kara_two_mid_q(&mut l2, ea0, eb0, ea1, eb1, mea, meb);
-                    kara_two_mid_q(&mut l4, oa0, ob0, oa1, ob1, moa, mob);
-                    kara_two_mid_q(
-                        &mut l6,
-                        veorq_u64(ea0, oa0),
-                        veorq_u64(eb0, ob0),
-                        veorq_u64(ea1, oa1),
-                        veorq_u64(eb1, ob1),
-                        veorq_u64(mea, moa),
-                        veorq_u64(meb, mob),
-                    );
-                }
-                acc[8 + k] = l0;
-                acc[10 + k] = l2;
-                acc[12 + k] = l4;
-                acc[14 + k] = l6;
-            }
-
-            // Pass 3 (slots 16,17,18,20,21): 5 accumulators = 15 Q regs; updates ta/tb/ma/mb[0..4].
-            {
-                let mut g0 = acc[16];
-                let mut g1 = acc[17];
-                let mut g2 = acc[18];
-                let mut g3 = acc[20];
-                let mut g4 = acc[21];
-                for i in 0..pairs {
-                    let (a0, a1) = (&mut *ta.add(2 * i), &mut *ta.add(2 * i + 1));
-                    let (b0, b1) = (&mut *tb.add(2 * i), &mut *tb.add(2 * i + 1));
-                    let (m_a, m_b) = (&mut *ma_p.add(i), &mut *mb_p.add(i));
-
-                    let (a04, a14, b04, b14) = (a0[4], a1[4], b0[4], b1[4]);
-                    let (ma4, mb4) = (m_a[4], m_b[4]);
-                    let (s0a0, s1a0) = (veorq_u64(a0[0], a04), veorq_u64(a0[1], a0[5]));
-                    let (s0a1, s1a1) = (veorq_u64(a1[0], a14), veorq_u64(a1[1], a1[5]));
-                    let (s0b0, s1b0) = (veorq_u64(b0[0], b04), veorq_u64(b0[1], b0[5]));
-                    let (s0b1, s1b1) = (veorq_u64(b1[0], b14), veorq_u64(b1[1], b1[5]));
-                    let (ms0a, ms1a) = (veorq_u64(m_a[0], ma4), veorq_u64(m_a[1], m_a[5]));
-                    let (ms0b, ms1b) = (veorq_u64(m_b[0], mb4), veorq_u64(m_b[1], m_b[5]));
-                    a0[0] = s0a0;
-                    a0[1] = s1a0;
-                    a1[0] = s0a1;
-                    a1[1] = s1a1;
-                    b0[0] = s0b0;
-                    b0[1] = s1b0;
-                    b1[0] = s0b1;
-                    b1[1] = s1b1;
-                    m_a[0] = ms0a;
-                    m_a[1] = ms1a;
-                    m_b[0] = ms0b;
-                    m_b[1] = ms1b;
-                    kara_two_mid_q(&mut g0, a04, b04, a14, b14, ma4, mb4);
-                    kara_two_mid_q(&mut g1, s0a0, s0b0, s0a1, s0b1, ms0a, ms0b);
-                    kara_two_mid_q(&mut g3, s1a0, s1b0, s1a1, s1b1, ms1a, ms1b);
-
-                    let (s2a0, s3a0) = (veorq_u64(a0[2], a0[6]), veorq_u64(a0[3], a0[7]));
-                    let (s2a1, s3a1) = (veorq_u64(a1[2], a1[6]), veorq_u64(a1[3], a1[7]));
-                    let (s2b0, s3b0) = (veorq_u64(b0[2], b0[6]), veorq_u64(b0[3], b0[7]));
-                    let (s2b1, s3b1) = (veorq_u64(b1[2], b1[6]), veorq_u64(b1[3], b1[7]));
-                    let (ms2a, ms3a) = (veorq_u64(m_a[2], m_a[6]), veorq_u64(m_a[3], m_a[7]));
-                    let (ms2b, ms3b) = (veorq_u64(m_b[2], m_b[6]), veorq_u64(m_b[3], m_b[7]));
-                    a0[2] = s2a0;
-                    a0[3] = s3a0;
-                    a1[2] = s2a1;
-                    a1[3] = s3a1;
-                    b0[2] = s2b0;
-                    b0[3] = s3b0;
-                    b1[2] = s2b1;
-                    b1[3] = s3b1;
-                    m_a[2] = ms2a;
-                    m_a[3] = ms3a;
-                    m_b[2] = ms2b;
-                    m_b[3] = ms3b;
-                    kara_two_mid_q(&mut g2, s2a0, s2b0, s2a1, s2b1, ms2a, ms2b);
-                    kara_two_mid_q(&mut g4, s3a0, s3b0, s3a1, s3b1, ms3a, ms3b);
-                }
-                acc[16] = g0;
-                acc[17] = g1;
-                acc[18] = g2;
-                acc[20] = g3;
-                acc[21] = g4;
-            }
-
-            // Pass 4a (slots 19,22): 2 accumulators = 6 Q regs -> 0 spills.
-            {
-                let mut g0 = acc[19];
-                let mut g1 = acc[22];
-                for i in 0..pairs {
-                    let (a0, a1) = (&*ta.add(2 * i), &*ta.add(2 * i + 1));
-                    let (b0, b1) = (&*tb.add(2 * i), &*tb.add(2 * i + 1));
-                    let (m_a, m_b) = (&*ma_p.add(i), &*mb_p.add(i));
-
-                    kara_two_mid_q(
-                        &mut g0,
-                        veorq_u64(a0[0], a0[2]),
-                        veorq_u64(b0[0], b0[2]),
-                        veorq_u64(a1[0], a1[2]),
-                        veorq_u64(b1[0], b1[2]),
-                        veorq_u64(m_a[0], m_a[2]),
-                        veorq_u64(m_b[0], m_b[2]),
-                    );
-                    kara_two_mid_q(
-                        &mut g1,
-                        veorq_u64(a0[1], a0[3]),
-                        veorq_u64(b0[1], b0[3]),
-                        veorq_u64(a1[1], a1[3]),
-                        veorq_u64(b1[1], b1[3]),
-                        veorq_u64(m_a[1], m_a[3]),
-                        veorq_u64(m_b[1], m_b[3]),
-                    );
-                }
-                acc[19] = g0;
-                acc[22] = g1;
-            }
-
-            // Pass 4b (slots 23,24,25): 3 accumulators = 9 Q regs -> 0 spills.
-            {
-                let mut g2 = acc[23];
-                let mut g3 = acc[24];
-                let mut g4 = acc[25];
-                for i in 0..pairs {
-                    let (a0, a1) = (&*ta.add(2 * i), &*ta.add(2 * i + 1));
-                    let (b0, b1) = (&*tb.add(2 * i), &*tb.add(2 * i + 1));
-                    let (m_a, m_b) = (&*ma_p.add(i), &*mb_p.add(i));
-
-                    let (s01a0, s23a0) = (veorq_u64(a0[0], a0[1]), veorq_u64(a0[2], a0[3]));
-                    let (s01a1, s23a1) = (veorq_u64(a1[0], a1[1]), veorq_u64(a1[2], a1[3]));
-                    let (s01b0, s23b0) = (veorq_u64(b0[0], b0[1]), veorq_u64(b0[2], b0[3]));
-                    let (s01b1, s23b1) = (veorq_u64(b1[0], b1[1]), veorq_u64(b1[2], b1[3]));
-                    let (m01a, m23a) = (veorq_u64(m_a[0], m_a[1]), veorq_u64(m_a[2], m_a[3]));
-                    let (m01b, m23b) = (veorq_u64(m_b[0], m_b[1]), veorq_u64(m_b[2], m_b[3]));
-                    kara_two_mid_q(&mut g2, s01a0, s01b0, s01a1, s01b1, m01a, m01b);
-                    kara_two_mid_q(&mut g3, s23a0, s23b0, s23a1, s23b1, m23a, m23b);
-                    kara_two_mid_q(
-                        &mut g4,
-                        veorq_u64(s01a0, s23a0),
-                        veorq_u64(s01b0, s23b0),
-                        veorq_u64(s01a1, s23a1),
-                        veorq_u64(s01b1, s23b1),
-                        veorq_u64(m01a, m23a),
-                        veorq_u64(m01b, m23b),
-                    );
-                }
-                acc[23] = g2;
-                acc[24] = g3;
-                acc[25] = g4;
-            }
-        }
-        if gn & 1 != 0 {
-            tri_tile_accum_26_kara_one(&mut *ta.add(gn - 1), &mut *tb.add(gn - 1), acc);
-        }
-    }
-}
-
-/// Out-of-line 26-accumulator tile reduction for [`fold_tri_and_message_core_with`].
-/// Keeping the four tile accumulation loops out of line isolates their 24-Q-reg
-/// `TriNeon` working sets from the fold loop's Karatsuba constants (`Fold4KaraQ` /
-/// `Fold8KaraQ`), eliminating up to 74 Q-reg stack spills/reloads per group and
-/// deduplicating the accumulator loops across all tri-pass specializations.
-#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-#[inline(never)]
-unsafe fn tri_tile_accum_26(
-    ta: *mut [core::arch::aarch64::uint64x2_t; 8],
-    tb: *mut [core::arch::aarch64::uint64x2_t; 8],
-    gn: usize,
-    acc: &mut [TriNeon; TRI_SLOTS],
-) {
-    use core::arch::aarch64::*;
-    unsafe {
-        {
-            let mut e = [acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7]];
-            for t in 0..gn {
-                let (aw, b) = (&*ta.add(t), &*tb.add(t));
-                for j in 0..4 {
-                    tri_acc_q(&mut e[j], aw[2 * j + 1], b[2 * j + 1]);
-                    tri_acc_q(
-                        &mut e[4 + j],
-                        veorq_u64(aw[2 * j], aw[2 * j + 1]),
-                        veorq_u64(b[2 * j], b[2 * j + 1]),
-                    );
-                }
-            }
-            acc[..8].copy_from_slice(&e);
-        }
-        {
-            let mut l = [
-                acc[8], acc[9], acc[10], acc[11], acc[12], acc[13], acc[14], acc[15],
-            ];
-            for t in 0..gn {
-                let (aw, b) = (&*ta.add(t), &*tb.add(t));
-                for k in 0..2 {
-                    let o = 4 * k;
-                    tri_acc_q(&mut l[k], aw[o + 2], b[o + 2]);
-                    let (ea, eb) = (veorq_u64(aw[o], aw[o + 2]), veorq_u64(b[o], b[o + 2]));
-                    let (oa, ob) =
-                        (veorq_u64(aw[o + 1], aw[o + 3]), veorq_u64(b[o + 1], b[o + 3]));
-                    tri_acc_q(&mut l[2 + k], ea, eb);
-                    tri_acc_q(&mut l[4 + k], oa, ob);
-                    tri_acc_q(&mut l[6 + k], veorq_u64(ea, oa), veorq_u64(eb, ob));
-                }
-            }
-            acc[8..16].copy_from_slice(&l);
-        }
-        {
-            let mut g = [acc[16], acc[17], acc[18], acc[20], acc[21]];
-            for t in 0..gn {
-                let (aw, b) = (&mut *ta.add(t), &mut *tb.add(t));
-                tri_acc_q(&mut g[0], aw[4], b[4]);
-                let (s0a, s0b) = (veorq_u64(aw[0], aw[4]), veorq_u64(b[0], b[4]));
-                let (s1a, s1b) = (veorq_u64(aw[1], aw[5]), veorq_u64(b[1], b[5]));
-                let (s2a, s2b) = (veorq_u64(aw[2], aw[6]), veorq_u64(b[2], b[6]));
-                let (s3a, s3b) = (veorq_u64(aw[3], aw[7]), veorq_u64(b[3], b[7]));
-                aw[..4].copy_from_slice(&[s0a, s1a, s2a, s3a]);
-                b[..4].copy_from_slice(&[s0b, s1b, s2b, s3b]);
-                tri_acc_q(&mut g[1], s0a, s0b);
-                tri_acc_q(&mut g[2], s2a, s2b);
-                tri_acc_q(&mut g[3], s1a, s1b);
-                tri_acc_q(&mut g[4], s3a, s3b);
-            }
-            acc[16] = g[0];
-            acc[17] = g[1];
-            acc[18] = g[2];
-            acc[20] = g[3];
-            acc[21] = g[4];
-        }
-        {
-            let mut g = [acc[19], acc[22], acc[23], acc[24], acc[25]];
-            for t in 0..gn {
-                let (aw, b) = (&*ta.add(t), &*tb.add(t));
-                let (s0a, s1a, s2a, s3a) = (aw[0], aw[1], aw[2], aw[3]);
-                let (s0b, s1b, s2b, s3b) = (b[0], b[1], b[2], b[3]);
-                let (s02a, s02b) = (veorq_u64(s0a, s2a), veorq_u64(s0b, s2b));
-                let (s13a, s13b) = (veorq_u64(s1a, s3a), veorq_u64(s1b, s3b));
-                let (s01a, s01b) = (veorq_u64(s0a, s1a), veorq_u64(s0b, s1b));
-                let (s23a, s23b) = (veorq_u64(s2a, s3a), veorq_u64(s2b, s3b));
-                tri_acc_q(&mut g[0], s02a, s02b);
-                tri_acc_q(&mut g[1], s13a, s13b);
-                tri_acc_q(&mut g[2], s01a, s01b);
-                tri_acc_q(&mut g[3], s23a, s23b);
-                tri_acc_q(&mut g[4], veorq_u64(s01a, s23a), veorq_u64(s01b, s23b));
-            }
-            acc[19] = g[0];
-            acc[22] = g[1];
-            acc[23] = g[2];
-            acc[24] = g[3];
-            acc[25] = g[4];
-        }
-    }
-}
-
 /// [`fold_tri_and_message_core`] with the prepared-product form chosen by
 /// the caller: `seeded` (only read with `FF`) runs every [`mul_prep86_q`]
 /// of the pass (the eight weighted rows of every group, and the
@@ -8858,41 +8291,6 @@ fn fold_tri_and_message_core_with<
     const INL: bool,
     const SL: bool,
     const FF: bool,
->(
-    a_in: &[F128],
-    b_in: &[F128],
-    a_out: &mut [F128],
-    b_out: &mut [F128],
-    rho_a: F128,
-    rho_b: F128,
-    rho_c: F128,
-    eq_lo: &[F128],
-    eq_prep: &[F128],
-    seeded: bool,
-) -> [F128; TRI_SLOTS] {
-    if tri_tile_ool_enabled() {
-        fold_tri_and_message_core_with_mode::<DEPTH, NT, ABL, PACK, INL, SL, FF, true>(
-            a_in, b_in, a_out, b_out, rho_a, rho_b, rho_c, eq_lo, eq_prep, seeded,
-        )
-    } else {
-        fold_tri_and_message_core_with_mode::<DEPTH, NT, ABL, PACK, INL, SL, FF, false>(
-            a_in, b_in, a_out, b_out, rho_a, rho_b, rho_c, eq_lo, eq_prep, seeded,
-        )
-    }
-}
-
-#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn fold_tri_and_message_core_with_mode<
-    const DEPTH: usize,
-    const NT: bool,
-    const ABL: u32,
-    const PACK: bool,
-    const INL: bool,
-    const SL: bool,
-    const FF: bool,
-    const OOL: bool,
 >(
     a_in: &[F128],
     b_in: &[F128],
@@ -9198,7 +8596,6 @@ fn fold_tri_and_message_core_with_mode<
 
         const TG: usize = 16;
         let ng = n_out / 8;
-        let kara_reg = OOL && tri_kara_reg_enabled();
         let mut ta = [core::mem::MaybeUninit::<[uint64x2_t; 8]>::uninit(); TG];
         let mut tb = [core::mem::MaybeUninit::<[uint64x2_t; 8]>::uninit(); TG];
         let mut g0 = 0usize;
@@ -9252,111 +8649,89 @@ fn fold_tri_and_message_core_with_mode<
             if ABL & 1 != 0 {
                 continue;
             }
-            if OOL {
-                if kara_reg {
-                    tri_tile_accum_26_kara(
-                        ta.as_mut_ptr().cast::<[uint64x2_t; 8]>(),
-                        tb.as_mut_ptr().cast::<[uint64x2_t; 8]>(),
-                        gn,
-                        &mut acc,
-                    );
-                } else {
-                    tri_tile_accum_26(
-                        ta.as_mut_ptr().cast::<[uint64x2_t; 8]>(),
-                        tb.as_mut_ptr().cast::<[uint64x2_t; 8]>(),
-                        gn,
-                        &mut acc,
-                    );
-                }
-            } else {
-                {
-                    let mut e = [acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7]];
-                    for t in 0..gn {
-                        let (aw, b) = (ta[t].assume_init_ref(), tb[t].assume_init_ref());
-                        for j in 0..4 {
-                            tri_acc_q(&mut e[j], aw[2 * j + 1], b[2 * j + 1]);
-                            tri_acc_q(
-                                &mut e[4 + j],
-                                veorq_u64(aw[2 * j], aw[2 * j + 1]),
-                                veorq_u64(b[2 * j], b[2 * j + 1]),
-                            );
-                        }
+            {
+                let mut e = [acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7]];
+                for t in 0..gn {
+                    let (aw, b) = (ta[t].assume_init_ref(), tb[t].assume_init_ref());
+                    for j in 0..4 {
+                        tri_acc_q(&mut e[j], aw[2 * j + 1], b[2 * j + 1]);
+                        tri_acc_q(
+                            &mut e[4 + j],
+                            veorq_u64(aw[2 * j], aw[2 * j + 1]),
+                            veorq_u64(b[2 * j], b[2 * j + 1]),
+                        );
                     }
-                    acc[..8].copy_from_slice(&e);
                 }
-                {
-                    let mut l = [
-                        acc[8], acc[9], acc[10], acc[11], acc[12], acc[13], acc[14], acc[15],
-                    ];
-                    for t in 0..gn {
-                        let (aw, b) = (ta[t].assume_init_ref(), tb[t].assume_init_ref());
-                        for k in 0..2 {
-                            let o = 4 * k;
-                            tri_acc_q(&mut l[k], aw[o + 2], b[o + 2]);
-                            let (ea, eb) = (veorq_u64(aw[o], aw[o + 2]), veorq_u64(b[o], b[o + 2]));
-                            let (oa, ob) =
-                                (veorq_u64(aw[o + 1], aw[o + 3]), veorq_u64(b[o + 1], b[o + 3]));
-                            tri_acc_q(&mut l[2 + k], ea, eb);
-                            tri_acc_q(&mut l[4 + k], oa, ob);
-                            tri_acc_q(&mut l[6 + k], veorq_u64(ea, oa), veorq_u64(eb, ob));
-                        }
+                acc[..8].copy_from_slice(&e);
+            }
+            {
+                let mut l = [
+                    acc[8], acc[9], acc[10], acc[11], acc[12], acc[13], acc[14], acc[15],
+                ];
+                for t in 0..gn {
+                    let (aw, b) = (ta[t].assume_init_ref(), tb[t].assume_init_ref());
+                    for k in 0..2 {
+                        let o = 4 * k;
+                        tri_acc_q(&mut l[k], aw[o + 2], b[o + 2]);
+                        let (ea, eb) = (veorq_u64(aw[o], aw[o + 2]), veorq_u64(b[o], b[o + 2]));
+                        let (oa, ob) =
+                            (veorq_u64(aw[o + 1], aw[o + 3]), veorq_u64(b[o + 1], b[o + 3]));
+                        tri_acc_q(&mut l[2 + k], ea, eb);
+                        tri_acc_q(&mut l[4 + k], oa, ob);
+                        tri_acc_q(&mut l[6 + k], veorq_u64(ea, oa), veorq_u64(eb, ob));
                     }
-                    acc[8..16].copy_from_slice(&l);
                 }
-                {
-                    let mut g = [acc[16], acc[17], acc[18], acc[20], acc[21]];
-                    for t in 0..gn {
-                        let (aw, b) = (ta[t].assume_init_mut(), tb[t].assume_init_mut());
-                        tri_acc_q(&mut g[0], aw[4], b[4]);
-                        let (s0a, s0b) = (veorq_u64(aw[0], aw[4]), veorq_u64(b[0], b[4]));
-                        let (s1a, s1b) = (veorq_u64(aw[1], aw[5]), veorq_u64(b[1], b[5]));
-                        let (s2a, s2b) = (veorq_u64(aw[2], aw[6]), veorq_u64(b[2], b[6]));
-                        let (s3a, s3b) = (veorq_u64(aw[3], aw[7]), veorq_u64(b[3], b[7]));
-                        aw[..4].copy_from_slice(&[s0a, s1a, s2a, s3a]);
-                        b[..4].copy_from_slice(&[s0b, s1b, s2b, s3b]);
-                        tri_acc_q(&mut g[1], s0a, s0b);
-                        tri_acc_q(&mut g[2], s2a, s2b);
-                        tri_acc_q(&mut g[3], s1a, s1b);
-                        tri_acc_q(&mut g[4], s3a, s3b);
-                    }
-                    acc[16] = g[0];
-                    acc[17] = g[1];
-                    acc[18] = g[2];
-                    acc[20] = g[3];
-                    acc[21] = g[4];
+                acc[8..16].copy_from_slice(&l);
+            }
+            {
+                let mut g = [acc[16], acc[17], acc[18], acc[20], acc[21]];
+                for t in 0..gn {
+                    let (aw, b) = (ta[t].assume_init_mut(), tb[t].assume_init_mut());
+                    tri_acc_q(&mut g[0], aw[4], b[4]);
+                    let (s0a, s0b) = (veorq_u64(aw[0], aw[4]), veorq_u64(b[0], b[4]));
+                    let (s1a, s1b) = (veorq_u64(aw[1], aw[5]), veorq_u64(b[1], b[5]));
+                    let (s2a, s2b) = (veorq_u64(aw[2], aw[6]), veorq_u64(b[2], b[6]));
+                    let (s3a, s3b) = (veorq_u64(aw[3], aw[7]), veorq_u64(b[3], b[7]));
+                    aw[..4].copy_from_slice(&[s0a, s1a, s2a, s3a]);
+                    b[..4].copy_from_slice(&[s0b, s1b, s2b, s3b]);
+                    tri_acc_q(&mut g[1], s0a, s0b);
+                    tri_acc_q(&mut g[2], s2a, s2b);
+                    tri_acc_q(&mut g[3], s1a, s1b);
+                    tri_acc_q(&mut g[4], s3a, s3b);
                 }
-                {
-                    let mut g = [acc[19], acc[22], acc[23], acc[24], acc[25]];
-                    for t in 0..gn {
-                        let (aw, b) = (ta[t].assume_init_ref(), tb[t].assume_init_ref());
-                        let (s0a, s1a, s2a, s3a) = (aw[0], aw[1], aw[2], aw[3]);
-                        let (s0b, s1b, s2b, s3b) = (b[0], b[1], b[2], b[3]);
-                        let (s02a, s02b) = (veorq_u64(s0a, s2a), veorq_u64(s0b, s2b));
-                        let (s13a, s13b) = (veorq_u64(s1a, s3a), veorq_u64(s1b, s3b));
-                        let (s01a, s01b) = (veorq_u64(s0a, s1a), veorq_u64(s0b, s1b));
-                        let (s23a, s23b) = (veorq_u64(s2a, s3a), veorq_u64(s2b, s3b));
-                        tri_acc_q(&mut g[0], s02a, s02b);
-                        tri_acc_q(&mut g[1], s13a, s13b);
-                        tri_acc_q(&mut g[2], s01a, s01b);
-                        tri_acc_q(&mut g[3], s23a, s23b);
-                        tri_acc_q(&mut g[4], veorq_u64(s01a, s23a), veorq_u64(s01b, s23b));
-                    }
-                    acc[19] = g[0];
-                    acc[22] = g[1];
-                    acc[23] = g[2];
-                    acc[24] = g[3];
-                    acc[25] = g[4];
+                acc[16] = g[0];
+                acc[17] = g[1];
+                acc[18] = g[2];
+                acc[20] = g[3];
+                acc[21] = g[4];
+            }
+            {
+                let mut g = [acc[19], acc[22], acc[23], acc[24], acc[25]];
+                for t in 0..gn {
+                    let (aw, b) = (ta[t].assume_init_ref(), tb[t].assume_init_ref());
+                    let (s0a, s1a, s2a, s3a) = (aw[0], aw[1], aw[2], aw[3]);
+                    let (s0b, s1b, s2b, s3b) = (b[0], b[1], b[2], b[3]);
+                    let (s02a, s02b) = (veorq_u64(s0a, s2a), veorq_u64(s0b, s2b));
+                    let (s13a, s13b) = (veorq_u64(s1a, s3a), veorq_u64(s1b, s3b));
+                    let (s01a, s01b) = (veorq_u64(s0a, s1a), veorq_u64(s0b, s1b));
+                    let (s23a, s23b) = (veorq_u64(s2a, s3a), veorq_u64(s2b, s3b));
+                    tri_acc_q(&mut g[0], s02a, s02b);
+                    tri_acc_q(&mut g[1], s13a, s13b);
+                    tri_acc_q(&mut g[2], s01a, s01b);
+                    tri_acc_q(&mut g[3], s23a, s23b);
+                    tri_acc_q(&mut g[4], veorq_u64(s01a, s23a), veorq_u64(s01b, s23b));
                 }
+                acc[19] = g[0];
+                acc[22] = g[1];
+                acc[23] = g[2];
+                acc[24] = g[3];
+                acc[25] = g[4];
             }
         }
         if ABL != 0 {
             core::hint::black_box(sink);
         }
-        if kara_reg {
-            acc.map(|t| core::mem::transmute::<uint64x2_t, F128>(reduce_kara_q(t)))
-        } else {
-            acc.map(|t| core::mem::transmute::<uint64x2_t, F128>(reduce_tri_q(t)))
-        }
+        acc.map(|t| core::mem::transmute::<uint64x2_t, F128>(reduce_tri_q(t)))
     }
 }
 
