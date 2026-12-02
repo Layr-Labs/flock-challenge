@@ -7028,6 +7028,7 @@ mod tests {
             "FLOCK_NO_ZC_AB_HZ",
             "FLOCK_NO_ZC_AB_HZ_HOIST",
             "FLOCK_NO_ZC_AB_KARA_HELPER_PLAIN",
+            "FLOCK_ZC_AB_KARA_HELPER_PLAIN",
         ];
         // The chain's picks with every one of its switches unset.
         let default_switches = switches.iter().all(|s| std::env::var_os(s).is_none());
@@ -7044,10 +7045,9 @@ mod tests {
                 .unwrap()
                 .join()
                 .unwrap();
-            assert!(core::ptr::fn_addr_eq(helper, plain));
-            // A helper thread keeps the plain apply: the per-row route
-            // (which returns `false` there, so the dispatcher runs).
-            assert_eq!(helper_mixed, 0);
+            // Helper threads now share the P_MAIN kernel by default.
+            assert!(core::ptr::fn_addr_eq(helper, main));
+            assert_ne!(helper_mixed, 0);
             k::ab_kara_force(false);
             assert!(core::ptr::fn_addr_eq(ab_window_rows_plan(), plain));
             k::ab_kara_force(true);

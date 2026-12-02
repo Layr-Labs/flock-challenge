@@ -559,6 +559,100 @@ pub(super) unsafe fn butterfly_fused_3layer_zero_root_from_src_rows(
     }
 }
 
+/// Cache-allocating variant of [`butterfly_fused_3layer_from_src_rows`] for
+/// L1/L2-resident blocks whose deep NTT + Merkle subtree runs immediately
+/// on the same core.
+#[inline]
+pub(super) unsafe fn butterfly_fused_3layer_from_src_rows_cached(
+    src: *const F128,
+    dst: *mut F128,
+    eighth: usize,
+    num_ntts: usize,
+    row_start: usize,
+    row_end: usize,
+    twiddles: &[F128; 7],
+) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    unsafe {
+        if vector_resident_rows() {
+            aarch64::butterfly_fused_3layer_from_src_rows_cached(
+                src, dst, eighth, num_ntts, row_start, row_end, twiddles,
+            );
+            return;
+        }
+    }
+    unsafe {
+        butterfly_fused_3layer_from_src_rows(src, dst, eighth, num_ntts, row_start, row_end, twiddles);
+    }
+}
+
+#[inline]
+pub(super) unsafe fn butterfly_fused_3layer_zero_root_from_src_rows_cached(
+    src: *const F128,
+    dst: *mut F128,
+    eighth: usize,
+    num_ntts: usize,
+    row_start: usize,
+    row_end: usize,
+    twiddles: &[F128; 7],
+) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    unsafe {
+        if vector_resident_rows() {
+            aarch64::butterfly_fused_3layer_zero_root_from_src_rows_cached(
+                src, dst, eighth, num_ntts, row_start, row_end, twiddles,
+            );
+            return;
+        }
+    }
+    unsafe {
+        butterfly_fused_3layer_zero_root_from_src_rows(
+            src, dst, eighth, num_ntts, row_start, row_end, twiddles,
+        );
+    }
+}
+
+/// Fused 3-layer from-message kernel producing one half-block (`4 * stride`
+/// elements) directly into cache-allocating storage.
+#[inline]
+pub(super) unsafe fn butterfly_fused_3layer_half_from_src_cached(
+    src: *const F128,
+    dst: *mut F128,
+    stride: usize,
+    c: F128,
+    t1: F128,
+    t2a: F128,
+    t2b: F128,
+) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    unsafe {
+        if vector_resident_rows() {
+            aarch64::butterfly_fused_3layer_half_from_src_cached(src, dst, stride, c, t1, t2a, t2b);
+            return;
+        }
+    }
+    unsafe {
+        for i in 0..stride {
+            let x0 = *src.add(i) + (*src.add(4 * stride + i)) * c;
+            let x1 = *src.add(stride + i) + (*src.add(5 * stride + i)) * c;
+            let x2 = *src.add(2 * stride + i) + (*src.add(6 * stride + i)) * c;
+            let x3 = *src.add(3 * stride + i) + (*src.add(7 * stride + i)) * c;
+            let a1 = x0 + x2 * t1;
+            let c1 = x2 + a1;
+            let b1 = x1 + x3 * t1;
+            let d1 = x3 + b1;
+            let a2 = a1 + b1 * t2a;
+            let b2 = b1 + a2;
+            let c2 = c1 + d1 * t2b;
+            let d2 = d1 + c2;
+            *dst.add(i) = a2;
+            *dst.add(stride + i) = b2;
+            *dst.add(2 * stride + i) = c2;
+            *dst.add(3 * stride + i) = d2;
+        }
+    }
+}
+
 /// Root-block specialization of [`butterfly_fused_3layer_row`].
 ///
 /// # Safety

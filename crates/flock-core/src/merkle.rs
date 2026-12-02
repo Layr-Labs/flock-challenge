@@ -599,14 +599,9 @@ pub(crate) fn hash_ranked_blake3_parent_chunk(read: &[Hash], write: &mut [Hash])
 const BLAKE3_LEAF_QUEUE_CHUNK: usize = 240;
 
 /// Parents per queue chunk in the batched BLAKE3 parent path (see `epool`).
-/// Must be a multiple of 12 so every full group runs entirely through the
-/// twelve-way parent kernel (`hash_complete_parent_groups`) with no 4-wide
-/// tail. The previous static-rayon group size of 1024 = 12·85 + 4 dropped a
-/// 4-node remainder onto the slower path in *every* task; 1020 = 12·85
-/// eliminates that remainder. A full chunk is 1020 nodes × 64 B of children
-/// ≈ 64 KiB of input — one atomic claim amortises cleanly and an E-core tail
-/// is still sub-millisecond.
-const BLAKE3_PARENT_QUEUE_CHUNK: usize = 1020;
+/// Multiple of 16 so every full chunk runs entirely through the 16-way parent
+/// kernel (`hash_complete_parent_groups`) with no 4-wide tail.
+const BLAKE3_PARENT_QUEUE_CHUNK: usize = 1024;
 
 /// Hash one internal level: `write[i] = hash_pair(read[2i], read[2i+1])`.
 ///
@@ -791,6 +786,135 @@ enum SubtreeMode {
     CallerFirst,
 }
 
+/// Hash one aligned `sub_leaves`-leaf BLAKE3 subtree (`leaf_start..+sub_leaves`)
+/// and every internal level above it up to the subtree root directly into `tree`.
+///
+/// # Safety
+/// `tree_base` must point to a flat Merkle buffer of `2 * num_leaves - 1` hashes,
+/// `leaf_start` must be a multiple of `sub_leaves`, `sub_leaves` and `num_leaves`
+/// must be powers of two with `sub_leaves <= num_leaves`, `leaf_data.len() ==
+/// sub_leaves * leaf_size` (batchable), and no other thread may access this
+/// subtree's disjoint node ranges.
+pub(crate) unsafe fn hash_blake3_subtree_into(
+    tree_base: *mut Hash,
+    num_leaves: usize,
+    leaf_data: &[u8],
+    leaf_size: usize,
+    leaf_start: usize,
+    sub_leaves: usize,
+) {
+    unsafe {
+        hash_blake3_subtree_levels_into(
+            tree_base,
+            num_leaves,
+            leaf_data,
+            leaf_size,
+            leaf_start,
+            sub_leaves,
+            usize::MAX,
+        );
+    }
+}
+
+/// Hash one aligned `sub_leaves`-leaf BLAKE3 subtree (`leaf_start..+sub_leaves`)
+/// and up to `max_levels` internal parent levels above it directly into `tree_base`.
+///
+/// Stopping at `max_levels` lets a hybrid CPU+GPU tree builder keep every written
+/// range aligned to full cache lines (e.g. `sub_leaves = 1024`, `max_levels = 6`
+/// ends at 16 level-6 nodes = 512 B = 4 cache lines) with zero false sharing.
+///
+/// # Safety
+/// Same contract as [`hash_blake3_subtree_into`] over levels `0..=max_levels`.
+pub(crate) unsafe fn hash_blake3_subtree_levels_into(
+    tree_base: *mut Hash,
+    num_leaves: usize,
+    leaf_data: &[u8],
+    leaf_size: usize,
+    leaf_start: usize,
+    sub_leaves: usize,
+    max_levels: usize,
+) {
+    debug_assert!(sub_leaves.is_power_of_two() && num_leaves.is_power_of_two());
+    debug_assert!(leaf_start.is_multiple_of(sub_leaves) && leaf_start + sub_leaves <= num_leaves);
+    debug_assert_eq!(leaf_data.len(), sub_leaves * leaf_size);
+    unsafe {
+        let leaves = core::slice::from_raw_parts_mut(tree_base.add(leaf_start), sub_leaves);
+        let batched = blake3_hash_many_leaves(leaf_data, leaf_size, leaves);
+        debug_assert!(batched);
+        let mut read_level_start = 0usize;
+        let mut read_level_len = num_leaves;
+        let mut local_start = leaf_start;
+        let mut local_len = sub_leaves;
+        let mut done_levels = 0usize;
+        while local_len > 1 && done_levels < max_levels {
+            let write_level_start = read_level_start + read_level_len;
+            let read = core::slice::from_raw_parts(
+                tree_base.add(read_level_start + local_start).cast::<u8>(),
+                local_len * 32,
+            );
+            let write = core::slice::from_raw_parts_mut(
+                tree_base.add(write_level_start + (local_start >> 1)),
+                local_len >> 1,
+            );
+            blake3_hash_many_parents(read, write);
+            read_level_start = write_level_start;
+            read_level_len >>= 1;
+            local_start >>= 1;
+            local_len >>= 1;
+            done_levels += 1;
+        }
+    }
+}
+
+/// Hash internal parent levels `(from_level + 1)..=to_level` of one aligned
+/// `sub_leaves`-leaf BLAKE3 subtree whose nodes at `from_level` are already
+/// written inside `tree_base`.
+///
+/// # Safety
+/// Same disjointness/alignment contract as [`hash_blake3_subtree_levels_into`];
+/// level `from_level` entries for `[leaf_start .. leaf_start + sub_leaves)` must
+/// be initialized.
+pub(crate) unsafe fn hash_blake3_parents_range_into(
+    tree_base: *mut Hash,
+    num_leaves: usize,
+    leaf_start: usize,
+    sub_leaves: usize,
+    from_level: usize,
+    to_level: usize,
+) {
+    debug_assert!(sub_leaves.is_power_of_two() && num_leaves.is_power_of_two());
+    debug_assert!(leaf_start.is_multiple_of(sub_leaves) && leaf_start + sub_leaves <= num_leaves);
+    debug_assert!(from_level <= to_level && (sub_leaves >> from_level) >= 1);
+    unsafe {
+        let mut read_level_start = 0usize;
+        let mut read_level_len = num_leaves;
+        for _ in 0..from_level {
+            read_level_start += read_level_len;
+            read_level_len >>= 1;
+        }
+        let mut local_start = leaf_start >> from_level;
+        let mut local_len = sub_leaves >> from_level;
+        let mut level = from_level;
+        while local_len > 1 && level < to_level {
+            let write_level_start = read_level_start + read_level_len;
+            let read = core::slice::from_raw_parts(
+                tree_base.add(read_level_start + local_start).cast::<u8>(),
+                local_len * 32,
+            );
+            let write = core::slice::from_raw_parts_mut(
+                tree_base.add(write_level_start + (local_start >> 1)),
+                local_len >> 1,
+            );
+            blake3_hash_many_parents(read, write);
+            read_level_start = write_level_start;
+            read_level_len >>= 1;
+            local_start >>= 1;
+            local_len >>= 1;
+            level += 1;
+        }
+    }
+}
+
 fn merkle_tree_into_subtrees_impl(
     mut tree: Vec<Hash>,
     data: &[u8],
@@ -817,39 +941,16 @@ fn merkle_tree_into_subtrees_impl(
     let build = |s: usize| {
         let leaf_start = s * sub_leaves;
         // SAFETY: claim `s` exclusively owns leaves `[leaf_start, +sub_leaves)`
-        // and, at level `l`, nodes `[leaf_start >> l, +sub_leaves >> l)` of
-        // that level; the reads at level `l` cover only this claim's level
-        // `l - 1` range, written earlier by this same claim. Ranges of
-        // distinct claims are pairwise disjoint and in bounds.
+        // and its aligned subtree ranges above them; distinct claims are disjoint.
         unsafe {
-            let leaves =
-                core::slice::from_raw_parts_mut(base.ptr().add(leaf_start), sub_leaves);
-            let batched = blake3_hash_many_leaves(
+            hash_blake3_subtree_into(
+                base.ptr(),
+                num_leaves,
                 &data[leaf_start * leaf_size..(leaf_start + sub_leaves) * leaf_size],
                 leaf_size,
-                leaves,
+                leaf_start,
+                sub_leaves,
             );
-            debug_assert!(batched);
-            let mut read_level_start = 0usize;
-            let mut read_level_len = num_leaves;
-            let mut local_start = leaf_start;
-            let mut local_len = sub_leaves;
-            while local_len > 1 {
-                let write_level_start = read_level_start + read_level_len;
-                let read = core::slice::from_raw_parts(
-                    base.ptr().add(read_level_start + local_start).cast::<u8>(),
-                    local_len * 32,
-                );
-                let write = core::slice::from_raw_parts_mut(
-                    base.ptr().add(write_level_start + (local_start >> 1)),
-                    local_len >> 1,
-                );
-                blake3_hash_many_parents(read, write);
-                read_level_start = write_level_start;
-                read_level_len >>= 1;
-                local_start >>= 1;
-                local_len >>= 1;
-            }
         }
     };
     // Same P+E chunk queue as the level-by-level leaf/parent passes: the
@@ -904,17 +1005,14 @@ pub(crate) fn merkle_tree_from_prehashed_leaves(
     merkle_tree_from_prehashed_level(tree, num_leaves, kind, 0)
 }
 
-/// Complete a flat tree whose leaf level and the first
+/// Complete a flat tree in place whose leaf level and first
 /// `prehashed_parent_levels` internal levels are already initialized.
-///
-/// The ranked NTT pipeline builds aligned local subtrees while their leaves
-/// are cache-hot, then calls this helper to finish only the small shared top.
-pub(crate) fn merkle_tree_from_prehashed_level(
-    mut tree: Vec<Hash>,
+pub(crate) fn merkle_tree_from_prehashed_level_in_place(
+    tree: &mut [Hash],
     num_leaves: usize,
     kind: HashKind,
     prehashed_parent_levels: usize,
-) -> Vec<Hash> {
+) {
     assert!(num_leaves.is_power_of_two() && num_leaves > 0);
     assert_eq!(tree.len(), 2 * num_leaves - 1);
     assert!(prehashed_parent_levels <= num_leaves.trailing_zeros() as usize);
@@ -938,7 +1036,20 @@ pub(crate) fn merkle_tree_from_prehashed_level(
         read_start += read_len;
         read_len = next_len;
     }
+}
 
+/// Complete a flat tree whose leaf level and the first
+/// `prehashed_parent_levels` internal levels are already initialized.
+///
+/// The ranked NTT pipeline builds aligned local subtrees while their leaves
+/// are cache-hot, then calls this helper to finish only the small shared top.
+pub(crate) fn merkle_tree_from_prehashed_level(
+    mut tree: Vec<Hash>,
+    num_leaves: usize,
+    kind: HashKind,
+    prehashed_parent_levels: usize,
+) -> Vec<Hash> {
+    merkle_tree_from_prehashed_level_in_place(&mut tree, num_leaves, kind, prehashed_parent_levels);
     tree
 }
 

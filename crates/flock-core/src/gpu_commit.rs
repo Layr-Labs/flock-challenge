@@ -1119,9 +1119,21 @@ pub const ENV_NO_GPU_ZC_AB_COMPLETION: &str = "FLOCK_NO_GPU_ZC_AB_COMPLETION";
 
 /// Fixed GPU chunk share of the round-one AB completion arm (exactness build):
 /// `FLOCK_ZC_AB_GPU_CHUNKS=<n>`, `0` = arm off, clamped to the chunk count.
-/// Unset = [`ZC_AB_GPU_DEFAULT_CHUNKS`]. A non-integer value fails loudly.
+/// Unset = [`ZC_AB_GPU_DEFAULT_CHUNKS`] (auto-tuned from the warmup oracle
+/// probe unless `FLOCK_NO_ZC_AB_AUTOTUNE=1`). A non-integer value fails loudly.
 pub const ENV_ZC_AB_GPU_CHUNKS: &str = "FLOCK_ZC_AB_GPU_CHUNKS";
 const ZC_AB_GPU_DEFAULT_CHUNKS: usize = 32;
+
+static ZC_AB_TUNED_CHUNKS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn gpu_zc_ab_autotune_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os(ENV_ZC_AB_GPU_CHUNKS).is_none()
+            && std::env::var_os("FLOCK_NO_ZC_AB_AUTOTUNE").is_none()
+    });
+    *ON
+}
 
 /// Requested GPU chunk share of the round-one AB completion arm; `0` = off
 /// (kill switch, share 0, or GPU commit disabled).
@@ -1138,7 +1150,20 @@ pub(crate) fn gpu_zc_ab_completion_share() -> usize {
                 .expect("FLOCK_ZC_AB_GPU_CHUNKS must be a non-negative integer"),
         }
     });
-    if gpu_commit_enabled() { *SHARE } else { 0 }
+    if !gpu_commit_enabled() {
+        return 0;
+    }
+    let base = *SHARE;
+    if base == 0 {
+        return 0;
+    }
+    if gpu_zc_ab_autotune_enabled() {
+        let tuned = ZC_AB_TUNED_CHUNKS.load(std::sync::atomic::Ordering::Relaxed);
+        if tuned > 0 {
+            return tuned;
+        }
+    }
+    base
 }
 
 pub const ENV_NO_ZC_AB_SCHED: &str = "FLOCK_NO_ZC_AB_SCHED";
@@ -1204,6 +1229,24 @@ const ZC_K_GPU_V2_DEFAULT_CHUNKS: usize = 1024;
 
 pub const ENV_NO_ZC_K_SHARE800: &str = "FLOCK_NO_ZC_K_SHARE800";
 const ZC_K_GPU_V2_RUNNER_CHUNKS: usize = 800;
+const ZC_K_AUTOTUNE_MIN_CHUNKS: usize = 640;
+const ZC_K_AUTOTUNE_MAX_CHUNKS: usize = 1024;
+
+static ZC_K_TUNED_SHARE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn gpu_zc_k_autotune_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        zc_k_share_is_v2_default() && std::env::var_os("FLOCK_NO_ZC_K_AUTOTUNE").is_none()
+    });
+    *ON
+}
+
+pub(crate) fn gpu_zc_k_byte16_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_K_BYTE16").is_none());
+    *ON
+}
 
 /// Kill switch for the K arm's faster fold kernel (`FLOCK_NO_ZC_K_V2`, any
 /// value): the embedded `zc_k_fold` and the record's share
@@ -1250,7 +1293,20 @@ pub(crate) fn gpu_zc_k_share() -> usize {
                 .expect("FLOCK_ZC_K_GPU_CHUNKS must be a non-negative integer"),
         }
     });
-    if gpu_commit_enabled() { *SHARE } else { 0 }
+    if !gpu_commit_enabled() {
+        return 0;
+    }
+    let base = *SHARE;
+    if base == 0 {
+        return 0;
+    }
+    if gpu_zc_k_autotune_enabled() {
+        let tuned = ZC_K_TUNED_SHARE.load(std::sync::atomic::Ordering::Relaxed);
+        if tuned > 0 {
+            return tuned;
+        }
+    }
+    base
 }
 
 /// Diagnostic trace for the K pass arm (`FLOCK_ZC_K_GPU_DEBUG=1`, or any
@@ -1466,6 +1522,33 @@ const L1_OVERLAP_ON: u8 = 1;
 const L1_OVERLAP_OFF: u8 = 2;
 static L1_OVERLAP_LATCH: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(L1_OVERLAP_UNMEASURED);
+
+/// Latched hybrid L1 split mode selected by the warmup race on the target GPU:
+/// `0` = `G160` (`2×64k + 1×32k` GPU + `96k` CPU), `1` = `G64x2` (`2×64k` GPU + `128k` CPU).
+static L1_HYBRID_LATCHED_MODE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Whether `l1_overlap_warmup_race` should race `G160` vs `G64x2` (true when
+/// hybrid L1 Merkle is enabled and `FLOCK_L1_HYBRID_MODE` is not pinned).
+pub(crate) fn l1_hybrid_auto_race_enabled() -> bool {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        !std::env::var("FLOCK_NO_L1_HYBRID_MERKLE").is_ok_and(|v| v == "1")
+            && std::env::var_os("FLOCK_L1_HYBRID_MODE").is_none()
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        false
+    }
+}
+
+pub(crate) fn set_l1_hybrid_latched_mode(mode: u8) {
+    L1_HYBRID_LATCHED_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn l1_hybrid_latched_mode() -> u8 {
+    L1_HYBRID_LATCHED_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Latch margin for the warmup race. The race necessarily runs the arms
 /// back-to-back on a hot GPU/SLC — a regime that can only SHRINK the
@@ -5862,57 +5945,28 @@ kernel void zc_k_finish(
     const ZC_K_V2_MSL_SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
+// ZCK_BYTE16_HOOK
 
-// 16x16 carry-less product from 9 native 32-bit integer products: each
-// factor split by bit position mod 3, so a product of two masked parts has at
-// most 6 overlapping terms per result bit (16 bits / spacing 3) and its sums
-// stay below the next same-residue bit (no carry crosses into a kept bit).
-static inline uint zck_clmul16(uint a, uint b) {
-    // 16-bit masks: the ushort parts hold the same values, and
-    // uint(ushort) products can lower to native 16x16->32 multiplies.
-    const uint m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
-    ushort a0 = ushort(a & m0), a1 = ushort(a & m1), a2 = ushort(a & m2);
-    ushort b0 = ushort(b & m0), b1 = ushort(b & m1), b2 = ushort(b & m2);
+// Native 16x16->32 carry-less leaf from bit-position-mod-3 residue planes.
+static inline uint zck_leaf3_u16(ushort a0, ushort a1, ushort a2, ushort b0, ushort b1, ushort b2) {
     uint r0 = (uint(a0) * uint(b0) ^ uint(a1) * uint(b2) ^ uint(a2) * uint(b1)) & 0x49249249u;
     uint r1 = (uint(a0) * uint(b1) ^ uint(a1) * uint(b0) ^ uint(a2) * uint(b2)) & 0x92492492u;
     uint r2 = (uint(a0) * uint(b2) ^ uint(a1) * uint(b1) ^ uint(a2) * uint(b0)) & 0x24924924u;
     return r0 | r1 | r2;
 }
 
-// 32x32 by one Karatsuba step over 16-bit halves (27 32-bit products instead
-// of the embedded kernel's 16 64-bit ones).
-static inline ulong zck_clmul32(uint a, uint b) {
-    uint al = a & 0xffffu, ah = a >> 16, bl = b & 0xffffu, bh = b >> 16;
-    uint lo = zck_clmul16(al, bl);
-    uint hi = zck_clmul16(ah, bh);
-    uint mid = zck_clmul16(al ^ ah, bl ^ bh) ^ lo ^ hi;
-    return ulong(lo) ^ (ulong(mid) << 16) ^ (ulong(hi) << 32);
-}
-
-struct ZckU128 { ulong lo; ulong hi; };
-
-static inline ZckU128 zck_clmul64(ulong a, ulong b) {
-    uint al = uint(a), ah = uint(a >> 32);
-    uint bl = uint(b), bh = uint(b >> 32);
-    ulong p_lo = zck_clmul32(al, bl);
-    ulong p_hi = zck_clmul32(ah, bh);
-    ulong p_mid = zck_clmul32(al ^ ah, bl ^ bh) ^ p_lo ^ p_hi;
-    ZckU128 r;
-    r.lo = p_lo ^ (p_mid << 32);
-    r.hi = p_hi ^ (p_mid >> 32);
-    return r;
-}
-
-// a * b mod x^128 + x^7 + x^2 + x + 1 (Karatsuba product, then reduction).
-// The Karatsuba levels on 32-bit lanes (a 64-bit v is uint2(v, v >> 32)):
-// lo ^ (mid << 16) ^ (hi << 32) is uint2(lo ^ (mid << 16), hi ^ (mid >> 16)),
-// and p_lo ^ (p_mid << 32), p_hi ^ (p_mid >> 32) are the uint4 words below,
-// so r0, r1, h0, h1 are the same limbs and the reduction is unchanged.
+// 32x32 carry-less product with residue-plane sharing across the Karatsuba middle term.
 static inline uint2 zck_clmul32_u(uint a, uint b) {
-    uint al = a & 0xffffu, ah = a >> 16, bl = b & 0xffffu, bh = b >> 16;
-    uint lo = zck_clmul16(al, bl);
-    uint hi = zck_clmul16(ah, bh);
-    uint mid = zck_clmul16(al ^ ah, bl ^ bh) ^ lo ^ hi;
+    const ushort m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
+    ushort al = ushort(a), ah = ushort(a >> 16);
+    ushort bl = ushort(b), bh = ushort(b >> 16);
+    ushort al0 = al & m0, al1 = al & m1, al2 = al & m2;
+    ushort ah0 = ah & m0, ah1 = ah & m1, ah2 = ah & m2;
+    ushort bl0 = bl & m0, bl1 = bl & m1, bl2 = bl & m2;
+    ushort bh0 = bh & m0, bh1 = bh & m1, bh2 = bh & m2;
+    uint lo = zck_leaf3_u16(al0, al1, al2, bl0, bl1, bl2);
+    uint hi = zck_leaf3_u16(ah0, ah1, ah2, bh0, bh1, bh2);
+    uint mid = zck_leaf3_u16(al0 ^ ah0, al1 ^ ah1, al2 ^ ah2, bl0 ^ bh0, bl1 ^ bh1, bl2 ^ bh2) ^ lo ^ hi;
     return uint2(lo ^ (mid << 16), hi ^ (mid >> 16));
 }
 
@@ -5954,6 +6008,35 @@ static inline uint4 zck_fold8(uint lo, uint hi, threadgroup const uint4* nib) {
     return acc;
 }
 
+#ifdef ZCK_BYTE16
+static inline uint4 zck_shl16(uint4 a) {
+    uint h = a.w >> 16;
+    return uint4(
+        (a.x << 16) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h),
+        (a.y << 16) | (a.x >> 16),
+        (a.z << 16) | (a.y >> 16),
+        (a.w << 16) | (a.z >> 16)
+    );
+}
+
+// x * rho2 via two 256-entry byte tables packed into the same 8 KiB rtab[512]:
+// cuts per-multiply SRAM loads from 32 to 16 (-50%) with identical 13 KiB TG SRAM.
+static inline uint4 zck_mulc(uint4 x, threadgroup const uint4* tab) {
+    uchar4 b3 = as_type<uchar4>(x.w);
+    uint4 a = tab[b3.z] ^ tab[256u + b3.w];
+    a = zck_shl16(a) ^ tab[b3.x] ^ tab[256u + b3.y];
+    uchar4 b2 = as_type<uchar4>(x.z);
+    a = zck_shl16(a) ^ tab[b2.z] ^ tab[256u + b2.w];
+    a = zck_shl16(a) ^ tab[b2.x] ^ tab[256u + b2.y];
+    uchar4 b1 = as_type<uchar4>(x.y);
+    a = zck_shl16(a) ^ tab[b1.z] ^ tab[256u + b1.w];
+    a = zck_shl16(a) ^ tab[b1.x] ^ tab[256u + b1.y];
+    uchar4 b0 = as_type<uchar4>(x.x);
+    a = zck_shl16(a) ^ tab[b0.z] ^ tab[256u + b0.w];
+    a = zck_shl16(a) ^ tab[b0.x] ^ tab[256u + b0.y];
+    return a;
+}
+#else
 // x * rho2 for the pass's fixed rho2: rho2 * x is F2-linear in x, so it is
 // the XOR over the 32 nibbles of x of the precomputed rho2 * (v << 4k)
 // (`rt[16k + v]`, built on the host per prove, 8 KiB in threadgroup memory).
@@ -5967,6 +6050,7 @@ static inline uint4 zck_mulc(uint4 x, threadgroup const uint4* rt) {
     }
     return acc;
 }
+#endif
 
 struct ZcKParams {
     uint sb_per_chunk;
@@ -6018,9 +6102,27 @@ kernel void zc_k_fold_v2(
     threadgroup uint4 rtab[512];
     threadgroup uint4 sred[8][8];
     nib[lid] = nib_dev[lid];
+#ifdef ZCK_BYTE16
+    if (lid < 64u) {
+        rtab[lid] = nib_dev[256u + lid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        uint lo_n = lid & 15u;
+        uint hi_n = lid >> 4u;
+        uint4 b0 = rtab[lo_n] ^ rtab[16u + hi_n];
+        uint4 b1 = rtab[32u + lo_n] ^ rtab[48u + hi_n];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        rtab[lid] = b0;
+        rtab[256u + lid] = b1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#else
     rtab[lid] = nib_dev[256u + lid];
     rtab[256u + lid] = nib_dev[512u + lid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
+    #define ZCK_FOLD(lo, hi) zck_fold8((lo), (hi), nib)
 
     uint i = lid & 63u;
     uint k = lid >> 6u;
@@ -6035,24 +6137,26 @@ kernel void zc_k_fold_v2(
         ulong db = ulong(p.d_base) + blk * ulong(p.d_stride);
         if (p.hc != 0u && i < 4u) {
             uint4 dd = deltas[db + ulong(i)];
-            xa0 = anchors[ab + 2ul * ulong(i)] ^ zck_fold8(dd.x, dd.y, nib);
-            xa1 = anchors[ab + 2ul * ulong(i) + 1ul] ^ zck_fold8(dd.z, dd.w, nib);
+            xa0 = anchors[ab + 2ul * ulong(i)] ^ ZCK_FOLD(dd.x, dd.y);
+            xa1 = anchors[ab + 2ul * ulong(i) + 1ul] ^ ZCK_FOLD(dd.z, dd.w);
             xb0 = consts[1];
             xb1 = consts[1];
         } else {
             ab += 4ul * ulong(i) - ulong(p.a_shift);
             db += 2ul * ulong(i) - ulong(p.d_shift);
             uint4 d0 = deltas[db];
-            xa0 = anchors[ab] ^ zck_fold8(d0.x, d0.y, nib);
-            xb0 = anchors[ab + 1ul] ^ zck_fold8(d0.z, d0.w, nib);
+            xa0 = anchors[ab] ^ ZCK_FOLD(d0.x, d0.y);
+            xb0 = anchors[ab + 1ul] ^ ZCK_FOLD(d0.z, d0.w);
             if (i < 60u) {
                 uint4 d1 = deltas[db + 1ul];
-                xa1 = anchors[ab + 2ul] ^ zck_fold8(d1.x, d1.y, nib);
-                xb1 = anchors[ab + 3ul] ^ zck_fold8(d1.z, d1.w, nib);
+                xa1 = anchors[ab + 2ul] ^ ZCK_FOLD(d1.x, d1.y);
+                xb1 = anchors[ab + 3ul] ^ ZCK_FOLD(d1.z, d1.w);
             }
         }
-        a = xa0 ^ zck_mulc(xa0 ^ xa1, rtab);
-        b = xb0 ^ zck_mulc(xb0 ^ xb1, rtab);
+        uint4 da = xa0 ^ xa1;
+        a = any(da != uint4(0u)) ? (xa0 ^ zck_mulc(da, rtab)) : xa0;
+        uint4 dbv = xb0 ^ xb1;
+        b = any(dbv != uint4(0u)) ? (xb0 ^ zck_mulc(dbv, rtab)) : xb0;
         out_a[ulong(tg) * 244ul + ulong(i < 60u ? 60u * k + i : 240u + k)] = a;
         if (i < 4u || i == 59u) {
             if (any(b != uint4(1u, 0u, 0u, 0u))) {
@@ -6062,8 +6166,9 @@ kernel void zc_k_fold_v2(
             out_b[blk * 56ul + ulong(i == 60u ? 55u : i - 4u)] = b;
         }
     }
+    #undef ZCK_FOLD
     uint t = ((tg % p.sb_per_chunk) * 256u + lid) >> 2u;
-    uint4 aw = zck_mul(consts[2u + t], a);
+    uint4 aw = (i <= 60u) ? zck_mul(consts[2u + t], a) : uint4(0u);
     ushort qb = sl & ushort(0xFFFC);
     uint4 aw0 = simd_shuffle(aw, qb);
     uint4 aw1 = simd_shuffle(aw, ushort(qb + 1));
@@ -10532,7 +10637,15 @@ kernel void blake3_pow_seg_tail(
         (dev == device as usize && lib != 0).then_some(lib as Id)
     }
     fn merkle_shared_library(api: &Api, device: Id) -> Option<Id> { shared_library(&MERKLE_SHARED_LIB, api, device, "merkle-shared", || format!("{REC_MERKLE_MSL_SOURCE}\n{PARENT_TOP_KERNEL}")) }
-    fn zc_shared_library(api: &Api, device: Id) -> Option<Id> { shared_library(&ZC_SHARED_LIB, api, device, "zc-shared", || format!("{}\n{}\n{}", ab_mul9::source(ZC_AB_MSL_SOURCE), strip_msl_preamble(ZC_K_V2_MSL_SOURCE), strip_msl_preamble(zfold::ZF_MSL_SOURCE))) }
+    fn zc_k_v2_source() -> std::borrow::Cow<'static, str> {
+        if super::gpu_zc_k_byte16_enabled() {
+            std::borrow::Cow::Owned(ZC_K_V2_MSL_SOURCE.replace("// ZCK_BYTE16_HOOK", "#define ZCK_BYTE16 1"))
+        } else {
+            std::borrow::Cow::Borrowed(ZC_K_V2_MSL_SOURCE)
+        }
+    }
+
+    fn zc_shared_library(api: &Api, device: Id) -> Option<Id> { shared_library(&ZC_SHARED_LIB, api, device, "zc-shared", || format!("{}\n{}\n{}", ab_mul9::source(ZC_AB_MSL_SOURCE), strip_msl_preamble(&zc_k_v2_source()), strip_msl_preamble(zfold::ZF_MSL_SOURCE))) }
     fn pow_race_tail_fragment() -> Option<String> {
         let s = strip_msl_preamble(POW_RACE_TAIL_MSL_SOURCE);
         let a = s.find("struct PowParams {")?;
@@ -23281,13 +23394,29 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
     /// the incumbent `gpu_recursive_merkle_blake3` (which takes the same
     /// lock), and the L1 commit is FS-serial, so the shared tree buffer is
     /// never written by two paths at once.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum L1HybridMode {
+        /// 1 x 128k GPU CB + 128k CPU (lowest CB overhead, immune to slower GPU).
+        G128x1,
+        /// 2 x 64k GPU CBs + 128k CPU (earlier GPU start, 128k CPU).
+        G64x2,
+        /// 2 x 64k + 1 x 32k GPU CBs (160k GPU) + 96k CPU.
+        G160,
+        /// 3 x 64k GPU CBs (192k GPU) + 64k CPU.
+        G64x3,
+    }
+
     pub(crate) struct L1MerkleOverlapSession {
         gpu: &'static Gpu,
         pso_leaf128: Id,
         pso_parent: Id,
         data_buf: Id,
         tree_buf: Id,
+        data_ptr: *const u8,
+        tree_ptr: *mut Hash,
         num_leaves: usize,
+        hybrid: bool,
+        hybrid_mode: L1HybridMode,
         started: std::time::Instant,
         state: Mutex<L1OverlapInner>,
         failed: std::sync::atomic::AtomicBool,
@@ -23302,6 +23431,10 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
         ranges: Vec<(usize, usize)>,
         /// Total leaves accepted so far (cover-completion trigger).
         covered_leaves: usize,
+        /// Per-32 Ki aligned sub-block leaf completion & GPU assignment (hybrid mode).
+        sub_filled: [usize; 8],
+        sub_submitted: [bool; 8],
+        gpu_leaves_submitted: usize,
         /// Retained, committed leaf command buffers awaiting the drain, each
         /// with its completion signal (`ENV_NO_GPU_DONE_EVENT`).
         cbs: Vec<(Id, Option<DoneSig>)>,
@@ -23317,6 +23450,50 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
         /// levels `1..=local_levels` exist once the leaves tile the tree and
         /// the cover-completing batch only appends the levels above.
         local_levels: Option<usize>,
+    }
+
+    /// Hybrid L1 Merkle overlap (`FLOCK_NO_L1_HYBRID_MERKLE=1` restores the
+    /// incumbent GPU-only overlap). Dynamically assigns early-finishing large
+    /// power-of-two subtrees (`64k`/`128k`/`32k`) to 1–3 contiguous Metal CBs
+    /// (`leaf_hash128` + `3 × parent_hash3_v4` through level 9), while all
+    /// remaining subtrees (including any E-core NTT stragglers) hash across all
+    /// 10P+4E CPU cores in 64 KiB (512-leaf) L1D-hot strips (`L0..=L7` cache-line
+    /// aligned, then `L7..=L9` in ~2 µs) 100% overlapped with the last GPU CB.
+    /// Zero Wave-2 CPU work; top 511 nodes (`L9..=L18`) finish in place (~5 µs).
+    const L1_HYBRID_SUB_LEAVES: usize = 32_768;
+    const L1_HYBRID_GPU_LEVELS: usize = 9;
+
+    fn l1_hybrid_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| !std::env::var("FLOCK_NO_L1_HYBRID_MERKLE").is_ok_and(|v| v == "1"))
+    }
+
+    fn l1_hybrid_mode() -> L1HybridMode {
+        static OVERRIDE: std::sync::OnceLock<Option<L1HybridMode>> = std::sync::OnceLock::new();
+        if let Some(m) = *OVERRIDE.get_or_init(|| match std::env::var("FLOCK_L1_HYBRID_MODE").ok().as_deref() {
+            Some("128") => Some(L1HybridMode::G128x1),
+            Some("128_64") => Some(L1HybridMode::G64x2),
+            Some("160") => Some(L1HybridMode::G160),
+            Some("192") => Some(L1HybridMode::G64x3),
+            _ => None,
+        }) {
+            return m;
+        }
+        match super::l1_hybrid_latched_mode() {
+            1 => L1HybridMode::G64x2,
+            _ => L1HybridMode::G160,
+        }
+    }
+
+    fn l1_hybrid_strip_leaves() -> usize {
+        static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *VAL.get_or_init(|| {
+            std::env::var("FLOCK_L1_HYBRID_STRIP")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&v: &usize| matches!(v, 256 | 512 | 1024 | 2048))
+                .unwrap_or(512)
+        })
     }
 
     /// Off by default (incumbent shape: leaves only per batch, every parent
@@ -23514,13 +23691,23 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
             None => unreachable!("initialized above"),
         };
         drop(guard);
+        let tree_ptr = unsafe { gpu.buffer_contents(tree_buf).cast::<Hash>() };
+        let pso3_ok = !gpu.pso_parent3_v4.is_null() || !gpu.pso_parent3.is_null();
+        let hybrid = l1_hybrid_enabled()
+            && pso3_ok
+            && !tree_ptr.is_null()
+            && num_leaves == 8 * L1_HYBRID_SUB_LEAVES;
         Some(L1MerkleOverlapSession {
             gpu,
             pso_leaf128,
             pso_parent,
             data_buf,
             tree_buf,
+            data_ptr,
+            tree_ptr,
             num_leaves,
+            hybrid,
+            hybrid_mode: l1_hybrid_mode(),
             started: std::time::Instant::now(),
             state: Mutex::new(L1OverlapInner::default()),
             failed: std::sync::atomic::AtomicBool::new(false),
@@ -23541,8 +23728,62 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
         fn fail(&self, msg: &str) {
             self.failed
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            if super::gpu_zc_r2_debug() {
+            if super::gpu_zc_r2_debug() || rec_merkle_debug() {
                 eprintln!("[l1-overlap] {msg} — falling back to incumbent");
+            }
+        }
+
+        /// Encode and commit ONE contiguous aligned subtree `[b_start, b_start + span)`
+        /// (`leaf_hash128` + `3 × parent_hash3_v4` through level 9) lock-free.
+        fn encode_and_commit_hybrid_span(
+            &self,
+            b_start: usize,
+            span: usize,
+        ) -> Result<(Id, Option<DoneSig>), String> {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            let pso3 = if !self.gpu.pso_parent3_v4.is_null() {
+                self.gpu.pso_parent3_v4
+            } else {
+                self.gpu.pso_parent3
+            };
+            unsafe {
+                let pool = self.gpu.pool_push();
+                let result = (|| -> Result<(Id, Option<DoneSig>), String> {
+                    let cb = self.gpu.command_buffer()?;
+                    let enc = self.gpu.compute_encoder(cb)?;
+                    self.gpu.set_pipeline(enc, self.pso_leaf128);
+                    self.gpu.set_buffer(enc, self.data_buf, b_start * 128, 0);
+                    self.gpu.set_buffer(enc, self.tree_buf, b_start * 32, 1);
+                    self.gpu.dispatch(enc, (span / 256) as u64, 256);
+
+                    self.gpu.set_pipeline(enc, pso3);
+                    let mut lv_start = 0usize;
+                    let mut lv_len = self.num_leaves;
+                    let mut sub_off = b_start;
+                    let mut sub_len = span;
+                    for _ in 0..(L1_HYBRID_GPU_LEVELS / 3) {
+                        let l1 = lv_start + lv_len;
+                        let l2 = l1 + (lv_len >> 1);
+                        let l3 = l2 + (lv_len >> 2);
+                        self.gpu.set_buffer(enc, self.tree_buf, (lv_start + sub_off) * 32, 0);
+                        self.gpu.set_buffer(enc, self.tree_buf, (l1 + (sub_off >> 1)) * 32, 1);
+                        self.gpu.set_buffer(enc, self.tree_buf, (l2 + (sub_off >> 2)) * 32, 2);
+                        self.gpu.set_buffer(enc, self.tree_buf, (l3 + (sub_off >> 3)) * 32, 3);
+                        self.gpu.dispatch(enc, (sub_len / 256) as u64, 128);
+                        lv_start = l3;
+                        lv_len >>= 3;
+                        sub_off >>= 3;
+                        sub_len >>= 3;
+                    }
+
+                    self.gpu.end_encoding(enc);
+                    let sig = self.gpu.arm_done(cb);
+                    let cb = self.gpu.retain(cb);
+                    self.gpu.commit_async(cb);
+                    Ok((cb, sig))
+                })();
+                self.gpu.pool_pop(pool);
+                result
             }
         }
 
@@ -23567,6 +23808,104 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
             // geometry that would need a partial group.
             if n == 0 || !n.is_multiple_of(256) || leaf_start + n > self.num_leaves {
                 self.fail(&format!("bad chunk geometry (start {leaf_start}, n {n})"));
+                return;
+            }
+            if self.hybrid {
+                const S: usize = L1_HYBRID_SUB_LEAVES;
+                let mut to_submit: Vec<(usize, usize)> = Vec::new();
+                {
+                    let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.ranges.push((leaf_start, n));
+                    inner.covered_leaves += n;
+                    let mut cur = leaf_start;
+                    let end = leaf_start + n;
+                    while cur < end {
+                        let sb = cur / S;
+                        let next_edge = ((sb + 1) * S).min(end);
+                        inner.sub_filled[sb] += next_edge - cur;
+                        cur = next_edge;
+                    }
+                    match self.hybrid_mode {
+                        L1HybridMode::G128x1 => {
+                            if inner.gpu_leaves_submitted == 0 {
+                                for h in 0..2 {
+                                    let b = h * 4;
+                                    if (b..b + 4).all(|i| inner.sub_filled[i] == S && !inner.sub_submitted[i]) {
+                                        for i in b..b + 4 {
+                                            inner.sub_submitted[i] = true;
+                                        }
+                                        inner.gpu_leaves_submitted = 4 * S;
+                                        to_submit.push((b * S, 4 * S));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        L1HybridMode::G64x2 | L1HybridMode::G64x3 => {
+                            let target = if self.hybrid_mode == L1HybridMode::G64x3 { 6 * S } else { 4 * S };
+                            for p in 0..4 {
+                                if inner.gpu_leaves_submitted >= target {
+                                    break;
+                                }
+                                let b = p * 2;
+                                if inner.sub_filled[b] == S
+                                    && inner.sub_filled[b + 1] == S
+                                    && !inner.sub_submitted[b]
+                                    && !inner.sub_submitted[b + 1]
+                                {
+                                    inner.sub_submitted[b] = true;
+                                    inner.sub_submitted[b + 1] = true;
+                                    inner.gpu_leaves_submitted += 2 * S;
+                                    to_submit.push((b * S, 2 * S));
+                                }
+                            }
+                        }
+                        L1HybridMode::G160 => {
+                            // First 2 completed 64k pairs -> 2 x 64k CBs (128k).
+                            for p in 0..4 {
+                                if inner.gpu_leaves_submitted >= 4 * S {
+                                    break;
+                                }
+                                let b = p * 2;
+                                if inner.sub_filled[b] == S
+                                    && inner.sub_filled[b + 1] == S
+                                    && !inner.sub_submitted[b]
+                                    && !inner.sub_submitted[b + 1]
+                                {
+                                    inner.sub_submitted[b] = true;
+                                    inner.sub_submitted[b + 1] = true;
+                                    inner.gpu_leaves_submitted += 2 * S;
+                                    to_submit.push((b * S, 2 * S));
+                                }
+                            }
+                            // Once 128k is committed, take the very next ready 32k sub-block -> 160k total!
+                            if inner.gpu_leaves_submitted == 4 * S {
+                                for sb in 0..8 {
+                                    if inner.sub_filled[sb] == S && !inner.sub_submitted[sb] {
+                                        inner.sub_submitted[sb] = true;
+                                        inner.gpu_leaves_submitted += S;
+                                        to_submit.push((sb * S, S));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !to_submit.is_empty() {
+                    let mut committed: Vec<(Id, Option<DoneSig>)> = Vec::with_capacity(to_submit.len());
+                    for (b_start, span) in to_submit {
+                        match self.encode_and_commit_hybrid_span(b_start, span) {
+                            Ok(cb) => committed.push(cb),
+                            Err(e) => self.fail(&format!("hybrid span {b_start}..+{span} submit failed ({e})")),
+                        }
+                    }
+                    if !committed.is_empty() {
+                        let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        inner.batches += committed.len();
+                        inner.cbs.extend(committed);
+                    }
+                }
                 return;
             }
             let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -23737,20 +24076,165 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
         }
 
         fn finish_inner(self, copy_out: bool) -> Option<(Vec<Hash>, (usize, usize))> {
-            let debug = super::gpu_zc_r2_debug();
+            let debug = super::gpu_zc_r2_debug() || rec_merkle_debug();
             let ntt_wall_ms = self.started.elapsed().as_secs_f64() * 1e3;
             let mut inner = {
                 let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                self.submit_pending(&mut g);
+                if !self.hybrid {
+                    self.submit_pending(&mut g);
+                }
                 core::mem::take(&mut *g)
             };
+            let mut drain_err: Option<String> = None;
+            if self.hybrid {
+                const S: usize = L1_HYBRID_SUB_LEAVES;
+                let t_fin = std::time::Instant::now();
+                let strip_leaves = l1_hybrid_strip_leaves();
+                // 4 hashes = 128 B = 1 full cache line at `cpu_levels` -> zero false sharing!
+                let cpu_levels = (strip_leaves.trailing_zeros() as usize)
+                    .saturating_sub(2)
+                    .min(L1_HYBRID_GPU_LEVELS);
+                let mut cpu_strips: Vec<usize> = Vec::new();
+                let mut cpu_subs: Vec<usize> = Vec::new();
+                for (sb, &sub) in inner.sub_submitted.iter().enumerate() {
+                    if !sub {
+                        cpu_subs.push(sb);
+                        let b_start = sb * S;
+                        for off in (0..S).step_by(strip_leaves) {
+                            cpu_strips.push(b_start + off);
+                        }
+                    }
+                }
+                // Run all CPU sub-blocks (`L0..=cpu_levels`) across 10P+4E right now,
+                // 100% overlapped with the remaining in-flight GPU CBs!
+                let cover_ok = !self.failed.load(std::sync::atomic::Ordering::Relaxed)
+                    && l1_ranges_cover_exactly(&mut inner.ranges, self.num_leaves);
+                if cover_ok && !cpu_strips.is_empty() {
+                    let tree_base = crate::epool::SyncPtr(self.tree_ptr);
+                    let data_base = crate::epool::SyncPtr(self.data_ptr.cast_mut());
+                    let num_leaves = self.num_leaves;
+                    crate::epool::run_hetero_chunks(cpu_strips.len(), |idx| {
+                        let start = cpu_strips[idx];
+                        unsafe {
+                            let bytes = core::slice::from_raw_parts(
+                                data_base.ptr().add(start * 128),
+                                strip_leaves * 128,
+                            );
+                            crate::merkle::hash_blake3_subtree_levels_into(
+                                tree_base.ptr(),
+                                num_leaves,
+                                bytes,
+                                128,
+                                start,
+                                strip_leaves,
+                                cpu_levels,
+                            );
+                        }
+                    });
+                    // Raise each CPU 32k sub-block from `cpu_levels` to level 9
+                    // (~2 us total, STILL overlapped with any remaining GPU CB!).
+                    if cpu_levels < L1_HYBRID_GPU_LEVELS {
+                        for &sb in &cpu_subs {
+                            unsafe {
+                                crate::merkle::hash_blake3_parents_range_into(
+                                    self.tree_ptr,
+                                    self.num_leaves,
+                                    sb * S,
+                                    S,
+                                    cpu_levels,
+                                    L1_HYBRID_GPU_LEVELS,
+                                );
+                            }
+                        }
+                    }
+                }
+                let cpu_ms = t_fin.elapsed().as_secs_f64() * 1e3;
+                let t_wait = std::time::Instant::now();
+                let spin_deadline = rec_merkle_spin_enabled()
+                    .then(|| std::time::Instant::now() + std::time::Duration::from_millis(4));
+                for (cb, sig) in inner.cbs.drain(..) {
+                    let waited = match spin_deadline {
+                        Some(deadline) => unsafe {
+                            self.gpu.yield_wait_cb_until_sig(cb, sig.as_ref(), deadline)
+                        },
+                        None => unsafe { self.gpu.wait_cb(cb) },
+                    };
+                    if waited.is_ok() {
+                        Gpu::recycle_done(sig);
+                    }
+                    unsafe { self.gpu.release(cb) };
+                    if let Err(e) = waited && drain_err.is_none() {
+                        drain_err = Some(e);
+                    }
+                }
+                let wait_ms = t_wait.elapsed().as_secs_f64() * 1e3;
+                if let Some(e) = drain_err {
+                    self.fail(&format!("hybrid drain failed ({e})"));
+                }
+                if self.failed.load(std::sync::atomic::Ordering::Relaxed) {
+                    return None;
+                }
+                if !cover_ok {
+                    self.fail(&format!(
+                        "chunk cover broken ({} ranges, {} leaves)",
+                        inner.ranges.len(),
+                        inner.covered_leaves
+                    ));
+                    return None;
+                }
+                // Zero Wave 2! Finish ONLY the top 511 nodes (`L9..=L18`, ~5 us)
+                // directly in place on CPU.
+                let total_nodes = 2 * self.num_leaves - 1;
+                let tree_slice =
+                    unsafe { core::slice::from_raw_parts_mut(self.tree_ptr, total_nodes) };
+                crate::merkle::merkle_tree_from_prehashed_level_in_place(
+                    tree_slice,
+                    self.num_leaves,
+                    crate::merkle::HashKind::Blake3,
+                    L1_HYBRID_GPU_LEVELS,
+                );
+                let view = (self.tree_ptr as usize, total_nodes);
+                let gpu_leaves = inner.gpu_leaves_submitted;
+                let cpu_leaves = cpu_subs.len() * S;
+                if !copy_out {
+                    if debug {
+                        eprintln!(
+                            "[l1-overlap] hybrid3 view: mode={:?} strip={strip_leaves} gpu={}k({}) cpu={}k since-begin {ntt_wall_ms:.2} ms, cpu={cpu_ms:.2} wait={wait_ms:.2} finish={:.2} ms",
+                            self.hybrid_mode,
+                            gpu_leaves >> 10,
+                            inner.batches,
+                            cpu_leaves >> 10,
+                            t_fin.elapsed().as_secs_f64() * 1e3,
+                        );
+                    }
+                    return Some((Vec::new(), view));
+                }
+                let mut tree: Vec<Hash> = crate::scratch::take_hash_tree(total_nodes);
+                unsafe {
+                    let dst = core::slice::from_raw_parts_mut(
+                        tree.as_mut_ptr().cast::<u8>(),
+                        total_nodes * 32,
+                    );
+                    copy_bytes_parallel(view.0 as *const u8, dst);
+                }
+                if debug {
+                    eprintln!(
+                        "[l1-overlap] hybrid3 copy: mode={:?} strip={strip_leaves} gpu={}k({}) cpu={}k since-begin {ntt_wall_ms:.2} ms, cpu={cpu_ms:.2} wait={wait_ms:.2} finish+copy={:.2} ms",
+                        self.hybrid_mode,
+                        gpu_leaves >> 10,
+                        inner.batches,
+                        cpu_leaves >> 10,
+                        t_fin.elapsed().as_secs_f64() * 1e3,
+                    );
+                }
+                return Some((tree, view));
+            }
             // Drain every committed buffer even on failure: nothing may stay
             // in flight against the shared tree buffer when the caller falls
             // back to the incumbent offload. The bounded spin consumes the
             // usually-already-complete buffers without Metal's fixed park +
             // wake cost (same control as the incumbent's drain:
             // `FLOCK_NO_RECMERKLE_SPIN=1` restores the blocking wait).
-            let mut drain_err: Option<String> = None;
             let spin_deadline = rec_merkle_spin_enabled()
                 .then(|| std::time::Instant::now() + std::time::Duration::from_millis(4));
             for (cb, sig) in inner.cbs.drain(..) {
@@ -23790,10 +24274,7 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
                 ));
                 return None;
             }
-            // Internal levels: normally already encoded behind the final
-            // leaf batch and drained above; encode them here only if that
-            // batch's cover check could not run (exactly the incumbent's
-            // parent chain either way).
+            let total_nodes = 2 * self.num_leaves - 1;
             if !inner.parents_encoded {
                 let run = unsafe {
                     let pool = self.gpu.pool_push();
@@ -23824,12 +24305,16 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
                     return None;
                 }
             }
-            let total_nodes = 2 * self.num_leaves - 1;
-            let view = (
-                unsafe { self.gpu.buffer_contents(self.tree_buf) } as usize,
-                total_nodes,
-            );
+            let view = (self.tree_ptr as usize, total_nodes);
             if !copy_out {
+                if debug {
+                    eprintln!(
+                        "[l1-overlap] view: {} ranges in {} batches; since-begin {ntt_wall_ms:.2} ms, drain+parents {:.2} ms",
+                        inner.ranges.len(),
+                        inner.batches,
+                        self.started.elapsed().as_secs_f64() * 1e3 - ntt_wall_ms,
+                    );
+                }
                 return Some((Vec::new(), view));
             }
             let mut tree: Vec<Hash> = crate::scratch::take_hash_tree(total_nodes);
@@ -23841,10 +24326,6 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
                 copy_bytes_parallel(view.0 as *const u8, dst);
             }
             if debug {
-                // "since-begin" ≈ the NTT wall for latched sessions (begin
-                // directly precedes the transform); warmup-race sessions
-                // include the race's primer/settle time here — read the
-                // race's own wall line for those.
                 eprintln!(
                     "[l1-overlap] streamed {} ranges in {} batches; since-begin {ntt_wall_ms:.2} \
                      ms, drain+parents+copy {:.2} ms",
@@ -27629,12 +28110,33 @@ kernel void zc_ab_finish(
             match mismatch {
                 None => {
                     ZC_AB_MODE.store(ZC_AB_ADMITTED, Ordering::Relaxed);
+                    let mut tuned_share = job.chunks;
+                    if super::gpu_zc_ab_autotune_enabled()
+                        && hi_size >= 64
+                        && gpu_ms.is_finite()
+                        && gpu_ms > 0.05
+                    {
+                        // Hardware-adaptive balance driven strictly by clean
+                        // Metal GPU timestamps (immune to warmup CPU shader-
+                        // compilation noise): accounts for ~1.1 ms cold-clock
+                        // ramp + 1.4x per-chunk factor on timed runs, scaled
+                        // against fault-free CPU throughput (~5.0 ms at 10P+4E).
+                        let threads = rayon::current_num_threads().max(1) as f64;
+                        let cpu_est_ms = 5.0 * (10.0 / threads.min(16.0));
+                        let u_cpu = cpu_est_ms / hi_size as f64;
+                        let u_gpu = (gpu_ms / job.chunks as f64) * 1.4;
+                        let raw = (cpu_est_ms - 1.1).max(0.0) / (u_gpu + u_cpu);
+                        let rounded = (((raw / 4.0).round() as usize) * 4).clamp(32, 56.min(hi_size));
+                        super::ZC_AB_TUNED_CHUNKS.store(rounded, Ordering::Relaxed);
+                        zc_fold_tune_note_ab_chunks(hi_size - rounded, hi_size);
+                        tuned_share = rounded;
+                    }
                     if debug {
                         eprintln!(
                             "[zc-ab-gpu] oracle: GPU partials of chunks 0..{} EQUAL the CPU's \
-                             ({} lanes each) -> admitted, share {}/{hi_size}; tb={} gpu={gpu_ms:.2}ms \
+                             ({} lanes each) -> admitted, share {tuned_share}/{hi_size}; tb={} gpu={gpu_ms:.2}ms \
                              (tables={tables_ms:.2} gather+finish={gather_ms:.2})",
-                            job.chunks, 64, job.chunks, job.tops_per_group,
+                            job.chunks, 64, job.tops_per_group,
                         );
                     }
                 }
@@ -27823,7 +28325,10 @@ kernel void zc_ab_finish(
             ZC_K_V2_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
             if super::zc_k_v2_enabled() && (skip_v1 || fold.is_ok()) {
                 let v2 = (|| -> Result<Id, String> {
-                    let (lib, owns) = zc_shared_library(api, device).map_or_else(|| compile_library(api, device, ZC_K_V2_MSL_SOURCE, "zc-k v2").map(|l| (l, true)), |l| Ok((l, false)))?;
+                    let (lib, owns) = zc_shared_library(api, device).map_or_else(|| {
+                        let src = zc_k_v2_source();
+                        compile_library(api, device, &src, "zc-k v2").map(|l| (l, true))
+                    }, |l| Ok((l, false)))?;
                     let pso = build_pso(api, device, lib, "zc_k_fold_v2");
                     if owns { release(lib); }
                     pso
@@ -28049,14 +28554,38 @@ kernel void zc_ab_finish(
         Failed,
     }
 
+    static ZC_K_CALIB_GPU_MS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
     /// Record the oracle verdict of the first launch.
     pub(crate) fn zc_k_verdict(equal: bool, chunks: usize, hi_size: usize) {
         use std::sync::atomic::Ordering;
         ZC_K_MODE.store(if equal { ZC_K_ADMITTED } else { ZC_K_DISABLED }, Ordering::Relaxed);
+        let mut tuned_share = chunks;
+        if equal && super::gpu_zc_k_autotune_enabled() && hi_size >= 512 && chunks > 0 {
+            let gpu_ms = f64::from_bits(ZC_K_CALIB_GPU_MS.load(Ordering::Relaxed));
+            if gpu_ms.is_finite() && gpu_ms > 0.05 {
+                // Hardware-adaptive balance driven strictly by clean Metal GPU
+                // timestamps (immune to warmup page-fault/prewarm CPU noise):
+                // accounts for ~0.35 ms launch latency + 8% contention margin
+                // against fault-free CPU throughput (~7.9 ms at 10P+4E), capped
+                // at 1024 so CPU finishes last (`wait ~ 0 ms`) and never parks
+                // before `t56`.
+                let threads = rayon::current_num_threads().max(1) as f64;
+                let cpu_est_ms = 7.9 * (10.0 / threads.min(16.0));
+                let u_cpu = cpu_est_ms / hi_size as f64;
+                let u_gpu = (gpu_ms / chunks as f64) * 1.08;
+                let raw = (cpu_est_ms - 0.35).max(0.0) / (u_gpu + u_cpu);
+                let rounded = (((raw / 32.0).round() as usize) * 32)
+                    .clamp(super::ZC_K_AUTOTUNE_MIN_CHUNKS, super::ZC_K_AUTOTUNE_MAX_CHUNKS.min(hi_size));
+                super::ZC_K_TUNED_SHARE.store(rounded, Ordering::Relaxed);
+                tuned_share = rounded;
+            }
+        }
         if super::gpu_zc_k_debug() {
             if equal {
                 eprintln!(
-                    "[zc-k-gpu] oracle: GPU outputs and sums of chunks 0..{chunks} EQUAL the CPU's -> admitted, share {chunks}/{hi_size}"
+                    "[zc-k-gpu] oracle: GPU outputs and sums of chunks 0..{chunks} EQUAL the CPU's -> admitted, share {tuned_share}/{hi_size}"
                 );
             } else {
                 eprintln!("[zc-k-gpu] oracle MISMATCH -> arm disabled for the process");
@@ -28355,8 +28884,13 @@ kernel void zc_ab_finish(
             release_view(ab_view);
             return None;
         };
+        let init_cap = if super::gpu_zc_k_autotune_enabled() {
+            chunks.max(super::ZC_K_AUTOTUNE_MAX_CHUNKS)
+        } else {
+            chunks
+        };
         let state_mutex = ZC_K_STATE
-            .get_or_init(|| match zc_k_init(gpu, chunks, per_chunk_a, per_chunk_b, sb_per_chunk, n_weights) {
+            .get_or_init(|| match zc_k_init(gpu, init_cap, per_chunk_a, per_chunk_b, sb_per_chunk, n_weights) {
                 Ok(s) => Some(std::sync::Mutex::new(s)),
                 Err(e) => {
                     if debug {
@@ -28378,7 +28912,7 @@ kernel void zc_ab_finish(
                 return None;
             }
         };
-        if state.chunks != chunks
+        if chunks > state.chunks
             || state.per_chunk_a != per_chunk_a
             || state.per_chunk_b != per_chunk_b
             || state.sb_per_chunk != sb_per_chunk
@@ -28585,6 +29119,9 @@ kernel void zc_ab_finish(
             }
             let wait_ms = waited.elapsed().as_secs_f64() * 1e3;
             let gpu_ms = if ok.is_ok() { zc_fold_gpu_wall_ms(gpu, job.cb) } else { 0.0 };
+            if job.calibration && ok.is_ok() {
+                ZC_K_CALIB_GPU_MS.store(gpu_ms.to_bits(), Ordering::Relaxed);
+            }
             gpu.release(job.cb);
             for v in job.views {
                 gpu.release(v);

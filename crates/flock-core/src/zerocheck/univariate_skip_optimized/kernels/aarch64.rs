@@ -4023,11 +4023,13 @@ thread_local! {
 }
 
 /// Called by every worker of an AB precompute queue before its first job.
-/// Threads of the efficiency-core helper pool (`flock-ecore-*`, see
-/// `epool`) keep the plain apply: the Karatsuba form trades loads for
-/// instructions, which pays on a core that is bound by its three load
-/// units and loses on a narrower core with two (measured: about 12% slower
-/// there). The choice is per thread and both forms write the same bytes.
+/// With `ABV_Z_OUT3 | ABV_KARA_LANEZ | ABV_SPARSE_SCALE | ABV_BSTATIC_Z_SPARSE`,
+/// the main-pool `P_MAIN` kernel has both 30% fewer loads (6,597 vs 9,434) and
+/// fewer total instructions than `E_HELP` (`ABV_HZ`), and shares one L2/SLC
+/// code+table footprint with the P-cores (+12% E-core throughput and -1.5 ms on
+/// 10P+4E during GPU commit). Opt in to legacy `E_HELP` with
+/// `FLOCK_ZC_AB_KARA_HELPER_PLAIN=1` (when `FLOCK_NO_ZC_AB_KARA_HELPER_PLAIN=1`
+/// is not set).
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_kara_note_worker() {
     static HELPER_PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4036,8 +4038,10 @@ pub(crate) fn ab_kara_note_worker() {
         .is_some_and(|name| name.starts_with("flock-ecore-"));
     let plain = helper
         && *HELPER_PLAIN.get_or_init(|| {
-            std::env::var_os(ENV_NO_ZC_AB_KARA_HELPER_PLAIN).as_deref()
-                != Some(std::ffi::OsStr::new("1"))
+            std::env::var_os("FLOCK_ZC_AB_KARA_HELPER_PLAIN").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+                && std::env::var_os(ENV_NO_ZC_AB_KARA_HELPER_PLAIN).as_deref()
+                    != Some(std::ffi::OsStr::new("1"))
         });
     AB_KARA_THREAD_PLAIN.with(|cell| cell.set(plain));
 }

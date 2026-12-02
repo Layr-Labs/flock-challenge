@@ -6962,6 +6962,61 @@ fn ligero_commit_impl_view(
     let mut raced_tree: Option<Vec<Hash>> = None;
     let mut race_ran = false;
     let mut overlap_session: Option<crate::gpu_commit::L1MerkleOverlap> = None;
+    let mut fused_merkle_tree: Option<Vec<Hash>> = None;
+    let allow_fused_rec_merkle =
+        crate::env_once_sweep!(std::env::var_os("FLOCK_NO_FUSED_REC_MERKLE").is_none());
+    // L3 (16384 leaves = 2 MiB): split each of the 16 blocks into 2 x 512-leaf
+    // (64 KiB) half-block fused jobs across P+E cores (fits in E-core 64 KiB L1D
+    // and removes the 16-job / 10-P-core tail).
+    let half_block_fused_l3 = allow_fused_rec_merkle
+        && cfg!(all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            target_feature = "aes"
+        ))
+        && kind == HashKind::Blake3
+        && leaf_size_bytes == 128
+        && recursive_subtree_merkle_enabled()
+        && recursive_from_message_env_clear()
+        && overlap.is_none()
+        && (log_msg_cols, log_num_interleaved, log_inv_rate) == (10, 3, 4)
+        && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_L3_HALF_FUSED").is_none());
+    // Small-to-medium recursive shapes (L3 fallback / L4 / L5: 8 lanes, rate >= 4, BLAKE3):
+    // single-pass per-block fused radix-8 + deep NTT + L1D-hot Merkle subtree.
+    let per_block_fused_spec: Option<(usize, usize)> = if allow_fused_rec_merkle
+        && cfg!(all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            target_feature = "aes"
+        ))
+        && kind == HashKind::Blake3
+        && leaf_size_bytes == 128
+        && recursive_subtree_merkle_enabled()
+        && recursive_from_message_env_clear()
+        && overlap.is_none()
+        && !half_block_fused_l3
+    {
+        match (log_msg_cols, log_num_interleaved, log_inv_rate) {
+            (10, 3, 4) => Some((1, 10)), // L3: 16 x 1024 leaves (128 KiB)
+            (7, 3, 5) => Some((1, 7)),   // L4: 32 x 128 leaves (16 KiB)
+            (4, 3, 6) => Some((2, 5)),   // L5: 32 x 32 leaves (4 KiB)
+            _ => None,
+        }
+    } else {
+        None
+    };
+    // L2 (65536 leaves = 8 MiB, CPU subtree Merkle): fuse subtree hashing right
+    // into the 64 x 128 KiB L1D-hot deep NTT chunks, deleting the second P+E
+    // dispatch and the 8 MiB SLC round-trip.
+    let fuse_l2_merkle = allow_fused_rec_merkle
+        && fuse_from_message
+        && overlap.is_none()
+        && kind == HashKind::Blake3
+        && leaf_size_bytes == 128
+        && log_msg_cols == 13
+        && log_num_interleaved == 3
+        && log_inv_rate == 3
+        && recursive_subtree_merkle_enabled();
     match overlap {
         // First eligible L1 commit of the process (the warmup prove):
         // dual-run overlapped-then-incumbent and latch the faster arm. The
@@ -6988,6 +7043,115 @@ fn ligero_commit_impl_view(
                 |offset, chunk| session.chunk_ready(offset, chunk.len()),
             );
             overlap_session = Some(session);
+        }
+        None if fuse_l2_merkle => {
+            let sub_log = 10usize;
+            let sub_leaves = 1usize << sub_log;
+            let mut tree = crate::scratch::take_hash_tree(2 * block_len - 1);
+            let tree_ptr = crate::epool::SyncPtr(tree.as_mut_ptr());
+            ntt.forward_transform_interleaved_from_message_fused3_and_then(
+                poly,
+                &mut mat,
+                num_interleaved,
+                log_inv_rate,
+                |offset, chunk| {
+                    let leaf_start = offset / num_interleaved;
+                    let chunk_leaves = chunk.len() / num_interleaved;
+                    debug_assert!(leaf_start.is_multiple_of(sub_leaves));
+                    debug_assert!(
+                        chunk_leaves >= sub_leaves && chunk_leaves.is_multiple_of(sub_leaves)
+                    );
+                    for local in (0..chunk_leaves).step_by(sub_leaves) {
+                        // SAFETY: disjoint aligned `sub_leaves` chunk owned by this worker.
+                        unsafe {
+                            let bytes = core::slice::from_raw_parts(
+                                chunk.as_ptr().add(local * num_interleaved).cast::<u8>(),
+                                sub_leaves * leaf_size_bytes,
+                            );
+                            merkle::hash_blake3_subtree_into(
+                                tree_ptr.ptr(),
+                                block_len,
+                                bytes,
+                                leaf_size_bytes,
+                                leaf_start + local,
+                                sub_leaves,
+                            );
+                        }
+                    }
+                },
+            );
+            fused_merkle_tree = Some(merkle::merkle_tree_from_prehashed_level(
+                tree, block_len, kind, sub_log,
+            ));
+        }
+        None if half_block_fused_l3 => {
+            let sub_log = 9usize;
+            let sub_leaves = 1usize << sub_log;
+            let mut tree = crate::scratch::take_hash_tree(2 * block_len - 1);
+            let tree_ptr = crate::epool::SyncPtr(tree.as_mut_ptr());
+            ntt.forward_transform_interleaved_from_message_half_fused3_and_then(
+                poly,
+                &mut mat,
+                num_interleaved,
+                log_inv_rate,
+                |offset, chunk| {
+                    let leaf_start = offset / num_interleaved;
+                    debug_assert_eq!(chunk.len() / num_interleaved, sub_leaves);
+                    // SAFETY: disjoint aligned `sub_leaves` half-block owned by this worker.
+                    unsafe {
+                        let bytes = core::slice::from_raw_parts(
+                            chunk.as_ptr().cast::<u8>(),
+                            sub_leaves * leaf_size_bytes,
+                        );
+                        merkle::hash_blake3_subtree_into(
+                            tree_ptr.ptr(),
+                            block_len,
+                            bytes,
+                            leaf_size_bytes,
+                            leaf_start,
+                            sub_leaves,
+                        );
+                    }
+                },
+            );
+            fused_merkle_tree = Some(merkle::merkle_tree_from_prehashed_level(
+                tree, block_len, kind, sub_log,
+            ));
+        }
+        None if per_block_fused_spec.is_some() => {
+            let (blocks_per_job, sub_log) = per_block_fused_spec.unwrap();
+            let sub_leaves = 1usize << sub_log;
+            let mut tree = crate::scratch::take_hash_tree(2 * block_len - 1);
+            let tree_ptr = crate::epool::SyncPtr(tree.as_mut_ptr());
+            ntt.forward_transform_interleaved_from_message_fused3_per_block_and_then(
+                poly,
+                &mut mat,
+                num_interleaved,
+                log_inv_rate,
+                blocks_per_job,
+                |offset, chunk| {
+                    let leaf_start = offset / num_interleaved;
+                    debug_assert_eq!(chunk.len() / num_interleaved, sub_leaves);
+                    // SAFETY: disjoint aligned `sub_leaves` job owned by this worker.
+                    unsafe {
+                        let bytes = core::slice::from_raw_parts(
+                            chunk.as_ptr().cast::<u8>(),
+                            sub_leaves * leaf_size_bytes,
+                        );
+                        merkle::hash_blake3_subtree_into(
+                            tree_ptr.ptr(),
+                            block_len,
+                            bytes,
+                            leaf_size_bytes,
+                            leaf_start,
+                            sub_leaves,
+                        );
+                    }
+                },
+            );
+            fused_merkle_tree = Some(merkle::merkle_tree_from_prehashed_level(
+                tree, block_len, kind, sub_log,
+            ));
         }
         None if fuse_from_message => {
             // Write the first nontrivial radix-8 result straight from the
@@ -7029,6 +7193,8 @@ fn ligero_commit_impl_view(
     let mut tree_view: Option<(usize, usize)> = None;
     let gpu_tree = if race_ran {
         raced_tree
+    } else if fused_merkle_tree.is_some() {
+        fused_merkle_tree
     } else if let Some(session) = overlap_session {
         // Drain the overlapped leaf pass; any failure falls back to the
         // incumbent whole-tree offload (then the CPU builder) — exact same
@@ -7104,6 +7270,9 @@ fn ligero_commit_impl_view(
         let level = match (log_msg_cols, log_num_interleaved, log_inv_rate) {
             (16, 3, 2) => Some("L1"),
             (13, 3, 3) => Some("L2"),
+            (10, 3, 4) => Some("L3"),
+            (7, 3, 5) => Some("L4"),
+            (4, 3, 6) => Some("L5"),
             _ => None,
         };
         if let Some(level) = level {
@@ -7182,13 +7351,22 @@ fn l1_overlap_warmup_race(
 
     let mut next_session = Some(session);
     let mut wall_a = f64::INFINITY;
+    let mut wall_g160 = f64::INFINITY;
+    let mut wall_g64x2 = f64::INFINITY;
     let mut wall_b = f64::INFINITY;
     let mut equal = true;
-    // Three samples per arm, racing the minima: single warmup-prove samples
-    // of either arm swing by >1.5 ms with pcs-open context noise (measured),
-    // and the latch must not go Off on one unlucky overlapped sample.
-    for _round in 0..3 {
-        // Overlapped arm.
+    let auto_race = crate::gpu_commit::l1_hybrid_auto_race_enabled();
+    // Three samples per arm (exact 6 total arms — zero extra settle() sleeps or
+    // warmup overhead vs incumbent). When hybrid L1 Merkle is auto-raced:
+    //   round 0: G160 (warms PSOs + shared pages + oracle check)
+    //   round 1: G160 (warm timing -> `wall_g160`)
+    //   round 2: G64x2 (warm timing -> `wall_g64x2`)
+    // Both faster (M3 Ultra / 40c Max) and slower (30c Max) GPUs automatically
+    // latch their faster split while verifying every run against `incumbent_tree`.
+    for round in 0..3 {
+        if auto_race {
+            crate::gpu_commit::set_l1_hybrid_latched_mode(if round == 2 { 1 } else { 0 });
+        }
         let Some(s) = next_session.take().or_else(|| {
             crate::gpu_commit::gpu_l1_merkle_overlap_begin(
                 mat.as_ptr().cast::<u8>(),
@@ -7209,14 +7387,22 @@ fn l1_overlap_warmup_race(
             |offset, chunk| s.chunk_ready(offset, chunk.len()),
         );
         let view_a = s.finish_view();
-        wall_a = wall_a.min(t.elapsed().as_secs_f64() * 1e3);
+        let round_wall_a = t.elapsed().as_secs_f64() * 1e3;
+        wall_a = wall_a.min(round_wall_a);
+        if auto_race {
+            if round == 1 {
+                wall_g160 = round_wall_a;
+            } else if round == 2 {
+                wall_g64x2 = round_wall_a;
+            }
+        }
         let Some((ptr, len)) = view_a else {
             crate::gpu_commit::l1_overlap_report(f64::INFINITY, wall_b, None);
             return Some(incumbent_tree);
         };
         // SAFETY: `finish_view` drained every L1 Merkle command buffer on the
         // persistent shared tree storage; the view remains valid until the next
-        // L1 recursive Merkle dispatch in the incumbent arm below.
+        // L1 recursive Merkle dispatch below.
         let tree_a = unsafe { core::slice::from_raw_parts(ptr as *const Hash, len) };
         equal &= tree_a == incumbent_tree.as_slice();
 
@@ -7229,6 +7415,10 @@ fn l1_overlap_warmup_race(
         };
         wall_b = wall_b.min(round_wall_b);
         crate::scratch::give_hash_tree(std::mem::replace(&mut incumbent_tree, tree_b));
+    }
+    if auto_race {
+        let best_mode = if wall_g64x2 < wall_g160 { 1 } else { 0 };
+        crate::gpu_commit::set_l1_hybrid_latched_mode(best_mode);
     }
     crate::gpu_commit::l1_overlap_report(wall_a, wall_b, Some(equal));
     Some(incumbent_tree)
