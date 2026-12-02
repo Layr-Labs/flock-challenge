@@ -994,6 +994,66 @@ fn lincheck_eq_pair_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
     value != Some(std::ffi::OsStr::new("1"))
 }
 
+/// Kill switch for prepared-constant sumcheck bind (`const_prep` +
+/// `mul_const_prep_xor`, 5 vs 6 clmul-class ops) and widening paired eq-table
+/// build beyond `threads == 10`. `FLOCK_NO_LC_BIND_PREP=1` restores plain
+/// `lo + r * (hi + lo)` and the `== 10` eq-pair gate.
+fn lc_bind_prep_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FLOCK_NO_LC_BIND_PREP").ok().as_deref() != Some("1"))
+}
+
+#[derive(Clone, Copy)]
+struct BindConst {
+    r: F128,
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    prep: Option<(F128, F128)>,
+}
+
+impl BindConst {
+    #[inline(always)]
+    fn new(r: F128) -> Self {
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        let prep = if lc_bind_prep_enabled() {
+            // SAFETY: `F128` is `#[repr(transparent)]` over `u128` (16-byte
+            // value-compatible with `uint64x2_t`). Storing as `(F128, F128)`
+            // keeps `BindConst` `Send + Sync` cleanly for cross-thread closures.
+            unsafe {
+                let rq: core::arch::aarch64::uint64x2_t = core::mem::transmute(r);
+                let (p0, p1) = crate::field::gf2_128::aarch64::const_prep(rq);
+                Some((core::mem::transmute(p0), core::mem::transmute(p1)))
+            }
+        } else {
+            None
+        };
+        Self {
+            r,
+            #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+            prep,
+        }
+    }
+
+    #[inline(always)]
+    fn bind(self, lo: F128, hi: F128) -> F128 {
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        if let Some((p0, p1)) = self.prep {
+            unsafe {
+                let lo_q: core::arch::aarch64::uint64x2_t = core::mem::transmute(lo);
+                let hi_q: core::arch::aarch64::uint64x2_t = core::mem::transmute(hi);
+                let p = (
+                    core::mem::transmute::<F128, core::arch::aarch64::uint64x2_t>(p0),
+                    core::mem::transmute::<F128, core::arch::aarch64::uint64x2_t>(p1),
+                );
+                let diff = core::arch::aarch64::veorq_u64(hi_q, lo_q);
+                return core::mem::transmute(
+                    crate::field::gf2_128::aarch64::mul_const_prep_xor(p, diff, lo_q),
+                );
+            }
+        }
+        lo + self.r * (hi + lo)
+    }
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn ranked_lincheck_eq_pair_enabled(
     m: usize,
@@ -1011,7 +1071,7 @@ fn ranked_lincheck_eq_pair_enabled(
         && k_skip == 6
         && useful_bits == 15_409
         && outer_len == 18
-        && rayon::current_num_threads() == 10
+        && (rayon::current_num_threads() == 10 || lc_bind_prep_enabled())
         && *ON
 }
 
@@ -1451,9 +1511,10 @@ fn sumcheck_round_eval_par(c: &[F128], z: &[F128], par_min: usize) -> (F128, F12
 fn sumcheck_bind_top_in_place_par(v: &mut Vec<F128>, r: F128, par_min: usize) {
     use rayon::prelude::*;
     let half = v.len() / 2;
+    let bc = BindConst::new(r);
     if half < par_min {
         for i in 0..half {
-            v[i] = v[i] + r * (v[i + half] + v[i]);
+            v[i] = bc.bind(v[i], v[i + half]);
         }
     } else {
         let (lo, hi) = v.split_at_mut(half);
@@ -1461,7 +1522,7 @@ fn sumcheck_bind_top_in_place_par(v: &mut Vec<F128>, r: F128, par_min: usize) {
         lo.par_iter_mut()
             .zip(hi.par_iter())
             .for_each(|(lo_i, &hi_i)| {
-                *lo_i = *lo_i + r * (hi_i + *lo_i);
+                *lo_i = bc.bind(*lo_i, hi_i);
             });
     }
     v.truncate(half);
@@ -1513,14 +1574,15 @@ fn sumcheck_bind_both_and_eval_next(
     let (zq0, zq1) = z_lo.split_at_mut(half2);
     let (zq2, zq3) = z_hi.split_at(half2);
 
+    let bc = BindConst::new(r);
     let (e1, einf) = if par_min == usize::MAX {
         let mut e1 = crate::field::F256Unreduced::ZERO;
         let mut einf = crate::field::F256Unreduced::ZERO;
         for i in 0..half2 {
-            let lo = cq0[i] + r * (cq2[i] + cq0[i]);
-            let hi = cq1[i] + r * (cq3[i] + cq1[i]);
-            let zlo = zq0[i] + r * (zq2[i] + zq0[i]);
-            let zhi = zq1[i] + r * (zq3[i] + zq1[i]);
+            let lo = bc.bind(cq0[i], cq2[i]);
+            let hi = bc.bind(cq1[i], cq3[i]);
+            let zlo = bc.bind(zq0[i], zq2[i]);
+            let zhi = bc.bind(zq1[i], zq3[i]);
             cq0[i] = lo;
             cq1[i] = hi;
             zq0[i] = zlo;
@@ -1533,10 +1595,10 @@ fn sumcheck_bind_both_and_eval_next(
         let mut e1 = F128::ZERO;
         let mut einf = F128::ZERO;
         for i in 0..half2 {
-            let lo = cq0[i] + r * (cq2[i] + cq0[i]);
-            let hi = cq1[i] + r * (cq3[i] + cq1[i]);
-            let zlo = zq0[i] + r * (zq2[i] + zq0[i]);
-            let zhi = zq1[i] + r * (zq3[i] + zq1[i]);
+            let lo = bc.bind(cq0[i], cq2[i]);
+            let hi = bc.bind(cq1[i], cq3[i]);
+            let zlo = bc.bind(zq0[i], zq2[i]);
+            let zhi = bc.bind(zq1[i], zq3[i]);
             cq0[i] = lo;
             cq1[i] = hi;
             zq0[i] = zlo;
@@ -1555,10 +1617,10 @@ fn sumcheck_bind_both_and_eval_next(
             .zip(zq2.par_iter())
             .zip(zq3.par_iter())
             .map(|(((((((c0, c1), c2), c3), z0), z1), z2), z3)| {
-                let lo = *c0 + r * (*c2 + *c0);
-                let hi = *c1 + r * (*c3 + *c1);
-                let zlo = *z0 + r * (*z2 + *z0);
-                let zhi = *z1 + r * (*z3 + *z1);
+                let lo = bc.bind(*c0, *c2);
+                let hi = bc.bind(*c1, *c3);
+                let zlo = bc.bind(*z0, *z2);
+                let zhi = bc.bind(*z1, *z3);
                 *c0 = lo;
                 *c1 = hi;
                 *z0 = zlo;
@@ -1666,6 +1728,7 @@ fn sumcheck_bind_both_eval_next_caller_first(
         }
         None => zs_ptr,
     };
+    let bc = BindConst::new(r);
     let n_chunks = half2.div_ceil(LC_SC_CF_CHUNK);
     let parts: Vec<std::sync::OnceLock<_>> = (0..n_chunks).map(|_| std::sync::OnceLock::new()).collect();
     crate::epool::run_caller_first_chunks(n_chunks, &|ci: usize| {
@@ -1680,10 +1743,10 @@ fn sumcheck_bind_both_eval_next_caller_first(
             // and no chunk writes a lane at or past `half` (the only other
             // lanes read). With `z_dst`, writes go to the other buffer.
             unsafe {
-                let lo_v = *c.add(i) + r * (*c.add(i + half) + *c.add(i));
-                let hi_v = *c.add(i + half2) + r * (*c.add(i + half + half2) + *c.add(i + half2));
-                let zlo = *zs.add(i) + r * (*zs.add(i + half) + *zs.add(i));
-                let zhi = *zs.add(i + half2) + r * (*zs.add(i + half + half2) + *zs.add(i + half2));
+                let lo_v = bc.bind(*c.add(i), *c.add(i + half));
+                let hi_v = bc.bind(*c.add(i + half2), *c.add(i + half + half2));
+                let zlo = bc.bind(*zs.add(i), *zs.add(i + half));
+                let zhi = bc.bind(*zs.add(i + half2), *zs.add(i + half + half2));
                 *c.add(i) = lo_v;
                 *c.add(i + half2) = hi_v;
                 *zd.add(i) = zlo;
@@ -1723,13 +1786,14 @@ fn sumcheck_bind_both_into_and_eval_next_serial(
     let (zq2, zq3) = z_hi.split_at(half2);
     let (zd0, zd1) = z_dst.split_at_mut(half2);
 
+    let bc = BindConst::new(r);
     let mut e1 = crate::field::F256Unreduced::ZERO;
     let mut einf = crate::field::F256Unreduced::ZERO;
     for i in 0..half2 {
-        let lo = cq0[i] + r * (cq2[i] + cq0[i]);
-        let hi = cq1[i] + r * (cq3[i] + cq1[i]);
-        let zlo = zq0[i] + r * (zq2[i] + zq0[i]);
-        let zhi = zq1[i] + r * (zq3[i] + zq1[i]);
+        let lo = bc.bind(cq0[i], cq2[i]);
+        let hi = bc.bind(cq1[i], cq3[i]);
+        let zlo = bc.bind(zq0[i], zq2[i]);
+        let zhi = bc.bind(zq1[i], zq3[i]);
         cq0[i] = lo;
         cq1[i] = hi;
         zd0[i] = zlo;

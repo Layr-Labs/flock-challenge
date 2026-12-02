@@ -46,6 +46,49 @@ use crate::zerocheck::univariate_skip::{SplitEqGhash, build_eq, pack_bits};
 
 mod kernels;
 
+/// Kill switch for the Wave 5 zerocheck serial & tri-weigh optimizations
+/// (`FLOCK_NO_ZC_SERIAL_OPT=1` restores scalar `tri_weigh`, mutexed `tri0`
+/// tail claims, zero-filled partials, scalar R1 C `quad`/recovery/bank-scale,
+/// and heap `r_next` vectors).
+#[inline(always)]
+pub(crate) fn zc_serial_opt_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_SERIAL_OPT").is_none())
+}
+
+#[inline]
+pub(crate) fn scale_f128_slice_inplace(dst: &mut [F128], c: F128) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    if zc_serial_opt_enabled() {
+        // SAFETY: `target_feature = "aes"` is enabled by cfg.
+        unsafe { kernels::aarch64::scale_slice_inplace_neon(dst, c) };
+        return;
+    }
+    for v in dst {
+        *v *= c;
+    }
+}
+
+#[inline]
+pub(crate) fn xor_mul_f128_slice<const OVERWRITE: bool>(dst: &mut [F128], src: &[F128], c: F128) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    if zc_serial_opt_enabled() {
+        // SAFETY: `target_feature = "aes"` is enabled by cfg and slice lengths match.
+        unsafe { kernels::aarch64::xor_mul_const_slice_neon::<OVERWRITE>(dst, src, c) };
+        return;
+    }
+    if OVERWRITE {
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d = c * s;
+        }
+    } else {
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d += c * s;
+        }
+    }
+}
+
 /// Pure selector for the Apple/AES inverse-reuse micro-candidate. Only the
 /// literal value `"1"` disables it; every other value keeps the candidate on.
 #[inline(always)]
@@ -3950,7 +3993,11 @@ fn fold2_compact_and_round45_into_packed_b(
     // Weight each kernel output once. The odd-lane terms are shared by the
     // round-4 result and round-5 lookahead; kappa is common to all chunks and
     // can be applied after summing their even-lane terms.
-    let mut partials: Vec<[F128; 8]> = vec![[F128::ZERO; 8]; hi_size];
+    let mut partials: Vec<[F128; 8]> = if zc_serial_opt_enabled() {
+        crate::alloc_uninit_vec(hi_size)
+    } else {
+        vec![[F128::ZERO; 8]; hi_size]
+    };
     let a_base = crate::epool::SyncPtr(a_out.as_mut_ptr());
     let b_base = crate::epool::SyncPtr(b_out.as_mut_ptr());
     let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
@@ -4722,7 +4769,11 @@ pub(crate) fn fold2_plain_and_round67_into(
     // Per-chunk `[p1_even, pinf_even, p1_odd, pinf_odd, W0'', W3'', W4'',
     // W5'']`, eq_hi-weighted after the κ recombination below.
     let partials: Vec<[F128; 8]> = if hetero {
-        let mut partials: Vec<[F128; 8]> = vec![[F128::ZERO; 8]; hi_size];
+        let mut partials: Vec<[F128; 8]> = if zc_serial_opt_enabled() {
+        crate::alloc_uninit_vec(hi_size)
+    } else {
+        vec![[F128::ZERO; 8]; hi_size]
+    };
         let a_base = crate::epool::SyncPtr(a_out.as_mut_ptr());
         let b_base = crate::epool::SyncPtr(b_out.as_mut_ptr());
         let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
@@ -5084,8 +5135,28 @@ fn tri0_gpu_queue(
     let weigh = weigh.filter(|_| !calibration);
     let force = if calibration { 0 } else { crate::gpu_commit::gpu_zc_t0_force().min(job.offer()) };
     let carry = !calibration && force == 0 && crate::gpu_commit::gpu_zc_t0_carry_enabled();
-    let claims = std::sync::Mutex::new((0usize, hi_size, 0usize));
+    let offer = job.offer().min(hi_size);
+    let fast_tail = !calibration && force == 0 && offer < hi_size && zc_serial_opt_enabled();
+    let cpu_tail = std::sync::atomic::AtomicUsize::new(if fast_tail { hi_size } else { offer });
+    let claims = std::sync::Mutex::new((0usize, if fast_tail { offer } else { hi_size }, 0usize));
     crate::epool::run_hetero_chunks(hi_size, |_| {
+        if fast_tail {
+            let mut cur = cpu_tail.load(std::sync::atomic::Ordering::Relaxed);
+            while cur > offer {
+                match cpu_tail.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        body(cur - 1);
+                        return;
+                    }
+                    Err(next) => cur = next,
+                }
+            }
+        }
         let (x_hi, from_gpu) = {
             let mut g = crate::lock_spin(&claims).unwrap_or_else(|e| e.into_inner());
             assert!(g.0 < g.1, "tri pass 0 claim queue overrun");
@@ -5184,6 +5255,11 @@ fn tri_weight_workers_enabled() -> bool {
 /// products).
 #[inline]
 fn tri_weigh(eq_h: F128, v: [F128; 26]) -> [F128; 26] {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    if zc_serial_opt_enabled() {
+        // SAFETY: `target_feature = "aes"` is enabled by cfg.
+        return unsafe { kernels::aarch64::tri_weigh_aarch64(eq_h, v) };
+    }
     let mut w = v;
     for x in w.iter_mut() {
         *x = eq_h * *x;
@@ -5668,7 +5744,11 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
         (vec![chunk(&a_in, &b_in, a_out, b_out)], false)
     } else if zc_tri_caller_first_enabled() {
         // The `par_chunks_mut(chunk_out)` grid below: `hi_size` chunks.
-        let mut partials: Vec<[F128; 26]> = vec![[F128::ZERO; 26]; hi_size];
+        let mut partials: Vec<[F128; 26]> = if zc_serial_opt_enabled() {
+            crate::alloc_uninit_vec(hi_size)
+        } else {
+            vec![[F128::ZERO; 26]; hi_size]
+        };
         let a_base = crate::epool::SyncPtr(a_out.as_mut_ptr());
         let b_base = crate::epool::SyncPtr(b_out.as_mut_ptr());
         let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());

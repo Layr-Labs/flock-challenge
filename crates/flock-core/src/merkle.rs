@@ -791,6 +791,59 @@ enum SubtreeMode {
     CallerFirst,
 }
 
+/// Hash one aligned `sub_leaves`-wide subtree of 128-byte BLAKE3 leaves
+/// directly into disjoint level slices of `tree_ptr` (leaves at
+/// `[leaf_start, leaf_start + sub_leaves)` and every parent level up to the
+/// subtree root), with zero copies and zero nested Rayon/epool dispatch.
+///
+/// # Safety
+/// - `num_leaves` and `sub_leaves` must be non-zero powers of two with
+///   `sub_leaves <= num_leaves`, `leaf_start % sub_leaves == 0`, and
+///   `leaf_start + sub_leaves <= num_leaves`.
+/// - `data.len()` must equal `sub_leaves * 128`.
+/// - `tree_ptr` must point to a flat tree of `2 * num_leaves - 1` `Hash`
+///   slots, and the caller must exclusively own this subtree's disjoint node
+///   ranges at every level `0..=sub_leaves.trailing_zeros()`.
+#[inline]
+pub(crate) unsafe fn hash_blake3_leaf128_subtree_into(
+    tree_ptr: *mut Hash,
+    num_leaves: usize,
+    leaf_start: usize,
+    sub_leaves: usize,
+    data: &[u8],
+) {
+    debug_assert!(num_leaves.is_power_of_two() && num_leaves > 0);
+    debug_assert!(sub_leaves.is_power_of_two() && sub_leaves > 0 && sub_leaves <= num_leaves);
+    debug_assert_eq!(leaf_start % sub_leaves, 0);
+    debug_assert!(leaf_start + sub_leaves <= num_leaves);
+    debug_assert_eq!(data.len(), sub_leaves * 128);
+    unsafe {
+        let leaves = core::slice::from_raw_parts_mut(tree_ptr.add(leaf_start), sub_leaves);
+        let batched = blake3_hash_many_leaves(data, 128, leaves);
+        debug_assert!(batched);
+        let mut read_level_start = 0usize;
+        let mut read_level_len = num_leaves;
+        let mut local_start = leaf_start;
+        let mut local_len = sub_leaves;
+        while local_len > 1 {
+            let write_level_start = read_level_start + read_level_len;
+            let read = core::slice::from_raw_parts(
+                tree_ptr.add(read_level_start + local_start).cast::<u8>(),
+                local_len * 32,
+            );
+            let write = core::slice::from_raw_parts_mut(
+                tree_ptr.add(write_level_start + (local_start >> 1)),
+                local_len >> 1,
+            );
+            blake3_hash_many_parents(read, write);
+            read_level_start = write_level_start;
+            read_level_len >>= 1;
+            local_start >>= 1;
+            local_len >>= 1;
+        }
+    }
+}
+
 fn merkle_tree_into_subtrees_impl(
     mut tree: Vec<Hash>,
     data: &[u8],
@@ -821,6 +874,18 @@ fn merkle_tree_into_subtrees_impl(
         // that level; the reads at level `l` cover only this claim's level
         // `l - 1` range, written earlier by this same claim. Ranges of
         // distinct claims are pairwise disjoint and in bounds.
+        if leaf_size == 128 {
+            unsafe {
+                hash_blake3_leaf128_subtree_into(
+                    base.ptr(),
+                    num_leaves,
+                    leaf_start,
+                    sub_leaves,
+                    &data[leaf_start * 128..(leaf_start + sub_leaves) * 128],
+                );
+            }
+            return;
+        }
         unsafe {
             let leaves =
                 core::slice::from_raw_parts_mut(base.ptr().add(leaf_start), sub_leaves);

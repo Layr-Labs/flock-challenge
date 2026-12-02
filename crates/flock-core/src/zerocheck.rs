@@ -1070,7 +1070,8 @@ fn prove_packed_padded_inner<C: Challenger>(
         // state, replacing the T3 reconstruction *and* tail iteration i = 1.
         let t_k = std::time::Instant::now();
         let n_groups = compact_mlv.len() / 2;
-        let mut r_next4 = vec![F128::ONE; n_mlv - 2];
+        let mut r_next4_buf = [F128::ONE; 32];
+        let r_next4 = &mut r_next4_buf[..n_mlv - 2];
         r_next4[1..].copy_from_slice(&r[k_skip + 3..]);
         // Unpinned: these become the loop-round arm's no-copy wrap targets
         // next round, and the pinned slots already carry process-lifetime
@@ -1122,7 +1123,8 @@ fn prove_packed_padded_inner<C: Challenger>(
             // writes become one 512 MiB read + 128 MiB write.
             let t_c = std::time::Instant::now();
             let quarter = n_groups / 4;
-            let mut r_next6 = vec![F128::ONE; n_mlv - 4];
+            let mut r_next6_buf = [F128::ONE; 32];
+            let r_next6 = &mut r_next6_buf[..n_mlv - 4];
             r_next6[1..].copy_from_slice(&r[k_skip + 5..]);
             // Unpinned for the same reason as the K outputs above.
             let mut a2_out = crate::scratch::take_f128_unpinned(quarter);
@@ -1185,7 +1187,8 @@ fn prove_packed_padded_inner<C: Challenger>(
                     let k = mlv_rhos.len();
                     let out_n = cur_a.len() / 8;
                     let l = out_n.trailing_zeros() as usize;
-                    let mut r_nx = vec![F128::ONE; l];
+                    let mut r_nx_buf = [F128::ONE; 32];
+                    let r_nx = &mut r_nx_buf[..l];
                     r_nx[1..].copy_from_slice(&r[r.len() - l + 1..]);
                     let mut na = crate::scratch::take_f128_unpinned(out_n);
                     let mut nb = crate::scratch::take_f128_unpinned(out_n);
