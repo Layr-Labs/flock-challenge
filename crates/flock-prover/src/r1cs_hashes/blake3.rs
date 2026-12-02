@@ -2560,6 +2560,11 @@ pub(crate) mod witgen_simd {
         direct_wide: bool,
         dz: *mut u32,
         qz: [V4; 3],
+        /// Direct non-temporal line form (`Z_ASC_NT_LINES`): `held` carries
+        /// the per-block rows of the first three groups of a 64-byte line
+        /// until the fourth group completes it.
+        direct_nt: bool,
+        held: [V4; 12],
     }
 
     impl W32 {
@@ -2579,6 +2584,26 @@ pub(crate) mod witgen_simd {
                 direct_wide: false,
                 dz: core::ptr::null_mut(),
                 qz: [z; 3],
+                direct_nt: false,
+                held: [z; 12],
+            }
+        }
+
+        #[inline(always)]
+        fn at_direct_nt(dz: *mut u32, pending: V4, held0: [V4; 4]) -> Self {
+            let z = unsafe { vdupq_n_u32(0) };
+            let mut held = [z; 12];
+            held[..4].copy_from_slice(&held0);
+            Self {
+                pending,
+                stage: core::ptr::null_mut(),
+                paired: false,
+                even: z,
+                direct_wide: false,
+                dz,
+                qz: [z; 3],
+                direct_nt: true,
+                held,
             }
         }
 
@@ -2593,13 +2618,48 @@ pub(crate) mod witgen_simd {
                 direct_wide: true,
                 dz,
                 qz: [z; 3],
+                direct_nt: false,
+                held: [z; 12],
             }
         }
 
         #[inline(always)]
         unsafe fn emit<const WORD: usize>(&mut self, v: V4) {
             unsafe {
-                if self.direct_wide {
+                if self.direct_nt {
+                    if WORD >= 36 && WORD < 480 {
+                        if WORD % 4 < 3 {
+                            self.qz[WORD % 4] = v;
+                        } else {
+                            let (r0, r1, r2, r3) = tr4(self.qz[0], self.qz[1], self.qz[2], v);
+                            // Group slot within its 16-word line; the slot-0
+                            // group was parked in `held[0..4]` (prologue for
+                            // the first line, here for the rest).
+                            match (WORD / 4) % 4 {
+                                0 => self.held[0..4].copy_from_slice(&[r0, r1, r2, r3]),
+                                1 => self.held[4..8].copy_from_slice(&[r0, r1, r2, r3]),
+                                2 => self.held[8..12].copy_from_slice(&[r0, r1, r2, r3]),
+                                _ => {
+                                    let h = &self.held;
+                                    store_line_nt::<WORD>(
+                                        self.dz,
+                                        [h[0], h[1], h[2], h[3]],
+                                        [h[4], h[5], h[6], h[7]],
+                                        [h[8], h[9], h[10], h[11]],
+                                        [r0, r1, r2, r3],
+                                    );
+                                }
+                            }
+                        }
+                    } else if WORD == 480 {
+                        self.even = v;
+                    } else {
+                        debug_assert_eq!(WORD, LAST_WORD);
+                        let zero = vdupq_n_u32(0);
+                        let (r0, r1, r2, r3) = tr4(self.even, v, zero, zero);
+                        store_group_pair_nt::<480>(self.dz, [r0, r1, r2, r3], [zero; 4]);
+                    }
+                } else if self.direct_wide {
                     if WORD >= 36 && WORD < 480 {
                         if WORD % 4 < 3 {
                             self.qz[WORD % 4] = v;
@@ -3311,6 +3371,45 @@ pub(crate) mod witgen_simd {
         }
     }
 
+    /// Two adjacent word groups (`START`, `START + 4`, `START % 8 == 0`) of
+    /// a four-block scratch as one non-temporal 32-byte pair per block;
+    /// `a[j]` / `b[j]` are block `j`'s four words of each group.
+    #[inline(always)]
+    unsafe fn store_group_pair_nt<const WORD: usize>(dst: *mut u32, a: [V4; 4], b: [V4; 4]) {
+        unsafe {
+            let start = WORD & !7;
+            store_nt_pair(a[0], b[0], dst.add(start));
+            store_nt_pair(a[1], b[1], dst.add(U32_PER_BLOCK + start));
+            store_nt_pair(a[2], b[2], dst.add(2 * U32_PER_BLOCK + start));
+            store_nt_pair(a[3], b[3], dst.add(3 * U32_PER_BLOCK + start));
+        }
+    }
+
+    /// One whole 64-byte line (the four word groups at `WORD & !15`) of each
+    /// of the four block rows, non-temporal. Per block the two 32-byte
+    /// halves go out back to back in ascending address order, so a line is
+    /// complete (and can be combined) before the next one is opened.
+    #[inline(always)]
+    unsafe fn store_line_nt<const WORD: usize>(
+        dst: *mut u32,
+        g0: [V4; 4],
+        g1: [V4; 4],
+        g2: [V4; 4],
+        g3: [V4; 4],
+    ) {
+        unsafe {
+            let start = WORD & !15;
+            store_nt_pair(g0[0], g1[0], dst.add(start));
+            store_nt_pair(g2[0], g3[0], dst.add(start + 8));
+            store_nt_pair(g0[1], g1[1], dst.add(U32_PER_BLOCK + start));
+            store_nt_pair(g2[1], g3[1], dst.add(U32_PER_BLOCK + start + 8));
+            store_nt_pair(g0[2], g1[2], dst.add(2 * U32_PER_BLOCK + start));
+            store_nt_pair(g2[2], g3[2], dst.add(2 * U32_PER_BLOCK + start + 8));
+            store_nt_pair(g0[3], g1[3], dst.add(3 * U32_PER_BLOCK + start));
+            store_nt_pair(g2[3], g3[3], dst.add(3 * U32_PER_BLOCK + start + 8));
+        }
+    }
+
     /// Paired a/b bit-stream writer: the [`W32::push`] contract applied to
     /// both streams at once (their field boundaries are identical).
     struct W32Pair {
@@ -3695,7 +3794,11 @@ pub(crate) mod witgen_simd {
     ) {
         unsafe {
             if ab_rebuild_enabled() {
-                build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, WZ, true, true, false, false, false>(inputs, z, a, b, sa, sb)
+                if WZ && z_asc_direct_io_enabled() {
+                    build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, WZ, true, true, false, false, WZ>(inputs, z, a, b, sa, sb)
+                } else {
+                    build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, WZ, true, true, false, false, false>(inputs, z, a, b, sa, sb)
+                }
             } else {
                 build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, false, false, false, false, false, false>(inputs, z, a, b, sa, sb)
             }
@@ -3708,6 +3811,22 @@ pub(crate) mod witgen_simd {
     /// from the G stream): any value of `FLOCK_NO_WITGEN_AB_REBUILD` keeps
     /// the incumbent per-word stage stores and the full scratch copy. Read
     /// once per process. Same z, a, b and scratch bytes either way.
+    /// Kill switch for the direct-IO ascending-order z rows of the ranked
+    /// z-only quad builder (no `za` stack stage; whole 64-byte lines written
+    /// in ascending address order): any value of `FLOCK_NO_ZASC_DIRECT_IO`
+    /// keeps the staged `dump_range_lines_nt` drain. Read once per process.
+    /// Same z bytes either way.
+    fn z_asc_direct_io_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZASC_DIRECT_IO").is_none())
+    }
+
+    /// Direct-IO z rows of the ranked form: `true` stores them
+    /// non-temporally, a whole 64-byte line per block at a time (see
+    /// [`store_line_nt`]); `false` (default) uses ordinary stores in
+    /// ascending order ([`store_group_rows`]).
+    const Z_ASC_NT_LINES: bool = false;
+
     fn ab_rebuild_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("FLOCK_NO_WITGEN_AB_REBUILD").is_none())
@@ -3948,7 +4067,7 @@ pub(crate) mod witgen_simd {
     ) {
         const {
             assert!(!ZPLAIN || WZ);
-            assert!(!WIDE_STORES || (DIRECT_SCRATCH && PRIMED) || (WZ && ZPLAIN));
+            assert!(!WIDE_STORES || (DIRECT_SCRATCH && PRIMED) || WZ);
             assert!(!MEM || WZ || (SCRATCH && COPY));
             assert!(!DIRECT_SCRATCH || (!WZ && SCRATCH && COPY));
             assert!(!(WZ && SCRATCH));
@@ -4113,22 +4232,41 @@ pub(crate) mod witgen_simd {
                 m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12],
                 m[13], m[14], m[15], tlo, thi, blen, flags,
             ];
-            let zplain_direct = WZ && ZPLAIN && WIDE_STORES;
-            if (DIRECT_SCRATCH && PRIMED && WIDE_STORES) || zplain_direct {
+            let znt_direct = WZ && !ZPLAIN && WIDE_STORES && Z_ASC_NT_LINES;
+            let zplain_direct = WZ && WIDE_STORES && !znt_direct;
+            macro_rules! chain_w {
+                (0) => {
+                    vorrq_u32(one, vshlq_n_u32::<1>(chain[0]))
+                };
+                ($k:literal) => {
+                    vorrq_u32(vshrq_n_u32::<31>(chain[$k - 1]), vshlq_n_u32::<1>(chain[$k]))
+                };
+            }
+            let mut nt_held = [zero; 4];
+            if znt_direct {
+                // Line 1 (words 16..32) now, whole; group 8 (words 32..36)
+                // is parked for the first stream line. Line 0 (cv, out_lo)
+                // goes out whole after G.
+                let (a0, a1, a2, a3) = tr4(chain_w!(0), chain_w!(1), chain_w!(2), chain_w!(3));
+                let (b0, b1, b2, b3) = tr4(chain_w!(4), chain_w!(5), chain_w!(6), chain_w!(7));
+                let (c0, c1, c2, c3) = tr4(chain_w!(8), chain_w!(9), chain_w!(10), chain_w!(11));
+                let (d0, d1, d2, d3) = tr4(chain_w!(12), chain_w!(13), chain_w!(14), chain_w!(15));
+                store_line_nt::<16>(
+                    z,
+                    [a0, a1, a2, a3],
+                    [b0, b1, b2, b3],
+                    [c0, c1, c2, c3],
+                    [d0, d1, d2, d3],
+                );
+                let (h0, h1, h2, h3) = tr4(chain_w!(16), chain_w!(17), chain_w!(18), chain_w!(19));
+                nt_held = [h0, h1, h2, h3];
+            } else if (DIRECT_SCRATCH && PRIMED && WIDE_STORES) || zplain_direct {
                 // Direct-IO wide form: write cv_v[0..8] and shifted chain[0..20]
                 // straight to `sa`/`z` via `store_group_rows`, never touching
                 // the `za`/`bs` stack stages.
                 let direct_dst = if WZ { z } else { sa };
                 store_group_rows::<0>(direct_dst, cv_v[0], cv_v[1], cv_v[2], cv_v[3]);
                 store_group_rows::<4>(direct_dst, cv_v[4], cv_v[5], cv_v[6], cv_v[7]);
-                macro_rules! chain_w {
-                    (0) => {
-                        vorrq_u32(one, vshlq_n_u32::<1>(chain[0]))
-                    };
-                    ($k:literal) => {
-                        vorrq_u32(vshrq_n_u32::<31>(chain[$k - 1]), vshlq_n_u32::<1>(chain[$k]))
-                    };
-                }
                 store_group_rows::<16>(direct_dst, chain_w!(0), chain_w!(1), chain_w!(2), chain_w!(3));
                 store_group_rows::<20>(direct_dst, chain_w!(4), chain_w!(5), chain_w!(6), chain_w!(7));
                 store_group_rows::<24>(direct_dst, chain_w!(8), chain_w!(9), chain_w!(10), chain_w!(11));
@@ -4176,6 +4314,8 @@ pub(crate) mod witgen_simd {
             let pending_bit = vshrq_n_u32::<31>(flags);
             let mut wz = if zplain_direct {
                 W32::at_direct_wide(z, pending_bit)
+            } else if znt_direct {
+                W32::at_direct_nt(z, pending_bit, nt_held)
             } else {
                 W32::at_paired(za, pending_bit, PAIR_STAGE_STORES)
             };
@@ -4314,14 +4454,37 @@ pub(crate) mod witgen_simd {
                         vst1q_u32(za.add(w) as *mut u32, zero);
                     }
                 }
-            } else if !zplain_direct {
+            } else if !zplain_direct && !znt_direct {
                 // The sparse tail publisher reads words 480..483 only.
                 vst1q_u32(za.add(ZERO_FILL_WORD) as *mut u32, zero);
                 vst1q_u32(za.add(ZERO_FILL_WORD + 1) as *mut u32, zero);
             }
 
             // ---- out_lo slot, words 8..16 (z = a) ----
-            if (DIRECT_SCRATCH && PRIMED && WIDE_STORES) || zplain_direct {
+            if znt_direct {
+                // Line 0 of every block, whole: cv then out_lo.
+                let (a0, a1, a2, a3) = tr4(cvw!(0), cvw!(1), cvw!(2), cvw!(3));
+                let (b0, b1, b2, b3) = tr4(cvw!(4), cvw!(5), cvw!(6), cvw!(7));
+                let (c0, c1, c2, c3) = tr4(
+                    veorq_u32(state[0], state[8]),
+                    veorq_u32(state[1], state[9]),
+                    veorq_u32(state[2], state[10]),
+                    veorq_u32(state[3], state[11]),
+                );
+                let (d0, d1, d2, d3) = tr4(
+                    veorq_u32(state[4], state[12]),
+                    veorq_u32(state[5], state[13]),
+                    veorq_u32(state[6], state[14]),
+                    veorq_u32(state[7], state[15]),
+                );
+                store_line_nt::<0>(
+                    z,
+                    [a0, a1, a2, a3],
+                    [b0, b1, b2, b3],
+                    [c0, c1, c2, c3],
+                    [d0, d1, d2, d3],
+                );
+            } else if (DIRECT_SCRATCH && PRIMED && WIDE_STORES) || zplain_direct {
                 let direct_dst = if WZ { z } else { sa };
                 store_group_rows::<8>(
                     direct_dst,
@@ -4345,7 +4508,9 @@ pub(crate) mod witgen_simd {
             }
 
             // ---- drain ----
-            if zplain_direct {
+            if znt_direct {
+                // Every word 0..488 of each row was stored above, tail included.
+            } else if zplain_direct {
                 // Words 480..483 were written by `wz.finish()`; zero words 484..488 directly.
                 store_group_rows::<484>(z, zero, zero, zero, zero);
             } else if WZ && ZPLAIN {
