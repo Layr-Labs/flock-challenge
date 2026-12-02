@@ -7656,9 +7656,31 @@ mod l1_l2_ntt {
     }
 
     #[inline(always)]
-    unsafe fn fused3_prepared_absorb_q(v: &mut [uint64x2_t; 8], t: &[Prep; 7]) {
+    unsafe fn load_prep_off<const OFF: usize>(tp: *const u8) -> Prep {
+        let (a, b): (uint64x2_t, uint64x2_t);
+        unsafe {
+            // Omit `pure` so LICM does not hoist stage-3 twiddle loads out of
+            // the 8-lane loop in `radix8_staged_gen` (which would pin 8 Q-regs).
+            core::arch::asm!(
+                "ldp {a:q}, {b:q}, [{p}, #{off}]",
+                p = in(reg) tp,
+                a = out(vreg) a,
+                b = out(vreg) b,
+                off = const OFF,
+                options(readonly, nostack, preserves_flags),
+            );
+        }
+        (a, b)
+    }
+
+    #[inline(always)]
+    unsafe fn fused3_prepared_absorb_q<const STREAM_T36: bool>(
+        v: &mut [uint64x2_t; 8],
+        t: &[Prep; 7],
+    ) {
         unsafe {
             let [x0, x1, x2, x3, x4, x5, x6, x7] = *v;
+            let tp = t.as_ptr().cast::<u8>();
             let u0 = fused_pmull_hi_acc(fused_pmull_lo_acc(x0, x4, t[0].0), x4, t[0].0);
             let p0 = cross_sum_q(x4, t[0].1);
             let u1 = fused_pmull_hi_acc(fused_pmull_lo_acc(x1, x5, t[0].0), x5, t[0].0);
@@ -7675,16 +7697,20 @@ mod l1_l2_ntt {
             let m5 = fused_pmull_hi_acc(fused_pmull_lo_acc(p1, r7, t[2].1), r7, t[2].1);
             let u5b = fold_x64_plus_into(l5, m5, x5);
             let r7b = veorq_u64(r7, u5b);
-            let (o0, o1) = three_fold(u0b, u1b, t[3], q0);
-            let l2 = fused_pmull_hi_acc(fused_pmull_lo_acc(u0b, r3, t[4].0), r3, t[4].0);
-            let m2 = fused_pmull_hi_acc(fused_pmull_lo_acc(q0, r3, t[4].1), r3, t[4].1);
+            let t3_pair = if STREAM_T36 { load_prep_off::<96>(tp) } else { t[3] };
+            let (o0, o1) = three_fold(u0b, u1b, t3_pair, q0);
+            let t4_pair = if STREAM_T36 { load_prep_off::<128>(tp) } else { t[4] };
+            let l2 = fused_pmull_hi_acc(fused_pmull_lo_acc(u0b, r3, t4_pair.0), r3, t4_pair.0);
+            let m2 = fused_pmull_hi_acc(fused_pmull_lo_acc(q0, r3, t4_pair.1), r3, t4_pair.1);
             let o2 = fold_x64_plus_into(l2, m2, u2);
             let o3 = veorq_u64(r3, o2);
-            let l4 = fused_pmull_hi_acc(fused_pmull_lo_acc(u4p, u5b, t[5].0), u5b, t[5].0);
-            let m4 = fused_pmull_hi_acc(fused_pmull_lo_acc(q4, u5b, t[5].1), u5b, t[5].1);
+            let t5_pair = if STREAM_T36 { load_prep_off::<160>(tp) } else { t[5] };
+            let l4 = fused_pmull_hi_acc(fused_pmull_lo_acc(u4p, u5b, t5_pair.0), u5b, t5_pair.0);
+            let m4 = fused_pmull_hi_acc(fused_pmull_lo_acc(q4, u5b, t5_pair.1), u5b, t5_pair.1);
             let o4 = fold_x64_plus_into(l4, m4, x4);
             let o5 = veorq_u64(u5b, o4);
-            let (o6, o7) = three_fold(r6b, r7b, t[6], q4);
+            let t6_pair = if STREAM_T36 { load_prep_off::<192>(tp) } else { t[6] };
+            let (o6, o7) = three_fold(r6b, r7b, t6_pair, q4);
             *v = [o0, o1, o2, o3, o4, o5, o6, o7];
         }
     }
@@ -7832,7 +7858,7 @@ mod l1_l2_ntt {
                     if ZERO_ROOT {
                         fused3_zero_root_prepared_q(&mut v, t2, t4, t5, t6);
                     } else {
-                        fused3_prepared_absorb_q(&mut v, p);
+                        fused3_prepared_absorb_q::<true>(&mut v, p);
                     }
                     for i in 0..8usize {
                         vst1q_u64(out_buf.as_mut_ptr().add(i * 8 + lane).cast(), v[i]);
@@ -7972,7 +7998,7 @@ mod l1_l2_ntt {
                         vld1q_u64(lp.add(48).cast()),
                         vld1q_u64(lp.add(56).cast()),
                     ];
-                    fused3_prepared_absorb_q(&mut v, &p);
+                    fused3_prepared_absorb_q::<true>(&mut v, &p);
                     vst1q_u64(lp.cast(), v[0]);
                     vst1q_u64(lp.add(8).cast(), v[1]);
                     vst1q_u64(lp.add(16).cast(), v[2]);
