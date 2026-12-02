@@ -12211,7 +12211,27 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     let open_l0 = || {
         use rayon::prelude::*;
         rayon::join(
-            || merkle_multi_proof_for(l0_tree, l0_block_len, &queries_0),
+            || {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                if matches!(config.merkle_hash, HashKind::Blake3)
+                    && l0_block_len == (1usize << 20)
+                    && l0_row(0).len() == 64
+                    && crate::gpu_commit::l0_merkle_cut3_enabled()
+                {
+                    let leaf_bytes = |leaf: usize| -> &[u8] {
+                        let r = l0_row(leaf);
+                        debug_assert_eq!(r.len(), 64);
+                        unsafe { core::slice::from_raw_parts(r.as_ptr().cast::<u8>(), 1024) }
+                    };
+                    return merkle::merkle_multi_proof_sorted_cut3(
+                        l0_tree,
+                        l0_block_len,
+                        &queries_0,
+                        &leaf_bytes,
+                    );
+                }
+                merkle_multi_proof_for(l0_tree, l0_block_len, &queries_0)
+            },
             || queries_0.par_iter().map(|&q| l0_row(q).to_vec()).collect::<Vec<Vec<F128>>>(),
         )
     };

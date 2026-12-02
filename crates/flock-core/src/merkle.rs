@@ -1086,6 +1086,129 @@ pub fn merkle_multi_proof_sorted(
     multi_proof_from_active(tree, num_leaves, sorted_unique_positions.to_vec())
 }
 
+/// [`merkle_multi_proof_sorted`] for a ranked 1 KiB BLAKE3 tree whose lowest
+/// three levels (0, 1, 2) were omitted during commit (`FLOCK_NO_L0_MERKLE_CUT3`):
+/// siblings at levels `>= 3` are read from `tree`, while siblings at levels
+/// `0, 1, 2` are rebuilt directly from `leaf_bytes(leaf)` using the batched
+/// BLAKE3 leaf/parent kernels. Emits the exact same sibling sequence bitwise.
+pub fn merkle_multi_proof_sorted_cut3<'a>(
+    tree: &[Hash],
+    num_leaves: usize,
+    sorted_unique_positions: &[usize],
+    leaf_bytes: &(impl Fn(usize) -> &'a [u8] + Sync),
+) -> Vec<Hash> {
+    use rayon::prelude::*;
+    assert!(num_leaves.is_power_of_two() && num_leaves >= 8);
+    assert_eq!(tree.len(), 2 * num_leaves - 1);
+    if sorted_unique_positions.is_empty() {
+        return Vec::new();
+    }
+    debug_assert!(sorted_unique_positions.windows(2).all(|w| w[0] < w[1]));
+    let depth = num_leaves.trailing_zeros() as usize;
+    let cap = multi_proof_sibling_bound(sorted_unique_positions.len(), depth);
+    let mut proof = Vec::with_capacity(cap);
+    let mut active = sorted_unique_positions.to_vec();
+
+    // Collect siblings for levels 0, 1, 2 first (preserving exact proof order).
+    let mut cut_sibs: Vec<(u8, usize)> = Vec::with_capacity(active.len() * 3);
+    let mut level_start = 0usize;
+    let mut level_len = num_leaves;
+    for lvl in 0u8..3u8 {
+        let n = active.len();
+        let mut i = 0;
+        let mut w = 0;
+        while i < n {
+            let p = active[i];
+            if i + 1 < n && active[i + 1] == (p ^ 1) {
+                i += 2;
+            } else {
+                cut_sibs.push((lvl, p ^ 1));
+                i += 1;
+            }
+            active[w] = p >> 1;
+            w += 1;
+        }
+        active.truncate(w);
+        level_start += level_len;
+        level_len >>= 1;
+    }
+
+    // Rebuild all level 0/1/2 siblings in parallel from leaf rows.
+    let is_1024 = leaf_bytes(0).len() == 1024;
+    let rebuilt: Vec<Hash> = cut_sibs
+        .par_iter()
+        .map(|&(lvl, pos)| match lvl {
+            0 => {
+                if is_1024 {
+                    let mut h = [[0u8; 32]; 1];
+                    hash_ranked_blake3_leaf_chunk(leaf_bytes(pos), &mut h);
+                    h[0]
+                } else {
+                    hash_leaf(leaf_bytes(pos), HashKind::Blake3)
+                }
+            }
+            1 => {
+                let mut h2 = [[0u8; 32]; 2];
+                let mut out = [[0u8; 32]; 1];
+                if is_1024 {
+                    let mut buf = [0u8; 2048];
+                    buf[0..1024].copy_from_slice(leaf_bytes(pos << 1));
+                    buf[1024..2048].copy_from_slice(leaf_bytes((pos << 1) + 1));
+                    hash_ranked_blake3_leaf_chunk(&buf, &mut h2);
+                } else {
+                    h2[0] = hash_leaf(leaf_bytes(pos << 1), HashKind::Blake3);
+                    h2[1] = hash_leaf(leaf_bytes((pos << 1) + 1), HashKind::Blake3);
+                }
+                hash_ranked_blake3_parent_chunk(&h2, &mut out);
+                out[0]
+            }
+            _ => {
+                let base = pos << 2;
+                let mut h4 = [[0u8; 32]; 4];
+                let mut h2 = [[0u8; 32]; 2];
+                let mut out = [[0u8; 32]; 1];
+                if is_1024 {
+                    let mut buf = [0u8; 4096];
+                    for k in 0..4usize {
+                        buf[k * 1024..(k + 1) * 1024].copy_from_slice(leaf_bytes(base + k));
+                    }
+                    hash_ranked_blake3_leaf_chunk(&buf, &mut h4);
+                } else {
+                    for k in 0..4usize {
+                        h4[k] = hash_leaf(leaf_bytes(base + k), HashKind::Blake3);
+                    }
+                }
+                hash_ranked_blake3_parent_chunk(&h4, &mut h2);
+                hash_ranked_blake3_parent_chunk(&h2, &mut out);
+                out[0]
+            }
+        })
+        .collect();
+    proof.extend_from_slice(&rebuilt);
+
+    // Levels 3..depth read directly from `tree` identically to `multi_proof_from_active`.
+    while level_len > 1 {
+        let n = active.len();
+        let mut i = 0;
+        let mut w = 0;
+        while i < n {
+            let p = active[i];
+            if i + 1 < n && active[i + 1] == (p ^ 1) {
+                i += 2;
+            } else {
+                proof.push(tree[level_start + (p ^ 1)]);
+                i += 1;
+            }
+            active[w] = p >> 1;
+            w += 1;
+        }
+        active.truncate(w);
+        level_start += level_len;
+        level_len >>= 1;
+    }
+    proof
+}
+
 /// Kill switch for the frontier-capped multi-proof (`FLOCK_NO_MP_FRONTIER_CAP`,
 /// any value, keeps the record's `q · d` reservation and its second frontier
 /// buffer). Read once per process.
