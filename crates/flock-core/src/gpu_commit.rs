@@ -1122,6 +1122,7 @@ pub const ENV_NO_GPU_ZC_AB_COMPLETION: &str = "FLOCK_NO_GPU_ZC_AB_COMPLETION";
 /// Unset = [`ZC_AB_GPU_DEFAULT_CHUNKS`]. A non-integer value fails loudly.
 pub const ENV_ZC_AB_GPU_CHUNKS: &str = "FLOCK_ZC_AB_GPU_CHUNKS";
 const ZC_AB_GPU_DEFAULT_CHUNKS: usize = 32;
+const ZC_AB_GPU_C8_DEFAULT_CHUNKS: usize = 40;
 
 /// Requested GPU chunk share of the round-one AB completion arm; `0` = off
 /// (kill switch, share 0, or GPU commit disabled).
@@ -1131,7 +1132,13 @@ pub(crate) fn gpu_zc_ab_completion_share() -> usize {
             return 0;
         }
         match std::env::var_os(ENV_ZC_AB_GPU_CHUNKS) {
-            None => ZC_AB_GPU_DEFAULT_CHUNKS,
+            None => {
+                if gpu_zc_ab_c8_enabled() {
+                    ZC_AB_GPU_C8_DEFAULT_CHUNKS
+                } else {
+                    ZC_AB_GPU_DEFAULT_CHUNKS
+                }
+            }
             Some(value) => value
                 .to_str()
                 .and_then(|text| text.trim().parse::<usize>().ok())
@@ -1147,6 +1154,18 @@ pub(crate) fn gpu_zc_ab_one_cb_enabled() -> bool {
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_ZC_AB_SCHED).is_none());
     *ON
+}
+
+/// Kill switch for 8-chunk-shared round-one AB gather (`C_PER_TG=8`, 512 threads/TG:
+/// halves redundant `tables` DRAM loads and fits `48..56` chunks in 1 wave on 30-core M3 Max).
+/// `FLOCK_NO_ZC_AB_C8=1` restores `C_PER_TG=4` `zc_ab_gather`.
+pub const ENV_NO_ZC_AB_C8: &str = "FLOCK_NO_ZC_AB_C8";
+
+pub(crate) fn gpu_zc_ab_c8_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os(ENV_NO_ZC_AB_C8).as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
 }
 
 /// Diagnostic trace for the round-one AB completion arm: the warm-up oracle
@@ -27039,12 +27058,61 @@ kernel void zc_ab_tables(
     }
 }
 
-// Four chunks share each 8-table (32 KiB) threadgroup tile (`c4_b8_32k`):
-// 256 threads = 4 chunks x 64 lambda lanes. All 256 threads cooperatively load
-// 8 consecutive 4 KiB tables into threadgroup SRAM (coalesced uint4 loads),
-// then each lane gathers 16 rows x 8 tables directly from SRAM instead of
-// thrashing L2/DRAM across the 16 MiB device tables buffer. Writes the exact
-// same raw bot' banks layout (`banks[(out_tg * 16 + bot) * 64 + lam]`).
+#define ZC_AB_GATHER_BODY(C_VAL) \
+    constexpr uint C_PER_TG = (C_VAL); \
+    constexpr uint B_TILE   = 8u; \
+    constexpr uint TPG      = C_PER_TG * 64u; \
+    threadgroup uint4 stab[B_TILE * 256u]; \
+    const uint lam = lid & 63u; \
+    const uint c_local = lid >> 6; \
+    const uint c_block = tg / p.groups_per_chunk; \
+    const uint g_in_chunk = tg - c_block * p.groups_per_chunk; \
+    const uint chunk = c_block * C_PER_TG + c_local; \
+    const bool active = chunk < p.chunks; \
+    const uint out_tg = chunk * p.groups_per_chunk + g_in_chunk; \
+    const uint t0 = g_in_chunk * p.tops_per_group; \
+    uint4 acc[16]; \
+    for (int i = 0; i < 16; i++) { acc[i] = uint4(0u); } \
+    for (uint t = t0; t < t0 + p.tops_per_group; t++) { \
+        ulong rbase = (ulong(chunk) << p.chunk_shift) + (ulong(t) << 14) + ulong(lam); \
+        for (uint b0 = 0u; b0 < 16u; b0 += B_TILE) { \
+            bool any_m = false; \
+            for (uint bi = 0u; bi < B_TILE; bi++) { \
+                if (p.bmask[b0 + bi] != 0u) { any_m = true; } \
+            } \
+            if (!any_m) { continue; } \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            device const uint4* tsrc = tables + ((t * 16u + b0) << 8); \
+            for (uint i = lid; i < B_TILE * 256u; i += TPG) { stab[i] = tsrc[i]; } \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            if (active) { \
+                for (uint bi = 0u; bi < B_TILE; bi++) { \
+                    const uint b = b0 + bi; \
+                    const uint m = p.bmask[b]; \
+                    if (m == 0u) { continue; } \
+                    threadgroup const uint4* tb = &stab[bi << 8]; \
+                    device const uchar* col = ab + (rbase + ulong(b) * 64ul); \
+                    if (m == 0xFFFFu) { \
+                        for (int bot = 0; bot < 16; bot++) { acc[bot] ^= tb[col[bot * 1024]]; } \
+                    } else if (m == 0x5555u) { \
+                        for (int bot = 0; bot < 16; bot += 2) { acc[bot] ^= tb[col[bot * 1024]]; } \
+                    } else if (m == 0xAAAAu) { \
+                        for (int bot = 1; bot < 16; bot += 2) { acc[bot] ^= tb[col[bot * 1024]]; } \
+                    } else { \
+                        for (int bot = 0; bot < 16; bot++) { \
+                            if (((m >> uint(bot)) & 1u) != 0u) { acc[bot] ^= tb[col[bot * 1024]]; } \
+                        } \
+                    } \
+                } \
+            } \
+        } \
+    } \
+    if (active) { \
+        for (int bot = 0; bot < 16; bot++) { \
+            banks[(ulong(out_tg) * 16ul + ulong(bot)) * 64ul + ulong(lam)] = acc[bot]; \
+        } \
+    }
+
 kernel void zc_ab_gather(
     device const uchar* ab       [[buffer(0)]],
     device const uint4* tables   [[buffer(1)]],
@@ -27052,74 +27120,17 @@ kernel void zc_ab_gather(
     constant ZcAbParams& p       [[buffer(3)]],
     uint tg  [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]])
-{
-    constexpr uint C_PER_TG = 4u;
-    constexpr uint B_TILE   = 8u;
-    constexpr uint TPG      = C_PER_TG * 64u;
-    threadgroup uint4 stab[B_TILE * 256u];
+{ ZC_AB_GATHER_BODY(4u) }
 
-    const uint lam = lid & 63u;
-    const uint c_local = lid >> 6;
-    const uint c_block = tg / p.groups_per_chunk;
-    const uint g_in_chunk = tg - c_block * p.groups_per_chunk;
-    const uint chunk = c_block * C_PER_TG + c_local;
-    const bool active = chunk < p.chunks;
-    const uint out_tg = chunk * p.groups_per_chunk + g_in_chunk;
-    const uint t0 = g_in_chunk * p.tops_per_group;
+kernel void zc_ab_gather_c8(
+    device const uchar* ab       [[buffer(0)]],
+    device const uint4* tables   [[buffer(1)]],
+    device uint4*       banks    [[buffer(2)]],
+    constant ZcAbParams& p       [[buffer(3)]],
+    uint tg  [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]])
+{ ZC_AB_GATHER_BODY(8u) }
 
-    uint4 acc[16];
-    for (int i = 0; i < 16; i++) { acc[i] = uint4(0u); }
-    for (uint t = t0; t < t0 + p.tops_per_group; t++) {
-        // Row x_lo = t * 16 + bot is 1 KiB at byte x_lo << 10 of the chunk.
-        ulong rbase = (ulong(chunk) << p.chunk_shift) + (ulong(t) << 14) + ulong(lam);
-        for (uint b0 = 0u; b0 < 16u; b0 += B_TILE) {
-            bool any_m = false;
-            for (uint bi = 0u; bi < B_TILE; bi++) {
-                if (p.bmask[b0 + bi] != 0u) { any_m = true; }
-            }
-            if (!any_m) { continue; }
-
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            device const uint4* tsrc = tables + ((t * 16u + b0) << 8);
-            for (uint i = lid; i < B_TILE * 256u; i += TPG) {
-                stab[i] = tsrc[i];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (active) {
-                for (uint bi = 0u; bi < B_TILE; bi++) {
-                    const uint b = b0 + bi;
-                    const uint m = p.bmask[b];
-                    if (m == 0u) { continue; }
-                    threadgroup const uint4* tb = &stab[bi << 8];
-                    device const uchar* col = ab + (rbase + ulong(b) * 64ul);
-                    if (m == 0xFFFFu) {
-                        for (int bot = 0; bot < 16; bot++) { uchar v = col[bot * 1024]; acc[bot] ^= tb[v]; }
-                    } else if (m == 0x5555u) {
-                        for (int bot = 0; bot < 16; bot += 2) { uchar v = col[bot * 1024]; acc[bot] ^= tb[v]; }
-                    } else if (m == 0xAAAAu) {
-                        for (int bot = 1; bot < 16; bot += 2) { uchar v = col[bot * 1024]; acc[bot] ^= tb[v]; }
-                    } else {
-                        for (int bot = 0; bot < 16; bot++) {
-                            if (((m >> uint(bot)) & 1u) != 0u) { uchar v = col[bot * 1024]; acc[bot] ^= tb[v]; }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if (active) {
-        for (int bot = 0; bot < 16; bot++) {
-            banks[(ulong(out_tg) * 16ul + ulong(bot)) * 64ul + ulong(lam)] = acc[bot];
-        }
-    }
-}
-
-// One threadgroup per chunk, thread `lam` = lambda lane: XOR the chunk's
-// groups_per_chunk raw banks per bot', then
-// partial = eq_hi[chunk] * sum_bot' eq_bot'[bot'] * bank[bot'] (unreduced
-// 256-bit XOR of exact products, one reduction, then the eq_hi product).
-// Exact: the eq weights are common to every group of the chunk.
 kernel void zc_ab_finish(
     device const uint4* banks    [[buffer(0)]],
     device const uint4* eq_bot   [[buffer(1)]],
@@ -27181,6 +27192,7 @@ kernel void zc_ab_finish(
         tables_pso: Id,
         gather_pso: Id,
         finish_pso: Id,
+        gather_c8_pso: Id,
         /// 256 pre-scaled top' tables (16 MiB), rebuilt by the GPU per prove.
         tables_buf: Id,
         /// basis[128] | e_top[256] | eq_bot[16] | eq_hi[128] (F128 slots).
@@ -27211,11 +27223,11 @@ kernel void zc_ab_finish(
     fn zc_ab_init(gpu: &'static Gpu, basis: &[F128; 128]) -> Result<ZcAb, String> {
         unsafe {
             let pool = gpu.pool_push();
-            let built = (|| -> Result<(Id, Id, Id), String> {
+            let built = (|| -> Result<(Id, Id, Id, Id), String> {
                 let (library, owns) = zc_shared_library(&gpu.api, gpu.device).map_or_else(|| compile_library(&gpu.api, gpu.device, &ab_mul9::source(ZC_AB_MSL_SOURCE), "zc-ab").map(|l| (l, true)), |l| Ok((l, false)))?;
-                let mut psos: Vec<Id> = Vec::with_capacity(3);
+                let mut psos: Vec<Id> = Vec::with_capacity(4);
                 let mut failed = None;
-                for name in ["zc_ab_tables", "zc_ab_gather", "zc_ab_finish"] {
+                for name in ["zc_ab_tables", "zc_ab_gather", "zc_ab_finish", "zc_ab_gather_c8"] {
                     match build_pso(&gpu.api, gpu.device, library, name) { Ok(pso) => psos.push(pso), Err(e) => { failed = Some(e); break; } }
                 }
                 if owns { gpu.release(library); }
@@ -27225,10 +27237,10 @@ kernel void zc_ab_finish(
                     }
                     return Err(e);
                 }
-                Ok((psos[0], psos[1], psos[2]))
+                Ok((psos[0], psos[1], psos[2], psos[3]))
             })();
             gpu.pool_pop(pool);
-            let (tables_pso, gather_pso, finish_pso) = built?;
+            let (tables_pso, gather_pso, finish_pso, mut gather_c8_pso) = built?;
             let max_threads = |pso: Id| -> u64 {
                 send!(
                     gpu.api,
@@ -27237,11 +27249,18 @@ kernel void zc_ab_finish(
                     c"maxTotalThreadsPerThreadgroup"
                 )
             };
-            if max_threads(tables_pso) < 256 || max_threads(gather_pso) < 256 || max_threads(finish_pso) < 64 {
-                gpu.release(tables_pso);
-                gpu.release(gather_pso);
-                gpu.release(finish_pso);
+            if max_threads(tables_pso) < 256
+                || max_threads(gather_pso) < 256
+                || max_threads(finish_pso) < 64
+            {
+                for p in [tables_pso, gather_pso, finish_pso, gather_c8_pso] {
+                    gpu.release(p);
+                }
                 return Err("zc-ab PSOs cannot run their threadgroup widths".into());
+            }
+            if max_threads(gather_c8_pso) < 512 {
+                gpu.release(gather_c8_pso);
+                gather_c8_pso = NIL;
             }
             let buffers = (|| -> Result<(Id, Id, Id, Id), String> {
                 let mut made: Vec<Id> = Vec::with_capacity(4);
@@ -27266,9 +27285,12 @@ kernel void zc_ab_finish(
             let (tables_buf, consts_buf, banks_buf, part_buf) = match buffers {
                 Ok(b) => b,
                 Err(e) => {
-                    gpu.release(tables_pso);
-                    gpu.release(gather_pso);
-                    gpu.release(finish_pso);
+                    for p in [tables_pso, gather_pso, finish_pso] {
+                        gpu.release(p);
+                    }
+                    if !gather_c8_pso.is_null() {
+                        gpu.release(gather_c8_pso);
+                    }
                     return Err(e);
                 }
             };
@@ -27282,6 +27304,7 @@ kernel void zc_ab_finish(
                 tables_pso,
                 gather_pso,
                 finish_pso,
+                gather_c8_pso,
                 tables_buf,
                 consts_buf,
                 banks_buf,
@@ -27394,7 +27417,11 @@ kernel void zc_ab_finish(
         {
             return None;
         }
-        let tops_per_group = zc_ab_tops_per_group(chunks);
+        let tops_per_group = if super::gpu_zc_ab_c8_enabled() && chunks >= 40 {
+            64
+        } else {
+            zc_ab_tops_per_group(chunks)
+        };
         let groups_per_chunk = ZC_AB_TOPS / tops_per_group;
         if chunks * groups_per_chunk > ZC_AB_MAX_GROUPS {
             return None;
@@ -27468,6 +27495,7 @@ kernel void zc_ab_finish(
             let pb = std::slice::from_raw_parts((&raw const params).cast::<u8>(), core::mem::size_of::<P>());
             let pool = gpu.pool_push();
             let one_cb = super::gpu_zc_ab_one_cb_enabled();
+            let use_c8 = super::gpu_zc_ab_c8_enabled() && !state.gather_c8_pso.is_null();
             let submitted = (|| -> Result<(Id, Id, Option<DoneSig>), String> {
                 // Command buffer 1: the table build (own GPU wall in the
                 let cb_tables = gpu.command_buffer()?;
@@ -27480,12 +27508,21 @@ kernel void zc_ab_finish(
                 gpu.end_encoding(enc);
                 let cb = if one_cb { cb_tables } else { gpu.command_buffer()? };
                 let enc = gpu.compute_encoder(cb)?;
-                gpu.set_pipeline(enc, state.gather_pso);
-                gpu.set_buffer(enc, ab_buf, 0, 0);
-                gpu.set_buffer(enc, state.tables_buf, 0, 1);
-                gpu.set_buffer(enc, state.banks_buf, 0, 2);
-                gpu.set_bytes(enc, pb, 3);
-                gpu.dispatch(enc, (chunks.div_ceil(4) * groups_per_chunk) as u64, 256);
+                if use_c8 {
+                    gpu.set_pipeline(enc, state.gather_c8_pso);
+                    gpu.set_buffer(enc, ab_buf, 0, 0);
+                    gpu.set_buffer(enc, state.tables_buf, 0, 1);
+                    gpu.set_buffer(enc, state.banks_buf, 0, 2);
+                    gpu.set_bytes(enc, pb, 3);
+                    gpu.dispatch(enc, (chunks.div_ceil(8) * groups_per_chunk) as u64, 512);
+                } else {
+                    gpu.set_pipeline(enc, state.gather_pso);
+                    gpu.set_buffer(enc, ab_buf, 0, 0);
+                    gpu.set_buffer(enc, state.tables_buf, 0, 1);
+                    gpu.set_buffer(enc, state.banks_buf, 0, 2);
+                    gpu.set_bytes(enc, pb, 3);
+                    gpu.dispatch(enc, (chunks.div_ceil(4) * groups_per_chunk) as u64, 256);
+                }
                 gpu.set_pipeline(enc, state.finish_pso);
                 gpu.set_buffer(enc, state.banks_buf, 0, 0);
                 gpu.set_buffer(enc, state.consts_buf, ZC_AB_EQBOT_OFF * 16, 1);
