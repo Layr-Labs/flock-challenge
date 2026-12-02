@@ -838,11 +838,26 @@ pub(crate) fn drain_hetero(
 /// same atomic cursor (the main workers drain to the end), and `f(i)` does not
 /// depend on which thread runs it, so outputs are byte-identical.
 /// `FLOCK_NO_EPOOL_TAIL_GUARD=1` restores unconditional helper claims.
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
+fn w7_epool_opt_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_W7_EPOOL_OPT").as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
 struct TailGuard {
     on: bool,
+    w7_opt: bool,
     main_threads: u64,
     main_ns: AtomicU64,
     main_cnt: AtomicU64,
+    /// Packed `(sample_cnt << 48) | total_ns` on its own 128-byte cache line
+    /// (separate from the shared claim cursor `next`) so main workers never
+    /// false-share with `next` and helpers read a torn-free `(cnt, ns)` pair.
+    main_packed: CachePadded<AtomicU64>,
 }
 
 fn tail_guard_enabled() -> bool {
@@ -856,9 +871,47 @@ impl TailGuard {
     fn new(main_threads: usize, has_helper: bool) -> Self {
         Self {
             on: has_helper && tail_guard_enabled(),
+            w7_opt: w7_epool_opt_enabled(),
             main_threads: main_threads as u64,
             main_ns: AtomicU64::new(0),
             main_cnt: AtomicU64::new(0),
+            main_packed: CachePadded(AtomicU64::new(0)),
+        }
+    }
+
+    /// Run main-pool chunk `i`, publishing its duration (sampled sparsely under
+    /// `w7_opt` to avoid two `Instant::now()` calls and two contended RMWs on
+    /// every chunk).
+    #[inline]
+    fn main_run_sampled(&self, local_chunks: &mut u32, run: impl FnOnce()) {
+        if !self.on {
+            run();
+            return;
+        }
+        if !self.w7_opt {
+            self.main_run(run);
+            return;
+        }
+        let c = *local_chunks;
+        *local_chunks = c.wrapping_add(1);
+        // Sample warm steady-state chunks (`c == 1`, then every 4th chunk `c == 3, 7, 11, ...`)
+        // so cold-cache chunk `c == 0` never biases `t_main` high (which would admit E-core
+        // helpers too late into short-phase tails on 10P+4E). Bootstrap from `c == 0` only
+        // if no sample has been published yet.
+        let sample = c == 1
+            || (c & 3) == 3
+            || (c == 0 && self.main_packed.0.load(Ordering::Relaxed) == 0);
+        if sample {
+            let started = std::time::Instant::now();
+            run();
+            if c < 16_384 {
+                let ns = (started.elapsed().as_nanos() as u64).min((1u64 << 40) - 1);
+                self.main_packed
+                    .0
+                    .fetch_add((1u64 << 48) | ns, Ordering::Relaxed);
+            }
+        } else {
+            run();
         }
     }
 
@@ -883,11 +936,20 @@ impl TailGuard {
         if !self.on || own_ns == 0 {
             return true;
         }
-        let cnt = self.main_cnt.load(Ordering::Relaxed);
-        if cnt == 0 {
-            return true;
-        }
-        let t_main = self.main_ns.load(Ordering::Relaxed) / cnt;
+        let t_main = if self.w7_opt {
+            let packed = self.main_packed.0.load(Ordering::Relaxed);
+            let cnt = packed >> 48;
+            if cnt == 0 {
+                return true;
+            }
+            (packed & ((1u64 << 48) - 1)) / cnt
+        } else {
+            let cnt = self.main_cnt.load(Ordering::Relaxed);
+            if cnt == 0 {
+                return true;
+            }
+            self.main_ns.load(Ordering::Relaxed) / cnt
+        };
         let remaining = n_chunks.saturating_sub(next) as u64;
         own_ns.saturating_mul(self.main_threads) <= remaining.saturating_mul(t_main)
     }
@@ -938,9 +1000,13 @@ where
         }
         return;
     }
+    let w7_opt = w7_epool_opt_enabled();
     struct Drain {
         next: AtomicUsize,
         done: AtomicUsize,
+        next_pad: CachePadded<AtomicUsize>,
+        done_pad: CachePadded<AtomicUsize>,
+        w7_opt: bool,
         n: usize,
         f: *const (dyn Fn(usize) + Sync + 'static),
     }
@@ -950,6 +1016,29 @@ where
     unsafe impl Sync for Drain {}
     impl Drain {
         fn work(&self) {
+            if self.w7_opt {
+                struct FlushDone<'a>(&'a AtomicUsize, usize);
+                impl Drop for FlushDone<'_> {
+                    #[inline]
+                    fn drop(&mut self) {
+                        if self.1 > 0 {
+                            self.0.fetch_add(self.1, Ordering::Release);
+                        }
+                    }
+                }
+                let mut flush = FlushDone(&self.done_pad.0, 0);
+                loop {
+                    let i = self.next_pad.0.fetch_add(1, Ordering::Relaxed);
+                    if i >= self.n {
+                        return;
+                    }
+                    // SAFETY: `i < n` was claimed before the publisher saw the
+                    // cursor exhausted, and the publisher waits for `done == n`
+                    // before the borrow behind `f` ends.
+                    unsafe { (*self.f)(i) };
+                    flush.1 += 1;
+                }
+            }
             loop {
                 let i = self.next.fetch_add(1, Ordering::Relaxed);
                 if i >= self.n {
@@ -973,6 +1062,9 @@ where
     let drain = Arc::new(Drain {
         next: AtomicUsize::new(0),
         done: AtomicUsize::new(0),
+        next_pad: CachePadded(AtomicUsize::new(0)),
+        done_pad: CachePadded(AtomicUsize::new(0)),
+        w7_opt,
         n: n_chunks,
         f: f_static as *const (dyn Fn(usize) + Sync + 'static),
     });
@@ -984,9 +1076,16 @@ where
     impl Drop for UnwindWait<'_> {
         fn drop(&mut self) {
             if std::thread::panicking() {
-                let claimed = self.0.next.swap(usize::MAX / 2, Ordering::AcqRel).min(self.0.n);
-                while self.0.done.load(Ordering::Acquire) + 1 < claimed {
-                    std::hint::spin_loop();
+                if self.0.w7_opt {
+                    let claimed = self.0.next_pad.0.swap(usize::MAX / 2, Ordering::AcqRel).min(self.0.n);
+                    while self.0.done_pad.0.load(Ordering::Acquire) + 1 < claimed {
+                        std::hint::spin_loop();
+                    }
+                } else {
+                    let claimed = self.0.next.swap(usize::MAX / 2, Ordering::AcqRel).min(self.0.n);
+                    while self.0.done.load(Ordering::Acquire) + 1 < claimed {
+                        std::hint::spin_loop();
+                    }
                 }
             }
         }
@@ -1000,7 +1099,8 @@ where
     }
     let guard = UnwindWait(&drain);
     drain.work();
-    while drain.done.load(Ordering::Acquire) < n_chunks {
+    let done_ref = if drain.w7_opt { &drain.done_pad.0 } else { &drain.done };
+    while done_ref.load(Ordering::Acquire) < n_chunks {
         std::hint::spin_loop();
     }
     drop(guard);
@@ -1099,18 +1199,27 @@ where
         return true;
     }
 
-    let next = AtomicUsize::new(0);
+    let w7_opt = w7_epool_opt_enabled();
+    let next = CachePadded(AtomicUsize::new(0));
     ep.broadcast(|context| {
         if context.index() >= max_workers {
             return;
         }
+        let mut ran = 0usize;
         loop {
-            let i = next.fetch_add(1, Ordering::Relaxed);
+            let i = next.0.fetch_add(1, Ordering::Relaxed);
             if i >= n_chunks {
                 break;
             }
-            EPOOL_HELPER_CHUNKS.fetch_add(1, Ordering::Relaxed);
+            if w7_opt {
+                ran += 1;
+            } else {
+                EPOOL_HELPER_CHUNKS.fetch_add(1, Ordering::Relaxed);
+            }
             f(i);
+        }
+        if w7_opt && ran > 0 {
+            EPOOL_HELPER_CHUNKS.fetch_add(ran, Ordering::Relaxed);
         }
     });
     true
@@ -1400,26 +1509,31 @@ fn run_chunks_with_helper_arm_after(
         after();
         return;
     }
-    let next = AtomicUsize::new(0);
     let guard = TailGuard::new(main_threads, helper.is_some() && n_chunks >= EPOOL_MIN_CHUNKS);
+    let w7_opt = guard.w7_opt;
+    let next_legacy = AtomicUsize::new(0);
+    let next_pad = CachePadded(AtomicUsize::new(0));
+    let next: &AtomicUsize = if w7_opt { &next_pad.0 } else { &next_legacy };
     let worker = || {
+        let mut local_chunks = 0u32;
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
             if i >= n_chunks {
                 break;
             }
-            guard.main_run(|| f(i));
+            guard.main_run_sampled(&mut local_chunks, || f(i));
         }
         after();
     };
     let linger_guest = |_stop: &dyn Fn() -> bool| -> usize {
         let mut ran = 0usize;
+        let mut local_chunks = 0u32;
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
             if i >= n_chunks {
                 break;
             }
-            guard.main_run(|| f(i));
+            guard.main_run_sampled(&mut local_chunks, || f(i));
             ran += 1;
         }
         ran
@@ -1440,6 +1554,7 @@ fn run_chunks_with_helper_arm_after(
             EPOOL_BROADCASTS.fetch_add(1, Ordering::Relaxed);
             let helper_body = || {
                 let mut own_ns = 0u64;
+                let mut ran = 0usize;
                 loop {
                     if !guard.helper_may_claim(own_ns, next.load(Ordering::Relaxed), n_chunks) {
                         break;
@@ -1448,8 +1563,15 @@ fn run_chunks_with_helper_arm_after(
                     if i >= n_chunks {
                         break;
                     }
-                    EPOOL_HELPER_CHUNKS.fetch_add(1, Ordering::Relaxed);
+                    if w7_opt {
+                        ran += 1;
+                    } else {
+                        EPOOL_HELPER_CHUNKS.fetch_add(1, Ordering::Relaxed);
+                    }
                     guard.helper_run(&mut own_ns, || f(i));
+                }
+                if w7_opt && ran > 0 {
+                    EPOOL_HELPER_CHUNKS.fetch_add(ran, Ordering::Relaxed);
                 }
             };
             with_linger_slot(&linger_guest, || {
@@ -1520,8 +1642,11 @@ fn run_chunks_with_helper_stateful_arm_tail<S, I, F>(
         }
         return;
     }
-    let next = AtomicUsize::new(0);
     let guard = TailGuard::new(main_threads, helper.is_some() && n_chunks >= EPOOL_MIN_CHUNKS);
+    let w7_opt = guard.w7_opt;
+    let next_legacy = AtomicUsize::new(0);
+    let next_pad = CachePadded(AtomicUsize::new(0));
+    let next: &AtomicUsize = if w7_opt { &next_pad.0 } else { &next_legacy };
     let caller = rayon::current_thread_index();
     let worker = || {
         // A thread that publishes a priority queue and picked this task up
@@ -1533,6 +1658,7 @@ fn run_chunks_with_helper_stateful_arm_tail<S, I, F>(
             return;
         }
         let mut state = init();
+        let mut local_chunks = 0u32;
         loop {
             // A published priority queue goes first (see `PRIORITY`).
             help_priority();
@@ -1540,7 +1666,7 @@ fn run_chunks_with_helper_stateful_arm_tail<S, I, F>(
             if i >= n_chunks {
                 break;
             }
-            guard.main_run(|| f(&mut state, i));
+            guard.main_run_sampled(&mut local_chunks, || f(&mut state, i));
         }
         if let Some(tail) = tail {
             tail();
@@ -1549,12 +1675,13 @@ fn run_chunks_with_helper_stateful_arm_tail<S, I, F>(
     let linger_guest = |_stop: &dyn Fn() -> bool| -> usize {
         let mut state = init();
         let mut ran = 0usize;
+        let mut local_chunks = 0u32;
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
             if i >= n_chunks {
                 break;
             }
-            guard.main_run(|| f(&mut state, i));
+            guard.main_run_sampled(&mut local_chunks, || f(&mut state, i));
             ran += 1;
         }
         ran
@@ -1570,12 +1697,13 @@ fn run_chunks_with_helper_stateful_arm_tail<S, I, F>(
     let guest = |stop: &dyn Fn() -> bool| -> usize {
         let mut state = init();
         let mut ran = 0usize;
+        let mut local_chunks = 0u32;
         while !stop() {
             let i = next.fetch_add(1, Ordering::Relaxed);
             if i >= n_chunks {
                 break;
             }
-            guard.main_run(|| f(&mut state, i));
+            guard.main_run_sampled(&mut local_chunks, || f(&mut state, i));
             ran += 1;
         }
         ran
@@ -1586,6 +1714,7 @@ fn run_chunks_with_helper_stateful_arm_tail<S, I, F>(
             let helper_body = || {
                 let mut state = init();
                 let mut own_ns = 0u64;
+                let mut ran = 0usize;
                 loop {
                     if !guard.helper_may_claim(own_ns, next.load(Ordering::Relaxed), n_chunks) {
                         break;
@@ -1594,8 +1723,15 @@ fn run_chunks_with_helper_stateful_arm_tail<S, I, F>(
                     if i >= n_chunks {
                         break;
                     }
-                    EPOOL_HELPER_CHUNKS.fetch_add(1, Ordering::Relaxed);
+                    if w7_opt {
+                        ran += 1;
+                    } else {
+                        EPOOL_HELPER_CHUNKS.fetch_add(1, Ordering::Relaxed);
+                    }
                     guard.helper_run(&mut own_ns, || f(&mut state, i));
+                }
+                if w7_opt && ran > 0 {
+                    EPOOL_HELPER_CHUNKS.fetch_add(ran, Ordering::Relaxed);
                 }
             };
             drain_hetero(main_threads, &worker, ep, &helper_body, detached);

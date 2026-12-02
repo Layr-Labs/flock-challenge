@@ -1357,6 +1357,10 @@ struct RootPlan {
     /// Whether the `block_len`/`flags` input columns are omitted (rebuilt as
     /// constants by the expansion; see [`FIXED_INPUT_ROOT_PLAN`]).
     fixed_inputs: bool,
+    /// Descending contiguous scatter runs `(src_start, dst_start, len)` with
+    /// `dst_start > src_start` (skipping identity runs where `dst == src`),
+    /// collapsing ~11,249 element moves into ~57 `copy_within` calls.
+    runs_desc: Box<[(u16, u16, u16)]>,
 }
 
 /// `block_len` and `flags` of every ranked compression (benchmark contract:
@@ -1402,7 +1406,27 @@ fn build_root_plan(fixed_inputs: bool) -> RootPlan {
             RootRow { lo_word, lo_mask, hi_mask }
         })
         .collect();
-    RootPlan { cols: cols.into_boxed_slice(), rows, fixed_inputs }
+    let mut runs_desc: Vec<(u16, u16, u16)> = Vec::new();
+    let mut r = 0usize;
+    while r < cols.len() {
+        let src = r;
+        let dst = cols[r] as usize;
+        let mut len = 1usize;
+        while r + len < cols.len() && cols[r + len] as usize == dst + len {
+            len += 1;
+        }
+        if dst > src {
+            runs_desc.push((src as u16, dst as u16, len as u16));
+        }
+        r += len;
+    }
+    runs_desc.reverse();
+    RootPlan {
+        cols: cols.into_boxed_slice(),
+        rows,
+        fixed_inputs,
+        runs_desc: runs_desc.into_boxed_slice(),
+    }
 }
 
 static ROOT_PLAN: std::sync::LazyLock<RootPlan> = std::sync::LazyLock::new(|| build_root_plan(false));
@@ -1484,11 +1508,311 @@ pub(crate) fn expand_fixed_input_root_fold(v: &mut [F128]) {
 /// In place: `v[..plan.cols.len()]` holds a fold over the compacted roots
 /// (the rest is arbitrary); afterwards `v` is the fold over the original `K`
 /// columns — roots scattered back, fixed inputs (if omitted) rebuilt from the
+/// Kill switch for Wave 7 witgen/root-fold/prover overhead optimizations
+/// (`FLOCK_NO_W7_WITGEN_OPT=1` restores Wave 6 behavior bit-for-bit).
+#[inline]
+pub(crate) fn w7_witgen_opt_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_W7_WITGEN_OPT").as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+/// Kill switch for Wave 7 `expand_root_fold_with` contiguous run-copy + in-place
+/// NEON/SHA3 optimization (`FLOCK_NO_W7_EXPAND=1` restores original).
+#[inline]
+fn w7_expand_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_W7_EXPAND").as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+/// Fast in-place NEON/SHA3 root-fold expansion (`w7_expand_enabled()`):
+/// collapses ~11,249 per-element moves into ~57 contiguous descending runs,
+/// eliminates `cv` (4 KiB) & `messages` (8 KiB) stack copies and all 560
+/// `std::array::from_fn` 512-byte return-by-value copies per call.
+#[inline(never)]
+fn expand_root_fold_with_w7(plan: &RootPlan, v: &mut [F128]) {
+    type W = [F128; WORD_BITS];
+    assert_eq!(v.len(), K);
+    for &(src, dst, len) in plan.runs_desc.iter() {
+        let s = src as usize;
+        let d = dst as usize;
+        let n = len as usize;
+        // SAFETY: `build_root_plan` guarantees `s + n <= K`, `d + n <= K`, `d > s`.
+        unsafe {
+            core::ptr::copy(v.as_ptr().add(s), v.as_mut_ptr().add(d), n);
+        }
+    }
+    v[USEFUL_BITS..].fill(F128::ZERO);
+    let one = v[Z_CONST_POS];
+    if plan.fixed_inputs {
+        for i in 0..WORD_BITS {
+            v[BLEN_BASE + i] = if (FIXED_BLOCK_LEN >> i) & 1 == 1 { one } else { F128::ZERO };
+            v[FLAGS_BASE + i] = if (FIXED_FLAGS >> i) & 1 == 1 { one } else { F128::ZERO };
+        }
+    }
+
+    #[inline(always)]
+    fn add_into(dst: &mut [F128], x: &[F128], y: &[F128], carry: &[F128]) {
+        debug_assert!(dst.len() >= WORD_BITS && x.len() >= WORD_BITS && y.len() >= WORD_BITS && carry.len() >= CARRY_BITS_PER_ADD);
+        #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+        unsafe {
+            use core::arch::aarch64::*;
+            let dp = dst.as_mut_ptr().cast::<u8>();
+            let xp = x.as_ptr().cast::<u8>();
+            let yp = y.as_ptr().cast::<u8>();
+            let cp = carry.as_ptr().cast::<u8>();
+            let mut prefix = vdupq_n_u8(0);
+            for i in 0..WORD_BITS {
+                let off = i * 16;
+                let xv = vld1q_u8(xp.add(off));
+                let yv = vld1q_u8(yp.add(off));
+                let s = veor3q_u8(xv, yv, prefix);
+                vst1q_u8(dp.add(off), s);
+                if i < CARRY_BITS_PER_ADD {
+                    prefix = veorq_u8(prefix, vld1q_u8(cp.add(off)));
+                }
+            }
+            return;
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha3")))]
+        {
+            let mut prefix = F128::ZERO;
+            for i in 0..WORD_BITS {
+                dst[i] = x[i] + y[i] + prefix;
+                if i < CARRY_BITS_PER_ADD {
+                    prefix += carry[i];
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn add_inplace(x: &mut [F128], y: &[F128], carry: &[F128]) {
+        debug_assert!(x.len() >= WORD_BITS && y.len() >= WORD_BITS && carry.len() >= CARRY_BITS_PER_ADD);
+        #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+        unsafe {
+            use core::arch::aarch64::*;
+            let xp = x.as_mut_ptr().cast::<u8>();
+            let yp = y.as_ptr().cast::<u8>();
+            let cp = carry.as_ptr().cast::<u8>();
+            let mut prefix = vdupq_n_u8(0);
+            for i in 0..WORD_BITS {
+                let off = i * 16;
+                let xv = vld1q_u8(xp.add(off));
+                let yv = vld1q_u8(yp.add(off));
+                let s = veor3q_u8(xv, yv, prefix);
+                vst1q_u8(xp.add(off), s);
+                if i < CARRY_BITS_PER_ADD {
+                    prefix = veorq_u8(prefix, vld1q_u8(cp.add(off)));
+                }
+            }
+            return;
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha3")))]
+        {
+            let mut prefix = F128::ZERO;
+            for i in 0..WORD_BITS {
+                x[i] = x[i] + y[i] + prefix;
+                if i < CARRY_BITS_PER_ADD {
+                    prefix += carry[i];
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn xor_rot_into<const ROT: usize>(dst: &mut [F128], x: &[F128], y: &[F128]) {
+        debug_assert!(dst.len() >= WORD_BITS && x.len() >= WORD_BITS && y.len() >= WORD_BITS);
+        let split = WORD_BITS - ROT;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use core::arch::aarch64::*;
+            let dp = dst.as_mut_ptr().cast::<u8>();
+            let xp = x.as_ptr().cast::<u8>();
+            let yp = y.as_ptr().cast::<u8>();
+            for i in 0..split {
+                let s = (i + ROT) * 16;
+                vst1q_u8(dp.add(i * 16), veorq_u8(vld1q_u8(xp.add(s)), vld1q_u8(yp.add(s))));
+            }
+            for i in split..WORD_BITS {
+                let s = (i - split) * 16;
+                vst1q_u8(dp.add(i * 16), veorq_u8(vld1q_u8(xp.add(s)), vld1q_u8(yp.add(s))));
+            }
+            return;
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for i in 0..split {
+                let s = i + ROT;
+                dst[i] = x[s] + y[s];
+            }
+            for i in split..WORD_BITS {
+                let s = i - split;
+                dst[i] = x[s] + y[s];
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn xor_rot_into_dual<const ROT: usize>(dst1: &mut [F128], dst2: &mut [F128], x: &[F128], y: &[F128]) {
+        debug_assert!(dst1.len() >= WORD_BITS && dst2.len() >= WORD_BITS && x.len() >= WORD_BITS && y.len() >= WORD_BITS);
+        let split = WORD_BITS - ROT;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use core::arch::aarch64::*;
+            let d1 = dst1.as_mut_ptr().cast::<u8>();
+            let d2 = dst2.as_mut_ptr().cast::<u8>();
+            let xp = x.as_ptr().cast::<u8>();
+            let yp = y.as_ptr().cast::<u8>();
+            for i in 0..split {
+                let s = (i + ROT) * 16;
+                let r = veorq_u8(vld1q_u8(xp.add(s)), vld1q_u8(yp.add(s)));
+                vst1q_u8(d1.add(i * 16), r);
+                vst1q_u8(d2.add(i * 16), r);
+            }
+            for i in split..WORD_BITS {
+                let s = (i - split) * 16;
+                let r = veorq_u8(vld1q_u8(xp.add(s)), vld1q_u8(yp.add(s)));
+                vst1q_u8(d1.add(i * 16), r);
+                vst1q_u8(d2.add(i * 16), r);
+            }
+            return;
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for i in 0..split {
+                let r = x[i + ROT] + y[i + ROT];
+                dst1[i] = r;
+                dst2[i] = r;
+            }
+            for i in split..WORD_BITS {
+                let r = x[i - split] + y[i - split];
+                dst1[i] = r;
+                dst2[i] = r;
+            }
+        }
+    }
+
+    let mut state_uninit = core::mem::MaybeUninit::<[W; 16]>::uninit();
+    let state: &mut [W; 16] = unsafe {
+        let sp = state_uninit.as_mut_ptr().cast::<W>();
+        for w in 0..8 {
+            let base = cv_bit(w, 0);
+            core::ptr::copy_nonoverlapping(v.as_ptr().add(base), (*sp.add(w)).as_mut_ptr(), WORD_BITS);
+        }
+        for w in 0..4 {
+            let iv = BLAKE3_IV[w];
+            let wp = (*sp.add(8 + w)).as_mut_ptr();
+            for i in 0..WORD_BITS {
+                wp.add(i).write(if (iv >> i) & 1 == 1 { one } else { F128::ZERO });
+            }
+        }
+        core::ptr::copy_nonoverlapping(v.as_ptr().add(T_LO_BASE), (*sp.add(12)).as_mut_ptr(), WORD_BITS);
+        core::ptr::copy_nonoverlapping(v.as_ptr().add(T_HI_BASE), (*sp.add(13)).as_mut_ptr(), WORD_BITS);
+        core::ptr::copy_nonoverlapping(v.as_ptr().add(BLEN_BASE), (*sp.add(14)).as_mut_ptr(), WORD_BITS);
+        core::ptr::copy_nonoverlapping(v.as_ptr().add(FLAGS_BASE), (*sp.add(15)).as_mut_ptr(), WORD_BITS);
+        state_uninit.assume_init_mut()
+    };
+
+    let mut tmp0_uninit = core::mem::MaybeUninit::<W>::uninit();
+    let tmp0: &mut W = unsafe {
+        // Initialized completely by step 1 before first read.
+        &mut *tmp0_uninit.as_mut_ptr()
+    };
+    for r in 0..N_ROUNDS {
+        for g_in_round in 0..N_G_PER_ROUND {
+            let g = r * N_G_PER_ROUND + g_in_round;
+            let [la, lb, lc, ld] = G_LANES[g_in_round];
+            let [mx_idx, my_idx] = PER_ROUND_MSG_IDX[r][g_in_round];
+            let mx_base = m_bit(mx_idx, 0);
+            let my_base = m_bit(my_idx, 0);
+            let (b_base, d_base) = (g_lin_bit(g, LIN_B_NEW, 0), g_lin_bit(g, LIN_D_NEW, 0));
+
+            // 1. tmp0 = a + b
+            add_into(tmp0, &state[la], &state[lb], &v[g_add_carry_bit(g, ADD_TMP0, 0)..]);
+            // 2. state[la] = a_1 = tmp0 + mx
+            add_into(&mut state[la], tmp0, &v[mx_base..], &v[g_add_carry_bit(g, ADD_A1, 0)..]);
+            // 3. tmp0 = d_1 = rotr16(d ^ a_1)
+            xor_rot_into::<16>(tmp0, &state[ld], &state[la]);
+            // 4. state[lc] = c_1 = c + d_1
+            add_inplace(&mut state[lc], tmp0, &v[g_add_carry_bit(g, ADD_C1, 0)..]);
+            // 5. state[ld] (temp) = b_1 = rotr12(b ^ c_1)
+            {
+                let (sb, sc, sd) = unsafe {
+                    let base = state.as_mut_ptr();
+                    (&*base.add(lb), &*base.add(lc), &mut *base.add(ld))
+                };
+                xor_rot_into::<12>(sd, sb, sc);
+            }
+            // 6. state[lb] (temp) = tmp_1 = a_1 + b_1
+            {
+                let (sa, sd, sb) = unsafe {
+                    let base = state.as_mut_ptr();
+                    (&*base.add(la), &*base.add(ld), &mut *base.add(lb))
+                };
+                add_into(sb, sa, sd, &v[g_add_carry_bit(g, ADD_TMP1, 0)..]);
+            }
+            // 7. state[la] (FINAL a_2) = tmp_1 + my
+            {
+                let (sb, sa) = unsafe {
+                    let base = state.as_mut_ptr();
+                    (&*base.add(lb), &mut *base.add(la))
+                };
+                add_into(sa, sb, &v[my_base..], &v[g_add_carry_bit(g, ADD_A2, 0)..]);
+            }
+            // 8. v[d_base..+32] (FINAL d_2) = rotr8(d_1 ^ a_2)
+            xor_rot_into::<8>(&mut v[d_base..d_base + WORD_BITS], tmp0, &state[la]);
+            // 9. state[lc] (FINAL c_2) = c_1 + d_2
+            add_inplace(&mut state[lc], &v[d_base..d_base + WORD_BITS], &v[g_add_carry_bit(g, ADD_C2, 0)..]);
+            // 10. state[lb] & v[b_base..+32] (FINAL b_new) = rotr7(b_1 ^ c_2); store FINAL d_2 in state[ld]
+            {
+                let (sd, sc, sb) = unsafe {
+                    let base = state.as_mut_ptr();
+                    (&*base.add(ld), &*base.add(lc), &mut *base.add(lb))
+                };
+                xor_rot_into_dual::<7>(sb, &mut v[b_base..b_base + WORD_BITS], sd, sc);
+            }
+            state[ld].copy_from_slice(&v[d_base..d_base + WORD_BITS]);
+        }
+    }
+    for w in 0..8 {
+        let cv_base = cv_bit(w, 0);
+        let (lo_base, hi_base) = (out_lo_bit(w, 0), out_hi_bit(w, 0));
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use core::arch::aarch64::*;
+            let vp = v.as_mut_ptr().cast::<u8>();
+            let s0 = state[w].as_ptr().cast::<u8>();
+            let s8 = state[w + 8].as_ptr().cast::<u8>();
+            for i in 0..WORD_BITS {
+                let off = i * 16;
+                let v8 = vld1q_u8(s8.add(off));
+                let v0 = vld1q_u8(s0.add(off));
+                let cvv = vld1q_u8(vp.add((cv_base + i) * 16));
+                vst1q_u8(vp.add((lo_base + i) * 16), veorq_u8(v0, v8));
+                vst1q_u8(vp.add((hi_base + i) * 16), veorq_u8(v8, cvv));
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for i in 0..WORD_BITS {
+            v[lo_base + i] = state[w][i] + state[w + 8][i];
+            v[hi_base + i] = state[w + 8][i] + v[cv_base + i];
+        }
+    }
+}
+
 /// folded constant column, lin-id columns rebuilt by the forward word DAG,
 /// padding columns zero. Exact: the fold is GF(2)-linear per column and every
 /// lin-id column is the XOR of its DAG inputs in every instance of an honest
 /// witness (the constant contributes the folded constant column).
 fn expand_root_fold_with(plan: &RootPlan, v: &mut [F128]) {
+    if w7_expand_enabled() {
+        expand_root_fold_with_w7(plan, v);
+        return;
+    }
     type W = [F128; WORD_BITS];
     assert_eq!(v.len(), K);
     let cols = &plan.cols;
@@ -3562,6 +3886,54 @@ pub(crate) mod witgen_simd {
     unsafe fn dump_range_lines_nt(stage: *const V4, dst: *mut u32, g0: usize, g1: usize) {
         debug_assert!(g0.is_multiple_of(2));
         unsafe {
+            if super::w7_witgen_opt_enabled() {
+                let pairs = (g1 - g0) / 2;
+                if pairs > 0 {
+                    let src = stage.add(8 * g0) as *const u8;
+                    let d0 = dst.add(8 * g0) as *mut u8;
+                    let d1 = dst.add(U32_PER_BLOCK + 8 * g0) as *mut u8;
+                    let d2 = dst.add(2 * U32_PER_BLOCK + 8 * g0) as *mut u8;
+                    let d3 = dst.add(3 * U32_PER_BLOCK + 8 * g0) as *mut u8;
+                    let n = pairs;
+                    core::arch::asm!(
+                        "2:",
+                        "ld4.4s {{v0, v1, v2, v3}}, [{src}], #64",
+                        "ld4.4s {{v4, v5, v6, v7}}, [{src}], #64",
+                        "ld4.4s {{v16, v17, v18, v19}}, [{src}], #64",
+                        "ld4.4s {{v20, v21, v22, v23}}, [{src}], #64",
+                        "stnp q0, q4, [{d0}]",
+                        "stnp q16, q20, [{d0}, #32]",
+                        "add {d0}, {d0}, #64",
+                        "stnp q1, q5, [{d1}]",
+                        "stnp q17, q21, [{d1}, #32]",
+                        "add {d1}, {d1}, #64",
+                        "stnp q2, q6, [{d2}]",
+                        "stnp q18, q22, [{d2}, #32]",
+                        "add {d2}, {d2}, #64",
+                        "stnp q3, q7, [{d3}]",
+                        "stnp q19, q23, [{d3}, #32]",
+                        "add {d3}, {d3}, #64",
+                        "subs {n}, {n}, #1",
+                        "b.ne 2b",
+                        src = inout(reg) src => _,
+                        d0 = inout(reg) d0 => _,
+                        d1 = inout(reg) d1 => _,
+                        d2 = inout(reg) d2 => _,
+                        d3 = inout(reg) d3 => _,
+                        n = inout(reg) n => _,
+                        out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                        out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+                        out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+                        out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                        options(nostack),
+                    );
+                }
+                let g = g0 + pairs * 2;
+                if g < g1 {
+                    dump_range::<true>(stage, dst, g, g1);
+                }
+                return;
+            }
             let mut g = g0;
             while g + 2 <= g1 {
                 let w = 8 * g;
@@ -3582,6 +3954,65 @@ pub(crate) mod witgen_simd {
             if g < g1 {
                 dump_range::<true>(stage, dst, g, g1);
             }
+        }
+    }
+
+    /// Fused `dump_range_lines_nt(stage, dst, 0, RANKED_SPARSE_TAIL_CHUNK)` +
+    /// `dump_ranked_sparse_tail_nt(stage, dst)` reusing the already-advanced
+    /// `src` and `d0..d3` pointers (zero address recomputation for tail chunk 60).
+    #[inline(always)]
+    unsafe fn dump_range_lines_nt_and_sparse_tail(stage: *const V4, dst: *mut u32) {
+        unsafe {
+            if super::w7_witgen_opt_enabled() {
+                const PAIRS: usize = RANKED_SPARSE_TAIL_CHUNK / 2;
+                let src = stage as *const u8;
+                let d0 = dst as *mut u8;
+                let d1 = dst.add(U32_PER_BLOCK) as *mut u8;
+                let d2 = dst.add(2 * U32_PER_BLOCK) as *mut u8;
+                let d3 = dst.add(3 * U32_PER_BLOCK) as *mut u8;
+                let n = PAIRS;
+                core::arch::asm!(
+                    "2:",
+                    "ld4.4s {{v0, v1, v2, v3}}, [{src}], #64",
+                    "ld4.4s {{v4, v5, v6, v7}}, [{src}], #64",
+                    "ld4.4s {{v16, v17, v18, v19}}, [{src}], #64",
+                    "ld4.4s {{v20, v21, v22, v23}}, [{src}], #64",
+                    "stnp q0, q4, [{d0}]",
+                    "stnp q16, q20, [{d0}, #32]",
+                    "add {d0}, {d0}, #64",
+                    "stnp q1, q5, [{d1}]",
+                    "stnp q17, q21, [{d1}, #32]",
+                    "add {d1}, {d1}, #64",
+                    "stnp q2, q6, [{d2}]",
+                    "stnp q18, q22, [{d2}, #32]",
+                    "add {d2}, {d2}, #64",
+                    "stnp q3, q7, [{d3}]",
+                    "stnp q19, q23, [{d3}, #32]",
+                    "add {d3}, {d3}, #64",
+                    "subs {n}, {n}, #1",
+                    "b.ne 2b",
+                    "ld4.4s {{v0, v1, v2, v3}}, [{src}]",
+                    "movi.2d v4, #0",
+                    "stnp q0, q4, [{d0}]",
+                    "stnp q1, q4, [{d1}]",
+                    "stnp q2, q4, [{d2}]",
+                    "stnp q3, q4, [{d3}]",
+                    src = inout(reg) src => _,
+                    d0 = inout(reg) d0 => _,
+                    d1 = inout(reg) d1 => _,
+                    d2 = inout(reg) d2 => _,
+                    d3 = inout(reg) d3 => _,
+                    n = inout(reg) n => _,
+                    out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                    out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+                    out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+                    out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                    options(nostack),
+                );
+                return;
+            }
+            dump_range_lines_nt(stage, dst, 0, RANKED_SPARSE_TAIL_CHUNK);
+            dump_ranked_sparse_tail_nt(stage, dst);
         }
     }
 
@@ -4633,8 +5064,7 @@ pub(crate) mod witgen_simd {
                 }
                 dump_range::<false>(za, z, 0, ELIDE_ZERO_CHUNK);
             } else if WZ {
-                dump_range_lines_nt(za, z, 0, RANKED_SPARSE_TAIL_CHUNK);
-                dump_ranked_sparse_tail_nt(za, z);
+                dump_range_lines_nt_and_sparse_tail(za, z);
             } else if SCRATCH && COPY {
                 // Copy drain.  The scratch receives every chunk when it is
                 // cold and only the quad-dependent chunks when it is primed
@@ -5016,7 +5446,145 @@ pub(crate) mod witgen_simd {
             // `FLOCK_NO_WITGEN_CONT_QUEUE=1` restores the incumbent band
             // loop exactly.
             let cont_queue = !std::env::var("FLOCK_NO_WITGEN_CONT_QUEUE").is_ok_and(|v| v == "1");
-            if cont_queue {
+            if cont_queue && super::w7_witgen_opt_enabled() && n_groups == 32_768 && schedule.len() <= 16 {
+                use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+                const SLAB: usize = super::super::common::WITGEN_HETERO_SLAB;
+                const MAX_BANDS: usize = 16;
+                #[repr(align(128))]
+                struct PadUsize(AtomicUsize);
+                struct CachedSlabPlan {
+                    band_offset: [usize; MAX_BANDS],
+                    slab_band: Box<[u8]>,
+                    slab_g0: Box<[u16]>,
+                }
+                fn build_plan(schedule: &[usize], groups_per_segment: usize, n_groups: usize) -> CachedSlabPlan {
+                    let mut band_offset = [0usize; MAX_BANDS];
+                    let mut off = 0usize;
+                    for (i, &gps) in schedule.iter().enumerate() {
+                        band_offset[i] = off;
+                        off += gps;
+                    }
+                    let mut slab_band = Vec::with_capacity(n_groups / SLAB);
+                    let mut slab_g0 = Vec::with_capacity(n_groups / SLAB);
+                    for (i, &gps) in schedule.iter().enumerate() {
+                        debug_assert!(gps.is_multiple_of(SLAB));
+                        for seg in 0..SEGMENTS {
+                            for l in (0..gps).step_by(SLAB) {
+                                slab_band.push(i as u8);
+                                slab_g0.push((seg * groups_per_segment + band_offset[i] + l) as u16);
+                            }
+                        }
+                    }
+                    CachedSlabPlan {
+                        band_offset,
+                        slab_band: slab_band.into_boxed_slice(),
+                        slab_g0: slab_g0.into_boxed_slice(),
+                    }
+                }
+                static TAPERED_PLAN: std::sync::OnceLock<CachedSlabPlan> = std::sync::OnceLock::new();
+                static UNIFORM_PLAN: std::sync::OnceLock<CachedSlabPlan> = std::sync::OnceLock::new();
+                let plan = if tapered {
+                    TAPERED_PLAN.get_or_init(|| build_plan(TAPERED_SCHEDULE, groups_per_segment, n_groups))
+                } else {
+                    UNIFORM_PLAN.get_or_init(|| build_plan(UNIFORM_SCHEDULE, groups_per_segment, n_groups))
+                };
+                let n_bands = schedule.len();
+                let band_offset = &plan.band_offset;
+                let slab_band = &plan.slab_band;
+                let slab_g0 = &plan.slab_g0;
+                let remaining: [PadUsize; MAX_BANDS] = std::array::from_fn(|i| {
+                    let v = if i < n_bands { SEGMENTS * schedule[i] / SLAB } else { 0 };
+                    PadUsize(AtomicUsize::new(v))
+                });
+                let done: [AtomicBool; MAX_BANDS] = std::array::from_fn(|_| AtomicBool::new(false));
+                let timing = flock_core::env_once_sweep!(std::env::var_os("FLOCK_PHASE_TIMING").is_some());
+                let t0 = if timing { Some(std::time::Instant::now()) } else { None };
+                let done_ns: [AtomicU64; MAX_BANDS] = std::array::from_fn(|_| AtomicU64::new(0));
+                let submit_ns: [AtomicU64; MAX_BANDS] = std::array::from_fn(|_| AtomicU64::new(0));
+                struct SubmitSeq<'a> {
+                    next: usize,
+                    submitted: [bool; MAX_BANDS],
+                    stream: &'a mut flock_core::gpu_commit::FromZFirstPassStream,
+                }
+                let any_order = !crate::seed_pipe::band_any_order_env_off();
+                let seq = std::sync::Mutex::new(SubmitSeq {
+                    next: 0,
+                    submitted: [false; MAX_BANDS],
+                    stream,
+                });
+                let slab_fn = |s: usize| {
+                    let g0 = unsafe { *slab_g0.get_unchecked(s) } as usize;
+                    for g in g0..g0 + SLAB {
+                        process_group(g);
+                    }
+                    let band = unsafe { *slab_band.get_unchecked(s) } as usize;
+                    if remaining[band].0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        flock_core::tmark::mark("band ready");
+                        if let Some(t0) = t0 {
+                            done_ns[band].store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                        done[band].store(true, Ordering::Release);
+                        let mut seq = seq.lock().unwrap();
+                        if any_order {
+                            std::sync::atomic::fence(Ordering::Release);
+                            seq.stream.submit_ready_range_unordered(
+                                band_offset[band] * 16,
+                                schedule[band] * 16,
+                            );
+                            seq.submitted[band] = true;
+                            seq.next += 1;
+                            if let Some(t0) = t0 {
+                                submit_ns[band]
+                                    .store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            }
+                        }
+                        while !any_order && seq.next < n_bands && done[seq.next].load(Ordering::Acquire) {
+                            let b = seq.next;
+                            std::sync::atomic::fence(Ordering::Release);
+                            seq.stream
+                                .submit_ready_range(band_offset[b] * 16, schedule[b] * 16);
+                            seq.next += 1;
+                            if let Some(t0) = t0 {
+                                submit_ns[b]
+                                    .store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                };
+                super::super::common::drain_witgen_slabs(slab_band.len(), &slab_fn);
+                let mut seq = seq.into_inner().unwrap();
+                debug_assert_eq!(seq.next, n_bands, "continuous-queue band left unsubmitted");
+                if any_order {
+                    for b in 0..n_bands {
+                        if !seq.submitted[b] {
+                            std::sync::atomic::fence(Ordering::Release);
+                            seq.stream.submit_ready_range_unordered(
+                                band_offset[b] * 16,
+                                schedule[b] * 16,
+                            );
+                            seq.submitted[b] = true;
+                            seq.next += 1;
+                        }
+                    }
+                }
+                while seq.next < n_bands {
+                    let b = seq.next;
+                    std::sync::atomic::fence(Ordering::Release);
+                    seq.stream
+                        .submit_ready_range(band_offset[b] * 16, schedule[b] * 16);
+                    seq.next += 1;
+                }
+                if timing {
+                    for b in 0..n_bands {
+                        eprintln!(
+                            "[witgen-cont] band={b} gps={} done=+{:.3}ms submit=+{:.3}ms",
+                            schedule[b],
+                            done_ns[b].load(Ordering::Relaxed) as f64 / 1e6,
+                            submit_ns[b].load(Ordering::Relaxed) as f64 / 1e6,
+                        );
+                    }
+                }
+            } else if cont_queue {
                 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
                 const SLAB: usize = super::super::common::WITGEN_HETERO_SLAB;
                 let n_bands = schedule.len();

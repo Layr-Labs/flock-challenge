@@ -1155,6 +1155,14 @@ thread_local! {
 /// left to [`AbStripeEmitter::finish`], which fills it from `z` exactly as
 /// the E-core stripe arm does. Every group is written by exactly one path,
 /// and both write the bytes of [`fill_root_lincheck_stripe_group`].
+struct AbEmittedCacheEntry {
+    buf: Box<[std::sync::atomic::AtomicU8]>,
+    stamp: u8,
+}
+
+static AB_EMITTED_CACHE: std::sync::Mutex<Option<AbEmittedCacheEntry>> =
+    std::sync::Mutex::new(None);
+
 struct AbStripeEmitter<'a> {
     stripe: flock_core::epool::SyncPtr<u8>,
     group_bytes: usize,
@@ -1166,6 +1174,8 @@ struct AbStripeEmitter<'a> {
     /// byte lets producers publish with a store rather than an RMW shared
     /// by 64 groups. `finish` reads these marks after AB production completes.
     emitted: Box<[std::sync::atomic::AtomicU8]>,
+    emitted_stamp: u8,
+    cache_emitted: bool,
     epoch: u64,
     /// Words of a block the rows and the fixed-input checks read.
     read_words: usize,
@@ -1180,7 +1190,21 @@ struct AbStripeEmitter<'a> {
     #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     segments: Option<std::borrow::Cow<'static, StripeSegmentProgram>>,
     #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-    checks: Box<[(usize, u64, u64)]>,
+    checks: &'static [(usize, u64, u64)],
+}
+
+impl Drop for AbStripeEmitter<'_> {
+    fn drop(&mut self) {
+        if self.cache_emitted && self.emitted.len() >= 1024 {
+            let buf = std::mem::replace(&mut self.emitted, Box::new([]));
+            if let Ok(mut slot) = AB_EMITTED_CACHE.lock() {
+                *slot = Some(AbEmittedCacheEntry {
+                    buf,
+                    stamp: self.emitted_stamp,
+                });
+            }
+        }
+    }
 }
 
 impl<'a> AbStripeEmitter<'a> {
@@ -1196,7 +1220,7 @@ impl<'a> AbStripeEmitter<'a> {
         // u64 words per block (the producer's quad layout).
         assert_eq!(group_bytes, 1 << 14);
         assert!(rows.len() <= AB_STRIPE_MAX_ROWS && rows.len() * 64 <= group_bytes);
-        assert!(rows.iter().all(|r| r.lo_word + usize::from(r.hi_mask != 0) < AB_STRIPE_WORDS));
+        debug_assert!(rows.iter().all(|r| r.lo_word + usize::from(r.hi_mask != 0) < AB_STRIPE_WORDS));
         let n_groups = stripe_len / group_bytes;
         let (program, segments) = ab_stripe_programs(
             rows,
@@ -1204,6 +1228,39 @@ impl<'a> AbStripeEmitter<'a> {
             ab_stripe_segments_enabled(),
             recompute_cache2_enabled(),
         );
+        let cache_emitted = crate::r1cs_hashes::blake3::w7_witgen_opt_enabled();
+        let (emitted, emitted_stamp) = if cache_emitted {
+            let cached = AB_EMITTED_CACHE
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            match cached {
+                Some(mut entry) if entry.buf.len() == n_groups => {
+                    if entry.stamp == u8::MAX {
+                        for b in entry.buf.iter() {
+                            b.store(0, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        entry.stamp = 1;
+                    } else {
+                        entry.stamp += 1;
+                    }
+                    (entry.buf, entry.stamp)
+                }
+                _ => (
+                    (0..n_groups)
+                        .map(|_| std::sync::atomic::AtomicU8::new(0))
+                        .collect(),
+                    1u8,
+                ),
+            }
+        } else {
+            (
+                (0..n_groups)
+                    .map(|_| std::sync::atomic::AtomicU8::new(0))
+                    .collect(),
+                1u8,
+            )
+        };
         Self {
             stripe,
             group_bytes,
@@ -1211,9 +1268,9 @@ impl<'a> AbStripeEmitter<'a> {
             rows,
             fixed_inputs,
             mismatch,
-            emitted: (0..n_groups)
-                .map(|_| std::sync::atomic::AtomicU8::new(0))
-                .collect(),
+            emitted,
+            emitted_stamp,
+            cache_emitted,
             epoch: AB_STRIPE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             read_words: rows
                 .iter()
@@ -1224,7 +1281,7 @@ impl<'a> AbStripeEmitter<'a> {
             direct: zerocheck::univariate_skip_optimized::zc_ab_pair_scratch_active(),
             program,
             segments,
-            checks: crate::r1cs_hashes::blake3::FIXED_INPUT_CHECKS.iter().copied().collect(),
+            checks: &crate::r1cs_hashes::blake3::FIXED_INPUT_CHECKS,
         }
     }
 
@@ -1286,7 +1343,7 @@ impl<'a> AbStripeEmitter<'a> {
             if self.fixed_inputs && !fixed_inputs_hold(&st.words, 0, group_f128, AB_STRIPE_WORDS) {
                 self.mismatch.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            self.emitted[group].store(1, std::sync::atomic::Ordering::Relaxed);
+            self.emitted[group].store(self.emitted_stamp, std::sync::atomic::Ordering::Relaxed);
         });
     }
 
@@ -1336,7 +1393,7 @@ impl<'a> AbStripeEmitter<'a> {
                     Some(segments) => emit_root_rows_ab_s256_segments(a.cast(), b.cast(), dst.as_mut_ptr(), segments),
                     None => emit_root_rows_ab_s256(a.cast(), b.cast(), dst.as_mut_ptr(), program),
                 }
-                if self.fixed_inputs && !fixed_inputs_hold_ab_resolved(a, b, &self.checks) {
+                if self.fixed_inputs && !fixed_inputs_hold_ab_resolved(a, b, self.checks) {
                     self.mismatch.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
@@ -1354,7 +1411,29 @@ impl<'a> AbStripeEmitter<'a> {
                 }
             }
         }
-        self.emitted[group].store(1, std::sync::atomic::Ordering::Relaxed);
+        self.emitted[group].store(self.emitted_stamp, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Fast completion check + lazy fallback runner: skips building any fallback
+    /// job closure when every group was emitted by the AB producer (100% of
+    /// ranked proves).
+    fn finish_with(&self, run_missing: impl FnOnce(&[usize])) -> usize {
+        let stamp = self.emitted_stamp;
+        if self.emitted.iter().all(|b| b.load(std::sync::atomic::Ordering::Relaxed) == stamp) {
+            return 0;
+        }
+        let per_job = DEFERRED_STRIPE_GROUPS_PER_JOB;
+        let missing = |g: usize| {
+            self.emitted[g].load(std::sync::atomic::Ordering::Relaxed) != stamp
+        };
+        let n_missing = (0..self.n_groups).filter(|&g| missing(g)).count();
+        if n_missing > 0 {
+            let jobs: Vec<usize> = (0..self.n_groups.div_ceil(per_job))
+                .filter(|&j| (j * per_job..((j + 1) * per_job).min(self.n_groups)).any(missing))
+                .collect();
+            run_missing(&jobs);
+        }
+        n_missing
     }
 
     /// After every unit was produced (the AB arm has joined its workers):
@@ -1362,20 +1441,12 @@ impl<'a> AbStripeEmitter<'a> {
     /// job = `DEFERRED_STRIPE_GROUPS_PER_JOB` groups; jobs with no missing
     /// group are skipped, partially missing ones are refilled whole, which
     /// rewrites identical bytes). Returns the number of missing groups.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn finish(&self, _z_packed: &[F128], job: &(dyn Fn(usize) + Sync)) -> usize {
         use rayon::prelude::*;
-        let per_job = DEFERRED_STRIPE_GROUPS_PER_JOB;
-        let missing = |g: usize| {
-            self.emitted[g].load(std::sync::atomic::Ordering::Relaxed) == 0
-        };
-        let n_missing = (0..self.n_groups).filter(|&g| missing(g)).count();
-        if n_missing > 0 {
-            let jobs: Vec<usize> = (0..self.n_groups.div_ceil(per_job))
-                .filter(|&j| (j * per_job..((j + 1) * per_job).min(self.n_groups)).any(missing))
-                .collect();
+        self.finish_with(|jobs| {
             jobs.par_iter().for_each(|&j| job(j));
-        }
-        n_missing
+        })
     }
 }
 
@@ -3270,40 +3341,6 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
                 stripe_ptr,
                 stripe_len,
             );
-            // One shared chunk queue for the stripe. The E-workers own it
-            // (helper-only broadcast, as before); main-pool workers that
-            // finish the AB precompute queue help drain what is left, so a
-            // slow efficiency cluster delays the commit window by at most the
-            // chunks it already holds, not the whole stripe remainder. Each
-            // job index is claimed exactly once from one cursor and writes
-            // only its own groups, so the bytes do not depend on who ran it.
-            // `stripe` is not touched again until after the scope below.
-            let (n_stripe_jobs, stripe_job_fn) =
-                deferred_lincheck_stripe_job(
-                    &z_packed,
-                    &mut stripe,
-                    m,
-                    k_log,
-                    useful_bits,
-                    root_rows,
-                    fixed_root_rows.map(|_| &input_mismatch),
-                );
-            // Exact fallback for the fixed-input stripe (never taken on ranked
-            // inputs): the 177-row fill, run only after every first-pass chunk
-            // has completed, so the two jobs never touch the stripe at once.
-            let fallback_job = fixed_root_rows.and(full_root_rows).map(|rows| {
-                deferred_lincheck_stripe_job(
-                    &z_packed,
-                    &mut stripe,
-                    m,
-                    k_log,
-                    useful_bits,
-                    Some(rows),
-                    None,
-                )
-            });
-            let stripe_queue = flock_core::epool::HelpQueue::new(n_stripe_jobs, &stripe_job_fn);
-            let stripe_help = || stripe_queue.help();
             // Stripe from the AB producer (`FLOCK_NO_STRIPE_IN_AB` kills): the
             // fused round-one AB queue holds each quad's complete a and b
             // blocks in L1, and z = a AND b word for word (C = I), so the
@@ -3314,7 +3351,7 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
                 && ab_producer.is_some()
                 && zerocheck::univariate_skip_optimized::zc_ab_producer_fused_active()
                 && flock_core::env_once_sweep!(std::env::var_os("FLOCK_NO_STRIPE_IN_AB").is_none());
-            let pre = if stripe_in_ab {
+            let pre = if stripe_in_ab && crate::r1cs_hashes::blake3::w7_witgen_opt_enabled() {
                 let base = ab_producer.expect("checked above");
                 let emitter = AbStripeEmitter::new(
                     flock_core::epool::SyncPtr(stripe_ptr as *mut u8),
@@ -3333,13 +3370,42 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
                     emitter.emit(unit, a, b);
                 };
                 let finish = || {
-                    let t = std::time::Instant::now();
-                    let missing = emitter.finish(&z_packed, &stripe_job_fn);
+                    let t = if phase_timing { Some(std::time::Instant::now()) } else { None };
+                    let missing = emitter.finish_with(|jobs| {
+                        use rayon::prelude::*;
+                        // SAFETY: AB producer workers have joined; `stripe` is exclusively
+                        // owned here until `stripe_ready.store(true, Release)` below.
+                        let stripe_slice = unsafe {
+                            std::slice::from_raw_parts_mut(stripe_ptr as *mut u8, stripe_len)
+                        };
+                        let (_n_jobs, job) = deferred_lincheck_stripe_job(
+                            &z_packed,
+                            stripe_slice,
+                            m,
+                            k_log,
+                            useful_bits,
+                            root_rows,
+                            fixed_root_rows.map(|_| &input_mismatch),
+                        );
+                        jobs.par_iter().for_each(|&j| job(j));
+                    });
                     let mismatch = input_mismatch.load(std::sync::atomic::Ordering::Acquire);
                     if mismatch {
-                        if let Some((n_jobs, job)) = &fallback_job {
+                        if let Some(rows) = fixed_root_rows.and(full_root_rows) {
                             use rayon::prelude::*;
-                            (0..*n_jobs).into_par_iter().for_each(|j| job(j));
+                            let stripe_slice = unsafe {
+                                std::slice::from_raw_parts_mut(stripe_ptr as *mut u8, stripe_len)
+                            };
+                            let (n_jobs, job) = deferred_lincheck_stripe_job(
+                                &z_packed,
+                                stripe_slice,
+                                m,
+                                k_log,
+                                useful_bits,
+                                Some(rows),
+                                None,
+                            );
+                            (0..n_jobs).into_par_iter().for_each(|j| job(j));
                             let replaced = flock_core::lincheck::replace_root_stripe(
                                 stripe_ptr,
                                 stripe_len,
@@ -3349,7 +3415,7 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
                         }
                     }
                     stripe_ready.store(true, std::sync::atomic::Ordering::Release);
-                    if phase_timing {
+                    if let Some(t) = t {
                         eprintln!(
                             "[phase-timing] ab-stripe finish: {:.2} ms fallback_groups={missing} mismatch={mismatch}",
                             t.elapsed().as_secs_f64() * 1e3
@@ -3366,6 +3432,88 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
                     Some(&finish),
                 )
             } else {
+                // One shared chunk queue for the stripe. The E-workers own it
+                // (helper-only broadcast, as before); main-pool workers that
+                // finish the AB precompute queue help drain what is left, so a
+                // slow efficiency cluster delays the commit window by at most the
+                // chunks it already holds, not the whole stripe remainder. Each
+                // job index is claimed exactly once from one cursor and writes
+                // only its own groups, so the bytes do not depend on who ran it.
+                // `stripe` is not touched again until after the scope below.
+                let (n_stripe_jobs, stripe_job_fn) =
+                    deferred_lincheck_stripe_job(
+                        &z_packed,
+                        &mut stripe,
+                        m,
+                        k_log,
+                        useful_bits,
+                        root_rows,
+                        fixed_root_rows.map(|_| &input_mismatch),
+                    );
+                // Exact fallback for the fixed-input stripe (never taken on ranked
+                // inputs): the 177-row fill, run only after every first-pass chunk
+                // has completed, so the two jobs never touch the stripe at once.
+                let fallback_job = fixed_root_rows.and(full_root_rows).map(|rows| {
+                    deferred_lincheck_stripe_job(
+                        &z_packed,
+                        &mut stripe,
+                        m,
+                        k_log,
+                        useful_bits,
+                        Some(rows),
+                        None,
+                    )
+                });
+                let stripe_queue = flock_core::epool::HelpQueue::new(n_stripe_jobs, &stripe_job_fn);
+                let stripe_help = || stripe_queue.help();
+                if stripe_in_ab {
+                    let base = ab_producer.expect("checked above");
+                    let emitter = AbStripeEmitter::new(
+                        flock_core::epool::SyncPtr(stripe_ptr as *mut u8),
+                        stripe_len,
+                        1usize << k_log,
+                        root_rows.expect("checked above"),
+                        fixed_root_rows.is_some(),
+                        &input_mismatch,
+                    );
+                    let produce = |unit: usize, a: *mut u8, b: *mut u8, primed: bool| {
+                        (base.produce)(unit, a, b, primed);
+                        emitter.emit(unit, a, b);
+                    };
+                    let finish = || {
+                        let t = std::time::Instant::now();
+                        let missing = emitter.finish(&z_packed, &stripe_job_fn);
+                        let mismatch = input_mismatch.load(std::sync::atomic::Ordering::Acquire);
+                        if mismatch {
+                            if let Some((n_jobs, job)) = &fallback_job {
+                                use rayon::prelude::*;
+                                (0..*n_jobs).into_par_iter().for_each(|j| job(j));
+                                let replaced = flock_core::lincheck::replace_root_stripe(
+                                    stripe_ptr,
+                                    stripe_len,
+                                    crate::r1cs_hashes::blake3::root_stripe_descriptor(),
+                                );
+                                assert!(replaced, "root stripe registration vanished");
+                            }
+                        }
+                        stripe_ready.store(true, std::sync::atomic::Ordering::Release);
+                        if phase_timing {
+                            eprintln!(
+                                "[phase-timing] ab-stripe finish: {:.2} ms fallback_groups={missing} mismatch={mismatch}",
+                                t.elapsed().as_secs_f64() * 1e3
+                            );
+                        }
+                    };
+                    run_commit(
+                        tail_fill_hook,
+                        None,
+                        Some(zerocheck::univariate_skip_optimized::Round1AbProducer {
+                            unit_bytes: base.unit_bytes,
+                            produce: &produce,
+                        }),
+                        Some(&finish),
+                    )
+                } else {
                 std::thread::scope(|scope| {
                     let stripe_ready = &stripe_ready;
                     let stripe_queue = &stripe_queue;
@@ -3448,6 +3596,7 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
                     }
                     pre
                 })
+                }
             };
             (pre, stripe)
         }

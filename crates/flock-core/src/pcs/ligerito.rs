@@ -6417,6 +6417,178 @@ fn expand_singleton_window_lean(
     }
 }
 
+#[inline]
+fn w7_c2_sparse_win_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W7_C2_SPARSE_WIN").is_none())
+}
+
+/// [`expand_singleton_window_lean`] with in-place live front (`window[0..half]`
+/// always holds the active sub-block; every layer only writes `window[half..2*half]`
+/// scaled by `twiddle` or `twiddle + 1`, cutting stores in half on bottom-half layers).
+fn expand_singleton_window_front(
+    ntt: &AdditiveNttF128,
+    window: &mut [F128],
+    window_index: usize,
+    prefix_k: usize,
+    log_d: usize,
+    local_pos: usize,
+    value: F128,
+) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    let use_neon = pcs_c2_neon_enabled();
+    window[0] = value;
+    for s in 0..prefix_k {
+        let layer = log_d - 1 - s;
+        let half = 1usize << s;
+        let block = local_pos >> (s + 1);
+        let twiddle = ntt.twiddle(layer, (window_index << (prefix_k - s - 1)) + block);
+        let eff_tw = if (local_pos & half) == 0 {
+            twiddle
+        } else {
+            twiddle + F128::ONE
+        };
+        let (top, bottom) = window[..half << 1].split_at_mut(half);
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+        if use_neon && half >= 4 {
+            crate::field::f128_slice::scale_slice_into(bottom, top, eff_tw);
+            continue;
+        }
+        for (t, b) in top.iter().zip(bottom.iter_mut()) {
+            *b = eff_tw * *t;
+        }
+    }
+}
+
+/// Sparse multi-query window transform: before layer `s`, butterflies stay inside
+/// disjoint width-`2^(s+1)` blocks, so sorted `positions[input_start..input_end]`
+/// identify every active block (and single-sided halves), omitting all provably
+/// zero blocks while staying bit-identical to [`transform_active_window`].
+fn transform_active_window_sparse(
+    ntt: &AdditiveNttF128,
+    window: &mut [F128],
+    window_index: usize,
+    prefix_k: usize,
+    log_d: usize,
+    positions: &[usize],
+    input_start: usize,
+    input_end: usize,
+    window_mask: usize,
+) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    let use_neon = pcs_c2_neon_enabled();
+    for s in 0..prefix_k {
+        let layer = log_d - 1 - s;
+        let half = 1usize << s;
+        let block_size = half << 1;
+        let mut idx = input_start;
+        while idx < input_end {
+            let block = (positions[idx] & window_mask) >> (s + 1);
+            let mut end = idx + 1;
+            while end < input_end && ((positions[end] & window_mask) >> (s + 1)) == block {
+                end += 1;
+            }
+            let has_top = (positions[idx] & half) == 0;
+            let has_bot = (positions[end - 1] & half) != 0;
+            let twiddle = ntt.twiddle(layer, (window_index << (prefix_k - s - 1)) + block);
+            let base = block * block_size;
+            if has_top && !has_bot {
+                let (top, bottom) = window[base..base + block_size].split_at_mut(half);
+                #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+                if use_neon && half >= 4 {
+                    crate::field::f128_slice::scale_slice_into(bottom, top, twiddle);
+                    idx = end;
+                    continue;
+                }
+                for (t, b) in top.iter().zip(bottom.iter_mut()) {
+                    *b = twiddle * *t;
+                }
+            } else if !has_top && has_bot {
+                let (top, bottom) = window[base..base + block_size].split_at_mut(half);
+                let tw1 = twiddle + F128::ONE;
+                #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+                if use_neon && half >= 4 {
+                    use core::arch::aarch64::{uint64x2_t, vld1q_u64, vst1q_u64};
+                    use crate::field::gf2_128::aarch64::{const_prep, mul_const_prep};
+                    unsafe {
+                        let p = const_prep(core::mem::transmute::<F128, uint64x2_t>(tw1));
+                        let tp = top.as_mut_ptr();
+                        let bp = bottom.as_mut_ptr();
+                        let mut i = 0usize;
+                        while i < half {
+                            let v0 = vld1q_u64(bp.add(i).cast::<u64>());
+                            let v1 = vld1q_u64(bp.add(i + 1).cast::<u64>());
+                            let v2 = vld1q_u64(bp.add(i + 2).cast::<u64>());
+                            let v3 = vld1q_u64(bp.add(i + 3).cast::<u64>());
+                            vst1q_u64(tp.add(i).cast::<u64>(), v0);
+                            vst1q_u64(tp.add(i + 1).cast::<u64>(), v1);
+                            vst1q_u64(tp.add(i + 2).cast::<u64>(), v2);
+                            vst1q_u64(tp.add(i + 3).cast::<u64>(), v3);
+                            vst1q_u64(bp.add(i).cast::<u64>(), mul_const_prep(p, v0));
+                            vst1q_u64(bp.add(i + 1).cast::<u64>(), mul_const_prep(p, v1));
+                            vst1q_u64(bp.add(i + 2).cast::<u64>(), mul_const_prep(p, v2));
+                            vst1q_u64(bp.add(i + 3).cast::<u64>(), mul_const_prep(p, v3));
+                            i += 4;
+                        }
+                    }
+                    idx = end;
+                    continue;
+                }
+                for (t, b) in top.iter_mut().zip(bottom.iter_mut()) {
+                    let v = *b;
+                    *t = v;
+                    *b = tw1 * v;
+                }
+            } else {
+                #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+                if use_neon && half >= 4 {
+                    use core::arch::aarch64::{uint64x2_t, veorq_u64, vld1q_u64, vst1q_u64};
+                    use crate::field::gf2_128::aarch64::{const_prep, mul_const_prep_xor};
+                    unsafe {
+                        let p = const_prep(core::mem::transmute::<F128, uint64x2_t>(twiddle));
+                        let tp = window.as_mut_ptr().add(base);
+                        let bp = tp.add(half);
+                        let mut row = 0usize;
+                        while row < half {
+                            let t0 = vld1q_u64(tp.add(row).cast::<u64>());
+                            let t1 = vld1q_u64(tp.add(row + 1).cast::<u64>());
+                            let t2 = vld1q_u64(tp.add(row + 2).cast::<u64>());
+                            let t3 = vld1q_u64(tp.add(row + 3).cast::<u64>());
+                            let b0 = vld1q_u64(bp.add(row).cast::<u64>());
+                            let b1 = vld1q_u64(bp.add(row + 1).cast::<u64>());
+                            let b2 = vld1q_u64(bp.add(row + 2).cast::<u64>());
+                            let b3 = vld1q_u64(bp.add(row + 3).cast::<u64>());
+                            let s0 = veorq_u64(t0, b0);
+                            let s1 = veorq_u64(t1, b1);
+                            let s2 = veorq_u64(t2, b2);
+                            let s3 = veorq_u64(t3, b3);
+                            vst1q_u64(tp.add(row).cast::<u64>(), s0);
+                            vst1q_u64(tp.add(row + 1).cast::<u64>(), s1);
+                            vst1q_u64(tp.add(row + 2).cast::<u64>(), s2);
+                            vst1q_u64(tp.add(row + 3).cast::<u64>(), s3);
+                            vst1q_u64(bp.add(row).cast::<u64>(), mul_const_prep_xor(p, s0, b0));
+                            vst1q_u64(bp.add(row + 1).cast::<u64>(), mul_const_prep_xor(p, s1, b1));
+                            vst1q_u64(bp.add(row + 2).cast::<u64>(), mul_const_prep_xor(p, s2, b2));
+                            vst1q_u64(bp.add(row + 3).cast::<u64>(), mul_const_prep_xor(p, s3, b3));
+                            row += 4;
+                        }
+                    }
+                    idx = end;
+                    continue;
+                }
+                for row in 0..half {
+                    let top = window[base + row];
+                    let bottom = window[base + row + half];
+                    let sum = top + bottom;
+                    window[base + row] = sum;
+                    window[base + row + half] = twiddle * sum + bottom;
+                }
+            }
+            idx = end;
+        }
+    }
+}
+
 /// [`scatter_active_windows`] + [`transform_active_windows`] on an arena with
 /// unspecified contents: a multi-input window is zeroed and scattered (same
 /// inputs, same order) inside its own parallel job before the dense window
@@ -6435,25 +6607,52 @@ fn transform_active_windows_lean(
     use rayon::prelude::*;
     let window_len = 1usize << prefix_k;
     let window_mask = window_len - 1;
+    let sparse_win = w7_c2_sparse_win_enabled();
     debug_assert_eq!(arena.len(), groups.len() * window_len);
     let run_win = |(window, group): (&mut [F128], &ActiveWindow)| {
         if group.input_end - group.input_start == 1 {
             let input = group.input_start;
-            expand_singleton_window_lean(
-                ntt,
-                window,
-                group.window_index,
-                prefix_k,
-                log_d,
-                positions[input] & window_mask,
-                values[input],
-            );
+            if sparse_win {
+                expand_singleton_window_front(
+                    ntt,
+                    window,
+                    group.window_index,
+                    prefix_k,
+                    log_d,
+                    positions[input] & window_mask,
+                    values[input],
+                );
+            } else {
+                expand_singleton_window_lean(
+                    ntt,
+                    window,
+                    group.window_index,
+                    prefix_k,
+                    log_d,
+                    positions[input] & window_mask,
+                    values[input],
+                );
+            }
         } else {
             window.fill(F128::ZERO);
             for input_index in group.input_start..group.input_end {
                 window[positions[input_index] & window_mask] += values[input_index];
             }
-            transform_active_window(ntt, window, group.window_index, prefix_k, log_d);
+            if sparse_win {
+                transform_active_window_sparse(
+                    ntt,
+                    window,
+                    group.window_index,
+                    prefix_k,
+                    log_d,
+                    positions,
+                    group.input_start,
+                    group.input_end,
+                    window_mask,
+                );
+            } else {
+                transform_active_window(ntt, window, group.window_index, prefix_k, log_d);
+            }
         }
     };
     if pcs_slice4_enabled() {
@@ -6598,37 +6797,36 @@ fn transpose_forward_ntt_sparse_retained_with(
     Some(retained)
 }
 
-/// Fused variant of [`transpose_forward_ntt_sparse_retained`] that XOR-adds
-/// the retained basis straight into `dst` (skipping the intermediate `retained`
-/// allocation, write, readback, and `xor_slice_add_assign` pass on C2 merges).
-fn transpose_forward_ntt_sparse_retained_add_into(
+/// Prepare the intermediate `2^log_d` buffer for the `drop_log == 1`
+/// `low_half_final` C2 materialize path up to (but excluding) the final 3-layer
+/// low-half fold, so this work can overlap `sc.fold(r)` inside `rayon::join`
+/// before [`transpose_forward_ntt_factored_final_3layer_low_half_add_into`]
+/// XOR-adds the final 3 layers directly into `sc.combined_basis`.
+pub(super) fn transpose_forward_ntt_sparse_pre_final_low_half(
     ntt: &AdditiveNttF128,
     positions: &[usize],
     values: &[F128],
     log_d: usize,
     drop_log: usize,
-    dst: &mut [F128],
-) -> bool {
+) -> Option<Vec<F128>> {
     let lean = c2_lean_windows_enabled();
-    if drop_log == 0
+    if drop_log != 1
         || drop_log >= log_d
         || positions.len() != values.len()
         || !positions_are_sorted(positions)
-        || dst.len() != (1usize << (log_d - drop_log))
     {
-        return false;
+        return None;
     }
     let n = 1usize << log_d;
     let k = if log_d >= 12 { 8usize.min(log_d) } else { 0 };
     if log_d - k < drop_log {
-        return false;
+        return None;
     }
     let mut remaining = log_d - k;
-    let low_half_final = drop_log == 1 && remaining >= 3 && remaining.is_multiple_of(3);
-    if low_half_final {
-        return false;
+    if remaining < 3 || !remaining.is_multiple_of(3) {
+        return None;
     }
-    let fuse_first = lean && k > 0 && remaining >= drop_log + 3;
+    let fuse_first = lean && k > 0 && remaining > 3;
     let mut data: Vec<F128> = if k == 0 {
         let mut data = vec![F128::ZERO; n];
         for (&p, &v) in positions.iter().zip(values) {
@@ -6656,6 +6854,87 @@ fn transpose_forward_ntt_sparse_retained_add_into(
     };
     if fuse_first {
         remaining -= 3;
+    }
+    while remaining > 3 {
+        remaining -= 3;
+        transpose_forward_ntt_fused_3layer(ntt, &mut data, log_d, remaining);
+    }
+    Some(data)
+}
+
+/// Fused variant of [`transpose_forward_ntt_sparse_retained`] that XOR-adds
+/// the retained basis straight into `dst` (skipping the intermediate `retained`
+/// allocation, write, readback, and `xor_slice_add_assign` pass on C2 merges).
+fn transpose_forward_ntt_sparse_retained_add_into(
+    ntt: &AdditiveNttF128,
+    positions: &[usize],
+    values: &[F128],
+    log_d: usize,
+    drop_log: usize,
+    dst: &mut [F128],
+) -> bool {
+    let lean = c2_lean_windows_enabled();
+    if drop_log == 0
+        || drop_log >= log_d
+        || positions.len() != values.len()
+        || !positions_are_sorted(positions)
+        || dst.len() != (1usize << (log_d - drop_log))
+    {
+        return false;
+    }
+    let n = 1usize << log_d;
+    let k = if log_d >= 12 { 8usize.min(log_d) } else { 0 };
+    if log_d - k < drop_log {
+        return false;
+    }
+    let mut remaining = log_d - k;
+    let low_half_final = drop_log == 1 && remaining >= 3 && remaining.is_multiple_of(3);
+    if low_half_final && !c2::w7_screc_enabled() {
+        return false;
+    }
+    let fuse_first = lean
+        && k > 0
+        && if low_half_final {
+            remaining > 3
+        } else {
+            remaining >= drop_log + 3
+        };
+    let mut data: Vec<F128> = if k == 0 {
+        let mut data = vec![F128::ZERO; n];
+        for (&p, &v) in positions.iter().zip(values) {
+            data[p] += v;
+        }
+        data
+    } else if lean {
+        let groups = group_sorted_positions(positions, k);
+        let mut arena = take_c2_window_arena(groups.len() << k);
+        transform_active_windows_lean(ntt, &mut arena, &groups, positions, values, k, log_d);
+        let data = if fuse_first {
+            densify_c2_windows_fused_first_3layer(
+                ntt, &arena, &groups, log_d, k, drop_log, positions.len(),
+            )
+        } else {
+            densify_active_windows(&arena, &groups, log_d, k)
+        };
+        give_c2_window_arena(arena);
+        data
+    } else {
+        let groups = group_sorted_positions(positions, k);
+        let mut arena = scatter_active_windows(&groups, positions, values, k);
+        transform_active_windows(ntt, &mut arena, &groups, positions, values, k, log_d);
+        densify_active_windows(&arena, &groups, log_d, k)
+    };
+    if fuse_first {
+        remaining -= 3;
+    }
+    if low_half_final {
+        while remaining > 3 {
+            remaining -= 3;
+            transpose_forward_ntt_fused_3layer(ntt, &mut data, log_d, remaining);
+        }
+        transpose_forward_ntt_factored_final_3layer_low_half_add_into(ntt, &data, log_d, dst);
+        crate::scratch::give_sparse_ntt_data(data);
+        return true;
     }
     while remaining >= drop_log + 3 {
         remaining -= 3;
@@ -6849,6 +7128,102 @@ fn transpose_forward_ntt_factored_final_3layer_low_half(
                 for (i, value) in retained.into_iter().enumerate() {
                     *ptr.add(row + i * eighth) = value;
                 }
+            }
+        });
+}
+
+/// Fused XOR-add variant of [`transpose_forward_ntt_factored_final_3layer_low_half`]
+/// that writes directly into `dst` (`dst[row + i*eighth] ^= retained[i]`), deleting
+/// the intermediate `1 MiB` write/reload and separate XOR dispatch on L0 C2 merge.
+pub(super) fn transpose_forward_ntt_factored_final_3layer_low_half_add_into(
+    ntt: &AdditiveNttF128,
+    data: &[F128],
+    log_d: usize,
+    dst: &mut [F128],
+) {
+    use rayon::prelude::*;
+
+    assert!(log_d >= 3);
+    assert_eq!(data.len(), 1usize << log_d);
+    assert_eq!(dst.len(), data.len() >> 1);
+    let eighth = data.len() >> 3;
+    let layer_1_twiddles = [ntt.twiddle(1, 0), ntt.twiddle(1, 1)];
+    let layer_2_twiddles: [F128; 4] = core::array::from_fn(|block| ntt.twiddle(2, block));
+    assert_eq!(layer_1_twiddles[0], F128::ZERO);
+    assert_eq!(layer_2_twiddles[0], F128::ZERO);
+    assert_eq!(
+        layer_2_twiddles[3],
+        layer_2_twiddles[1] + layer_2_twiddles[2]
+    );
+    let constants = L0FactoredFinal3Constants {
+        a: layer_2_twiddles[1],
+        d: layer_2_twiddles[2],
+        a_plus_d: layer_2_twiddles[3],
+        b: layer_1_twiddles[1],
+    };
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    let constants = {
+        use core::arch::aarch64::uint64x2_t;
+        use crate::field::gf2_128::aarch64::const_prep;
+        unsafe {
+            [constants.a, constants.d, constants.a_plus_d, constants.b]
+                .map(|t| const_prep(core::mem::transmute::<F128, uint64x2_t>(t)))
+        }
+    };
+    let src_ptr = data.as_ptr() as usize;
+    let dst_ptr = dst.as_mut_ptr() as usize;
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if pcs_slice4_enabled() && eighth.is_multiple_of(2) {
+        use core::arch::aarch64::{veorq_u64, vld1q_u64, vst1q_u64};
+        let n_pairs = eighth / 2;
+        let run_chunk = |ci: usize| {
+            let p_start = ci * 256;
+            let p_end = (p_start + 256).min(n_pairs);
+            let s_base = src_ptr as *const F128;
+            let d_base = dst_ptr as *mut F128;
+            unsafe {
+                for pair in p_start..p_end {
+                    let row = 2 * pair;
+                    let mut va = [core::arch::aarch64::vdupq_n_u64(0); 8];
+                    let mut vb = [core::arch::aarch64::vdupq_n_u64(0); 8];
+                    for i in 0..8 {
+                        let p = s_base.add(row + i * eighth).cast::<u64>();
+                        va[i] = vld1q_u64(p);
+                        vb[i] = vld1q_u64(p.add(2));
+                    }
+                    let ra = l0_factored_final3_prepared_row_q(va, constants);
+                    let rb = l0_factored_final3_prepared_row_q(vb, constants);
+                    for i in 0..4 {
+                        let dp = d_base.add(row + i * eighth).cast::<u64>();
+                        vst1q_u64(dp, veorq_u64(vld1q_u64(dp), ra[i]));
+                        vst1q_u64(dp.add(2), veorq_u64(vld1q_u64(dp.add(2)), rb[i]));
+                    }
+                }
+            }
+        };
+        let n_chunks = n_pairs.div_ceil(256);
+        if n_chunks <= 1 || rayon::current_num_threads() <= 1 {
+            for ci in 0..n_chunks {
+                run_chunk(ci);
+            }
+        } else {
+            crate::epool::run_caller_first_chunks(n_chunks, &run_chunk);
+        }
+        return;
+    }
+    (0..eighth)
+        .into_par_iter()
+        .with_min_len(small_ntt_min_jobs(8))
+        .for_each(|row| unsafe {
+            let s_base = src_ptr as *const F128;
+            let d_base = dst_ptr as *mut F128;
+            let values = core::array::from_fn(|i| *s_base.add(row + i * eighth));
+            #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+            let retained = l0_factored_final3_prepared_row(values, constants);
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
+            let retained = l0_factored_final3_retained_row(values, constants);
+            for (i, value) in retained.into_iter().enumerate() {
+                *d_base.add(row + i * eighth) += value;
             }
         });
 }
@@ -7796,6 +8171,306 @@ mod l1_l2_ntt {
         }
     }
 
+    #[inline]
+    fn w7_stage_fixed_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W7_STAGE_FIXED").is_none())
+    }
+
+    #[inline(always)]
+    unsafe fn load_pair_q_off<const OFF: usize>(ptr: *const F128) -> (uint64x2_t, uint64x2_t) {
+        let (a, b);
+        unsafe {
+            core::arch::asm!(
+                "ldp {a:q}, {b:q}, [{ptr}, #{off}]",
+                ptr = in(reg) ptr,
+                off = const OFF,
+                a = out(vreg) a,
+                b = out(vreg) b,
+                options(readonly, nostack, preserves_flags),
+            );
+        }
+        (a, b)
+    }
+
+    #[inline(always)]
+    unsafe fn store_pair_q_off<const OFF: usize>(ptr: *mut F128, a: uint64x2_t, b: uint64x2_t) {
+        unsafe {
+            core::arch::asm!(
+                "stp {a:q}, {b:q}, [{ptr}, #{off}]",
+                ptr = in(reg) ptr,
+                off = const OFF,
+                a = in(vreg) a,
+                b = in(vreg) b,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    /// Zero-spill direct-`stnp` pair radix-8 evaluation with fixed-offset 128B row pointers:
+    /// eliminates the 1 KiB `out_buf` stack bounce (1,024 L1D ops/block) and inner index
+    /// multiplies while staying compact in I-cache with zero inner-loop Q-register spills.
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    unsafe fn eval_staged_block_2lane_fixed<const ZERO_ROOT: bool>(
+        mut in_p: *const F128,
+        dst_b: *mut F128,
+        step: usize,
+        r0: usize,
+        p: &[Prep; 7],
+    ) {
+        unsafe {
+            let mut d0 = dst_b.add(r0 * 8);
+            let mut d1 = d0.add(step);
+            let mut d2 = d1.add(step);
+            let mut d3 = d2.add(step);
+            let mut d4 = d3.add(step);
+            let mut d5 = d4.add(step);
+            let mut d6 = d5.add(step);
+            let mut d7 = d6.add(step);
+            let mut rr = 8usize;
+            while rr != 0 {
+                let mut pair = 4usize;
+                while pair != 0 {
+                    if ZERO_ROOT {
+                        let (a0, b0) = load_pair_q_off::<0>(in_p);
+                        let (a1, b1) = load_pair_q_off::<128>(in_p);
+                        let (a2, b2) = load_pair_q_off::<256>(in_p);
+                        let (a3, b3) = load_pair_q_off::<384>(in_p);
+                        let (a4, b4) = load_pair_q_off::<512>(in_p);
+                        let (a5, b5) = load_pair_q_off::<640>(in_p);
+                        let (a6, b6) = load_pair_q_off::<768>(in_p);
+                        let (a7, b7) = load_pair_q_off::<896>(in_p);
+                        let (t2, t4, t5, t6) = (p[2], p[4], p[5], p[6]);
+                        store_pair_nt(d0, a0, b0);
+                        store_pair_nt(d1, veorq_u64(a0, a1), veorq_u64(b0, b1));
+                        let (oa2, oa3) =
+                            three_fold_zero(veorq_u64(a0, a2), veorq_u64(a1, a3), t4);
+                        let (ob2, ob3) =
+                            three_fold_zero(veorq_u64(b0, b2), veorq_u64(b1, b3), t4);
+                        store_pair_nt(d2, oa2, ob2);
+                        store_pair_nt(d3, oa3, ob3);
+                        let v4a = veorq_u64(a0, a4);
+                        let v4b = veorq_u64(b0, b4);
+                        let v5a = veorq_u64(a1, a5);
+                        let v5b = veorq_u64(b1, b5);
+                        let v6a = veorq_u64(a2, a6);
+                        let v6b = veorq_u64(b2, b6);
+                        let v7a = veorq_u64(a3, a7);
+                        let v7b = veorq_u64(b3, b7);
+                        let u4a =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(v4a, v6a, t2.0), v6a, t2.0);
+                        let u4b =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(v4b, v6b, t2.0), v6b, t2.0);
+                        let p4a = cross_sum_q(v6a, t2.1);
+                        let p4b = cross_sum_q(v6b, t2.1);
+                        let r6a = veorq_u64(v6a, u4a);
+                        let r6b = veorq_u64(v6b, u4b);
+                        let (u5a, r7a) = three_fold_zero(v5a, v7a, t2);
+                        let (u5b, r7b) = three_fold_zero(v5b, v7b, t2);
+                        let (oa4, oa5) = three_fold(u4a, u5a, t5, p4a);
+                        let (ob4, ob5) = three_fold(u4b, u5b, t5, p4b);
+                        store_pair_nt(d4, oa4, ob4);
+                        store_pair_nt(d5, oa5, ob5);
+                        let (oa6, oa7) = three_fold(r6a, r7a, t6, p4a);
+                        let (ob6, ob7) = three_fold(r6b, r7b, t6, p4b);
+                        store_pair_nt(d6, oa6, ob6);
+                        store_pair_nt(d7, oa7, ob7);
+                    } else {
+                        // True 2-lane interleaved radix-8 split into upper (`d0..d3`) then
+                        // lower (`d4..d7`), reloading `(a4,b4)`/`(a5,b5)` from L1D-hot `in_p`
+                        // in the lower half so peak Q-register pressure stays <= 24 (no spills).
+                        let t0 = p[0];
+                        let (a0, b0) = load_pair_q_off::<0>(in_p);
+                        let (a4, b4) = load_pair_q_off::<512>(in_p);
+                        let ua0 = fused_pmull_hi_acc(fused_pmull_lo_acc(a0, a4, t0.0), a4, t0.0);
+                        let ub0 = fused_pmull_hi_acc(fused_pmull_lo_acc(b0, b4, t0.0), b4, t0.0);
+                        let pa0 = cross_sum_q(a4, t0.1);
+                        let pb0 = cross_sum_q(b4, t0.1);
+                        let (a1, b1) = load_pair_q_off::<128>(in_p);
+                        let (a5, b5) = load_pair_q_off::<640>(in_p);
+                        let ua1 = fused_pmull_hi_acc(fused_pmull_lo_acc(a1, a5, t0.0), a5, t0.0);
+                        let ub1 = fused_pmull_hi_acc(fused_pmull_lo_acc(b1, b5, t0.0), b5, t0.0);
+                        let pa1 = cross_sum_q(a5, t0.1);
+                        let pb1 = cross_sum_q(b5, t0.1);
+                        let (a2, b2) = load_pair_q_off::<256>(in_p);
+                        let (a6, b6) = load_pair_q_off::<768>(in_p);
+                        let (ua2, ra6) = three_fold_zero(a2, a6, t0);
+                        let (ub2, rb6) = three_fold_zero(b2, b6, t0);
+                        let (a3, b3) = load_pair_q_off::<384>(in_p);
+                        let (a7, b7) = load_pair_q_off::<896>(in_p);
+                        let (ua3, ra7) = three_fold_zero(a3, a7, t0);
+                        let (ub3, rb7) = three_fold_zero(b3, b7, t0);
+
+                        // Upper half (`d0..d3`): emit and free before lower half.
+                        let t1 = p[1];
+                        let u0ba =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(ua0, ua2, t1.0), ua2, t1.0);
+                        let u0bb =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(ub0, ub2, t1.0), ub2, t1.0);
+                        let q0a =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(pa0, ua2, t1.1), ua2, t1.1);
+                        let q0b =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(pb0, ub2, t1.1), ub2, t1.1);
+                        let (u1ba, ra3) = three_fold(ua1, ua3, t1, pa1);
+                        let (u1bb, rb3) = three_fold(ub1, ub3, t1, pb1);
+                        let t3 = p[3];
+                        let (oa0, oa1) = three_fold(u0ba, u1ba, t3, q0a);
+                        let (ob0, ob1) = three_fold(u0bb, u1bb, t3, q0b);
+                        store_pair_nt(d0, oa0, ob0);
+                        store_pair_nt(d1, oa1, ob1);
+                        let t4 = p[4];
+                        let l2a =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(u0ba, ra3, t4.0), ra3, t4.0);
+                        let l2b =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(u0bb, rb3, t4.0), rb3, t4.0);
+                        let m2a =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(q0a, ra3, t4.1), ra3, t4.1);
+                        let m2b =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(q0b, rb3, t4.1), rb3, t4.1);
+                        let oa2 = fold_x64_plus_into(l2a, m2a, ua2);
+                        let ob2 = fold_x64_plus_into(l2b, m2b, ub2);
+                        store_pair_nt(d2, oa2, ob2);
+                        store_pair_nt(d3, veorq_u64(ra3, oa2), veorq_u64(rb3, ob2));
+
+                        // Lower half (`d4..d7`): reload `(a4,b4)`/`(a5,b5)` from L1D `in_p`.
+                        let t2 = p[2];
+                        let u4pa =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(ua0, ra6, t2.0), ra6, t2.0);
+                        let u4pb =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(ub0, rb6, t2.0), rb6, t2.0);
+                        let q4a =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(pa0, ra6, t2.1), ra6, t2.1);
+                        let q4b =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(pb0, rb6, t2.1), rb6, t2.1);
+                        let (a4r, b4r) = load_pair_q_off::<512>(in_p);
+                        let r6ba = xor3(ra6, u4pa, a4r);
+                        let r6bb = xor3(rb6, u4pb, b4r);
+                        let l5a =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(ua1, ra7, t2.0), ra7, t2.0);
+                        let l5b =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(ub1, rb7, t2.0), rb7, t2.0);
+                        let m5a =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(pa1, ra7, t2.1), ra7, t2.1);
+                        let m5b =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(pb1, rb7, t2.1), rb7, t2.1);
+                        let (a5r, b5r) = load_pair_q_off::<640>(in_p);
+                        let u5ba = fold_x64_plus_into(l5a, m5a, a5r);
+                        let u5bb = fold_x64_plus_into(l5b, m5b, b5r);
+                        let r7ba = veorq_u64(ra7, u5ba);
+                        let r7bb = veorq_u64(rb7, u5bb);
+                        let t5 = p[5];
+                        let l4a =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(u4pa, u5ba, t5.0), u5ba, t5.0);
+                        let l4b =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(u4pb, u5bb, t5.0), u5bb, t5.0);
+                        let m4a =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(q4a, u5ba, t5.1), u5ba, t5.1);
+                        let m4b =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(q4b, u5bb, t5.1), u5bb, t5.1);
+                        let oa4 = fold_x64_plus_into(l4a, m4a, a4r);
+                        let ob4 = fold_x64_plus_into(l4b, m4b, b4r);
+                        store_pair_nt(d4, oa4, ob4);
+                        store_pair_nt(d5, veorq_u64(u5ba, oa4), veorq_u64(u5bb, ob4));
+                        let t6 = p[6];
+                        let (oa6, oa7) = three_fold(r6ba, r7ba, t6, q4a);
+                        let (ob6, ob7) = three_fold(r6bb, r7bb, t6, q4b);
+                        store_pair_nt(d6, oa6, ob6);
+                        store_pair_nt(d7, oa7, ob7);
+                    }
+                    in_p = in_p.add(2);
+                    d0 = d0.add(2);
+                    d1 = d1.add(2);
+                    d2 = d2.add(2);
+                    d3 = d3.add(2);
+                    d4 = d4.add(2);
+                    d5 = d5.add(2);
+                    d6 = d6.add(2);
+                    d7 = d7.add(2);
+                    pair -= 1;
+                }
+                in_p = in_p.add(56);
+                rr -= 1;
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    unsafe fn from_src_staged_8rows_8lanes_fixed(
+        src: *const F128,
+        dst_base: *mut F128,
+        eighth: usize,
+        block_elems: usize,
+        num_blocks: usize,
+        row_start: usize,
+        row_end: usize,
+        preps: &[[Prep; 7]],
+    ) {
+        unsafe {
+            let mut in_buf = [core::mem::MaybeUninit::<F128>::uninit(); 8 * 64];
+            let step = eighth * 8;
+            let mut s0 = src.add(row_start * 8);
+            let mut s1 = s0.add(step);
+            let mut s2 = s1.add(step);
+            let mut s3 = s2.add(step);
+            let mut s4 = s3.add(step);
+            let mut s5 = s4.add(step);
+            let mut s6 = s5.add(step);
+            let mut s7 = s6.add(step);
+            let mut r0 = row_start;
+            while r0 < row_end {
+                // Fixed-offset 128B row gather across 8 eighths with 8 direct pointers.
+                let mut dst_row = in_buf.as_mut_ptr().cast::<F128>();
+                let mut rr = 8usize;
+                while rr != 0 {
+                    macro_rules! copy128 {
+                        ($sp:ident, $off:expr) => {{
+                            let (a0, a1) = load_pair_q_off::<0>($sp);
+                            let (a2, a3) = load_pair_q_off::<32>($sp);
+                            let (a4, a5) = load_pair_q_off::<64>($sp);
+                            let (a6, a7) = load_pair_q_off::<96>($sp);
+                            store_pair_q_off::<{ $off }>(dst_row, a0, a1);
+                            store_pair_q_off::<{ $off + 32 }>(dst_row, a2, a3);
+                            store_pair_q_off::<{ $off + 64 }>(dst_row, a4, a5);
+                            store_pair_q_off::<{ $off + 96 }>(dst_row, a6, a7);
+                            $sp = $sp.add(8);
+                        }};
+                    }
+                    copy128!(s0, 0);
+                    copy128!(s1, 128);
+                    copy128!(s2, 256);
+                    copy128!(s3, 384);
+                    copy128!(s4, 512);
+                    copy128!(s5, 640);
+                    copy128!(s6, 768);
+                    copy128!(s7, 896);
+                    dst_row = dst_row.add(64);
+                    rr -= 1;
+                }
+                eval_staged_block_2lane_fixed::<true>(
+                    in_buf.as_ptr().cast(),
+                    dst_base,
+                    step,
+                    r0,
+                    &preps[0],
+                );
+                let mut db = dst_base.add(block_elems);
+                for b in 1..num_blocks {
+                    eval_staged_block_2lane_fixed::<false>(
+                        in_buf.as_ptr().cast(),
+                        db,
+                        step,
+                        r0,
+                        &preps[b],
+                    );
+                    db = db.add(block_elems);
+                }
+                r0 += 8;
+            }
+        }
+    }
+
     /// Evaluate one destination block for 8 staged input rows (`in_buf`: 8 KiB contiguous),
     /// draining each 128 B cache line with non-temporal `stnp` pairs (zero RFOs, zero L1D/L2
     /// eviction of `in_buf`, zero Q-register spills).
@@ -8505,6 +9180,7 @@ mod l1_l2_ntt {
         debug_assert_eq!(n_tiles * rows_per_tile, eighth);
         let src_addr = msg.as_ptr() as usize;
         let dst_addr = data.as_mut_ptr() as usize;
+        let stage_fixed = w7_stage_fixed_enabled();
         let top_tile = |tile: usize| {
             let row_start = tile * rows_per_tile;
             let row_end = row_start + rows_per_tile;
@@ -8512,16 +9188,29 @@ mod l1_l2_ntt {
             let dst_base = dst_addr as *mut F128;
             // SAFETY: each tile owns disjoint rows `row_start..row_end` across all blocks.
             unsafe {
-                from_src_staged_8rows_8lanes(
-                    src,
-                    dst_base,
-                    eighth,
-                    block_elems,
-                    num_blocks,
-                    row_start,
-                    row_end,
-                    &preps,
-                );
+                if stage_fixed {
+                    from_src_staged_8rows_8lanes_fixed(
+                        src,
+                        dst_base,
+                        eighth,
+                        block_elems,
+                        num_blocks,
+                        row_start,
+                        row_end,
+                        &preps,
+                    );
+                } else {
+                    from_src_staged_8rows_8lanes(
+                        src,
+                        dst_base,
+                        eighth,
+                        block_elems,
+                        num_blocks,
+                        row_start,
+                        row_end,
+                        &preps,
+                    );
+                }
             }
         };
         let helper = crate::epool::epool();
@@ -8805,20 +9494,34 @@ mod l1_l2_ntt {
         let n_tiles = eighth / ROWS_PER_TILE;
         let src_addr = msg.as_ptr() as usize;
         let dst_addr = data.as_mut_ptr() as usize;
+        let stage_fixed = w7_stage_fixed_enabled();
         let top_tile = |tile: usize| {
             let row_start = tile * ROWS_PER_TILE;
             let row_end = row_start + ROWS_PER_TILE;
             unsafe {
-                from_src_staged_8rows_8lanes(
-                    src_addr as *const F128,
-                    dst_addr as *mut F128,
-                    eighth,
-                    BLOCK_ELEMS,
-                    NUM_BLOCKS,
-                    row_start,
-                    row_end,
-                    &preps,
-                );
+                if stage_fixed {
+                    from_src_staged_8rows_8lanes_fixed(
+                        src_addr as *const F128,
+                        dst_addr as *mut F128,
+                        eighth,
+                        BLOCK_ELEMS,
+                        NUM_BLOCKS,
+                        row_start,
+                        row_end,
+                        &preps,
+                    );
+                } else {
+                    from_src_staged_8rows_8lanes(
+                        src_addr as *const F128,
+                        dst_addr as *mut F128,
+                        eighth,
+                        BLOCK_ELEMS,
+                        NUM_BLOCKS,
+                        row_start,
+                        row_end,
+                        &preps,
+                    );
+                }
             }
         };
         let helper = crate::epool::epool();
@@ -14714,6 +15417,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     let mut recursive_roots: Vec<Hash> = vec![wtns_prev.root()];
     let mut recursive_proofs: Vec<RecursiveProof> = Vec::new();
 
+    let mut level_rs = Vec::with_capacity(config.recursive_ks.iter().copied().max().unwrap_or(0));
     for i in 0..r {
         if i + 3 == r || (r < 3 && i == 0) {
             // Publish-path warm-up (x86 fd1b67de item 20): fire the
@@ -14725,7 +15429,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             crate::spawn_publish_warm_hook();
         }
         let k_i = config.recursive_ks[i];
-        let mut level_rs = Vec::with_capacity(k_i);
+        level_rs.clear();
         let _t = std::time::Instant::now();
         for j in 0..k_i {
             // These folds fold level i+1's commitment — fold-challenge
@@ -15001,27 +15705,52 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         };
         let _t = std::time::Instant::now();
         let ((merkle_proof_i, opened_rows_i), sparse_deep_i) = if use_deep_c2 {
-            let dual_i = || {
-                c2::Dual::new_sync(
-                    3,
-                    n_next + config.log_inv_rates[i + 1],
-                    config.log_inv_rates[i + 1],
-                    &level_rs,
-                    &queries_i,
-                    &alpha_i,
-                    |q| wtns_prev.row(q),
-                )
-            };
-            // Small levels (`FLOCK_NO_SMALL_SERIAL=1` kills): the dual and the
-            // opening are a few microseconds each from the 2^15-state level
-            // down, so they run one after the other on this thread instead
-            // of as a Rayon join. Same two computations, same results.
-            let (dual, opened) = if n_next <= SMALL_SERIAL_MAX_LOG_STATE && crate::small_serial_enabled() {
-                (dual_i(), open_i())
+            if c2::w7_screc_enabled() && c2::w6_c2_open_enabled() {
+                let dual_with_rows = || {
+                    c2::Dual::new_sync_with_opened_rows(
+                        3,
+                        n_next + config.log_inv_rates[i + 1],
+                        config.log_inv_rates[i + 1],
+                        &level_rs,
+                        &queries_i,
+                        &alpha_i,
+                        |q| wtns_prev.row(q),
+                    )
+                };
+                let merkle_i = || {
+                    merkle_multi_proof_for(wtns_prev.nodes(), wtns_prev.block_len, &queries_i)
+                };
+                let ((dual, enforced, opened_rows), merkle_proof) =
+                    if n_next <= SMALL_SERIAL_MAX_LOG_STATE && crate::small_serial_enabled() {
+                        (dual_with_rows(), merkle_i())
+                    } else {
+                        rayon::join(dual_with_rows, merkle_i)
+                    };
+                ((merkle_proof, opened_rows), Some((dual, enforced)))
             } else {
-                rayon::join(dual_i, open_i)
-            };
-            (opened, Some(dual))
+                let dual_i = || {
+                    c2::Dual::new_sync(
+                        3,
+                        n_next + config.log_inv_rates[i + 1],
+                        config.log_inv_rates[i + 1],
+                        &level_rs,
+                        &queries_i,
+                        &alpha_i,
+                        |q| wtns_prev.row(q),
+                    )
+                };
+                // Small levels (`FLOCK_NO_SMALL_SERIAL=1` kills): the dual and the
+                // opening are a few microseconds each from the 2^15-state level
+                // down, so they run one after the other on this thread instead
+                // of as a Rayon join. Same two computations, same results.
+                let (dual, opened) =
+                    if n_next <= SMALL_SERIAL_MAX_LOG_STATE && crate::small_serial_enabled() {
+                        (dual_i(), open_i())
+                    } else {
+                        rayon::join(dual_i, open_i)
+                    };
+                (opened, Some(dual))
+            }
         } else {
             (open_i(), None)
         };

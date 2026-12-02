@@ -789,6 +789,15 @@ fn ab_k7_ldp_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_K7_LDP").is_none())
 }
 
+/// Kill switch for Wave 7 `2x w` fused-bridge `sweep_ab_nomul_k7_chunk`:
+/// `FLOCK_NO_W7_AB_K7_W2=1` restores single-`w` `sweep_one_w`.
+fn w7_ab_k7_w2_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_W7_AB_K7_W2").as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
 /// 7-bank (`28 KiB`) folded round-one AB sweep over `w_start..w_end` (each `w`
 /// covering all `1 << bank_bits` banks `u`), replacing the 16-bank (`64 KiB`)
 /// per-row table sweep with two 7-row halves bridged by one `mul_by_x7` per
@@ -972,6 +981,173 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
         }
     }
 
+    /// Fused `2x w` sweep over consecutive `w` and `w + 1`: accumulates both
+    /// upper halves (`rows 7..13`) before a single shared `x^7` bridge and
+    /// single bank read/write, halving bank L2 traffic and `x^7` PMULLs while
+    /// keeping `2 * 28 KiB = 56 KiB` of tables L1D-resident.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sweep_two_w<const STORE: bool>(
+        ab_w0_base: *const u8,
+        ab_w1_base: *const u8,
+        tw0: *const u8,
+        tw1: *const u8,
+        banks_base: *mut u8,
+        n_banks: usize,
+        f0_bytes: usize,
+        f1_bytes: usize,
+        xb7: uint64x2_t,
+        k87: uint64x2_t,
+    ) {
+        unsafe {
+            macro_rules! load8_1 {
+                ($t:expr, $w:expr) => {{
+                    (
+                        ab_ld::<true, 0>($t, $w),
+                        ab_ld::<true, 8>($t, $w),
+                        ab_ld::<true, 16>($t, $w),
+                        ab_ld::<true, 24>($t, $w),
+                        ab_ld::<true, 32>($t, $w),
+                        ab_ld::<true, 40>($t, $w),
+                        ab_ld::<true, 48>($t, $w),
+                        ab_ld::<true, 56>($t, $w),
+                    )
+                }};
+            }
+            macro_rules! xor8_1 {
+                ($t:expr, $w:expr,
+                 $x0:ident, $x1:ident, $x2:ident, $x3:ident,
+                 $x4:ident, $x5:ident, $x6:ident, $x7:ident) => {
+                    $x0 = veorq_u8($x0, ab_ld::<true, 0>($t, $w));
+                    $x1 = veorq_u8($x1, ab_ld::<true, 8>($t, $w));
+                    $x2 = veorq_u8($x2, ab_ld::<true, 16>($t, $w));
+                    $x3 = veorq_u8($x3, ab_ld::<true, 24>($t, $w));
+                    $x4 = veorq_u8($x4, ab_ld::<true, 32>($t, $w));
+                    $x5 = veorq_u8($x5, ab_ld::<true, 40>($t, $w));
+                    $x6 = veorq_u8($x6, ab_ld::<true, 48>($t, $w));
+                    $x7 = veorq_u8($x7, ab_ld::<true, 56>($t, $w));
+                };
+            }
+            macro_rules! fold8 {
+                ($te:expr, $to:expr, $we:expr, $wo:expr,
+                 $x0:ident, $x1:ident, $x2:ident, $x3:ident,
+                 $x4:ident, $x5:ident, $x6:ident, $x7:ident) => {
+                    $x0 = xor3_u8($x0, ab_ld::<true, 0>($te, $we), ab_ld::<true, 0>($to, $wo));
+                    $x1 = xor3_u8($x1, ab_ld::<true, 8>($te, $we), ab_ld::<true, 8>($to, $wo));
+                    $x2 = xor3_u8($x2, ab_ld::<true, 16>($te, $we), ab_ld::<true, 16>($to, $wo));
+                    $x3 = xor3_u8($x3, ab_ld::<true, 24>($te, $we), ab_ld::<true, 24>($to, $wo));
+                    $x4 = xor3_u8($x4, ab_ld::<true, 32>($te, $we), ab_ld::<true, 32>($to, $wo));
+                    $x5 = xor3_u8($x5, ab_ld::<true, 40>($te, $we), ab_ld::<true, 40>($to, $wo));
+                    $x6 = xor3_u8($x6, ab_ld::<true, 48>($te, $we), ab_ld::<true, 48>($to, $wo));
+                    $x7 = xor3_u8($x7, ab_ld::<true, 56>($te, $we), ab_ld::<true, 56>($to, $wo));
+                };
+            }
+            macro_rules! pair {
+                ($rb:expr, $e:literal, $o:literal, $te:expr, $to:expr,
+                 $a0:ident, $a1:ident, $a2:ident, $a3:ident,
+                 $a4:ident, $a5:ident, $a6:ident, $a7:ident,
+                 $a8:ident, $a9:ident, $a10:ident, $a11:ident,
+                 $a12:ident, $a13:ident, $a14:ident, $a15:ident) => {{
+                    let (e0, e1) = ab_row_pair::<$e>($rb);
+                    let (o0, o1) = ab_row_pair::<$o>($rb);
+                    fold8!($te, $to, e0, o0, $a0, $a1, $a2, $a3, $a4, $a5, $a6, $a7);
+                    fold8!($te, $to, e1, o1, $a8, $a9, $a10, $a11, $a12, $a13, $a14, $a15);
+                }};
+            }
+            macro_rules! bridge_pair_w2 {
+                ($acc0:ident, $acc1:ident, $slot:expr, $off:literal, $t6_0:expr, $t6_1:expr, $w6_0:expr, $w6_1:expr, $s0:literal, $s1:literal) => {{
+                    let r0 = ab_ld::<true, $s0>($t6_0, $w6_0);
+                    let r1 = ab_ld::<true, $s1>($t6_0, $w6_0);
+                    if STORE {
+                        let q0 = ab_ld::<true, $s0>($t6_1, $w6_1);
+                        let q1 = ab_ld::<true, $s1>($t6_1, $w6_1);
+                        $acc0 = mul_xb_xor2_u8($acc0, xb7, k87, r0, q0);
+                        $acc1 = mul_xb_xor2_u8($acc1, xb7, k87, r1, q1);
+                    } else {
+                        let (b0, b1) = load_bank_pair_u8::<$off>($slot);
+                        $acc0 = mul_xb_xor2_u8($acc0, xb7, k87, b0, r0);
+                        $acc1 = mul_xb_xor2_u8($acc1, xb7, k87, b1, r1);
+                    }
+                }};
+            }
+
+            for u in 0..n_banks {
+                let first_off = if (u & 1) == 0 { f0_bytes } else { f1_bytes };
+                let mut mid0 = ab_w0_base.add(u * 1024 + first_off + 7 * 64);
+                let mut mid1 = ab_w1_base.add(u * 1024 + first_off + 7 * 64);
+                let mut slot = banks_base.add(u * 1024);
+                for _ in 0..4 {
+                    let t6_0 = tw0.add(6 * 4096);
+                    let (r13_0, r13_1) = ab_row_pair::<13>(mid0);
+                    let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) =
+                        load8_1!(t6_0, r13_0);
+                    let (mut a8, mut a9, mut a10, mut a11, mut a12, mut a13, mut a14, mut a15) =
+                        load8_1!(t6_0, r13_1);
+
+                    pair!(mid0, 7, 8, tw0, tw0.add(4096), a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+                    pair!(mid0, 9, 10, tw0.add(2 * 4096), tw0.add(3 * 4096), a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+                    pair!(mid0, 11, 12, tw0.add(4 * 4096), tw0.add(5 * 4096), a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+
+                    let t6_1 = tw1.add(6 * 4096);
+                    pair!(mid1, 7, 8, tw1, tw1.add(4096), a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+                    pair!(mid1, 9, 10, tw1.add(2 * 4096), tw1.add(3 * 4096), a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+                    pair!(mid1, 11, 12, tw1.add(4 * 4096), tw1.add(5 * 4096), a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+                    let (r13_0_1, r13_1_1) = ab_row_pair::<13>(mid1);
+                    xor8_1!(t6_1, r13_0_1, a0, a1, a2, a3, a4, a5, a6, a7);
+                    xor8_1!(t6_1, r13_1_1, a8, a9, a10, a11, a12, a13, a14, a15);
+
+                    let (r6_0_0, r6_1_0) = ab_row_pair::<6>(mid0);
+                    let (r6_0_1, r6_1_1) = if STORE {
+                        ab_row_pair::<6>(mid1)
+                    } else {
+                        (0, 0)
+                    };
+                    bridge_pair_w2!(a0, a1, slot, 0, t6_0, t6_1, r6_0_0, r6_0_1, 0, 8);
+                    bridge_pair_w2!(a2, a3, slot, 32, t6_0, t6_1, r6_0_0, r6_0_1, 16, 24);
+                    bridge_pair_w2!(a4, a5, slot, 64, t6_0, t6_1, r6_0_0, r6_0_1, 32, 40);
+                    bridge_pair_w2!(a6, a7, slot, 96, t6_0, t6_1, r6_0_0, r6_0_1, 48, 56);
+                    bridge_pair_w2!(a8, a9, slot, 128, t6_0, t6_1, r6_1_0, r6_1_1, 0, 8);
+                    bridge_pair_w2!(a10, a11, slot, 160, t6_0, t6_1, r6_1_0, r6_1_1, 16, 24);
+                    bridge_pair_w2!(a12, a13, slot, 192, t6_0, t6_1, r6_1_0, r6_1_1, 32, 40);
+                    bridge_pair_w2!(a14, a15, slot, 224, t6_0, t6_1, r6_1_0, r6_1_1, 48, 56);
+
+                    pair!(mid0, 0, 1, tw0, tw0.add(4096), a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+                    pair!(mid0, 2, 3, tw0.add(2 * 4096), tw0.add(3 * 4096), a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+                    pair!(mid0, 4, 5, tw0.add(4 * 4096), tw0.add(5 * 4096), a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+
+                    pair!(mid1, 0, 1, tw1, tw1.add(4096), a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+                    pair!(mid1, 2, 3, tw1.add(2 * 4096), tw1.add(3 * 4096), a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+                    pair!(mid1, 4, 5, tw1.add(4 * 4096), tw1.add(5 * 4096), a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+                    if !STORE {
+                        let (r6_0_1, r6_1_1) = ab_row_pair::<6>(mid1);
+                        xor8_1!(t6_1, r6_0_1, a0, a1, a2, a3, a4, a5, a6, a7);
+                        xor8_1!(t6_1, r6_1_1, a8, a9, a10, a11, a12, a13, a14, a15);
+                    }
+
+                    vst1q_u8(slot, a0);
+                    vst1q_u8(slot.add(16), a1);
+                    vst1q_u8(slot.add(32), a2);
+                    vst1q_u8(slot.add(48), a3);
+                    vst1q_u8(slot.add(64), a4);
+                    vst1q_u8(slot.add(80), a5);
+                    vst1q_u8(slot.add(96), a6);
+                    vst1q_u8(slot.add(112), a7);
+                    vst1q_u8(slot.add(128), a8);
+                    vst1q_u8(slot.add(144), a9);
+                    vst1q_u8(slot.add(160), a10);
+                    vst1q_u8(slot.add(176), a11);
+                    vst1q_u8(slot.add(192), a12);
+                    vst1q_u8(slot.add(208), a13);
+                    vst1q_u8(slot.add(224), a14);
+                    vst1q_u8(slot.add(240), a15);
+                    mid0 = mid0.add(16);
+                    mid1 = mid1.add(16);
+                    slot = slot.add(256);
+                }
+            }
+        }
+    }
+
     unsafe {
         let n_banks = 1usize << bank_bits;
         let f0_bytes = f0 * 64;
@@ -984,7 +1160,64 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
             return;
         }
         let mut w = w_start;
-        if ab_k7_ldp_enabled() {
+        if ab_k7_ldp_enabled() && w7_ab_k7_w2_enabled() {
+            if STORE_FIRST {
+                if w + 2 <= w_end {
+                    sweep_two_w::<true>(
+                        ab_chunk_base.add((w << bank_bits) * 1024),
+                        ab_chunk_base.add(((w + 1) << bank_bits) * 1024),
+                        tables_base.add(w * 7 * 4096),
+                        tables_base.add((w + 1) * 7 * 4096),
+                        banks_base,
+                        n_banks,
+                        f0_bytes,
+                        f1_bytes,
+                        xb7,
+                        k87,
+                    );
+                    w += 2;
+                } else {
+                    sweep_one_w::<true, true>(
+                        ab_chunk_base.add((w << bank_bits) * 1024),
+                        tables_base.add(w * 7 * 4096),
+                        banks_base,
+                        n_banks,
+                        f0_bytes,
+                        f1_bytes,
+                        xb7,
+                        k87,
+                    );
+                    w += 1;
+                }
+            }
+            while w + 2 <= w_end {
+                sweep_two_w::<false>(
+                    ab_chunk_base.add((w << bank_bits) * 1024),
+                    ab_chunk_base.add(((w + 1) << bank_bits) * 1024),
+                    tables_base.add(w * 7 * 4096),
+                    tables_base.add((w + 1) * 7 * 4096),
+                    banks_base,
+                    n_banks,
+                    f0_bytes,
+                    f1_bytes,
+                    xb7,
+                    k87,
+                );
+                w += 2;
+            }
+            if w < w_end {
+                sweep_one_w::<false, true>(
+                    ab_chunk_base.add((w << bank_bits) * 1024),
+                    tables_base.add(w * 7 * 4096),
+                    banks_base,
+                    n_banks,
+                    f0_bytes,
+                    f1_bytes,
+                    xb7,
+                    k87,
+                );
+            }
+        } else if ab_k7_ldp_enabled() {
             if STORE_FIRST {
                 sweep_one_w::<true, true>(
                     ab_chunk_base.add((w << bank_bits) * 1024),

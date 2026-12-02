@@ -3795,10 +3795,17 @@ impl R2XbRankedAcc {
                     );
                 }
             } else if r2_p_opt_enabled() {
-                fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<true, 2>(
-                    table7, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size,
-                    &mut self.sums, &mut self.head_ok,
-                );
+                if w7_r2_r0stream_enabled() {
+                    fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<true, 3>(
+                        table7, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size,
+                        &mut self.sums, &mut self.head_ok,
+                    );
+                } else {
+                    fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<true, 2>(
+                        table7, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size,
+                        &mut self.sums, &mut self.head_ok,
+                    );
+                }
             } else {
                 fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<true, 0>(
                     table7, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size,
@@ -3889,6 +3896,17 @@ fn r2_p_opt_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FLOCK_NO_R2_P_OPT").is_none())
 }
 
+/// Kill switch for streaming `r0` as `(a0,b0) -> stnp -> (a1,b1)` inside the
+/// ranked round-two hot body loop (`FLOCK_NO_W7_R2_R0STREAM=1` restores the
+/// Wave 6 `MODE=2` 4-row `r0` fold on both `F7=true` and `F7=false`).
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+fn w7_r2_r0stream_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_W7_R2_R0STREAM").as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 #[inline(never)]
 #[target_feature(enable = "aes")]
@@ -3916,6 +3934,7 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
         if n_blocks == 0 {
             return;
         }
+        let r0_stream = MODE >= 3;
         let use_kpair = MODE >= 2;
         let full_stream = MODE >= 1;
         let zero = vdupq_n_u64(0);
@@ -4060,11 +4079,24 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
                     if full_stream {
                         // Even group: stream r0 -> p1_even/pinf_even -> (a2,b2) -> w0/w3 -> (a3,b3) -> p1_odd/pinf_odd/w4/w5.
                         {
-                            let (a0, a1, b0, b1) = r2_pair_fold_and_store_straight_off::<F7, 0, 0>(
-                                table_data, pa, pb, pn, pd,
-                            );
-                            let a0w = mul_xb_q(a0, $xb, k87);
-                            let a1w = mul_xb_q(a1, $xb, k87);
+                            let (a0w, a1w, b0, b1) = if r0_stream {
+                                let a0_code = u64::from_le(core::ptr::read_unaligned(pa.cast::<u64>()));
+                                let a1_code = u64::from_le(core::ptr::read_unaligned(pa.add(8).cast::<u64>()));
+                                let b0_code = u64::from_le(core::ptr::read_unaligned(pb.cast::<u64>()));
+                                let b1_code = u64::from_le(core::ptr::read_unaligned(pb.add(8).cast::<u64>()));
+                                store_delta_pair_gpr_nt_off::<0>(pd, a0_code, a1_code, b0_code, b1_code);
+                                let (a0, b0) = fold_two_rows_g::<F7>(table_data, a0_code, b0_code);
+                                store_anchor_pair_nt_off::<0>(pn, a0, b0);
+                                let a0w = mul_xb_q(a0, $xb, k87);
+                                let (a1, b1) = fold_two_rows_g::<F7>(table_data, a1_code, b1_code);
+                                let a1w = mul_xb_q(a1, $xb, k87);
+                                (a0w, a1w, b0, b1)
+                            } else {
+                                let (a0, a1, b0, b1) = r2_pair_fold_and_store_straight_off::<F7, 0, 0>(
+                                    table_data, pa, pb, pn, pd,
+                                );
+                                (mul_xb_q(a0, $xb, k87), mul_xb_q(a1, $xb, k87), b0, b1)
+                            };
                             tri_acc_q(&mut p1_even, a1w, b1);
                             tri_acc_q(&mut pinf_even, veorq_u64(a0w, a1w), veorq_u64(b0, b1));
 
@@ -4092,9 +4124,21 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
                         }
                         // Odd group: load (p0, p1) after r0, stream r1 as (a2,b2) -> (a3,b3).
                         {
-                            let (a0, a1, b0, b1) = r2_pair_fold_and_store_straight_off::<F7, 32, 64>(
-                                table_data, pa, pb, pn, pd,
-                            );
+                            let (a0, a1, b0, b1) = if r0_stream {
+                                let a0_code = u64::from_le(core::ptr::read_unaligned(pa.add(32).cast::<u64>()));
+                                let a1_code = u64::from_le(core::ptr::read_unaligned(pa.add(40).cast::<u64>()));
+                                let b0_code = u64::from_le(core::ptr::read_unaligned(pb.add(32).cast::<u64>()));
+                                let b1_code = u64::from_le(core::ptr::read_unaligned(pb.add(40).cast::<u64>()));
+                                store_delta_pair_gpr_nt_off::<32>(pd, a0_code, a1_code, b0_code, b1_code);
+                                let (a0, b0) = fold_two_rows_g::<F7>(table_data, a0_code, b0_code);
+                                store_anchor_pair_nt_off::<64>(pn, a0, b0);
+                                let (a1, b1) = fold_two_rows_g::<F7>(table_data, a1_code, b1_code);
+                                (a0, a1, b0, b1)
+                            } else {
+                                r2_pair_fold_and_store_straight_off::<F7, 32, 64>(
+                                    table_data, pa, pb, pn, pd,
+                                )
+                            };
                             let (p0, p1) = (
                                 vld1q_u64($pr.cast::<u64>()),
                                 vld1q_u64($pr.add(1).cast::<u64>()),
