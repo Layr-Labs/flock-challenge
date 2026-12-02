@@ -459,7 +459,12 @@ fn blake3_hash_many_parents(data: &[u8], out: &mut [Hash]) {
 /// `start .. start + len` whose grind hash has `bits` (1..=32) leading zero
 /// bits. See `blake3_neon_apple::pow_scan_reg`.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-pub(crate) use blake3_neon_apple::pow_scan_reg as blake3_pow_scan_reg;
+pub(crate) use blake3_neon_apple::{
+    PowPrepared as Blake3PowPrepared,
+    pow_prepare as blake3_pow_prepare,
+    pow_scan_reg as blake3_pow_scan_reg,
+    pow_scan_reg_stream as blake3_pow_scan_stream,
+};
 
 /// Batched BLAKE3 PoW grind blocks: `data` is `out.len()` contiguous
 /// 64-byte single-chunk pre-images, hashed with `CHUNK_START | CHUNK_END |
