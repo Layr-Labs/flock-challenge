@@ -5156,11 +5156,28 @@ fn tri_weight_workers_enabled() -> bool {
 /// products).
 #[inline]
 fn tri_weigh(eq_h: F128, v: [F128; 26]) -> [F128; 26] {
-    let mut w = v;
-    for x in w.iter_mut() {
-        *x = eq_h * *x;
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    {
+        use core::arch::aarch64::{uint64x2_t, vdupq_n_u64};
+        use core::mem::transmute;
+        // The row shares one fully reduced field multiplier across all slots.
+        // SAFETY: AES is enabled and F128 stores its two u64 limbs in lane order.
+        unsafe {
+            let (lo, mid) = crate::field::gf2_128::aarch64::const_prep(
+                transmute::<F128, uint64x2_t>(eq_h),
+            );
+            let k86 = vdupq_n_u64(0x86);
+            v.map(|x| {
+                transmute::<uint64x2_t, F128>(kernels::aarch64::mul_prep86_seeded_q(
+                    lo, mid, transmute::<F128, uint64x2_t>(x), k86,
+                ))
+            })
+        }
     }
-    w
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+    {
+        v.map(|x| eq_h * x)
+    }
 }
 
 /// The 26 tri sums: of weighted rows (`weighted`) or of raw rows times their
@@ -9103,6 +9120,25 @@ mod tests {
             g_via_sum += eq_remaining[x_prime] * a_x * b_x;
         }
         assert_eq!(g_via_poly, g_via_sum);
+    }
+
+    #[test]
+    fn cut2_tri_row_weights_match_incumbent() {
+        let mut rng = Rng::new(0xdc42_5129);
+        // Each input row has exactly 26 slots. Include empty, singleton and
+        // ranked-size batches as well as one-hot rows to catch lane swaps.
+        for n in [0, 1, 2, 26, 512] {
+            let rows: Vec<[F128; 26]> = (0..n).map(|i| {
+                core::array::from_fn(|j| {
+                    if i < 26 && i != j { F128::ZERO } else { rng.f128() }
+                })
+            }).collect();
+            for row in rows {
+                for weight in [F128::ZERO, F128::ONE, F128::new(0, 1 << 63), rng.f128()] {
+                    assert_eq!(tri_weigh(weight, row), row.map(|x| weight * x));
+                }
+            }
+        }
     }
 
     #[test]
