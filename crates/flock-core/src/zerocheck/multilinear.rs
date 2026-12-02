@@ -2632,6 +2632,8 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     let full_xb = xb_rho_addr != 0;
     #[cfg(all(target_arch = "aarch64", not(target_feature = "sha3")))]
     let full_xb = false;
+    #[cfg(not(target_arch = "aarch64"))]
+    let full_xb = false;
     // The full-sweep group weights `eq_lo[2u + 1]` in prepared form, shared
     // by every chunk's ranked loop (skipped when `full_xb` uses window-scaled
     // weights; null without SHA3 or under `full_xb`, keeping fallbacks on the
@@ -2641,6 +2643,8 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     let eq_prep_addr = if full_xb { 0usize } else { eq_prep.as_ptr() as usize };
     #[cfg(all(target_arch = "aarch64", not(target_feature = "sha3")))]
+    let eq_prep_addr = 0usize;
+    #[cfg(not(target_arch = "aarch64"))]
     let eq_prep_addr = 0usize;
     // Head-compacted layout on top: every chunk's producer must be one of the
     // two ranked walks that write it (the full lookahead walk, or the
