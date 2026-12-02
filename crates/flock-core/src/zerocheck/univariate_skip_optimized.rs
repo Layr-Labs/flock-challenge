@@ -4154,12 +4154,8 @@ fn finish_ab_eq_fold_banks(
             }
         }
     }
-    if crate::zerocheck::multilinear::zc_serial_opt_enabled() {
-        crate::zerocheck::multilinear::scale_f128_slice_inplace(partial_ab, eq_hi_val);
-    } else {
-        for value in partial_ab {
-            *value *= eq_hi_val;
-        }
+    for value in partial_ab {
+        *value *= eq_hi_val;
     }
 }
 
@@ -5324,36 +5320,16 @@ pub(crate) fn round1_c_fold8_from_lincheck_stripe(
     // tensor (coordinates 0 and 1 remain bank selectors).
     let retained_hi_eq = build_eq(&inner_tail[2..6]);
     let n_packed = 1usize << crate::pcs::LOG_PACKING;
-    let quad_len = 4 * n_packed;
-    let mut quad = if crate::zerocheck::multilinear::zc_serial_opt_enabled() {
-        let mut qbuf = crate::alloc_uninit_f128_vec(quad_len);
-        crate::zerocheck::multilinear::xor_mul_f128_slice::<true>(
-            &mut qbuf,
-            &fold8[..quad_len],
-            retained_hi_eq[0],
-        );
-        for q in 1..16 {
-            let base = 4 * q * n_packed;
-            crate::zerocheck::multilinear::xor_mul_f128_slice::<false>(
-                &mut qbuf,
-                &fold8[base..base + quad_len],
-                retained_hi_eq[q],
-            );
-        }
-        qbuf
-    } else {
-        let mut qbuf = vec![F128::ZERO; quad_len];
-        for q in 0..16 {
-            for e in 0..4 {
-                let src = (e + 4 * q) * n_packed;
-                let dst = e * n_packed;
-                for packed in 0..n_packed {
-                    qbuf[dst + packed] += retained_hi_eq[q] * fold8[src + packed];
-                }
+    let mut quad = vec![F128::ZERO; 4 * n_packed];
+    for q in 0..16 {
+        for e in 0..4 {
+            let src = (e + 4 * q) * n_packed;
+            let dst = e * n_packed;
+            for packed in 0..n_packed {
+                quad[dst + packed] += retained_hi_eq[q] * fold8[src + packed];
             }
         }
-        qbuf
-    };
+    }
     let s_hat_v_c = crate::pcs::ring_switch::collapse_s_hat_v_quad(&quad, &inner_tail[..2]);
 
     // RingSwitch leaves global bit k_skip as its 128-way prefix. Fold that
@@ -5392,28 +5368,15 @@ fn round1_identity_prefix_ab_recovery(
     let eq_inner = build_eq(&r[K_SKIP..k_log]);
     let mut recovered_s = [F128::ZERO; ELL];
     let mixed_rows: &[usize] = if mixed_ones { &ROUND1_MIXED_ONE_ROWS } else { &[] };
+    for t in (0..16).chain(mixed_rows.iter().copied()) {
+        let weight = eq_inner[t];
+        for lane in 0..ELL {
+            recovered_s[lane] += weight * c_inner[ELL * t + lane];
+        }
+    }
     let c_s_inv = c_s_inv_f128();
-    if crate::zerocheck::multilinear::zc_serial_opt_enabled() {
-        for (idx, t) in (0..16).chain(mixed_rows.iter().copied()).enumerate() {
-            let weight = eq_inner[t];
-            let src = &c_inner[ELL * t..ELL * (t + 1)];
-            if idx == 0 {
-                crate::zerocheck::multilinear::xor_mul_f128_slice::<true>(&mut recovered_s, src, weight);
-            } else {
-                crate::zerocheck::multilinear::xor_mul_f128_slice::<false>(&mut recovered_s, src, weight);
-            }
-        }
-        crate::zerocheck::multilinear::scale_f128_slice_inplace(&mut recovered_s, c_s_inv);
-    } else {
-        for t in (0..16).chain(mixed_rows.iter().copied()) {
-            let weight = eq_inner[t];
-            for lane in 0..ELL {
-                recovered_s[lane] += weight * c_inner[ELL * t + lane];
-            }
-        }
-        for value in &mut recovered_s {
-            *value *= c_s_inv;
-        }
+    for value in &mut recovered_s {
+        *value *= c_s_inv;
     }
     ntt_extend_f128_vec_ghash(&recovered_s, inv_table)
 }
