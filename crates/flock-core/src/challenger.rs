@@ -1127,8 +1127,8 @@ fn cpu_race_scan(
     let CHUNK: u64 = chunk;
     const PENDING: u64 = u64::MAX;
     const NO_MATCH: u64 = u64::MAX - 1;
-    // Two 48-nonce kernel batches per stop check.
-    const FINE_SUB: u64 = 96;
+    // Multiple of both 10 (8N+2S hybrid) and 12 (12N) per stop check.
+    let fine_sub: u64 = if pow_chunk120_enabled() { 120 } else { 96 };
     let fine_stop = grind_race_fine_stop_enabled();
     let block: u64 = 1 << (bits.min(24) + 1);
     let n_chunks = usize::try_from(block.div_ceil(CHUNK)).ok()?;
@@ -1166,7 +1166,7 @@ fn cpu_race_scan(
                     if off > 0 && stop.load(Ordering::Relaxed) {
                         break None;
                     }
-                    let len = FINE_SUB.min(CHUNK - off);
+                    let len = fine_sub.min(CHUNK - off);
                     if let Some(n) =
                         pow_scan(state_digest, base.saturating_add(off), len, bits, HashKind::Blake3)
                     {
@@ -1259,12 +1259,13 @@ fn cpu_race_scan_caller_until(
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     const PENDING: u64 = u64::MAX;
     const NO_MATCH: u64 = u64::MAX - 1;
-    // Two 48-nonce kernel batches per stop check, as in `cpu_race_scan`.
-    const FINE_SUB: u64 = 96;
+    // Multiple of both 10 (8N+2S hybrid) and 12 (12N) per stop check.
+    let fine_sub: u64 = if pow_chunk120_enabled() { 120 } else { 96 };
     struct Window {
         digest: [u8; 32],
         bits: u32,
         chunk: u64,
+        fine_sub: u64,
         fine_stop: bool,
         base: u64,
         results: Box<[AtomicU64]>,
@@ -1301,7 +1302,7 @@ fn cpu_race_scan_caller_until(
                         if off > 0 && (self.stop.load(Ordering::Relaxed) || gpu_hit()) {
                             break None;
                         }
-                        let len = FINE_SUB.min(self.chunk - off);
+                        let len = self.fine_sub.min(self.chunk - off);
                         if let Some(n) = pow_scan(
                             &self.digest,
                             base.saturating_add(off),
@@ -1351,6 +1352,7 @@ fn cpu_race_scan_caller_until(
             digest: *state_digest,
             bits,
             chunk,
+            fine_sub,
             fine_stop,
             base: start,
             results: (0..n_chunks).map(|_| AtomicU64::new(PENDING)).collect(),
@@ -1554,6 +1556,25 @@ fn grind_spawn_range() -> (u32, u32) {
     (GRIND_SPAWN_MIN_BITS, GRIND_SPAWN_MAX_BITS)
 }
 
+/// Kill switch: `FLOCK_NO_POW_CHUNK120=1` restores 96-nonce `cpu_grind_spawned`
+/// / `FINE_SUB` chunks (which leave a 6-nonce scalar tail on the 10-way hybrid
+/// `8N+2S` PoW kernel).
+fn pow_chunk120_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_POW_CHUNK120").as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+/// Kill switch: `FLOCK_NO_POW_SPAWN_EPOOL=1` disables the non-blocking E-core
+/// helper broadcast on wide (`n_chunks >= 64`, i.e. 13..=16-bit) spawned grinds.
+fn pow_spawn_epool_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_POW_SPAWN_EPOOL").as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
 fn grind_spawn_drain_applies(bits: u32) -> bool {
     let (lo, hi) = grind_spawn_range();
     (lo..=hi).contains(&bits) && crate::gpu_commit::grind_spawn_drain_enabled()
@@ -1561,12 +1582,13 @@ fn grind_spawn_drain_applies(bits: u32) -> bool {
 
 /// Spawned small-grind drain (grind pack 2, `FLOCK_NO_GRIND_SPAWN_DRAIN=1`
 /// keeps the sequential scan). The calling thread starts scanning ascending
-/// 96-nonce chunks at once, while one job posted to the main pool fans out to
-/// every pool thread, each of which claims chunks from the same atomic cursor
-/// as soon as it runs. The caller never parks on a pool latch: a pool thread
-/// that wakes late finds the cursor exhausted (or past the bound) and claims
-/// nothing, so the kickoff costs the caller one job post, and a grind never
-/// waits for a pool thread that has not started.
+/// 120-nonce chunks at once (exact multiple of both 10-way `8N+2S` and 12-way
+/// `12N`, avoiding ragged scalar tails), while one job posted to the main pool
+/// fans out to every pool thread, each of which claims chunks from the same
+/// atomic cursor as soon as it runs. The caller never parks on a pool latch: a
+/// pool thread that wakes late finds the cursor exhausted (or past the bound)
+/// and claims nothing, so the kickoff costs the caller one job post, and a
+/// grind never waits for a pool thread that has not started.
 ///
 /// Determinism: the same lowest-chunk match rule as the parallel grind.
 /// Chunk indices are handed out in ascending order and a claimed chunk is
@@ -1580,14 +1602,15 @@ fn grind_spawn_drain_applies(bits: u32) -> bool {
 fn cpu_grind_spawned(state_digest: &[u8; 32], bits: u32, kind: HashKind) -> u64 {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    // Two 48-nonce kernel batches.
-    const CHUNK: u64 = 96;
+    // 120 = lcm(10, 12) * 2: zero ragged tail on both 10-way 8N+2S and 12-way 12N.
+    let chunk: u64 = if pow_chunk120_enabled() { 120 } else { 96 };
     const PENDING: u64 = u64::MAX;
     const NO_MATCH: u64 = u64::MAX - 1;
     struct Drain {
         digest: [u8; 32],
         bits: u32,
         kind: HashKind,
+        chunk: u64,
         base: u64,
         results: Box<[AtomicU64]>,
         next: AtomicUsize,
@@ -1601,8 +1624,8 @@ fn cpu_grind_spawned(state_digest: &[u8; 32], bits: u32, kind: HashKind) -> u64 
                 if c >= n_chunks || c >= self.bound.load(Ordering::Relaxed) {
                     break;
                 }
-                let start = self.base.saturating_add(c as u64 * CHUNK);
-                match pow_scan(&self.digest, start, CHUNK, self.bits, self.kind) {
+                let start = self.base.saturating_add(c as u64 * self.chunk);
+                match pow_scan(&self.digest, start, self.chunk, self.bits, self.kind) {
                     Some(n) => {
                         self.results[c].store(n, Ordering::Release);
                         self.bound.fetch_min(c, Ordering::Relaxed);
@@ -1613,7 +1636,7 @@ fn cpu_grind_spawned(state_digest: &[u8; 32], bits: u32, kind: HashKind) -> u64 
         }
     }
     let window: u64 = 1u64 << (bits.min(24) + 1);
-    let n_chunks = usize::try_from(window.div_ceil(CHUNK)).expect("chunk count");
+    let n_chunks = usize::try_from(window.div_ceil(chunk)).expect("chunk count");
     let helpers = rayon::current_num_threads();
     let mut base = 0u64;
     loop {
@@ -1621,6 +1644,7 @@ fn cpu_grind_spawned(state_digest: &[u8; 32], bits: u32, kind: HashKind) -> u64 
             digest: *state_digest,
             bits,
             kind,
+            chunk,
             base,
             results: (0..n_chunks).map(|_| AtomicU64::new(PENDING)).collect(),
             next: AtomicUsize::new(0),
@@ -1632,6 +1656,12 @@ fn cpu_grind_spawned(state_digest: &[u8; 32], bits: u32, kind: HashKind) -> u64 
                 use rayon::prelude::*;
                 (0..helpers).into_par_iter().with_max_len(1).for_each(|_| drain.work());
             });
+        }
+        if pow_spawn_epool_enabled() && helpers > 1 && n_chunks >= 64 {
+            if let Some(ep) = crate::epool::epool() {
+                let drain = Arc::clone(&drain);
+                ep.spawn_broadcast(move |_| drain.work());
+            }
         }
         drain.work();
         // Every chunk below the first match was claimed (the cursor is
