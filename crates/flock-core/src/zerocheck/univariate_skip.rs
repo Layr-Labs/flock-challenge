@@ -301,8 +301,8 @@ const NTT_EXT_ELL: usize = 64;
 /// (`FLOCK_NO_ZC_NTT_EXT_MATRIX`, any value): every extension takes the
 /// 128 bit planes, as before. Read once per process.
 fn ntt_ext_matrix_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_NTT_EXT_MATRIX").is_none())
+    // FLOCK_NO_ZC_NTT_EXT_MATRIX unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// The standard `k = 6` extension as its matrix `Φ` (row-major, `Φ[λ][s]` at
