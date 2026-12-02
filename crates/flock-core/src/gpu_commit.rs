@@ -1220,6 +1220,12 @@ pub(crate) fn zc_k_v2_enabled() -> bool {
     *ON
 }
 
+pub(crate) fn gpu_zc_k_byte16_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_K_BYTE16").is_none());
+    *ON
+}
+
 /// Whether [`gpu_zc_k_share`] is the faster kernel's default share (no
 /// explicit `FLOCK_ZC_K_GPU_CHUNKS`).
 pub(crate) fn zc_k_share_is_v2_default() -> bool {
@@ -5862,57 +5868,27 @@ kernel void zc_k_finish(
     const ZC_K_V2_MSL_SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
+// ZCK_BYTE16_HOOK
 
-// 16x16 carry-less product from 9 native 32-bit integer products: each
-// factor split by bit position mod 3, so a product of two masked parts has at
-// most 6 overlapping terms per result bit (16 bits / spacing 3) and its sums
-// stay below the next same-residue bit (no carry crosses into a kept bit).
-static inline uint zck_clmul16(uint a, uint b) {
-    // 16-bit masks: the ushort parts hold the same values, and
-    // uint(ushort) products can lower to native 16x16->32 multiplies.
-    const uint m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
-    ushort a0 = ushort(a & m0), a1 = ushort(a & m1), a2 = ushort(a & m2);
-    ushort b0 = ushort(b & m0), b1 = ushort(b & m1), b2 = ushort(b & m2);
+// Native 16x16->32 carry-less leaf from bit-position-mod-3 residue planes.
+static inline uint zck_leaf3_u16(ushort a0, ushort a1, ushort a2, ushort b0, ushort b1, ushort b2) {
     uint r0 = (uint(a0) * uint(b0) ^ uint(a1) * uint(b2) ^ uint(a2) * uint(b1)) & 0x49249249u;
     uint r1 = (uint(a0) * uint(b1) ^ uint(a1) * uint(b0) ^ uint(a2) * uint(b2)) & 0x92492492u;
     uint r2 = (uint(a0) * uint(b2) ^ uint(a1) * uint(b1) ^ uint(a2) * uint(b0)) & 0x24924924u;
     return r0 | r1 | r2;
 }
 
-// 32x32 by one Karatsuba step over 16-bit halves (27 32-bit products instead
-// of the embedded kernel's 16 64-bit ones).
-static inline ulong zck_clmul32(uint a, uint b) {
-    uint al = a & 0xffffu, ah = a >> 16, bl = b & 0xffffu, bh = b >> 16;
-    uint lo = zck_clmul16(al, bl);
-    uint hi = zck_clmul16(ah, bh);
-    uint mid = zck_clmul16(al ^ ah, bl ^ bh) ^ lo ^ hi;
-    return ulong(lo) ^ (ulong(mid) << 16) ^ (ulong(hi) << 32);
-}
-
-struct ZckU128 { ulong lo; ulong hi; };
-
-static inline ZckU128 zck_clmul64(ulong a, ulong b) {
-    uint al = uint(a), ah = uint(a >> 32);
-    uint bl = uint(b), bh = uint(b >> 32);
-    ulong p_lo = zck_clmul32(al, bl);
-    ulong p_hi = zck_clmul32(ah, bh);
-    ulong p_mid = zck_clmul32(al ^ ah, bl ^ bh) ^ p_lo ^ p_hi;
-    ZckU128 r;
-    r.lo = p_lo ^ (p_mid << 32);
-    r.hi = p_hi ^ (p_mid >> 32);
-    return r;
-}
-
-// a * b mod x^128 + x^7 + x^2 + x + 1 (Karatsuba product, then reduction).
-// The Karatsuba levels on 32-bit lanes (a 64-bit v is uint2(v, v >> 32)):
-// lo ^ (mid << 16) ^ (hi << 32) is uint2(lo ^ (mid << 16), hi ^ (mid >> 16)),
-// and p_lo ^ (p_mid << 32), p_hi ^ (p_mid >> 32) are the uint4 words below,
-// so r0, r1, h0, h1 are the same limbs and the reduction is unchanged.
+// 32x32 carry-less product with residue-plane sharing across the Karatsuba middle term.
 static inline uint2 zck_clmul32_u(uint a, uint b) {
-    uint al = a & 0xffffu, ah = a >> 16, bl = b & 0xffffu, bh = b >> 16;
-    uint lo = zck_clmul16(al, bl);
-    uint hi = zck_clmul16(ah, bh);
-    uint mid = zck_clmul16(al ^ ah, bl ^ bh) ^ lo ^ hi;
+    ushort2 a0 = as_type<ushort2>(a & 0x92499249u);
+    ushort2 a1 = as_type<ushort2>(a & 0x24922492u);
+    ushort2 a2 = as_type<ushort2>(a & 0x49244924u);
+    ushort2 b0 = as_type<ushort2>(b & 0x92499249u);
+    ushort2 b1 = as_type<ushort2>(b & 0x24922492u);
+    ushort2 b2 = as_type<ushort2>(b & 0x49244924u);
+    uint lo = zck_leaf3_u16(a0.x, a1.x, a2.x, b0.x, b1.x, b2.x);
+    uint hi = zck_leaf3_u16(a0.y, a1.y, a2.y, b0.y, b1.y, b2.y);
+    uint mid = zck_leaf3_u16(a0.x ^ a0.y, a1.x ^ a1.y, a2.x ^ a2.y, b0.x ^ b0.y, b1.x ^ b1.y, b2.x ^ b2.y) ^ lo ^ hi;
     return uint2(lo ^ (mid << 16), hi ^ (mid >> 16));
 }
 
@@ -5954,6 +5930,35 @@ static inline uint4 zck_fold8(uint lo, uint hi, threadgroup const uint4* nib) {
     return acc;
 }
 
+#ifdef ZCK_BYTE16
+static inline uint4 zck_shl16(uint4 a) {
+    uint h = a.w >> 16;
+    return uint4(
+        (a.x << 16) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h),
+        (a.y << 16) | (a.x >> 16),
+        (a.z << 16) | (a.y >> 16),
+        (a.w << 16) | (a.z >> 16)
+    );
+}
+
+// x * rho2 via two 256-entry byte tables packed into the same 8 KiB rtab[512]:
+// cuts per-multiply SRAM loads from 32 to 16 (-50%) with identical 13 KiB TG SRAM.
+static inline uint4 zck_mulc(uint4 x, threadgroup const uint4* tab) {
+    uchar4 b3 = as_type<uchar4>(x.w);
+    uint4 a = tab[b3.z] ^ tab[256u + b3.w];
+    a = zck_shl16(a) ^ tab[b3.x] ^ tab[256u + b3.y];
+    uchar4 b2 = as_type<uchar4>(x.z);
+    a = zck_shl16(a) ^ tab[b2.z] ^ tab[256u + b2.w];
+    a = zck_shl16(a) ^ tab[b2.x] ^ tab[256u + b2.y];
+    uchar4 b1 = as_type<uchar4>(x.y);
+    a = zck_shl16(a) ^ tab[b1.z] ^ tab[256u + b1.w];
+    a = zck_shl16(a) ^ tab[b1.x] ^ tab[256u + b1.y];
+    uchar4 b0 = as_type<uchar4>(x.x);
+    a = zck_shl16(a) ^ tab[b0.z] ^ tab[256u + b0.w];
+    a = zck_shl16(a) ^ tab[b0.x] ^ tab[256u + b0.y];
+    return a;
+}
+#else
 // x * rho2 for the pass's fixed rho2: rho2 * x is F2-linear in x, so it is
 // the XOR over the 32 nibbles of x of the precomputed rho2 * (v << 4k)
 // (`rt[16k + v]`, built on the host per prove, 8 KiB in threadgroup memory).
@@ -5967,6 +5972,7 @@ static inline uint4 zck_mulc(uint4 x, threadgroup const uint4* rt) {
     }
     return acc;
 }
+#endif
 
 struct ZcKParams {
     uint sb_per_chunk;
@@ -6018,9 +6024,27 @@ kernel void zc_k_fold_v2(
     threadgroup uint4 rtab[512];
     threadgroup uint4 sred[8][8];
     nib[lid] = nib_dev[lid];
+#ifdef ZCK_BYTE16
+    if (lid < 64u) {
+        rtab[lid] = nib_dev[256u + lid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        uint lo_n = lid & 15u;
+        uint hi_n = lid >> 4u;
+        uint4 b0 = rtab[lo_n] ^ rtab[16u + hi_n];
+        uint4 b1 = rtab[32u + lo_n] ^ rtab[48u + hi_n];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        rtab[lid] = b0;
+        rtab[256u + lid] = b1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#else
     rtab[lid] = nib_dev[256u + lid];
     rtab[256u + lid] = nib_dev[512u + lid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
+    #define ZCK_FOLD(lo, hi) zck_fold8((lo), (hi), nib)
 
     uint i = lid & 63u;
     uint k = lid >> 6u;
@@ -6035,24 +6059,26 @@ kernel void zc_k_fold_v2(
         ulong db = ulong(p.d_base) + blk * ulong(p.d_stride);
         if (p.hc != 0u && i < 4u) {
             uint4 dd = deltas[db + ulong(i)];
-            xa0 = anchors[ab + 2ul * ulong(i)] ^ zck_fold8(dd.x, dd.y, nib);
-            xa1 = anchors[ab + 2ul * ulong(i) + 1ul] ^ zck_fold8(dd.z, dd.w, nib);
+            xa0 = anchors[ab + 2ul * ulong(i)] ^ ZCK_FOLD(dd.x, dd.y);
+            xa1 = anchors[ab + 2ul * ulong(i) + 1ul] ^ ZCK_FOLD(dd.z, dd.w);
             xb0 = consts[1];
             xb1 = consts[1];
         } else {
             ab += 4ul * ulong(i) - ulong(p.a_shift);
             db += 2ul * ulong(i) - ulong(p.d_shift);
             uint4 d0 = deltas[db];
-            xa0 = anchors[ab] ^ zck_fold8(d0.x, d0.y, nib);
-            xb0 = anchors[ab + 1ul] ^ zck_fold8(d0.z, d0.w, nib);
+            xa0 = anchors[ab] ^ ZCK_FOLD(d0.x, d0.y);
+            xb0 = anchors[ab + 1ul] ^ ZCK_FOLD(d0.z, d0.w);
             if (i < 60u) {
                 uint4 d1 = deltas[db + 1ul];
-                xa1 = anchors[ab + 2ul] ^ zck_fold8(d1.x, d1.y, nib);
-                xb1 = anchors[ab + 3ul] ^ zck_fold8(d1.z, d1.w, nib);
+                xa1 = anchors[ab + 2ul] ^ ZCK_FOLD(d1.x, d1.y);
+                xb1 = anchors[ab + 3ul] ^ ZCK_FOLD(d1.z, d1.w);
             }
         }
-        a = xa0 ^ zck_mulc(xa0 ^ xa1, rtab);
-        b = xb0 ^ zck_mulc(xb0 ^ xb1, rtab);
+        uint4 da = xa0 ^ xa1;
+        a = any(da != uint4(0u)) ? (xa0 ^ zck_mulc(da, rtab)) : xa0;
+        uint4 dbv = xb0 ^ xb1;
+        b = any(dbv != uint4(0u)) ? (xb0 ^ zck_mulc(dbv, rtab)) : xb0;
         out_a[ulong(tg) * 244ul + ulong(i < 60u ? 60u * k + i : 240u + k)] = a;
         if (i < 4u || i == 59u) {
             if (any(b != uint4(1u, 0u, 0u, 0u))) {
@@ -6062,8 +6088,9 @@ kernel void zc_k_fold_v2(
             out_b[blk * 56ul + ulong(i == 60u ? 55u : i - 4u)] = b;
         }
     }
+    #undef ZCK_FOLD
     uint t = ((tg % p.sb_per_chunk) * 256u + lid) >> 2u;
-    uint4 aw = zck_mul(consts[2u + t], a);
+    uint4 aw = (i <= 60u) ? zck_mul(consts[2u + t], a) : uint4(0u);
     ushort qb = sl & ushort(0xFFFC);
     uint4 aw0 = simd_shuffle(aw, qb);
     uint4 aw1 = simd_shuffle(aw, ushort(qb + 1));
@@ -6869,9 +6896,10 @@ EXPORT_ZERO_ROOT_TABLES(export_zero_root_old, build_zero_root_tabs_old)
     /// Lane-linear table stores in the twiddle-prefetch g4x2 build (see
     /// [`super::gpu_g4x2_build_linear_enabled`]): the build from its first
     /// generator to its closing barrier, as in the record and lane-linear.
-    const G4X2_BUILD_TAIL_RECORD: &str = "    uint4 e0 = twl[(t << 4) + k];
-    uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
-    uint4 f0 = gf_mulx(e3), f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
+    const G4X2_BUILD_TAIL_RECORD: &str = "    const uint4 e0 = twl[(t << 4) + k];
+    const uint4 f0 = gf_shl4(e0);
+    const uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
+    const uint4 f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
     uint4 A = uint4(0u);
     if (aa & 1u) { A ^= e2; }
     if (aa & 2u) { A ^= e3; }
@@ -6895,9 +6923,10 @@ EXPORT_ZERO_ROOT_TABLES(export_zero_root_old, build_zero_root_tabs_old)
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 ";
-    const G4X2_BUILD_TAIL_LINEAR: &str = "    uint4 e0 = twl[(t << 4) + k];
-    uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
-    uint4 f0 = gf_mulx(e3), f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
+    const G4X2_BUILD_TAIL_LINEAR: &str = "    const uint4 e0 = twl[(t << 4) + k];
+    const uint4 f0 = gf_shl4(e0);
+    const uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
+    const uint4 f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
     // Entry bits 0..4 are the thread's lane u, bits 5..7 the store index m:
     // the 32 lanes of a SIMD group store 32 consecutive entries at once.
     uint4 A = uint4(0u);
@@ -6940,9 +6969,10 @@ EXPORT_ZERO_ROOT_TABLES(export_zero_root_old, build_zero_root_tabs_old)
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint t  = lid >> 6;        // 0: b*tw          1: b*(tw*x^8)
     const uint u  = lid & 63u;       // entry bits 0..5; bits 6..7 = store index
-    uint4 e0 = twl[(t << 4) + k];
-    uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
-    uint4 f0 = gf_mulx(e3), f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
+    const uint4 e0 = twl[(t << 4) + k];
+    const uint4 f0 = gf_shl4(e0);
+    const uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
+    const uint4 f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
     uint4 A = uint4(0u);
     if (u & 1u) { A ^= e0; }
     if (u & 2u) { A ^= e1; }
@@ -7228,6 +7258,26 @@ static inline uint4 gf_mulx(uint4 v) {
     return r;
 }
 
+static inline uint4 gf_shl4(uint4 a) {
+    uint h = a.w >> 28;
+    uint4 r;
+    r.w = (a.w << 4) | (a.z >> 28);
+    r.z = (a.z << 4) | (a.y >> 28);
+    r.y = (a.y << 4) | (a.x >> 28);
+    r.x = (a.x << 4) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h);
+    return r;
+}
+
+static inline uint4 gf_shl8(uint4 a) {
+    uint h = a.w >> 24;
+    uint4 r;
+    r.w = (a.w << 8) | (a.z >> 24);
+    r.z = (a.z << 8) | (a.y >> 24);
+    r.y = (a.y << 8) | (a.x >> 24);
+    r.x = (a.x << 8) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h);
+    return r;
+}
+
 static inline uint4 gf_shl16(uint4 a) {
     uint h = a.w >> 16;
     uint4 r;
@@ -7411,6 +7461,26 @@ static inline uint4 gf_mulx(uint4 v) {
     return r;
 }
 
+static inline uint4 gf_shl4(uint4 a) {
+    uint h = a.w >> 28;
+    uint4 r;
+    r.w = (a.w << 4) | (a.z >> 28);
+    r.z = (a.z << 4) | (a.y >> 28);
+    r.y = (a.y << 4) | (a.x >> 28);
+    r.x = (a.x << 4) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h);
+    return r;
+}
+
+static inline uint4 gf_shl8(uint4 a) {
+    uint h = a.w >> 24;
+    uint4 r;
+    r.w = (a.w << 8) | (a.z >> 24);
+    r.z = (a.z << 8) | (a.y >> 24);
+    r.y = (a.y << 8) | (a.x >> 24);
+    r.x = (a.x << 8) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h);
+    return r;
+}
+
 static inline uint4 gf_shl16(uint4 a) {
     uint h = a.w >> 16;
     uint4 r;
@@ -7493,9 +7563,10 @@ static inline void gf_build_byte16_twl(
     const uint u  = lid & 31u;
     const uint aa = u & 3u;          // owns entry bits 2..3
     const uint cc = u >> 2;          // owns entry bits 5..7
-    uint4 e0 = twl[(t << 4) + k];
-    uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
-    uint4 f0 = gf_mulx(e3), f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
+    const uint4 e0 = twl[(t << 4) + k];
+    const uint4 f0 = gf_shl4(e0);
+    const uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
+    const uint4 f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
     uint4 A = uint4(0u);
     if (aa & 1u) { A ^= e2; }
     if (aa & 2u) { A ^= e3; }
@@ -7588,7 +7659,7 @@ kernel void ntt_fused_reg4g4x2(device uint4* data                [[buffer(0)]],
         const uint cj = q - (1u << jj);
         uint4 g = twiddles[(1u << (P.l + jj)) - 1u + (B << jj) + cj];
         twl[lid] = g;
-        for (uint m = 0; m < 8u; m++) { g = gf_mulx(g); }
+        g = gf_shl8(g);
         twl[16u + lid] = g;
     }
 
@@ -10537,7 +10608,15 @@ kernel void blake3_pow_seg_tail(
         (dev == device as usize && lib != 0).then_some(lib as Id)
     }
     fn merkle_shared_library(api: &Api, device: Id) -> Option<Id> { shared_library(&MERKLE_SHARED_LIB, api, device, "merkle-shared", || format!("{REC_MERKLE_MSL_SOURCE}\n{PARENT_TOP_KERNEL}")) }
-    fn zc_shared_library(api: &Api, device: Id) -> Option<Id> { shared_library(&ZC_SHARED_LIB, api, device, "zc-shared", || format!("{}\n{}\n{}", ab_mul9::source(ZC_AB_MSL_SOURCE), strip_msl_preamble(ZC_K_V2_MSL_SOURCE), strip_msl_preamble(zfold::ZF_MSL_SOURCE))) }
+    fn zc_k_v2_source() -> std::borrow::Cow<'static, str> {
+        if super::gpu_zc_k_byte16_enabled() {
+            std::borrow::Cow::Owned(ZC_K_V2_MSL_SOURCE.replace("// ZCK_BYTE16_HOOK", "#define ZCK_BYTE16 1"))
+        } else {
+            std::borrow::Cow::Borrowed(ZC_K_V2_MSL_SOURCE)
+        }
+    }
+
+    fn zc_shared_library(api: &Api, device: Id) -> Option<Id> { shared_library(&ZC_SHARED_LIB, api, device, "zc-shared", || format!("{}\n{}\n{}", ab_mul9::source(ZC_AB_MSL_SOURCE), strip_msl_preamble(&zc_k_v2_source()), strip_msl_preamble(zfold::ZF_MSL_SOURCE))) }
     fn pow_race_tail_fragment() -> Option<String> {
         let s = strip_msl_preamble(POW_RACE_TAIL_MSL_SOURCE);
         let a = s.find("struct PowParams {")?;
@@ -19518,16 +19597,23 @@ struct LcFactoredB4Params {
     uint i_groups;
 };
 
-#define LC_FACTORED_B4_STEP(TT, W) {            \
-    uchar4 wb = as_type<uchar4>(W);             \
-    a0 ^= (TT)[wb.x];                           \
-    a1 ^= (TT)[wb.y];                           \
-    a2 ^= (TT)[wb.z];                           \
-    a3 ^= (TT)[wb.w];                           \
+#define LC_FACTORED_B4_STEP4(TT, W, A0, A1, A2, A3) { \
+    uchar4 wb = as_type<uchar4>(W);                   \
+    A0 ^= (TT)[wb.x];                                 \
+    A1 ^= (TT)[wb.y];                                 \
+    A2 ^= (TT)[wb.z];                                 \
+    A3 ^= (TT)[wb.w];                                 \
 }
 
+#define LC_FACTORED_B4_DO16(OFF, W)                           \
+    LC_FACTORED_B4_STEP4(&tab[OFF], (W).x, a0, a1, a2, a3);   \
+    LC_FACTORED_B4_STEP4(&tab[OFF], (W).y, a4, a5, a6, a7);   \
+    LC_FACTORED_B4_STEP4(&tab[OFF], (W).z, a8, a9, a10, a11); \
+    LC_FACTORED_B4_STEP4(&tab[OFF], (W).w, a12, a13, a14, a15);
+
+[[max_total_threads_per_threadgroup(256)]]
 kernel void lc_fold_stripes_factored_b4(
-    device const uint*               z32      [[buffer(0)]],
+    device const uint4*              z128     [[buffer(0)]],
     device const uint4*              eq       [[buffer(1)]],
     device uint4*                    partials [[buffer(2)]],
     constant LcFactoredB4Params&     p        [[buffer(3)]],
@@ -19539,26 +19625,32 @@ kernel void lc_fold_stripes_factored_b4(
 
     uint chunk  = tgid / p.i_groups;
     uint ig     = tgid - chunk * p.i_groups;
-    uint i_base = ig * 1024u;
+    uint i_base = ig * 4096u;
     uint s_lo = chunk * p.stripes_per_chunk;
     uint s_hi = min(s_lo + p.stripes_per_chunk, p.stripe_hi);
 
-    uint4 a0 = uint4(0u), a1 = uint4(0u), a2 = uint4(0u), a3 = uint4(0u);
-    uint c0 = i_base + 4u * lid;
+    uint4 a0  = uint4(0u), a1  = uint4(0u), a2  = uint4(0u), a3  = uint4(0u);
+    uint4 a4  = uint4(0u), a5  = uint4(0u), a6  = uint4(0u), a7  = uint4(0u);
+    uint4 a8  = uint4(0u), a9  = uint4(0u), a10 = uint4(0u), a11 = uint4(0u);
+    uint4 a12 = uint4(0u), a13 = uint4(0u), a14 = uint4(0u), a15 = uint4(0u);
+    uint c0 = i_base + 16u * lid;
     bool live = c0 < p.useful;
-    uint kw = p.k >> 2;
+    uint kw = p.k >> 4;
     // Eight stripes x 32 builders (one SIMD group per stripe) occupy the
-    // 256-lane group and read each stripe's 8 eq weights uniformly from L1.
+    // 256-lane group; 16 columns/thread (uint4 coalesced loads, 4096 cols/TG)
+    // cuts table builds, barriers, and eq reads 4x with 2-ahead software
+    // pipelining (`w0..w1` across the table build, zero register spills).
     uint s = lid >> 5;
     uint h = lid & 31u;
     uint tab_base = s * 256u + h;
 
     for (uint sb = s_lo; sb < s_hi; sb += B) {
         uint ns = min(B, s_hi - sb);
-        uint w[8];
+        uint q = (sb * p.k + c0) >> 4;
+        uint4 w0 = uint4(0u), w1 = uint4(0u);
         if (live && ns == B) {
-            uint q = (sb * p.k + c0) >> 2;
-            for (uint t = 0u; t < B; ++t) { w[t] = z32[q + t * kw]; }
+            w0 = z128[q];
+            w1 = z128[q + kw];
         }
 
         // Retire previous block's table readers before rebuilding 8 tables.
@@ -19589,23 +19681,39 @@ kernel void lc_fold_stripes_factored_b4(
 
         if (live) {
             if (ns == B) {
-                for (uint t = 0u; t < B; ++t) {
-                    LC_FACTORED_B4_STEP(&tab[t * 256u], w[t]);
-                }
+                uint4 w2 = z128[q + 2u * kw];
+                uint4 w3 = z128[q + 3u * kw];
+                LC_FACTORED_B4_DO16(0u, w0);
+                LC_FACTORED_B4_DO16(256u, w1);
+                uint4 w4 = z128[q + 4u * kw];
+                uint4 w5 = z128[q + 5u * kw];
+                LC_FACTORED_B4_DO16(512u, w2);
+                LC_FACTORED_B4_DO16(768u, w3);
+                uint4 w6 = z128[q + 6u * kw];
+                uint4 w7 = z128[q + 7u * kw];
+                LC_FACTORED_B4_DO16(1024u, w4);
+                LC_FACTORED_B4_DO16(1280u, w5);
+                LC_FACTORED_B4_DO16(1536u, w6);
+                LC_FACTORED_B4_DO16(1792u, w7);
             } else {
                 for (uint t = 0u; t < ns; ++t) {
-                    uint wt = z32[((sb + t) * p.k + c0) >> 2];
-                    LC_FACTORED_B4_STEP(&tab[t * 256u], wt);
+                    uint4 wt = z128[q + t * kw];
+                    LC_FACTORED_B4_DO16(t * 256u, wt);
                 }
             }
         }
     }
 
-    device uint4* out = partials + chunk * p.k + c0;
-    out[0u] = a0;
-    out[1u] = a1;
-    out[2u] = a2;
-    out[3u] = a3;
+    if (c0 < p.k) {
+        if (c0 + 4u  >= p.useful) { a4  = uint4(0u); a5  = uint4(0u); a6  = uint4(0u); a7  = uint4(0u); }
+        if (c0 + 8u  >= p.useful) { a8  = uint4(0u); a9  = uint4(0u); a10 = uint4(0u); a11 = uint4(0u); }
+        if (c0 + 12u >= p.useful) { a12 = uint4(0u); a13 = uint4(0u); a14 = uint4(0u); a15 = uint4(0u); }
+        device uint4* out = partials + chunk * p.k + c0;
+        out[0u]  = a0;  out[1u]  = a1;  out[2u]  = a2;  out[3u]  = a3;
+        out[4u]  = a4;  out[5u]  = a5;  out[6u]  = a6;  out[7u]  = a7;
+        out[8u]  = a8;  out[9u]  = a9;  out[10u] = a10; out[11u] = a11;
+        out[12u] = a12; out[13u] = a13; out[14u] = a14; out[15u] = a15;
+    }
 }
 "#;
 
@@ -19743,10 +19851,16 @@ kernel void zc_eq_rows(
     /// Output partials produced by the GPU fold. Fixed so the buffer set and
     /// the reduce dispatch are size-stable across proves.
     const ZC_FOLD_CHUNKS: usize = 64;
+    /// Chunk count for the 16-col/thread factored B4 kernel: 160 * 3 = 480 TGs
+    /// (lincheck) and 160 * 4 = 640 TGs (zerocheck), exact wave multiples on
+    /// 30/40/80-core Apple Silicon GPUs.
+    const ZC_FOLD_CHUNKS_FB4: usize = 160;
     /// Threads per threadgroup in both zerocheck fold kernels.
     const ZC_FOLD_TG: usize = 256;
-    /// Output columns owned by one threadgroup (4 per thread).
+    /// Output columns owned by one threadgroup (4 per thread, legacy kernels).
     const ZC_FOLD_COLS_PER_TG: usize = 1024;
+    /// Output columns owned by one threadgroup in `lc_fold_stripes_factored_b4` (16 per thread).
+    const ZC_FOLD_COLS_PER_TG_FB4: usize = 4096;
 
     #[repr(C)]
     struct ZcFoldParams {
@@ -20795,9 +20909,12 @@ kernel void zc_eq_rows(
                         .swap(true, std::sync::atomic::Ordering::Relaxed)
                     {
                         let full_hi = crate::lincheck::oblock_claim_stripe_base(self.n_claims);
+                        let block = if self.plan.factored_b4 { 8 } else { 4 };
                         let replay = ZcFoldPlan {
                             stripe_hi: full_hi,
-                            stripes_per_chunk: full_hi.div_ceil(ZC_FOLD_CHUNKS).next_multiple_of(4),
+                            stripes_per_chunk: full_hi
+                                .div_ceil(self.plan.chunks)
+                                .next_multiple_of(block),
                             ..self.plan
                         };
                         // SAFETY: the probe dispatch completed and its
@@ -21139,7 +21256,7 @@ kernel void zc_eq_rows(
         }
         let share = (n_claims as f64 / (1.0 + ratio)).round();
         let cap = if factored_b4 {
-            n_claims * 3 / 4
+            n_claims * 7 / 8
         } else {
             n_claims * 5 / 8
         };
@@ -21168,7 +21285,7 @@ kernel void zc_eq_rows(
         if g == 0 {
             return 0;
         }
-        let cap = if factored_b4 { n_claims * 3 / 4 } else { n_claims * 5 / 8 };
+        let cap = if factored_b4 { n_claims * 7 / 8 } else { n_claims * 5 / 8 };
         (g + *BIAS).min(cap.max(g))
     }
 
@@ -21466,6 +21583,8 @@ kernel void zc_eq_rows(
         stripe_hi: usize,
         stripes_per_chunk: usize,
         i_groups: usize,
+        chunks: usize,
+        cols_per_tg: usize,
     }
 
     /// Output lanes the reduce writes and the drain adds: the dispatched
@@ -21474,7 +21593,7 @@ kernel void zc_eq_rows(
     /// [`ZC_FOLD_TG`] either way (`k` and the group width are).
     fn zc_fold_reduce_lanes(plan: &ZcFoldPlan) -> usize {
         if super::fold_live_reduce_enabled() {
-            (plan.i_groups * ZC_FOLD_COLS_PER_TG).min(plan.k)
+            (plan.i_groups * plan.cols_per_tg).min(plan.k)
         } else {
             plan.k
         }
@@ -21521,7 +21640,7 @@ kernel void zc_eq_rows(
                 (&raw const params).cast::<u8>(),
                 core::mem::size_of::<ZcFoldParams>(),
             );
-            let reduce_params: [u32; 2] = [plan.k as u32, ZC_FOLD_CHUNKS as u32];
+            let reduce_params: [u32; 2] = [plan.k as u32, plan.chunks as u32];
             let reduce_bytes = std::slice::from_raw_parts(
                 reduce_params.as_ptr().cast::<u8>(),
                 core::mem::size_of_val(&reduce_params),
@@ -21549,7 +21668,7 @@ kernel void zc_eq_rows(
             gpu.set_bytes(enc, params_bytes, 3);
             gpu.dispatch(
                 enc,
-                (ZC_FOLD_CHUNKS * plan.i_groups) as u64,
+                (plan.chunks * plan.i_groups) as u64,
                 ZC_FOLD_TG as u64,
             );
             gpu.set_pipeline(enc, state.pso_reduce);
@@ -21669,6 +21788,7 @@ kernel void zc_eq_rows(
 
                 let useful = (useful_bits.div_ceil(8) * 8).min(k);
                 let run = |pso: Id, factored_b4: bool| -> Result<(Vec<F128>, f64), String> {
+                    let cols_per_tg = if factored_b4 { ZC_FOLD_COLS_PER_TG_FB4 } else { ZC_FOLD_COLS_PER_TG };
                     let plan = ZcFoldPlan {
                         z_buf,
                         pso_fold: pso,
@@ -21678,7 +21798,9 @@ kernel void zc_eq_rows(
                         useful,
                         stripe_hi,
                         stripes_per_chunk,
-                        i_groups: k / ZC_FOLD_COLS_PER_TG,
+                        i_groups: k.div_ceil(cols_per_tg),
+                        chunks: ZC_FOLD_CHUNKS,
+                        cols_per_tg,
                     };
                     let cb = zc_fold_submit(gpu, state, &plan)?;
                     let waited = gpu.wait_cb(cb);
@@ -22118,17 +22240,19 @@ kernel void zc_eq_rows(
                         && super::zc_factored_b4_enabled()
                         && !state.pso_lc_factored_b4.is_null() =>
                 {
-                    (state.pso_lc_factored_b4, 4, "byte-b4-factored", true, true)
+                    (state.pso_lc_factored_b4, 8, "byte-b4-factored", true, true)
                 }
                 FoldArm::Zc if super::zc_byte_fold_enabled() && !state.pso_lc_fold.is_null() => {
                     (state.pso_lc_fold, 4, "byte-b4", true, false)
                 }
                 FoldArm::Zc => (state.pso_fold, 8, "nibble-b8", false, false),
                 FoldArm::Lincheck if !state.pso_lc_factored_b4.is_null() => {
-                    (state.pso_lc_factored_b4, 4, "byte-b4-factored", true, true)
+                    (state.pso_lc_factored_b4, 8, "byte-b4-factored", true, true)
                 }
                 FoldArm::Lincheck => (state.pso_lc_fold, 4, "byte-b4", true, false),
             };
+            let chunks = if factored_b4 { ZC_FOLD_CHUNKS_FB4 } else { ZC_FOLD_CHUNKS };
+            let cols_per_tg = if factored_b4 { ZC_FOLD_COLS_PER_TG_FB4 } else { ZC_FOLD_COLS_PER_TG };
             if pso_fold.is_null() {
                 if arm.debug() {
                     eprintln!("{} fold pipeline unavailable, CPU-only fold", arm.tag());
@@ -22148,7 +22272,7 @@ kernel void zc_eq_rows(
                     state.eq_buf = eq_buf;
                     state.eq_cap = eq_cap;
                     let (mut part_buf, mut part_cap) = (state.part_buf, state.part_cap);
-                    state.ensure(&mut part_buf, &mut part_cap, ZC_FOLD_CHUNKS * k * 16)?;
+                    state.ensure(&mut part_buf, &mut part_cap, chunks * k * 16)?;
                     state.part_buf = part_buf;
                     state.part_cap = part_cap;
                     let (mut out_buf, mut out_cap) = (state.out_buf, state.out_cap);
@@ -22216,16 +22340,15 @@ kernel void zc_eq_rows(
                         useful,
                         stripe_hi,
                         stripes_per_chunk: stripe_hi
-                            .div_ceil(ZC_FOLD_CHUNKS)
+                            .div_ceil(chunks)
                             .next_multiple_of(block),
                         // Dispatch only column groups holding a useful
-                        // column. Identical to `k / 1024` for every full
-                        // stripe (useful > k - 1024); a root-compacted stripe
-                        // (`lincheck::RootStripe`, 11_313 of 16_384) skips 4
-                        // dead groups. Partial/output columns past the last
+                        // column. Partial/output columns past the last
                         // dispatched group are then never written; the only
                         // such caller's `expand` reads columns < n_roots only.
-                        i_groups: useful.div_ceil(ZC_FOLD_COLS_PER_TG).max(1),
+                        i_groups: useful.div_ceil(cols_per_tg).max(1),
+                        chunks,
+                        cols_per_tg,
                     };
                     // Lincheck only: the zerocheck arm's job may be parked
                     // (commit-tail fill) and adopted, which keeps the plain
@@ -27828,7 +27951,10 @@ kernel void zc_ab_finish(
             ZC_K_V2_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
             if super::zc_k_v2_enabled() && (skip_v1 || fold.is_ok()) {
                 let v2 = (|| -> Result<Id, String> {
-                    let (lib, owns) = zc_shared_library(api, device).map_or_else(|| compile_library(api, device, ZC_K_V2_MSL_SOURCE, "zc-k v2").map(|l| (l, true)), |l| Ok((l, false)))?;
+                    let (lib, owns) = zc_shared_library(api, device).map_or_else(|| {
+                        let src = zc_k_v2_source();
+                        compile_library(api, device, &src, "zc-k v2").map(|l| (l, true))
+                    }, |l| Ok((l, false)))?;
                     let pso = build_pso(api, device, lib, "zc_k_fold_v2");
                     if owns { release(lib); }
                     pso
@@ -30103,6 +30229,16 @@ static inline uint4 gf_mulx(uint4 v) {
     return r;
 }
 
+static inline uint4 gf_shl4(uint4 a) {
+    uint h = a.w >> 28;
+    uint4 r;
+    r.w = (a.w << 4) | (a.z >> 28);
+    r.z = (a.z << 4) | (a.y >> 28);
+    r.y = (a.y << 4) | (a.x >> 28);
+    r.x = (a.x << 4) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h);
+    return r;
+}
+
 static inline uint4 gf_shl16(uint4 a) {
     uint h = a.w >> 16;
     uint4 r;
@@ -30124,9 +30260,10 @@ static inline void zf_build(threadgroup uint4* tabB, uint4 c, uint4 c8, uint lid
     const uint u  = lid & 31u;
     const uint aa = u & 3u;
     const uint cc = u >> 2;
-    uint4 e0 = (t != 0u) ? c8 : c;
-    uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
-    uint4 f0 = gf_mulx(e3), f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
+    const uint4 e0 = (t != 0u) ? c8 : c;
+    const uint4 f0 = gf_shl4(e0);
+    const uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
+    const uint4 f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
     uint4 A = uint4(0u);
     if (aa & 1u) { A ^= e2; }
     if (aa & 2u) { A ^= e3; }
@@ -32255,7 +32392,7 @@ mod tests {
         // Fast GPU: actual factored-PSO selection widens only the cap. The
         // ratio math is unchanged (round(64 / 1.1) = 58 before clamping).
         assert_eq!(lincheck_gate_share_balanced(0.1, 64, false), 40);
-        assert_eq!(lincheck_gate_share_balanced(0.1, 64, true), 48);
+        assert_eq!(lincheck_gate_share_balanced(0.1, 64, true), 56);
         // At an observed factored ratio the natural share, not the cap,
         // remains authoritative.
         assert_eq!(lincheck_gate_share_balanced(0.33, 64, false), 40);
@@ -32276,7 +32413,7 @@ mod tests {
         assert_eq!(lincheck_gate_share_balanced(1.0, 16, true), 8);
         // Fallback retains the old proportional ceiling on small shapes too.
         assert_eq!(lincheck_gate_share_balanced(0.1, 16, false), 10);
-        assert_eq!(lincheck_gate_share_balanced(0.1, 16, true), 12);
+        assert_eq!(lincheck_gate_share_balanced(0.1, 16, true), 14);
         // The legacy policy is preserved exactly for causal comparison.
         assert_eq!(lincheck_gate_share_legacy(1.0, 64), 28);
         assert_eq!(lincheck_gate_share_legacy(1.52, 64), 22);
