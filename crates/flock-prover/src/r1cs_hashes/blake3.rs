@@ -1350,9 +1350,38 @@ pub(crate) struct RootRow {
     pub(crate) hi_mask: u64,
 }
 
+/// A contiguous run of roots whose original columns start at `dst`.
+struct RootMove {
+    src: usize,
+    dst: usize,
+    len: usize,
+}
+
+fn root_moves(cols: &[u16]) -> Box<[RootMove]> {
+    let mut moves = Vec::new();
+    let mut src = 0;
+    for run in cols.chunk_by(|&a, &b| usize::from(a) + 1 == usize::from(b)) {
+        let dst = usize::from(run[0]);
+        if src != dst {
+            moves.push(RootMove { src, dst, len: run.len() });
+        }
+        src += run.len();
+    }
+    moves.into_boxed_slice()
+}
+
+fn scatter_root_runs(v: &mut [F128], moves: &[RootMove]) {
+    // Later source runs can overlap earlier destinations. Work backwards,
+    // with memmove semantics within each run as well.
+    for run in moves.iter().rev() {
+        v.copy_within(run.src..run.src + run.len, run.dst);
+    }
+}
+
 struct RootPlan {
     /// Original column of compacted root `r` (strictly increasing).
     cols: Box<[u16]>,
+    moves: Box<[RootMove]>,
     rows: Box<[RootRow]>,
     /// Whether the `block_len`/`flags` input columns are omitted (rebuilt as
     /// constants by the expansion; see [`FIXED_INPUT_ROOT_PLAN`]).
@@ -1402,7 +1431,8 @@ fn build_root_plan(fixed_inputs: bool) -> RootPlan {
             RootRow { lo_word, lo_mask, hi_mask }
         })
         .collect();
-    RootPlan { cols: cols.into_boxed_slice(), rows, fixed_inputs }
+    let moves = root_moves(&cols);
+    RootPlan { cols: cols.into_boxed_slice(), moves, rows, fixed_inputs }
 }
 
 static ROOT_PLAN: std::sync::LazyLock<RootPlan> = std::sync::LazyLock::new(|| build_root_plan(false));
@@ -1481,7 +1511,7 @@ pub(crate) fn expand_fixed_input_root_fold(v: &mut [F128]) {
     expand_root_fold_with(&FIXED_INPUT_ROOT_PLAN, v);
 }
 
-/// In place: `v[..plan.cols.len()]` holds a fold over the compacted roots
+/// In place: the prefix of `v` holds a fold over the compacted roots
 /// (the rest is arbitrary); afterwards `v` is the fold over the original `K`
 /// columns — roots scattered back, fixed inputs (if omitted) rebuilt from the
 /// folded constant column, lin-id columns rebuilt by the forward word DAG,
@@ -1491,12 +1521,7 @@ pub(crate) fn expand_fixed_input_root_fold(v: &mut [F128]) {
 fn expand_root_fold_with(plan: &RootPlan, v: &mut [F128]) {
     type W = [F128; WORD_BITS];
     assert_eq!(v.len(), K);
-    let cols = &plan.cols;
-    // Scatter downward: cols[r] >= r and strictly increasing, so a
-    // descending walk never overwrites a compacted entry it still has to read.
-    for r in (0..cols.len()).rev() {
-        v[cols[r] as usize] = v[r];
-    }
+    scatter_root_runs(v, &plan.moves);
     v[USEFUL_BITS..].fill(F128::ZERO);
     if plan.fixed_inputs {
         let one = v[Z_CONST_POS];
@@ -2875,8 +2900,9 @@ pub(crate) mod witgen_simd {
     fn add_carry_parts_v(x: V4, y: V4) -> (V4, V4, V4, V4) {
         unsafe {
             let sum = vaddq_u32(x, y);
-            let left = veorq_u32(sum, y);
-            let right = veorq_u32(sum, x);
+            let cin = veorq_u32(veorq_u32(sum, x), y);
+            let left = veorq_u32(x, cin);
+            let right = veorq_u32(y, cin);
             let carry = vandq_u32(left, right);
             (sum, left, right, carry)
         }
@@ -3762,27 +3788,6 @@ pub(crate) mod witgen_simd {
     /// selected form writes; the skipped constant chunks of those buffers
     /// must already hold the per-block constants (token-certified).
     /// `sa` / `sb` must each be valid for `4 * U32_PER_BLOCK` words when
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn build_quad_split_neon_legacy<
-        const WZ: bool,
-        const SCRATCH: bool,
-        const PRIMED: bool,
-        const COPY: bool,
-    >(
-        inputs: QuadInput<'_>,
-        z: *mut u32,
-        a: *mut u32,
-        b: *mut u32,
-        sa: *mut u32,
-        sb: *mut u32,
-    ) {
-        unsafe {
-            build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, false, false, false, false, false, false, false>(inputs, z, a, b, sa, sb)
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn build_quad_split_neon<
         const WZ: bool,
@@ -3801,7 +3806,7 @@ pub(crate) mod witgen_simd {
             if ab_rebuild_enabled() {
                 build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, WZ, true, true, false, false, false, false>(inputs, z, a, b, sa, sb)
             } else {
-                build_quad_split_neon_legacy::<WZ, SCRATCH, PRIMED, COPY>(inputs, z, a, b, sa, sb)
+                build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, false, false, false, false, false, false, false>(inputs, z, a, b, sa, sb)
             }
         }
     }
@@ -6829,6 +6834,29 @@ mod tests {
             z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
             (z ^ (z >> 31)) as u32
+        }
+    }
+
+    #[test]
+    fn cut2_root_runs_match_descending_scatter() {
+        let mut rng = Rng::new(0xa1d3_209c);
+        let mut cases = vec![ROOT_PLAN.cols.to_vec(), FIXED_INPUT_ROOT_PLAN.cols.to_vec()];
+        for n in [0, 1, 2, 31, 64, 65, 255, 1024] {
+            cases.push((0..n).collect());
+            cases.push((0..n).filter(|_| rng.next_u32() % 7 != 0).collect());
+        }
+        for cols in cases {
+            let n = cols.last().map_or(0, |&col| usize::from(col) + 1);
+            let mut got: Vec<_> = (0..n).map(|_| {
+                let mut limb = || u64::from(rng.next_u32()) << 32 | u64::from(rng.next_u32());
+                F128::new(limb(), limb())
+            }).collect();
+            let mut want = got.clone();
+            for (src, &dst) in cols.iter().enumerate().rev() {
+                want[usize::from(dst)] = want[src];
+            }
+            scatter_root_runs(&mut got, &root_moves(&cols));
+            assert_eq!(got, want);
         }
     }
 

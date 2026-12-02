@@ -4427,15 +4427,17 @@ fn transform_active_window(
     window_index: usize,
     prefix_k: usize,
     log_d: usize,
+    sorted_positions: Option<&[usize]>,
 ) {
     #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
     let use_neon = pcs_c2_neon_enabled();
+    let window_len = window.len();
     for s in 0..prefix_k {
         let layer = log_d - 1 - s;
         let half = 1usize << s;
         let block_size = half << 1;
         let nblocks = window.len() / block_size;
-        for block in 0..nblocks {
+        let mut transform_block = |block: usize| {
             let twiddle = ntt.twiddle(layer, (window_index << (prefix_k - s - 1)) + block);
             let base = block * block_size;
             #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
@@ -4472,7 +4474,7 @@ fn transform_active_window(
                         row += 4;
                     }
                 }
-                continue;
+                return;
             }
             for row in 0..half {
                 let top = window[base + row];
@@ -4481,6 +4483,20 @@ fn transform_active_window(
                 window[base + row] = sum;
                 window[base + row + half] = twiddle * sum + bottom;
             }
+        };
+        if let Some(positions) = sorted_positions {
+            // Earlier layers only mix entries inside this block. A block
+            // without a scattered input still consists entirely of zeros.
+            let mut previous = None;
+            for &position in positions {
+                let block = (position & (window_len - 1)) >> (s + 1);
+                if previous != Some(block) {
+                    transform_block(block);
+                    previous = Some(block);
+                }
+            }
+        } else {
+            (0..nblocks).for_each(transform_block);
         }
     }
 }
@@ -4550,7 +4566,7 @@ fn transform_active_windows(
                     values[input],
                 );
             } else {
-                transform_active_window(ntt, window, group.window_index, prefix_k, log_d);
+                transform_active_window(ntt, window, group.window_index, prefix_k, log_d, None);
             }
         });
 }
@@ -6340,15 +6356,9 @@ fn give_c2_window_arena(mut arena: Vec<F128>) {
     }
 }
 
-/// [`expand_singleton_window`] without the zero-filled window: at layer `s`
-/// the seed's `2^(s+1)` block holds the previous layer's values in the half
-/// that contains the seed and (logically) zeros in the other half, so each
-/// butterfly has one zero input. With a zero bottom, `top + 0 = top` and
-/// `twiddle * top + 0 = twiddle * top`; with a zero top, `0 + bottom = bottom`
-/// and the bottom output is `twiddle * bottom + bottom`. Writing exactly
-/// those values produces the incumbent window bit for bit, reads only
-/// elements written earlier in this call, and writes every element of the
-/// window by the last layer (whose block is the whole window).
+/// Grow the live half in the final prefix. Either singleton input side
+/// produces the original value on top. Only the appended bottom half needs
+/// writing, with the original seed position determining its twiddle and side.
 fn expand_singleton_window_lean(
     ntt: &AdditiveNttF128,
     window: &mut [F128],
@@ -6360,15 +6370,14 @@ fn expand_singleton_window_lean(
 ) {
     #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
     let use_neon = pcs_c2_neon_enabled();
-    window[local_pos] = value;
+    window[0] = value;
+    let position = (window_index << prefix_k) + local_pos;
     for s in 0..prefix_k {
         let layer = log_d - 1 - s;
         let half = 1usize << s;
-        let block_size = half << 1;
-        let block = local_pos / block_size;
-        let twiddle = ntt.twiddle(layer, (window_index << (prefix_k - s - 1)) + block);
-        let base = block * block_size;
-        let (top, bottom) = window[base..base + block_size].split_at_mut(half);
+        let twiddle = ntt.twiddle(layer, position >> (s + 1));
+        let (top, rest) = window.split_at_mut(half);
+        let bottom = &mut rest[..half];
         #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
         if use_neon && half >= 4 {
             if local_pos & half == 0 {
@@ -6381,18 +6390,14 @@ fn expand_singleton_window_lean(
                 // SAFETY: `top` and `bottom` are disjoint slices of length `half` (multiple of 4).
                 unsafe {
                     let p = const_prep(core::mem::transmute::<F128, uint64x2_t>(tw1));
-                    let tp = top.as_mut_ptr();
+                    let tp = top.as_ptr();
                     let bp = bottom.as_mut_ptr();
                     let mut i = 0usize;
                     while i < half {
-                        let v0 = vld1q_u64(bp.add(i).cast::<u64>());
-                        let v1 = vld1q_u64(bp.add(i + 1).cast::<u64>());
-                        let v2 = vld1q_u64(bp.add(i + 2).cast::<u64>());
-                        let v3 = vld1q_u64(bp.add(i + 3).cast::<u64>());
-                        vst1q_u64(tp.add(i).cast::<u64>(), v0);
-                        vst1q_u64(tp.add(i + 1).cast::<u64>(), v1);
-                        vst1q_u64(tp.add(i + 2).cast::<u64>(), v2);
-                        vst1q_u64(tp.add(i + 3).cast::<u64>(), v3);
+                        let v0 = vld1q_u64(tp.add(i).cast::<u64>());
+                        let v1 = vld1q_u64(tp.add(i + 1).cast::<u64>());
+                        let v2 = vld1q_u64(tp.add(i + 2).cast::<u64>());
+                        let v3 = vld1q_u64(tp.add(i + 3).cast::<u64>());
                         vst1q_u64(bp.add(i).cast::<u64>(), mul_const_prep(p, v0));
                         vst1q_u64(bp.add(i + 1).cast::<u64>(), mul_const_prep(p, v1));
                         vst1q_u64(bp.add(i + 2).cast::<u64>(), mul_const_prep(p, v2));
@@ -6408,9 +6413,7 @@ fn expand_singleton_window_lean(
                 *b = twiddle * *t;
             }
         } else {
-            for (t, b) in top.iter_mut().zip(bottom.iter_mut()) {
-                let v = *b;
-                *t = v;
+            for (&v, b) in top.iter().zip(bottom.iter_mut()) {
                 *b = twiddle * v + v;
             }
         }
@@ -6453,7 +6456,14 @@ fn transform_active_windows_lean(
             for input_index in group.input_start..group.input_end {
                 window[positions[input_index] & window_mask] += values[input_index];
             }
-            transform_active_window(ntt, window, group.window_index, prefix_k, log_d);
+            transform_active_window(
+                ntt,
+                window,
+                group.window_index,
+                prefix_k,
+                log_d,
+                Some(&positions[group.input_start..group.input_end]),
+            );
         }
     };
     if pcs_slice4_enabled() {
@@ -6944,7 +6954,7 @@ fn transpose_forward_ntt_sparse_hashmap_impl(
         .into_par_iter()
         .with_min_len(small_ntt_min_jobs(window_len))
         .map(|(window_index, mut window)| {
-            transform_active_window(ntt, &mut window, window_index, prefix_k, log_d);
+            transform_active_window(ntt, &mut window, window_index, prefix_k, log_d, None);
             (window_index, window)
         })
         .collect();
@@ -7646,10 +7656,7 @@ mod l1_l2_ntt {
     }
 
     #[inline(always)]
-    unsafe fn fused3_prepared_absorb_q<const STREAM_T34: bool>(
-        v: &mut [uint64x2_t; 8],
-        t: &[Prep; 7],
-    ) {
+    unsafe fn fused3_prepared_absorb_q(v: &mut [uint64x2_t; 8], t: &[Prep; 7]) {
         unsafe {
             let [x0, x1, x2, x3, x4, x5, x6, x7] = *v;
             let u0 = fused_pmull_hi_acc(fused_pmull_lo_acc(x0, x4, t[0].0), x4, t[0].0);
@@ -7668,31 +7675,9 @@ mod l1_l2_ntt {
             let m5 = fused_pmull_hi_acc(fused_pmull_lo_acc(p1, r7, t[2].1), r7, t[2].1);
             let u5b = fold_x64_plus_into(l5, m5, x5);
             let r7b = veorq_u64(r7, u5b);
-            let (t3_pair, t4_pair) = if STREAM_T34 {
-                let tp = t.as_ptr().cast::<u8>();
-                let (t3_0, t3_1): (uint64x2_t, uint64x2_t);
-                core::arch::asm!(
-                    "ldp {a:q}, {b:q}, [{p}, #96]",
-                    p = in(reg) tp,
-                    a = out(vreg) t3_0,
-                    b = out(vreg) t3_1,
-                    options(pure, readonly, nostack, preserves_flags),
-                );
-                let (t4_0, t4_1): (uint64x2_t, uint64x2_t);
-                core::arch::asm!(
-                    "ldp {a:q}, {b:q}, [{p}, #128]",
-                    p = in(reg) tp,
-                    a = out(vreg) t4_0,
-                    b = out(vreg) t4_1,
-                    options(pure, readonly, nostack, preserves_flags),
-                );
-                ((t3_0, t3_1), (t4_0, t4_1))
-            } else {
-                (t[3], t[4])
-            };
-            let (o0, o1) = three_fold(u0b, u1b, t3_pair, q0);
-            let l2 = fused_pmull_hi_acc(fused_pmull_lo_acc(u0b, r3, t4_pair.0), r3, t4_pair.0);
-            let m2 = fused_pmull_hi_acc(fused_pmull_lo_acc(q0, r3, t4_pair.1), r3, t4_pair.1);
+            let (o0, o1) = three_fold(u0b, u1b, t[3], q0);
+            let l2 = fused_pmull_hi_acc(fused_pmull_lo_acc(u0b, r3, t[4].0), r3, t[4].0);
+            let m2 = fused_pmull_hi_acc(fused_pmull_lo_acc(q0, r3, t[4].1), r3, t[4].1);
             let o2 = fold_x64_plus_into(l2, m2, u2);
             let o3 = veorq_u64(r3, o2);
             let l4 = fused_pmull_hi_acc(fused_pmull_lo_acc(u4p, u5b, t[5].0), u5b, t[5].0);
@@ -7755,19 +7740,6 @@ mod l1_l2_ntt {
     }
 
     #[inline(always)]
-    unsafe fn store_pair_q(ptr: *mut F128, a: uint64x2_t, b: uint64x2_t) {
-        unsafe {
-            core::arch::asm!(
-                "stp {a:q}, {b:q}, [{ptr}]",
-                ptr = in(reg) ptr,
-                a = in(vreg) a,
-                b = in(vreg) b,
-                options(nostack, preserves_flags),
-            );
-        }
-    }
-
-    #[inline(always)]
     unsafe fn store_pair_q_adv(ptr: &mut *mut F128, a: uint64x2_t, b: uint64x2_t) {
         unsafe {
             core::arch::asm!(
@@ -7780,17 +7752,32 @@ mod l1_l2_ntt {
         }
     }
 
+    // Both ranges hold one disjoint eight-lane row. Encode the offsets in
+    // the pairs themselves. Only the write into the codeword is non-temporal.
     #[inline(always)]
-    unsafe fn store_pair_nt(dst: *mut F128, x: uint64x2_t, y: uint64x2_t) {
-        unsafe {
-            core::arch::asm!(
-                "stnp {x:q}, {y:q}, [{dst}]",
-                dst = in(reg) dst,
-                x = in(vreg) x,
-                y = in(vreg) y,
-                options(nostack, preserves_flags),
-            );
+    unsafe fn copy_staged_row<const NT: bool>(src: *const F128, dst: *mut F128) {
+        macro_rules! copy_with {
+            ($store:literal) => {
+                unsafe {
+                    core::arch::asm!(
+                        "ldp {a:q}, {b:q}, [{src}]",
+                        concat!($store, " {a:q}, {b:q}, [{dst}]"),
+                        "ldp {a:q}, {b:q}, [{src}, #32]",
+                        concat!($store, " {a:q}, {b:q}, [{dst}, #32]"),
+                        "ldp {a:q}, {b:q}, [{src}, #64]",
+                        concat!($store, " {a:q}, {b:q}, [{dst}, #64]"),
+                        "ldp {a:q}, {b:q}, [{src}, #96]",
+                        concat!($store, " {a:q}, {b:q}, [{dst}, #96]"),
+                        src = in(reg) src,
+                        dst = in(reg) dst,
+                        a = out(vreg) _,
+                        b = out(vreg) _,
+                        options(nostack, preserves_flags),
+                    );
+                }
+            };
         }
+        if NT { copy_with!("stnp"); } else { copy_with!("stp"); }
     }
 
     #[inline(always)]
@@ -7845,7 +7832,7 @@ mod l1_l2_ntt {
                     if ZERO_ROOT {
                         fused3_zero_root_prepared_q(&mut v, t2, t4, t5, t6);
                     } else {
-                        fused3_prepared_absorb_q::<true>(&mut v, p);
+                        fused3_prepared_absorb_q(&mut v, p);
                     }
                     for i in 0..8usize {
                         vst1q_u64(out_buf.as_mut_ptr().add(i * 8 + lane).cast(), v[i]);
@@ -7854,14 +7841,7 @@ mod l1_l2_ntt {
                 for i in 0..8usize {
                     let sr = out_buf.as_ptr().add(i * 8).cast::<F128>();
                     let dr = dst_b.add(off + i * step);
-                    let (a0, a1) = load_pair_q(sr);
-                    store_pair_nt(dr, a0, a1);
-                    let (a2, a3) = load_pair_q(sr.add(2));
-                    store_pair_nt(dr.add(2), a2, a3);
-                    let (a4, a5) = load_pair_q(sr.add(4));
-                    store_pair_nt(dr.add(4), a4, a5);
-                    let (a6, a7) = load_pair_q(sr.add(6));
-                    store_pair_nt(dr.add(6), a6, a7);
+                    copy_staged_row::<true>(sr, dr);
                 }
             }
         }
@@ -7890,14 +7870,7 @@ mod l1_l2_ntt {
                     for i in 0..8usize {
                         let s = src.add(off + i * step);
                         let d = in_buf.as_mut_ptr().add(rr * 64 + i * 8).cast::<F128>();
-                        let (a0, a1) = load_pair_q(s);
-                        store_pair_q(d, a0, a1);
-                        let (a2, a3) = load_pair_q(s.add(2));
-                        store_pair_q(d.add(2), a2, a3);
-                        let (a4, a5) = load_pair_q(s.add(4));
-                        store_pair_q(d.add(4), a4, a5);
-                        let (a6, a7) = load_pair_q(s.add(6));
-                        store_pair_q(d.add(6), a6, a7);
+                        copy_staged_row::<false>(s, d);
                     }
                 }
                 eval_staged_block::<true>(in_buf.as_ptr().cast(), dst_base, step, r0, &preps[0]);
@@ -7999,7 +7972,7 @@ mod l1_l2_ntt {
                         vld1q_u64(lp.add(48).cast()),
                         vld1q_u64(lp.add(56).cast()),
                     ];
-                    fused3_prepared_absorb_q::<false>(&mut v, &p);
+                    fused3_prepared_absorb_q(&mut v, &p);
                     vst1q_u64(lp.cast(), v[0]);
                     vst1q_u64(lp.add(8).cast(), v[1]);
                     vst1q_u64(lp.add(16).cast(), v[2]);
@@ -11542,7 +11515,7 @@ fn pcs_zfold_tail_split_enabled() -> bool {
 #[inline(always)]
 fn direct_fold8_rest_claims_round0_range(
     rest_claims: &[super::ring_switch::DirectFold8Factors],
-    rest_tables: &[Vec<F128>],
+    rest_tables: &[super::ring_switch::DirectFold8Table],
     block: usize,
     slot_start: usize,
     slot_end: usize,
@@ -11562,18 +11535,14 @@ fn direct_fold8_rest_claims_round0_range(
         && slot_end <= last_claim.eq_lo.len()
     {
         for (claim, table) in init_claims.iter().zip(init_tables.iter()) {
-            super::ring_switch::compose_fold_byte_table_into(claim.eq_hi[block], table, scratch);
+            table.compose_into(claim.eq_hi[block], scratch);
             super::ring_switch::fold_slots_add_assign(
                 &claim.eq_lo[slot_start..slot_end],
                 scratch,
                 b_out,
             );
         }
-        super::ring_switch::compose_fold_byte_table_into(
-            last_claim.eq_hi[block],
-            last_table,
-            scratch,
-        );
+        last_table.compose_into(last_claim.eq_hi[block], scratch);
         let tables: &[F128] = scratch;
         let eq_lo: &[F128] = &last_claim.eq_lo[slot_start..slot_end];
         // SAFETY: `eq_lo.len() == b_out.len()` is checked above and
@@ -11592,7 +11561,7 @@ fn direct_fold8_rest_claims_round0_range(
         });
     }
     for (claim, table) in rest_claims.iter().zip(rest_tables.iter()) {
-        super::ring_switch::compose_fold_byte_table_into(claim.eq_hi[block], table, scratch);
+        table.compose_into(claim.eq_hi[block], scratch);
         super::ring_switch::fold_slots_add_assign(
             &claim.eq_lo[slot_start..slot_end],
             scratch,
@@ -11605,7 +11574,7 @@ fn direct_fold8_rest_claims_round0_range(
 #[inline(always)]
 fn direct_fold8_rest_claims_round0(
     rest_claims: &[super::ring_switch::DirectFold8Factors],
-    rest_tables: &[Vec<F128>],
+    rest_tables: &[super::ring_switch::DirectFold8Table],
     block: usize,
     scratch: &mut Vec<F128>,
     b_out: &mut [F128],
@@ -11667,11 +11636,11 @@ fn materialize_direct_fold8(
         }
         weight
     });
-    let direct_tables: Vec<Vec<F128>> = claims
+    let direct_tables: Vec<_> = claims
         .iter()
         .map(|claim| {
             let generators = direct_fold8_final_generators(claim, challenges[5]);
-            super::ring_switch::build_direct_fold8_table_from_generators(&generators)
+            super::ring_switch::DirectFold8Table::from_generators(&generators)
         })
         .collect();
 
@@ -11836,19 +11805,11 @@ fn materialize_direct_fold8(
                 f_out[slot] = fold64(f_in, slot);
                 slot += 1;
             }
-            super::ring_switch::compose_fold_byte_table_into(
-                first_claim.eq_hi[block],
-                first_table,
-                scratch,
-            );
+            first_table.compose_into(first_claim.eq_hi[block], scratch);
             super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
             return direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out);
         }
-        super::ring_switch::compose_fold_byte_table_into(
-            first_claim.eq_hi[block],
-            first_table,
-            scratch,
-        );
+        first_table.compose_into(first_claim.eq_hi[block], scratch);
         if quad_fold64 {
             while slot + 3 < block_len {
                 let base = 64 * slot;
@@ -12070,11 +12031,7 @@ fn materialize_direct_fold8(
                     slot += 8;
                 }
             }
-            super::ring_switch::compose_fold_byte_table_into(
-                first_claim.eq_hi[block],
-                first_table,
-                scratch,
-            );
+            first_table.compose_into(first_claim.eq_hi[block], scratch);
             super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
             return direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out);
         } else if pcs_slice3_enabled() {
@@ -12152,11 +12109,7 @@ fn materialize_direct_fold8(
                 slot += 4;
             }
         }
-        super::ring_switch::compose_fold_byte_table_into(
-            first_claim.eq_hi[block],
-            first_table,
-            scratch,
-        );
+        first_table.compose_into(first_claim.eq_hi[block], scratch);
         super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
         direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out)
     };
@@ -12286,11 +12239,7 @@ fn materialize_direct_fold8(
                 s += 8;
             }
         }
-        super::ring_switch::compose_fold_byte_table_into(
-            first_claim.eq_hi[block],
-            first_table,
-            scratch,
-        );
+        first_table.compose_into(first_claim.eq_hi[block], scratch);
         super::ring_switch::fold_slots_assign(
             &first_claim.eq_lo[slot_start..slot_end],
             scratch,
@@ -12320,11 +12269,7 @@ fn materialize_direct_fold8(
         debug_assert!(!has_ordinary);
         let (first_claim, rest_claims) = claims.split_first().unwrap();
         let (first_table, rest_tables) = direct_tables.split_first().unwrap();
-        super::ring_switch::compose_fold_byte_table_into(
-            first_claim.eq_hi[block],
-            first_table,
-            scratch,
-        );
+        first_table.compose_into(first_claim.eq_hi[block], scratch);
         super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
         direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out)
     };
@@ -14738,6 +14683,9 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     let mut wtns_prev = wtns_1;
     let mut recursive_roots: Vec<Hash> = vec![wtns_prev.root()];
     let mut recursive_proofs: Vec<RecursiveProof> = Vec::new();
+    // The L0 induction consumed the lane-fold challenges. Recursive levels
+    // borrow their own challenges only until the end of the same iteration.
+    let mut level_rs = r_lane_fold;
 
     for i in 0..r {
         if i + 3 == r || (r < 3 && i == 0) {
@@ -14750,7 +14698,8 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             crate::spawn_publish_warm_hook();
         }
         let k_i = config.recursive_ks[i];
-        let mut level_rs = Vec::with_capacity(k_i);
+        level_rs.clear();
+        level_rs.reserve(k_i);
         let _t = std::time::Instant::now();
         for j in 0..k_i {
             // These folds fold level i+1's commitment — fold-challenge

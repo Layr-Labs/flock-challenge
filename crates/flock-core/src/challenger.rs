@@ -250,11 +250,45 @@ pub mod fs_count {
     }
 }
 
+/// A scalar squeeze leaves its 16 output bytes at the logical end of the
+/// transcript. Keep them here until the next operation so consecutive query
+/// draws can append the previous output and the next tag in one update.
+#[derive(Clone, Default)]
+struct Blake3Transcript {
+    inner: blake3::Hasher,
+    pending_scalar: Option<[u8; 16]>,
+}
+
+impl Blake3Transcript {
+    fn flushed(&mut self) -> &mut blake3::Hasher {
+        if let Some(last) = self.pending_scalar.take() {
+            self.inner.update(&last);
+        }
+        &mut self.inner
+    }
+
+    fn sample_scalar(&mut self) -> [u8; 16] {
+        let tag = [OP_SQUEEZE, KIND_SCALAR];
+        if let Some(last) = self.pending_scalar {
+            let mut frame = [0; 18];
+            frame[..16].copy_from_slice(&last);
+            frame[16..].copy_from_slice(&tag);
+            self.inner.update(&frame);
+        } else {
+            self.inner.update(&tag);
+        }
+        // The BLAKE3 digest is the first 32 bytes of its XOF.
+        let out = self.inner.finalize().as_bytes()[..16].try_into().unwrap();
+        self.pending_scalar = Some(out);
+        out
+    }
+}
+
 /// The running transcript state, one variant per supported hash.
 #[derive(Clone)]
 enum FsState {
     Sha256(Sha256),
-    Blake3(Box<blake3::Hasher>),
+    Blake3(Box<Blake3Transcript>),
 }
 
 #[derive(Clone)]
@@ -287,7 +321,7 @@ impl FsChallenger {
         let mut c = Self {
             state: match kind {
                 HashKind::Sha256 => FsState::Sha256(Sha256::new()),
-                HashKind::Blake3 => FsState::Blake3(Box::new(blake3::Hasher::new())),
+                HashKind::Blake3 => FsState::Blake3(Box::default()),
             },
             n_absorbed: 0,
         };
@@ -311,7 +345,7 @@ impl FsChallenger {
                 h.update(bytes);
             }
             FsState::Blake3(h) => {
-                h.update(bytes);
+                h.flushed().update(bytes);
             }
         }
         self.n_absorbed = self.n_absorbed.wrapping_add(bytes.len() as u64);
@@ -352,8 +386,8 @@ impl FsChallenger {
     /// ctr = 0, 1, … (32 bytes each). BLAKE3 *is* an XOF, so it finalizes the
     /// cloned state once and fills straight from the reader — no counter, and
     /// no per-32-byte re-finalization.
-    fn squeeze_into(&self, out: &mut [u8]) {
-        match &self.state {
+    fn squeeze_into(&mut self, out: &mut [u8]) {
+        match &mut self.state {
             FsState::Sha256(hasher) => {
                 let mut off = 0usize;
                 let mut ctr: u64 = 0;
@@ -367,7 +401,7 @@ impl FsChallenger {
                     ctr = ctr.wrapping_add(1);
                 }
             }
-            FsState::Blake3(hasher) => hasher.finalize_xof().fill(out),
+            FsState::Blake3(hasher) => hasher.flushed().finalize_xof().fill(out),
         }
     }
 
@@ -375,12 +409,12 @@ impl FsChallenger {
     /// Cloning + finalizing gives a state-bound digest without mutating the
     /// live hasher.
     #[inline]
-    fn state_digest(&self) -> [u8; 32] {
+    fn state_digest(&mut self) -> [u8; 32] {
         #[cfg(feature = "hash-count")]
         fs_count::SQUEEZES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        match &self.state {
+        match &mut self.state {
             FsState::Sha256(h) => h.clone().finalize().into(),
-            FsState::Blake3(h) => *h.finalize().as_bytes(),
+            FsState::Blake3(h) => *h.flushed().finalize().as_bytes(),
         }
     }
 
@@ -442,11 +476,16 @@ impl Challenger for FsChallenger {
     fn sample_f128(&mut self) -> F128 {
         #[cfg(feature = "hash-count")]
         fs_count::SQUEEZES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.absorb(&[OP_SQUEEZE, KIND_SCALAR]);
-        let mut buf = [0u8; 16];
-        self.squeeze_into(&mut buf);
-        // Re-absorb the squeezed bytes so subsequent ops bind to this challenge.
-        self.absorb(&buf);
+        let buf = if let FsState::Blake3(h) = &mut self.state {
+            self.n_absorbed = self.n_absorbed.wrapping_add(2 + 16);
+            h.sample_scalar()
+        } else {
+            self.absorb(&[OP_SQUEEZE, KIND_SCALAR]);
+            let mut buf = [0u8; 16];
+            self.squeeze_into(&mut buf);
+            self.absorb(&buf);
+            buf
+        };
         let lo = u64::from_le_bytes(buf[..8].try_into().unwrap());
         let hi = u64::from_le_bytes(buf[8..].try_into().unwrap());
         F128 { lo, hi }
@@ -2310,7 +2349,7 @@ mod tests {
             let mut c = FsChallenger {
                 state: match kind {
                     HashKind::Sha256 => FsState::Sha256(Sha256::new()),
-                    HashKind::Blake3 => FsState::Blake3(Box::new(blake3::Hasher::new())),
+                    HashKind::Blake3 => FsState::Blake3(Box::default()),
                 },
                 n_absorbed: 0,
             };

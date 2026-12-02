@@ -826,25 +826,31 @@ pub fn fold_in_place_and_round_pair_with_eq(
     let quarter = n / 4;
     assert_eq!(eq_remaining.len(), quarter);
 
-    let mut g_one = F256Unreduced::ZERO;
-    let mut g_inf = F256Unreduced::ZERO;
-    for x_prime in 0..quarter {
-        let i = 4 * x_prime;
-        let a0 = a[i] + challenge * (a[i + 1] + a[i]);
-        let a1 = a[i + 2] + challenge * (a[i + 3] + a[i + 2]);
-        let b0 = b[i] + challenge * (b[i + 1] + b[i]);
-        let b1 = b[i + 2] + challenge * (b[i + 3] + b[i + 2]);
-        a[2 * x_prime] = a0;
-        a[2 * x_prime + 1] = a1;
-        b[2 * x_prime] = b0;
-        b[2 * x_prime + 1] = b1;
-        let eq_x = eq_remaining[x_prime];
-        g_one ^= eq_x.mul_unreduced(a1 * b1);
-        g_inf ^= eq_x.mul_unreduced((a0 + a1) * (b0 + b1));
-    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "sha3", target_feature = "aes"))]
+    let result = kernels::aarch64::bind_round_pair(a, b, challenge, r_0, eq_remaining);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "sha3", target_feature = "aes")))]
+    let result = {
+        let mut g_one = F256Unreduced::ZERO;
+        let mut g_inf = F256Unreduced::ZERO;
+        for x_prime in 0..quarter {
+            let i = 4 * x_prime;
+            let a0 = a[i] + challenge * (a[i + 1] + a[i]);
+            let a1 = a[i + 2] + challenge * (a[i + 3] + a[i + 2]);
+            let b0 = b[i] + challenge * (b[i + 1] + b[i]);
+            let b1 = b[i + 2] + challenge * (b[i + 3] + b[i + 2]);
+            a[2 * x_prime] = a0;
+            a[2 * x_prime + 1] = a1;
+            b[2 * x_prime] = b0;
+            b[2 * x_prime + 1] = b1;
+            let eq_x = eq_remaining[x_prime];
+            g_one ^= eq_x.mul_unreduced(a1 * b1);
+            g_inf ^= eq_x.mul_unreduced((a0 + a1) * (b0 + b1));
+        }
+        (r_0 * g_one.reduce(), g_inf.reduce())
+    };
     a.truncate(2 * quarter);
     b.truncate(2 * quarter);
-    (r_0 * g_one.reduce(), g_inf.reduce())
+    result
 }
 
 /// The equality table of a challenge suffix one shorter: `eq(r[1..])[x] =
@@ -6197,13 +6203,17 @@ pub fn fold_packed_witness_at_z(
 /// Two consecutive [`fold_in_place_pair`] binds (`r1`, then `r2`) in one pass:
 /// per output `x` it computes `a01 = a[4x] + r1·(a[4x+1] + a[4x])`,
 /// `a23 = a[4x+2] + r1·(a[4x+3] + a[4x+2])` and `a01 + r2·(a23 + a01)` — the
-/// same field operations in the same order as the two passes, without storing
-/// the half-size intermediate tables. Same for `b`.
+/// same field values as the two passes, without storing the half-size
+/// intermediate tables. The prepared AArch64 body expands this expression
+/// and shares one reduction across the three products. Same for `b`.
 pub fn fold2_in_place_pair(a: &mut Vec<F128>, b: &mut Vec<F128>, r1: F128, r2: F128) {
     let n = a.len();
     assert_eq!(b.len(), n);
     assert!(n.is_power_of_two() && n >= 4);
     let quarter = n / 4;
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    kernels::aarch64::fold2_in_place_prepared(a, b, r1, r2);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
     for x in 0..quarter {
         let a01 = a[4 * x] + r1 * (a[4 * x + 1] + a[4 * x]);
         let a23 = a[4 * x + 2] + r1 * (a[4 * x + 3] + a[4 * x + 2]);

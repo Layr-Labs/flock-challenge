@@ -1775,6 +1775,36 @@ unsafe fn transpose_16x16_u8_neon(m: &mut [core::arch::aarch64::uint8x16_t; 16])
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn transpose_tile_bits(
+    mut rows: [core::arch::aarch64::uint8x16_t; 8],
+) -> [core::arch::aarch64::uint8x16_t; 8] {
+    use core::arch::aarch64::*;
+    unsafe {
+        for i in 0..4 {
+            let (a, b) = (rows[i], rows[i + 4]);
+            rows[i] = vsliq_n_u8::<4>(a, b);
+            rows[i + 4] = vsriq_n_u8::<4>(b, a);
+        }
+        macro_rules! swap_bits {
+            ($gap:literal, $mask:literal) => {
+                for block in rows.chunks_exact_mut(2 * $gap) {
+                    for i in 0..$gap {
+                        let (a, b) = (block[i], block[i + $gap]);
+                        let keep = vdupq_n_u8($mask);
+                        block[i] = vbslq_u8(keep, a, vshlq_n_u8::<$gap>(b));
+                        block[i + $gap] = vbslq_u8(keep, vshrq_n_u8::<$gap>(a), b);
+                    }
+                }
+            };
+        }
+        swap_bits!(2, 0x33);
+        swap_bits!(1, 0x55);
+        rows
+    }
+}
+
 /// Pure-NEON 128×128 bit-matrix transpose storing output element `bit` at
 /// `dst_base.add(bit * stride)` (stride 1 for contiguous output, stride 64 for
 /// direct bit-major `a_state` scatter without a 2 KiB stack bounce buffer).
@@ -1792,45 +1822,23 @@ unsafe fn tensor_algebra_transpose_into_neon(
     use core::arch::aarch64::*;
     debug_assert_eq!(s_hat_v.len(), 1 << LOG_PACKING);
     unsafe {
-        let mut lo_tiles = [[vdupq_n_u8(0); 16]; 4];
-        let mut hi_tiles = [[vdupq_n_u8(0); 16]; 4];
-        let sp = s_hat_v.as_ptr();
-        for rg in 0..16 {
-            let p = sp.add(rg * 8);
-            let d0 = vld2q_u64(p.cast());
-            let d1 = vld2q_u64(p.add(2).cast());
-            let d2 = vld2q_u64(p.add(4).cast());
-            let d3 = vld2q_u64(p.add(6).cast());
-            let lr = crate::bits::transpose_8_row_pairs_to_regs(
-                vreinterpretq_u8_u64(d0.0),
-                vreinterpretq_u8_u64(d1.0),
-                vreinterpretq_u8_u64(d2.0),
-                vreinterpretq_u8_u64(d3.0),
-            );
-            let hr = crate::bits::transpose_8_row_pairs_to_regs(
-                vreinterpretq_u8_u64(d0.1),
-                vreinterpretq_u8_u64(d1.1),
-                vreinterpretq_u8_u64(d2.1),
-                vreinterpretq_u8_u64(d3.1),
-            );
-            for q in 0..4 {
-                lo_tiles[q][rg] = lr[q];
-                hi_tiles[q][rg] = hr[q];
+        // Transpose byte coordinates, keeping eight low row bitslices per byte.
+        let mut tiles = [[core::mem::MaybeUninit::uninit(); 8]; 16];
+        for low_row in 0..8 {
+            let mut rows = std::array::from_fn(|i| {
+                vld1q_u8(s_hat_v.as_ptr().add(8 * i + low_row).cast())
+            });
+            transpose_16x16_u8_neon(&mut rows);
+            for (tile, row) in tiles.iter_mut().zip(rows) {
+                tile[low_row].write(row);
             }
         }
-        for q in 0..4 {
-            transpose_16x16_u8_neon(&mut lo_tiles[q]);
-            for k in 0..16 {
-                vst1q_u8(dst_base.add((q * 16 + k) * stride).cast(), lo_tiles[q][k]);
-            }
-        }
-        for q in 0..4 {
-            transpose_16x16_u8_neon(&mut hi_tiles[q]);
-            for k in 0..16 {
-                vst1q_u8(
-                    dst_base.add((64 + q * 16 + k) * stride).cast(),
-                    hi_tiles[q][k],
-                );
+        // Exchange the remaining three bit coordinates inside every byte.
+        for (byte, tile) in tiles.iter().enumerate() {
+            // Every tile received all eight rows in the loop above.
+            let rows = transpose_tile_bits(tile.map(|row| row.assume_init()));
+            for (bit, row) in rows.into_iter().enumerate() {
+                vst1q_u8(dst_base.add((byte * 8 + bit) * stride).cast(), row);
             }
         }
     }
@@ -2447,7 +2455,7 @@ fn compose_nibble_join_enabled() -> bool {
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
 fn fill_composed_byte_bank(g: &[F128], out: &mut [F128]) {
-    use core::arch::aarch64::{uint64x2_t, vdupq_n_u64, veorq_u64, vld1q_u64, vst1q_u64};
+    use core::arch::aarch64::vld1q_u64;
     debug_assert_eq!(g.len(), 8);
     debug_assert_eq!(out.len(), 256);
     // SAFETY: `g` has 8 `F128` elements and `out` has 256 `F128` elements.
@@ -2458,6 +2466,25 @@ fn fill_composed_byte_bank(g: &[F128], out: &mut [F128]) {
         let g1 = vld1q_u64(gp.add(1).cast::<u64>());
         let g2 = vld1q_u64(gp.add(2).cast::<u64>());
         let g3 = vld1q_u64(gp.add(3).cast::<u64>());
+        let g4 = vld1q_u64(gp.add(4).cast::<u64>());
+        let g5 = vld1q_u64(gp.add(5).cast::<u64>());
+        let g6 = vld1q_u64(gp.add(6).cast::<u64>());
+        let g7 = vld1q_u64(gp.add(7).cast::<u64>());
+        compose_bank_expand([g0, g1, g2, g3, g4, g5, g6, g7], out.as_mut_ptr());
+    }
+}
+
+/// Expand one bank directly from the eight generator registers. Each high
+/// nibble selects a row of sixteen low-nibble sums. Emit four rows per group
+/// so the row offsets are constant and the generators stay in registers.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn compose_bank_expand(
+    [g0, g1, g2, g3, g4, g5, g6, g7]: [core::arch::aarch64::uint64x2_t; 8],
+    mut dst: *mut F128,
+) {
+    use core::arch::aarch64::{uint64x2_t, vdupq_n_u64, veorq_u64};
+    unsafe {
         let l0 = vdupq_n_u64(0);
         let l1 = g0;
         let l2 = g1;
@@ -2474,32 +2501,125 @@ fn fill_composed_byte_bank(g: &[F128], out: &mut [F128]) {
         let l13 = veorq_u64(l5, g3);
         let l14 = veorq_u64(l6, g3);
         let l15 = veorq_u64(l7, g3);
-        let g4 = vld1q_u64(gp.add(4).cast::<u64>());
-        let g5 = vld1q_u64(gp.add(5).cast::<u64>());
-        let g6 = vld1q_u64(gp.add(6).cast::<u64>());
-        let g7 = vld1q_u64(gp.add(7).cast::<u64>());
         let h_lo: [uint64x2_t; 4] = [l0, g4, g5, veorq_u64(g4, g5)];
         let h_hi: [uint64x2_t; 4] = [l0, g6, g7, veorq_u64(g6, g7)];
-        let mut dst = out.as_mut_ptr();
-        for &hi in &h_hi {
-            for &lo in &h_lo {
+        core::arch::asm!(
+            "stp {v0:q}, {v1:q}, [{p}, #0]",
+            "stp {v2:q}, {v3:q}, [{p}, #32]",
+            "stp {v4:q}, {v5:q}, [{p}, #64]",
+            "stp {v6:q}, {v7:q}, [{p}, #96]",
+            "stp {v8:q}, {v9:q}, [{p}, #128]",
+            "stp {v10:q}, {v11:q}, [{p}, #160]",
+            "stp {v12:q}, {v13:q}, [{p}, #192]",
+            "stp {v14:q}, {v15:q}, [{p}, #224]",
+            p = in(reg) dst,
+            v0 = in(vreg) l0,
+            v1 = in(vreg) l1,
+            v2 = in(vreg) l2,
+            v3 = in(vreg) l3,
+            v4 = in(vreg) l4,
+            v5 = in(vreg) l5,
+            v6 = in(vreg) l6,
+            v7 = in(vreg) l7,
+            v8 = in(vreg) l8,
+            v9 = in(vreg) l9,
+            v10 = in(vreg) l10,
+            v11 = in(vreg) l11,
+            v12 = in(vreg) l12,
+            v13 = in(vreg) l13,
+            v14 = in(vreg) l14,
+            v15 = in(vreg) l15,
+            options(nostack, preserves_flags),
+        );
+        dst = dst.add(16);
+        #[inline(always)]
+        unsafe fn emit_row(
+            dst: *mut F128,
+            h: uint64x2_t,
+            l1: uint64x2_t,
+            l2: uint64x2_t,
+            l3: uint64x2_t,
+            l4: uint64x2_t,
+            l5: uint64x2_t,
+            l6: uint64x2_t,
+            l7: uint64x2_t,
+            l8: uint64x2_t,
+            l9: uint64x2_t,
+            l10: uint64x2_t,
+            l11: uint64x2_t,
+            l12: uint64x2_t,
+            l13: uint64x2_t,
+            l14: uint64x2_t,
+            l15: uint64x2_t,
+        ) {
+            unsafe {
+                let r1 = veorq_u64(l1, h);
+                core::arch::asm!(
+                    "stp {a:q}, {b:q}, [{p}, #0]",
+                    p = in(reg) dst, a = in(vreg) h, b = in(vreg) r1,
+                    options(nostack, preserves_flags),
+                );
+                let r2 = veorq_u64(l2, h);
+                let r3 = veorq_u64(l3, h);
+                core::arch::asm!(
+                    "stp {a:q}, {b:q}, [{p}, #32]",
+                    p = in(reg) dst, a = in(vreg) r2, b = in(vreg) r3,
+                    options(nostack, preserves_flags),
+                );
+                let r4 = veorq_u64(l4, h);
+                let r5 = veorq_u64(l5, h);
+                core::arch::asm!(
+                    "stp {a:q}, {b:q}, [{p}, #64]",
+                    p = in(reg) dst, a = in(vreg) r4, b = in(vreg) r5,
+                    options(nostack, preserves_flags),
+                );
+                let r6 = veorq_u64(l6, h);
+                let r7 = veorq_u64(l7, h);
+                core::arch::asm!(
+                    "stp {a:q}, {b:q}, [{p}, #96]",
+                    p = in(reg) dst, a = in(vreg) r6, b = in(vreg) r7,
+                    options(nostack, preserves_flags),
+                );
+                let r8 = veorq_u64(l8, h);
+                let r9 = veorq_u64(l9, h);
+                core::arch::asm!(
+                    "stp {a:q}, {b:q}, [{p}, #128]",
+                    p = in(reg) dst, a = in(vreg) r8, b = in(vreg) r9,
+                    options(nostack, preserves_flags),
+                );
+                let r10 = veorq_u64(l10, h);
+                let r11 = veorq_u64(l11, h);
+                core::arch::asm!(
+                    "stp {a:q}, {b:q}, [{p}, #160]",
+                    p = in(reg) dst, a = in(vreg) r10, b = in(vreg) r11,
+                    options(nostack, preserves_flags),
+                );
+                let r12 = veorq_u64(l12, h);
+                let r13 = veorq_u64(l13, h);
+                core::arch::asm!(
+                    "stp {a:q}, {b:q}, [{p}, #192]",
+                    p = in(reg) dst, a = in(vreg) r12, b = in(vreg) r13,
+                    options(nostack, preserves_flags),
+                );
+                let r14 = veorq_u64(l14, h);
+                let r15 = veorq_u64(l15, h);
+                core::arch::asm!(
+                    "stp {a:q}, {b:q}, [{p}, #224]",
+                    p = in(reg) dst, a = in(vreg) r14, b = in(vreg) r15,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+        for &lo in &h_lo[1..] {
+            emit_row(dst, lo, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15);
+            dst = dst.add(16);
+        }
+        for &hi in &h_hi[1..] {
+            emit_row(dst, hi, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15);
+            dst = dst.add(16);
+            for &lo in &h_lo[1..] {
                 let h = veorq_u64(lo, hi);
-                vst1q_u64(dst.cast::<u64>(), h);
-                vst1q_u64(dst.add(1).cast::<u64>(), veorq_u64(l1, h));
-                vst1q_u64(dst.add(2).cast::<u64>(), veorq_u64(l2, h));
-                vst1q_u64(dst.add(3).cast::<u64>(), veorq_u64(l3, h));
-                vst1q_u64(dst.add(4).cast::<u64>(), veorq_u64(l4, h));
-                vst1q_u64(dst.add(5).cast::<u64>(), veorq_u64(l5, h));
-                vst1q_u64(dst.add(6).cast::<u64>(), veorq_u64(l6, h));
-                vst1q_u64(dst.add(7).cast::<u64>(), veorq_u64(l7, h));
-                vst1q_u64(dst.add(8).cast::<u64>(), veorq_u64(l8, h));
-                vst1q_u64(dst.add(9).cast::<u64>(), veorq_u64(l9, h));
-                vst1q_u64(dst.add(10).cast::<u64>(), veorq_u64(l10, h));
-                vst1q_u64(dst.add(11).cast::<u64>(), veorq_u64(l11, h));
-                vst1q_u64(dst.add(12).cast::<u64>(), veorq_u64(l12, h));
-                vst1q_u64(dst.add(13).cast::<u64>(), veorq_u64(l13, h));
-                vst1q_u64(dst.add(14).cast::<u64>(), veorq_u64(l14, h));
-                vst1q_u64(dst.add(15).cast::<u64>(), veorq_u64(l15, h));
+                emit_row(dst, h, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15);
                 dst = dst.add(16);
             }
         }
@@ -2557,7 +2677,7 @@ fn pcs_compose_fused_enabled() -> bool {
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 #[inline(never)]
 fn compose_fold_byte_table_fused(e_hi: F128, base: &[F128], out: &mut [F128]) {
-    use core::arch::aarch64::{uint64x2_t, vdupq_n_u64, veorq_u64, vst1q_u64};
+    use core::arch::aarch64::veorq_u64;
     debug_assert_eq!(base.len(), FOLD_TABLE_LEN);
     debug_assert_eq!(out.len(), FOLD_TABLE_LEN);
     let banks = table_bank_ptrs(base);
@@ -2566,7 +2686,6 @@ fn compose_fold_byte_table_fused(e_hi: F128, base: &[F128], out: &mut [F128]) {
     // SAFETY: `banks` points to 16 valid 256-entry banks in `base`, and `out`
     // has `16 * 256` valid `F128` slots (`#[repr(C, align(16))]` matching `uint64x2_t`).
     unsafe {
-        let zero = vdupq_n_u64(0);
         for _k in 0..FOLD_N_BYTES {
             let bp0 = bp;
             let bp1 = mul_by_x(bp0);
@@ -2594,76 +2713,25 @@ fn compose_fold_byte_table_fused(e_hi: F128, base: &[F128], out: &mut [F128]) {
             let g7 = veorq_u64(u0, u1);
             bp = mul_by_x(bp7);
 
-            let l1 = g0;
-            let l2 = g1;
-            let l3 = veorq_u64(g0, g1);
-            let l4 = g2;
-            let l5 = veorq_u64(l1, g2);
-            let l6 = veorq_u64(l2, g2);
-            let l7 = veorq_u64(l3, g2);
-            let l8 = g3;
-            let l9 = veorq_u64(l1, g3);
-            let l10 = veorq_u64(l2, g3);
-            let l11 = veorq_u64(l3, g3);
-            let l12 = veorq_u64(l4, g3);
-            let l13 = veorq_u64(l5, g3);
-            let l14 = veorq_u64(l6, g3);
-            let l15 = veorq_u64(l7, g3);
-
-            // Row 0 (`h == 0`): store low-nibble sums directly without XOR.
-            vst1q_u64(dst.cast::<u64>(), zero);
-            vst1q_u64(dst.add(1).cast::<u64>(), l1);
-            vst1q_u64(dst.add(2).cast::<u64>(), l2);
-            vst1q_u64(dst.add(3).cast::<u64>(), l3);
-            vst1q_u64(dst.add(4).cast::<u64>(), l4);
-            vst1q_u64(dst.add(5).cast::<u64>(), l5);
-            vst1q_u64(dst.add(6).cast::<u64>(), l6);
-            vst1q_u64(dst.add(7).cast::<u64>(), l7);
-            vst1q_u64(dst.add(8).cast::<u64>(), l8);
-            vst1q_u64(dst.add(9).cast::<u64>(), l9);
-            vst1q_u64(dst.add(10).cast::<u64>(), l10);
-            vst1q_u64(dst.add(11).cast::<u64>(), l11);
-            vst1q_u64(dst.add(12).cast::<u64>(), l12);
-            vst1q_u64(dst.add(13).cast::<u64>(), l13);
-            vst1q_u64(dst.add(14).cast::<u64>(), l14);
-            vst1q_u64(dst.add(15).cast::<u64>(), l15);
-            dst = dst.add(16);
-
-            let h_lo: [uint64x2_t; 4] = [zero, g4, g5, veorq_u64(g4, g5)];
-            let h_hi: [uint64x2_t; 4] = [zero, g6, g7, veorq_u64(g6, g7)];
-            // Rows 1..=3 (`hi == 0, lo in 1..4`) then rows 4..=15 (`hi in 1..4`).
-            for idx in 1..16usize {
-                let h = veorq_u64(h_lo[idx & 3], h_hi[idx >> 2]);
-                vst1q_u64(dst.cast::<u64>(), h);
-                vst1q_u64(dst.add(1).cast::<u64>(), veorq_u64(l1, h));
-                vst1q_u64(dst.add(2).cast::<u64>(), veorq_u64(l2, h));
-                vst1q_u64(dst.add(3).cast::<u64>(), veorq_u64(l3, h));
-                vst1q_u64(dst.add(4).cast::<u64>(), veorq_u64(l4, h));
-                vst1q_u64(dst.add(5).cast::<u64>(), veorq_u64(l5, h));
-                vst1q_u64(dst.add(6).cast::<u64>(), veorq_u64(l6, h));
-                vst1q_u64(dst.add(7).cast::<u64>(), veorq_u64(l7, h));
-                vst1q_u64(dst.add(8).cast::<u64>(), veorq_u64(l8, h));
-                vst1q_u64(dst.add(9).cast::<u64>(), veorq_u64(l9, h));
-                vst1q_u64(dst.add(10).cast::<u64>(), veorq_u64(l10, h));
-                vst1q_u64(dst.add(11).cast::<u64>(), veorq_u64(l11, h));
-                vst1q_u64(dst.add(12).cast::<u64>(), veorq_u64(l12, h));
-                vst1q_u64(dst.add(13).cast::<u64>(), veorq_u64(l13, h));
-                vst1q_u64(dst.add(14).cast::<u64>(), veorq_u64(l14, h));
-                vst1q_u64(dst.add(15).cast::<u64>(), veorq_u64(l15, h));
-                dst = dst.add(16);
-            }
+            compose_bank_expand([g0, g1, g2, g3, g4, g5, g6, g7], dst);
+            dst = dst.add(FOLD_TABLE_SIZE);
         }
     }
 }
 
-pub(crate) fn compose_fold_byte_table_into(e_hi: F128, base: &[F128], out: &mut [F128]) {
-    #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
-    if compose_x_ladder_enabled()
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline]
+fn use_fused_composition() -> bool {
+    compose_x_ladder_enabled()
         && rs_dual_eor3_enabled()
         && super::ligerito::pcs_slice3_enabled()
         && compose_nibble_join_enabled()
         && pcs_compose_fused_enabled()
-    {
+}
+
+pub(crate) fn compose_fold_byte_table_into(e_hi: F128, base: &[F128], out: &mut [F128]) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+    if use_fused_composition() {
         compose_fold_byte_table_fused(e_hi, base, out);
         return;
     }
@@ -2853,6 +2921,101 @@ pub(crate) fn build_direct_fold8_table_from_generators(generators: &[F128]) -> V
         }
     }
     out
+}
+
+/// Proof-local base of the direct-fold8 composition. The existing fused
+/// selector chooses the compact dual rows when preparing the claim.
+pub(crate) enum DirectFold8Table {
+    Bytes(Vec<F128>),
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3", target_endian = "little"))]
+    Dual(Vec<F128>),
+}
+
+impl DirectFold8Table {
+    pub(crate) fn from_generators(generators: &[F128]) -> Self {
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3", target_endian = "little"))]
+        if use_fused_composition() {
+            return Self::Dual(prepare_fold8_dual(generators));
+        }
+        Self::Bytes(build_direct_fold8_table_from_generators(generators))
+    }
+
+    #[inline]
+    pub(crate) fn compose_into(&self, e_hi: F128, out: &mut [F128]) {
+        match self {
+            Self::Bytes(base) => compose_fold_byte_table_into(e_hi, base, out),
+            #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3", target_endian = "little"))]
+            Self::Dual(rows) => compose_fold8_dual(e_hi, rows, out),
+        }
+    }
+}
+
+// For a field value z, let h_i be bit 127 of x^i * z. For 0 <= i < 128,
+// h_i equals bit 127-i of z, plus h_{i-121}, h_{i-126}, h_{i-127}
+// when those indices exist. A top bit folded into degrees 7, 2 and 1
+// takes 121, 126 and 127 shifts respectively to reach bit 127 again.
+// These corrections affect only the final seven bits; applying them twice
+// cancels them. Transposing these 128 column adjustments lets one field
+// product per row represent all 128 images of a composed linear map.
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3", target_endian = "little"))]
+#[inline]
+fn fold8_top_bit_corrections(reversed: &mut [F128; 128]) {
+    for i in 0..7 {
+        reversed[i] += reversed[i + 121];
+    }
+    reversed[0] += reversed[126] + reversed[127];
+    reversed[1] += reversed[127];
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3", target_endian = "little"))]
+fn prepare_fold8_dual(generators: &[F128]) -> Vec<F128> {
+    assert_eq!(generators.len(), 128);
+    let mut reversed = std::array::from_fn(|i| generators[127 - i]);
+    fold8_top_bit_corrections(&mut reversed);
+    let mut dual = crate::alloc_uninit_f128_vec(128);
+    // Each row d represents one output bit via z -> top_bit(d * z).
+    unsafe { tensor_algebra_transpose_into_neon(&reversed, dual.as_mut_ptr(), 1) };
+    dual
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3", target_endian = "little"))]
+#[inline(never)]
+fn compose_fold8_dual(e_hi: F128, dual: &[F128], out: &mut [F128]) {
+    use core::arch::aarch64::*;
+    use crate::field::gf2_128::aarch64::{const_prep, mul_const_prep};
+    assert_eq!(dual.len(), 128);
+    assert_eq!(out.len(), FOLD_TABLE_LEN);
+    // SAFETY: every tile receives its eight vectors before use. Each
+    // 256-field destination bank is filled before the next bank begins.
+    unsafe {
+        let p = const_prep(core::mem::transmute::<F128, uint64x2_t>(e_hi));
+        let mut tiles = [[core::mem::MaybeUninit::uninit(); 8]; 16];
+        for low_row in 0..8 {
+            let mut rows = std::array::from_fn(|i| {
+                let d = vld1q_u64(dual.as_ptr().add(8 * i + low_row).cast());
+                vreinterpretq_u8_u64(mul_const_prep(p, d))
+            });
+            transpose_16x16_u8_neon(&mut rows);
+            for (tile, row) in tiles.iter_mut().zip(rows) {
+                tile[low_row].write(row);
+            }
+        }
+        for (bank, tile) in tiles.iter().rev().enumerate() {
+            let rows = transpose_tile_bits(tile.map(|row| row.assume_init()));
+            let mut g = std::array::from_fn(|i| vreinterpretq_u64_u8(rows[7 - i]));
+            if bank == 15 {
+                // h_121..h_127 include the feedback from h_0..h_6.
+                // Those seven generators are the one-hot slots of bank 0.
+                let first = |i: usize| vld1q_u64(out.as_ptr().add(1usize << i).cast());
+                for i in 0..7 {
+                    g[i + 1] = veorq_u64(g[i + 1], first(i));
+                }
+                g[6] = veorq_u64(g[6], first(0));
+                g[7] = veor3q_u64(g[7], first(0), first(1));
+            }
+            compose_bank_expand(g, out.as_mut_ptr().add(bank * 256));
+        }
+    }
 }
 
 /// Per-output-index value of a [`RsEqInd::DeferredDense`] fold (the value the
