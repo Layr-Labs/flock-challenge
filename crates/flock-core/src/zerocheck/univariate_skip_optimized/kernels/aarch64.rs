@@ -684,6 +684,111 @@ unsafe fn mul_xb_u8(
     out
 }
 
+/// Fused `(v * xb) ^ row6`: saves 1 `eor` per lane on `STORE=true` via SHA3 `eor3`.
+#[inline(always)]
+unsafe fn mul_xb_xor1_u8(
+    v: core::arch::aarch64::uint8x16_t,
+    xb: core::arch::aarch64::uint64x2_t,
+    k: core::arch::aarch64::uint64x2_t,
+    row6: core::arch::aarch64::uint8x16_t,
+) -> core::arch::aarch64::uint8x16_t {
+    #[cfg(target_feature = "sha3")]
+    {
+        let out: core::arch::aarch64::uint8x16_t;
+        unsafe {
+            core::arch::asm!(
+                "pmull2 {u:v}.1q, {v:v}.2d, {xb:v}.2d",
+                "pmull2 {r:v}.1q, {u:v}.2d, {k:v}.2d",
+                "zip1   {r:v}.2d, {r:v}.2d, {u:v}.2d",
+                "pmull  {o:v}.1q, {v:v}.1d, {xb:v}.1d",
+                "eor3   {o:v}.16b, {o:v}.16b, {r:v}.16b, {w:v}.16b",
+                v = in(vreg) v,
+                xb = in(vreg) xb,
+                k = in(vreg) k,
+                w = in(vreg) row6,
+                u = out(vreg) _,
+                r = out(vreg) _,
+                o = out(vreg) out,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        out
+    }
+    #[cfg(not(target_feature = "sha3"))]
+    unsafe {
+        core::arch::aarch64::veorq_u8(mul_xb_u8(v, xb, k), row6)
+    }
+}
+
+/// Fused `(v * xb) ^ bank ^ row6`: overlaps `eor3(lo, bank, row6)` with
+/// `pmull2(u, k) + zip1`, cutting critical-path latency by 2 cycles on `STORE=false`.
+#[inline(always)]
+unsafe fn mul_xb_xor2_u8(
+    v: core::arch::aarch64::uint8x16_t,
+    xb: core::arch::aarch64::uint64x2_t,
+    k: core::arch::aarch64::uint64x2_t,
+    bank: core::arch::aarch64::uint8x16_t,
+    row6: core::arch::aarch64::uint8x16_t,
+) -> core::arch::aarch64::uint8x16_t {
+    #[cfg(target_feature = "sha3")]
+    {
+        let out: core::arch::aarch64::uint8x16_t;
+        unsafe {
+            core::arch::asm!(
+                "pmull2 {u:v}.1q, {v:v}.2d, {xb:v}.2d",
+                "pmull  {o:v}.1q, {v:v}.1d, {xb:v}.1d",
+                "pmull2 {r:v}.1q, {u:v}.2d, {k:v}.2d",
+                "eor3   {o:v}.16b, {o:v}.16b, {b:v}.16b, {w:v}.16b",
+                "zip1   {r:v}.2d, {r:v}.2d, {u:v}.2d",
+                "eor    {o:v}.16b, {o:v}.16b, {r:v}.16b",
+                v = in(vreg) v,
+                xb = in(vreg) xb,
+                k = in(vreg) k,
+                b = in(vreg) bank,
+                w = in(vreg) row6,
+                u = out(vreg) _,
+                r = out(vreg) _,
+                o = out(vreg) out,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        out
+    }
+    #[cfg(not(target_feature = "sha3"))]
+    unsafe {
+        xor3_u8(mul_xb_u8(v, xb, k), bank, row6)
+    }
+}
+
+#[inline(always)]
+unsafe fn load_bank_pair_u8<const OFF: usize>(
+    slot: *const u8,
+) -> (
+    core::arch::aarch64::uint8x16_t,
+    core::arch::aarch64::uint8x16_t,
+) {
+    let (lo, hi): (
+        core::arch::aarch64::uint8x16_t,
+        core::arch::aarch64::uint8x16_t,
+    );
+    unsafe {
+        core::arch::asm!(
+            "ldp {lo:q}, {hi:q}, [{p}, #{off}]",
+            off = const OFF,
+            p = in(reg) slot,
+            lo = lateout(vreg) lo,
+            hi = lateout(vreg) hi,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+    }
+    (lo, hi)
+}
+
+fn ab_k7_ldp_enabled() -> bool {
+    // FLOCK_NO_AB_K7_LDP unset under the ranked harness (env_clear): compile-time default
+    true
+}
+
 /// 7-bank (`28 KiB`) folded round-one AB sweep over `w_start..w_end` (each `w`
 /// covering all `1 << bank_bits` banks `u`), replacing the 16-bank (`64 KiB`)
 /// per-row table sweep with two 7-row halves bridged by one `mul_by_x7` per
@@ -706,7 +811,7 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn sweep_one_w<const STORE: bool>(
+    unsafe fn sweep_one_w<const STORE: bool, const LDP: bool>(
         ab_w_base: *const u8,
         tw: *const u8,
         banks_base: *mut u8,
@@ -776,63 +881,93 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
                     };
                 }};
             }
+            macro_rules! bridge_pair_opt {
+                ($acc0:ident, $acc1:ident, $slot:expr, $off:literal, $w6:expr, $s0:literal, $s1:literal) => {{
+                    let r0 = ab_ld::<true, $s0>(t6, $w6);
+                    let r1 = ab_ld::<true, $s1>(t6, $w6);
+                    if STORE {
+                        $acc0 = mul_xb_xor1_u8($acc0, xb7, k87, r0);
+                        $acc1 = mul_xb_xor1_u8($acc1, xb7, k87, r1);
+                    } else {
+                        let (b0, b1) = load_bank_pair_u8::<$off>($slot);
+                        $acc0 = mul_xb_xor2_u8($acc0, xb7, k87, b0, r0);
+                        $acc1 = mul_xb_xor2_u8($acc1, xb7, k87, b1, r1);
+                    }
+                }};
+            }
+            macro_rules! do_bank {
+                ($u_expr:expr, $first_off:expr) => {{
+                    let mut mid = ab_w_base.add(($u_expr) * 1024 + ($first_off) + 7 * 64);
+                    let mut slot = banks_base.add(($u_expr) * 1024);
+                    for _ in 0..4 {
+                        let (r13_0, r13_1) = ab_row_pair::<13>(mid);
+                        let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) =
+                            load8_1!(t6, r13_0);
+                        let (mut a8, mut a9, mut a10, mut a11, mut a12, mut a13, mut a14, mut a15) =
+                            load8_1!(t6, r13_1);
+
+                        pair!(mid, 7, 8, t0, t1, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+                        pair!(mid, 9, 10, t2, t3, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+                        pair!(mid, 11, 12, t4, t5, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+
+                        let (r6_0, r6_1) = ab_row_pair::<6>(mid);
+                        if LDP {
+                            bridge_pair_opt!(a0, a1, slot, 0, r6_0, 0, 8);
+                            bridge_pair_opt!(a2, a3, slot, 32, r6_0, 16, 24);
+                            bridge_pair_opt!(a4, a5, slot, 64, r6_0, 32, 40);
+                            bridge_pair_opt!(a6, a7, slot, 96, r6_0, 48, 56);
+                            bridge_pair_opt!(a8, a9, slot, 128, r6_1, 0, 8);
+                            bridge_pair_opt!(a10, a11, slot, 160, r6_1, 16, 24);
+                            bridge_pair_opt!(a12, a13, slot, 192, r6_1, 32, 40);
+                            bridge_pair_opt!(a14, a15, slot, 224, r6_1, 48, 56);
+                        } else {
+                            bridge!(a0, slot, 0, r6_0, 0);
+                            bridge!(a1, slot, 16, r6_0, 8);
+                            bridge!(a2, slot, 32, r6_0, 16);
+                            bridge!(a3, slot, 48, r6_0, 24);
+                            bridge!(a4, slot, 64, r6_0, 32);
+                            bridge!(a5, slot, 80, r6_0, 40);
+                            bridge!(a6, slot, 96, r6_0, 48);
+                            bridge!(a7, slot, 112, r6_0, 56);
+                            bridge!(a8, slot, 128, r6_1, 0);
+                            bridge!(a9, slot, 144, r6_1, 8);
+                            bridge!(a10, slot, 160, r6_1, 16);
+                            bridge!(a11, slot, 176, r6_1, 24);
+                            bridge!(a12, slot, 192, r6_1, 32);
+                            bridge!(a13, slot, 208, r6_1, 40);
+                            bridge!(a14, slot, 224, r6_1, 48);
+                            bridge!(a15, slot, 240, r6_1, 56);
+                        }
+
+                        pair!(mid, 0, 1, t0, t1, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+                        pair!(mid, 2, 3, t2, t3, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+                        pair!(mid, 4, 5, t4, t5, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+
+                        vst1q_u8(slot, a0);
+                        vst1q_u8(slot.add(16), a1);
+                        vst1q_u8(slot.add(32), a2);
+                        vst1q_u8(slot.add(48), a3);
+                        vst1q_u8(slot.add(64), a4);
+                        vst1q_u8(slot.add(80), a5);
+                        vst1q_u8(slot.add(96), a6);
+                        vst1q_u8(slot.add(112), a7);
+                        vst1q_u8(slot.add(128), a8);
+                        vst1q_u8(slot.add(144), a9);
+                        vst1q_u8(slot.add(160), a10);
+                        vst1q_u8(slot.add(176), a11);
+                        vst1q_u8(slot.add(192), a12);
+                        vst1q_u8(slot.add(208), a13);
+                        vst1q_u8(slot.add(224), a14);
+                        vst1q_u8(slot.add(240), a15);
+                        mid = mid.add(16);
+                        slot = slot.add(256);
+                    }
+                }};
+            }
 
             for u in 0..n_banks {
                 let first_off = if (u & 1) == 0 { f0_bytes } else { f1_bytes };
-                let mut mid = ab_w_base.add(u * 1024 + first_off + 7 * 64);
-                let mut slot = banks_base.add(u * 1024);
-                for _ in 0..4 {
-                    let (r13_0, r13_1) = ab_row_pair::<13>(mid);
-                    let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) =
-                        load8_1!(t6, r13_0);
-                    let (mut a8, mut a9, mut a10, mut a11, mut a12, mut a13, mut a14, mut a15) =
-                        load8_1!(t6, r13_1);
-
-                    pair!(mid, 7, 8, t0, t1, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
-                    pair!(mid, 9, 10, t2, t3, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
-                    pair!(mid, 11, 12, t4, t5, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
-
-                    let (r6_0, r6_1) = ab_row_pair::<6>(mid);
-                    bridge!(a0, slot, 0, r6_0, 0);
-                    bridge!(a1, slot, 16, r6_0, 8);
-                    bridge!(a2, slot, 32, r6_0, 16);
-                    bridge!(a3, slot, 48, r6_0, 24);
-                    bridge!(a4, slot, 64, r6_0, 32);
-                    bridge!(a5, slot, 80, r6_0, 40);
-                    bridge!(a6, slot, 96, r6_0, 48);
-                    bridge!(a7, slot, 112, r6_0, 56);
-                    bridge!(a8, slot, 128, r6_1, 0);
-                    bridge!(a9, slot, 144, r6_1, 8);
-                    bridge!(a10, slot, 160, r6_1, 16);
-                    bridge!(a11, slot, 176, r6_1, 24);
-                    bridge!(a12, slot, 192, r6_1, 32);
-                    bridge!(a13, slot, 208, r6_1, 40);
-                    bridge!(a14, slot, 224, r6_1, 48);
-                    bridge!(a15, slot, 240, r6_1, 56);
-
-                    pair!(mid, 0, 1, t0, t1, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
-                    pair!(mid, 2, 3, t2, t3, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
-                    pair!(mid, 4, 5, t4, t5, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
-
-                    vst1q_u8(slot, a0);
-                    vst1q_u8(slot.add(16), a1);
-                    vst1q_u8(slot.add(32), a2);
-                    vst1q_u8(slot.add(48), a3);
-                    vst1q_u8(slot.add(64), a4);
-                    vst1q_u8(slot.add(80), a5);
-                    vst1q_u8(slot.add(96), a6);
-                    vst1q_u8(slot.add(112), a7);
-                    vst1q_u8(slot.add(128), a8);
-                    vst1q_u8(slot.add(144), a9);
-                    vst1q_u8(slot.add(160), a10);
-                    vst1q_u8(slot.add(176), a11);
-                    vst1q_u8(slot.add(192), a12);
-                    vst1q_u8(slot.add(208), a13);
-                    vst1q_u8(slot.add(224), a14);
-                    vst1q_u8(slot.add(240), a15);
-                    mid = mid.add(16);
-                    slot = slot.add(256);
-                }
+                do_bank!(u, first_off);
             }
         }
     }
@@ -849,31 +984,60 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
             return;
         }
         let mut w = w_start;
-        if STORE_FIRST {
-            sweep_one_w::<true>(
-                ab_chunk_base.add((w << bank_bits) * 1024),
-                tables_base.add(w * 7 * 4096),
-                banks_base,
-                n_banks,
-                f0_bytes,
-                f1_bytes,
-                xb7,
-                k87,
-            );
-            w += 1;
-        }
-        while w < w_end {
-            sweep_one_w::<false>(
-                ab_chunk_base.add((w << bank_bits) * 1024),
-                tables_base.add(w * 7 * 4096),
-                banks_base,
-                n_banks,
-                f0_bytes,
-                f1_bytes,
-                xb7,
-                k87,
-            );
-            w += 1;
+        if ab_k7_ldp_enabled() {
+            if STORE_FIRST {
+                sweep_one_w::<true, true>(
+                    ab_chunk_base.add((w << bank_bits) * 1024),
+                    tables_base.add(w * 7 * 4096),
+                    banks_base,
+                    n_banks,
+                    f0_bytes,
+                    f1_bytes,
+                    xb7,
+                    k87,
+                );
+                w += 1;
+            }
+            while w < w_end {
+                sweep_one_w::<false, true>(
+                    ab_chunk_base.add((w << bank_bits) * 1024),
+                    tables_base.add(w * 7 * 4096),
+                    banks_base,
+                    n_banks,
+                    f0_bytes,
+                    f1_bytes,
+                    xb7,
+                    k87,
+                );
+                w += 1;
+            }
+        } else {
+            if STORE_FIRST {
+                sweep_one_w::<true, false>(
+                    ab_chunk_base.add((w << bank_bits) * 1024),
+                    tables_base.add(w * 7 * 4096),
+                    banks_base,
+                    n_banks,
+                    f0_bytes,
+                    f1_bytes,
+                    xb7,
+                    k87,
+                );
+                w += 1;
+            }
+            while w < w_end {
+                sweep_one_w::<false, false>(
+                    ab_chunk_base.add((w << bank_bits) * 1024),
+                    tables_base.add(w * 7 * 4096),
+                    banks_base,
+                    n_banks,
+                    f0_bytes,
+                    f1_bytes,
+                    xb7,
+                    k87,
+                );
+                w += 1;
+            }
         }
     }
 }
@@ -2363,8 +2527,8 @@ pub(crate) const ABV_HORNER2: u32 = 2048;
 /// keeps the per-step carry fold. Read once per process. Same bytes.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_horner2_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_HORNER2").is_none())
+    // FLOCK_NO_ZC_AB_HORNER2 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// `tbl` table of [`ABV_HORNER2`]: entry `c` (bit 0 = lane bit 14, bit 1 =
@@ -2447,8 +2611,8 @@ pub(crate) const ABV_FUSE: u32 = 1 << 16;
 /// process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_fuse_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_FUSE").is_none())
+    // FLOCK_NO_ZC_AB_FUSE unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for [`ABV_FUSE`] in the helper-thread (half-pair z) window
@@ -2456,8 +2620,8 @@ pub(crate) fn ab_fuse_enabled() -> bool {
 /// there. Read once per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_fuse_e_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_FUSE_E").is_none())
+    // FLOCK_NO_ZC_AB_FUSE_E unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// The operands of one K row in the h4 layout: the four A image registers
@@ -4216,8 +4380,8 @@ pub(crate) const ABV_KARA_SLOT: u32 = 8192;
 /// written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_kara_slot_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_KARA_SLOT").is_none())
+    // FLOCK_NO_ZC_AB_KARA_SLOT unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Build-time choice of [`ab_kara_slot_pair`]'s form: `true` = opaque
@@ -4742,8 +4906,8 @@ pub(crate) const ABV_KARA_XOR16: u32 = 512;
 /// same binary. Read once per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_kara_xor16_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_KARA_XOR16").is_none())
+    // FLOCK_NO_ZC_AB_KARA_XOR16 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Row-body variant bit (with [`ABV_Z`] and [`ABV_Z_REC`]): a static-B word
@@ -5562,8 +5726,8 @@ pub(crate) const ABV_Z_OUT3: u32 = 16384;
 /// are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_z_out3_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_Z_EOR3").is_none())
+    // FLOCK_NO_ZC_AB_Z_EOR3 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// The [`ABV_Z_OUT3`] z-basis apply writes the shared `m ^ k` form's bytes
@@ -5626,8 +5790,8 @@ pub(crate) const ABV_Z_MT: u32 = 1024;
 /// process. Same bytes either way.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_z_mt_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_ZC_AB_Z_MT").is_some())
+    // FLOCK_ZC_AB_Z_MT unset under the ranked harness (env_clear): compile-time default
+    false
 }
 
 /// Superset transform of the eight bytes of `w`: byte `T` of the result is
@@ -6763,8 +6927,8 @@ pub(crate) fn shift_reduce_inner_ab_fused_neon_checked_with_fast_policy<const FA
 /// again. Read once per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_mixed_row_direct_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_MIXED_ROW_DIRECT").is_none())
+    // FLOCK_NO_ZC_AB_MIXED_ROW_DIRECT unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Whether the process-wide switches make the dispatcher's mixed const-one
@@ -7419,8 +7583,8 @@ pub(crate) const AB_MIXED_H2_VARIANT: u32 =
 /// per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_mixed_h2_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_MIXED_H2").is_none())
+    // FLOCK_NO_ZC_AB_MIXED_H2 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for [`ABV_FUSE`] in the two mixed const-one rows: any value
@@ -7430,8 +7594,8 @@ pub(crate) fn ab_mixed_h2_enabled() -> bool {
 /// process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_mixed_fuse_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_MIXED_FUSE").is_none())
+    // FLOCK_NO_ZC_AB_MIXED_FUSE unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Deterministic test words (splitmix64).

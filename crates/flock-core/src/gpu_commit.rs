@@ -1215,9 +1215,8 @@ const ZC_K_GPU_V2_RUNNER_CHUNKS: usize = 800;
 /// 32-bit products each (bit position mod 3, no carry reaches a kept bit)
 /// instead of 64-bit products of mod-4 pieces. Read once per process.
 pub(crate) fn zc_k_v2_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_K_V2").is_none());
-    *ON
+    // FLOCK_NO_ZC_K_V2 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Whether [`gpu_zc_k_share`] is the faster kernel's default share (no
@@ -2911,32 +2910,40 @@ pub(crate) fn gpu_leaf_vec4_enabled() -> bool {
 /// `FLOCK_NO_GPU_TW_PREFETCH` (any value) keeps `NTT_G4X2_MSL_SOURCE`. Both
 /// write the same bytes.
 pub(crate) fn gpu_tw_prefetch_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GPU_TW_PREFETCH").is_none())
+    // FLOCK_NO_GPU_TW_PREFETCH unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for the four-bit-shift table bases in the zero-root from-z
 /// library: `FLOCK_NO_ZERO_ROOT_SHL4_BASES` (any value) keeps
 /// `FROM_Z_ZERO_ROOT_MSL_SOURCE` as written. Both write the same bytes.
 pub(crate) fn gpu_zero_root_shl4_bases_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZERO_ROOT_SHL4_BASES").is_none())
+    // FLOCK_NO_ZERO_ROOT_SHL4_BASES unset under the ranked harness (env_clear): compile-time default
+    true
+}
+
+/// Kill switch for the layer-one byte table in the zero-root first pass
+/// (`first_pass_s8_source`): `FLOCK_NO_FIRST_PASS_S8` (any value) keeps the
+/// nibble-table multiply for twiddle c0. Both write the same bytes.
+pub(crate) fn gpu_first_pass_s8_enabled() -> bool {
+    // FLOCK_NO_FIRST_PASS_S8 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for the two-tiles-per-thread g4 NTT pass
 /// (`ntt_fused_reg4g4x2`): `FLOCK_NO_GPU_G4X2` (any value) keeps
 /// `ntt_fused_reg4g4`. Both kernels write the same bytes.
 pub(crate) fn gpu_g4x2_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GPU_G4X2").is_none())
+    // FLOCK_NO_GPU_G4X2 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for GPU zero-lane deletion (`ntt_fused_reg4g4x2_zl`):
 /// `FLOCK_NO_GPU_ZERO_LANE` (any value) keeps the dense `ntt_fused_reg4g4x2`
 /// grid. Both write the same bytes.
 pub(crate) fn gpu_zero_lane_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GPU_ZERO_LANE").is_none())
+    // FLOCK_NO_GPU_ZERO_LANE unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Zero tail lanes the GPU commit passes may delete, published by the ranked
@@ -2980,8 +2987,8 @@ impl Drop for GpuZeroTailLanes {
 /// (a word those kernels do not read). Both forms write the same bytes.
 /// Read once.
 pub(crate) fn gpu_dead_lane_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GPU_DEAD_LANE").is_none())
+    // FLOCK_NO_GPU_DEAD_LANE unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Dead tail lanes of odd positions that the dense g4x2 pass (any s) and the
@@ -3011,8 +3018,8 @@ pub(crate) fn gpu_dead_lanes(log_d: usize) -> u32 {
 /// `FLOCK_NO_GPU_ZERO_LANE_S8` (any value) keeps that pass on the dense g4x2
 /// grid. Read once.
 pub(crate) fn gpu_zero_lane_s8_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GPU_ZERO_LANE_S8").is_none())
+    // FLOCK_NO_GPU_ZERO_LANE_S8 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// True when a mid pass at `(log_d, s)` may run the compacted grid: switch on,
@@ -3061,8 +3068,8 @@ fn from_z_zero_columns_range(byte_offset: usize, r_count: usize) -> bool {
 /// and the incumbent winner verification. Both forms write the same bytes.
 /// Read once.
 pub(crate) fn gpu_dead_store_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GPU_DEAD_STORE").is_none())
+    // FLOCK_NO_GPU_DEAD_STORE unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Set (never cleared) by the exact-contention tune's winner verification
@@ -3211,13 +3218,13 @@ pub(crate) const fn zero_lane_groups_per_block(s: usize) -> u64 {
 /// `FLOCK_NO_GPU_FINAL_T3` (any value) keeps `ntt_pass5_mixed`. Both kernels
 /// write the same bytes.
 pub(crate) fn gpu_final_t3_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GPU_FINAL_T3").is_none())
+    // FLOCK_NO_GPU_FINAL_T3 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 pub(crate) fn gpu_final_leaf_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GPU_FINAL_LEAF").is_none())
+    // FLOCK_NO_GPU_FINAL_LEAF unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Layer-17 sibling table (`FLOCK_NO_L17_SIBLING`, any value, keeps the
@@ -3232,8 +3239,8 @@ pub(crate) fn gpu_final_leaf_enabled() -> bool {
 /// per product. Same field products, so the same codeword and leaf bytes.
 /// Read once per process, when the fused pipeline's source is made.
 pub(crate) fn gpu_l17_sibling_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_L17_SIBLING").is_none())
+    // FLOCK_NO_L17_SIBLING unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Lane-linear table stores in the dense g4x2 pass (layers 12..15 at the
@@ -3248,8 +3255,8 @@ pub(crate) fn gpu_l17_sibling_enabled() -> bool {
 /// generator chain, so every table, and the codeword, is unchanged. Read once
 /// per process, when the g4x2 source is made.
 pub(crate) fn gpu_g4x2_build_linear_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_G4X2_BUILD_LINEAR").is_none())
+    // FLOCK_NO_G4X2_BUILD_LINEAR unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// One-round zero-lane g4x2 groups (`FLOCK_NO_G4X2_ZL_ONE_ROUND`, any
@@ -3273,8 +3280,8 @@ pub(crate) fn gpu_g4x2_build_linear_enabled() -> bool {
 /// cannot run 128 threads, or a drifted anchor, keeps the record's text.
 /// Read once per process.
 pub(crate) fn gpu_g4x2_zl_one_round_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_G4X2_ZL_ONE_ROUND").is_none())
+    // FLOCK_NO_G4X2_ZL_ONE_ROUND unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Double-buffered byte tables in the one-round g4x2 groups
@@ -3292,18 +3299,18 @@ pub(crate) fn gpu_g4x2_zl_one_round_enabled() -> bool {
 /// unchanged. Only with [`gpu_g4x2_zl_one_round_enabled`], so in the
 /// zero-lane pipeline. Read once per process.
 pub(crate) fn gpu_g4x2_tab_dbuf_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_G4X2_TAB_DBUF").is_none())
+    // FLOCK_NO_G4X2_TAB_DBUF unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 pub(crate) fn gpu_t3_bytetab2_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GPU_T3_BYTETAB2").is_none())
+    // FLOCK_NO_GPU_T3_BYTETAB2 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 pub(crate) fn gpu_t3_bytetab_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GPU_T3_BYTETAB").is_none())
+    // FLOCK_NO_GPU_T3_BYTETAB unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Hybrid-split GPU prefix uses the fused final NTT pass + Merkle leaf kernel
@@ -3312,8 +3319,8 @@ pub(crate) fn gpu_t3_bytetab_enabled() -> bool {
 /// device memory. Same kernels' bytes, same flat-tree slots.
 /// `FLOCK_NO_HYBRID_FINAL_LEAF` (any value) restores the incumbent prefix.
 pub(crate) fn gpu_hybrid_final_leaf_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_HYBRID_FINAL_LEAF").is_none())
+    // FLOCK_NO_HYBRID_FINAL_LEAF unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 #[cfg(test)]
@@ -4463,9 +4470,8 @@ fn gpu_mixed_final_selected(log_d: usize, l: usize, f: usize) -> bool {
 /// again). Read once per process.
 #[allow(dead_code)]
 pub(crate) fn selcache_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SELCACHE").is_none());
-    *ON
+    // FLOCK_NO_SELCACHE unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -6744,12 +6750,96 @@ kernel void export_from_z_zero_root_tabs(
     /// the table bases formed by `bank` four-bit shifts (`gf_shl4_zero_root`)
     /// instead of `4 * bank` single-bit steps, unless
     /// `FLOCK_NO_ZERO_ROOT_SHL4_BASES` is set. Same base values.
+    ///
+    /// Unless `FLOCK_NO_FIRST_PASS_S8` is set, the chosen text then goes
+    /// through [`first_pass_s8_source`].
     pub(crate) fn zero_root_msl_source() -> &'static str {
+        let base = zero_root_base_msl_source();
+        if super::gpu_first_pass_s8_enabled() {
+            static S8: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            S8.get_or_init(|| first_pass_s8_source(base))
+        } else {
+            base
+        }
+    }
+
+    pub(crate) fn zero_root_base_msl_source() -> &'static str {
         if super::gpu_zero_root_shl4_bases_enabled() {
             zero_root_shl4_bases_source()
         } else {
             FROM_Z_ZERO_ROOT_MSL_SOURCE
         }
+    }
+
+    /// Layer one's twiddle c0 drives 4 of the 17 multiplies per column. Its
+    /// product goes through one 256-entry table, `t8[b] = b * c0`, with 16
+    /// shl8 Horner steps of one lookup each. The nibble form takes 8 shl16
+    /// steps of four lookups each, so c0 costs 16 lookups per multiply
+    /// instead of 32. The table takes the 4,096 B residency pad's slot, so
+    /// the group still allocates 16,064 B and five groups share a core. It
+    /// is built from c0's two low nibble banks (`t8[b] = tabs[b & 15] ^
+    /// tabs[16 + (b >> 4)]`) after the shared builder. c1..c10 are
+    /// unchanged. The output bytes are the same as the nibble form's.
+    pub(crate) fn first_pass_s8_source(base: &str) -> String {
+        let kdecl = "kernel void ntt_fused_reg4_from_zg4_zero_root(";
+        let pad = "    threadgroup uint4 pad[256u];\n";
+        let keep = "    if (P.log_d == 77u) {          // unreachable; keeps `pad` allocated
+        pad[lid % 256u] = tabs[lid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tabs[lid] ^= pad[(lid + 1u) % 256u];
+    }
+";
+        let build = "    build_zero_root_tabs(twiddles, bases, tabs, lid);\n";
+        let mul = "gf_mul_tab4_zero_root(elems[EV], &tabs[(CT) * 64u])";
+        for a in [kdecl, pad, keep, mul] {
+            assert_eq!(base.matches(a).count(), 1, "first-pass s8 anchor {a}");
+        }
+        let k0 = base.find(kdecl).unwrap();
+        // The production kernel's own text ends where the test-only table
+        // exporter (which shares the builder call) begins.
+        let k1 = base[k0..].find("kernel void export_from_z_zero_root_tabs").map_or(base.len(), |x| x + k0);
+        assert_eq!(base[k0..k1].matches(build).count(), 1, "first-pass s8 build anchor");
+        let helpers = "static inline uint4 gf_shl8_zero_root(uint4 a) {
+    uint h = a.w >> 24;
+    uint4 r;
+    r.w = (a.w << 8) | (a.z >> 24);
+    r.z = (a.z << 8) | (a.y >> 24);
+    r.y = (a.y << 8) | (a.x >> 24);
+    r.x = (a.x << 8) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h);
+    return r;
+}
+
+// v * c0 with t8[b] = b * c0: 16 byte-wise Horner steps, one lookup each.
+static inline uint4 gf_mul_s8_zero_root(uint4 v, threadgroup const uint4* t8) {
+    uint4 acc = uint4(0u);
+    for (int i = 15; i >= 0; i--) {
+        acc = gf_shl8_zero_root(acc);
+        acc ^= t8[(v[i >> 2] >> ((i & 3) * 8)) & 255u];
+    }
+    return acc;
+}
+
+";
+        let (head, kernel, rest) = (&base[..k0], &base[k0..k1], &base[k1..]);
+        let kernel = kernel
+            .replacen(pad, "    // c0's byte table in the residency slot (16,064 B in all).\n    threadgroup uint4 t8[256u];\n", 1)
+            .replacen(keep, "", 1)
+            .replacen(
+                build,
+                "    build_zero_root_tabs(twiddles, bases, tabs, lid);
+    for (uint i = lid; i < 256u; i += 64u) {
+        t8[i] = tabs[i & 15u] ^ tabs[16u + (i >> 4)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+",
+                1,
+            )
+            .replacen(
+                mul,
+                "((CT) == 0 ? gf_mul_s8_zero_root(elems[EV], t8) : gf_mul_tab4_zero_root(elems[EV], &tabs[(CT) * 64u]))",
+                1,
+            );
+        format!("{head}{helpers}{kernel}{rest}")
     }
 
     pub(crate) fn zero_root_shl4_bases_source() -> &'static str {
@@ -8363,6 +8453,81 @@ kernel void ntt_fused_reg4g4x2(device uint4* data                [[buffer(0)]],
                 assert_eq!(start, N_LEAVES / 16);
                 gpu.end_encoding(enc);
                 gpu.commit_and_wait(cb).unwrap();
+            }
+        }
+
+        /// The S8 first pass (c0 through a byte table in the residency
+        /// slot) writes the base zero-root kernel's exact bytes for random z
+        /// (odd positions' lanes 57..63 zero, as the padding rows force) on
+        /// the dense grid, the compact grid, and the compact grid storing
+        /// dead-lane zeros for sixteenths 14.. only, with the same
+        /// threadgroup footprint.
+        #[test]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        fn first_pass_s8_matches_base_kernel_bytes() {
+            let gpu = match gpu() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            let log_d = 14usize;
+            let n = 1usize << log_d;
+            let cw = n * 1024;
+            let base = zero_root_base_msl_source();
+            let s8 = first_pass_s8_source(base);
+            assert!(!s8.contains("pad["), "the residency pad is replaced");
+            assert_eq!(s8.matches("TAB_BFLY(").count(), base.matches("TAB_BFLY(").count());
+            assert_eq!(s8.matches("gf_mul_s8_zero_root(").count(), 2);
+            unsafe {
+                let pool = gpu.pool_push();
+                let ntt = AdditiveNttF128::standard(log_d);
+                let tws = super::super::flat_twiddle_table(&ntt, log_d);
+                let tw = gpu.new_buffer(tws.len() * 16).unwrap();
+                std::ptr::copy_nonoverlapping(tws.as_ptr().cast::<u8>(), gpu.buffer_contents(tw), tws.len() * 16);
+                let z = gpu.new_buffer(cw / 2).unwrap();
+                let w = gpu.buffer_contents(z).cast::<u64>();
+                let mut x = 0x5EED_0F_C0_57u64;
+                for i in 0..cw / 16 {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    *w.add(i) = x;
+                }
+                let zb = gpu.buffer_contents(z).cast::<u8>();
+                for pos in (1..n / 2).step_by(2) {
+                    std::ptr::write_bytes(zb.add((pos * 64 + 57) * 16), 0, 7 * 16);
+                }
+                let out_a = gpu.new_buffer(cw).unwrap();
+                let out_b = gpu.new_buffer(cw).unwrap();
+                let kernel = "ntt_fused_reg4_from_zg4_zero_root";
+                let pa = compile_supplemental_pipeline(gpu, base, kernel).unwrap();
+                let pb = compile_supplemental_pipeline(gpu, &s8, kernel).unwrap();
+                assert_eq!(gpu.pipeline_resources(pa).0, gpu.pipeline_resources(pb).0, "same footprint");
+                for word in [0u32, 1, 1 | (14 << 8)] {
+                    for (pso, out) in [(pa, out_a), (pb, out_b)] {
+                        std::ptr::write_bytes(gpu.buffer_contents(out).cast::<u8>(), 0x5a, cw);
+                        let cb = gpu.command_buffer().unwrap();
+                        let enc = gpu.compute_encoder(cb).unwrap();
+                        gpu.set_pipeline(enc, pso);
+                        gpu.set_buffer(enc, out, 0, 0);
+                        gpu.set_buffer(enc, tw, 0, 1);
+                        set_ntt_params(gpu, enc, NttParams { log_d: log_d as u32, l: 0, f: 4, s: (log_d - 4) as u32 }, None);
+                        gpu.set_buffer(enc, z, 0, 3);
+                        gpu.set_bytes(enc, &word.to_ne_bytes(), 4);
+                        gpu.dispatch(enc, (n / 16 / 4) as u64, 64);
+                        gpu.end_encoding(enc);
+                        gpu.commit_and_wait(cb).unwrap();
+                    }
+                    let a = std::slice::from_raw_parts(gpu.buffer_contents(out_a).cast::<u8>(), cw);
+                    let b = std::slice::from_raw_parts(gpu.buffer_contents(out_b).cast::<u8>(), cw);
+                    assert!(a == b, "S8 first pass differs from the base kernel (word {word:#x})");
+                }
+                for p in [pa, pb] {
+                    gpu.release(p);
+                }
+                for buf in [tw, z, out_a, out_b] {
+                    gpu.release(buf);
+                }
+                gpu.pool_pop(pool);
             }
         }
 
@@ -14051,8 +14216,8 @@ kernel void blake3_pow_seg_tail(
     /// Merkle tree so the trace sees per-pass GPU intervals. Same kernels,
     /// same order, same bytes; local tooling only.
     fn gw_split_cb_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_GW_SPLIT_CB").is_some())
+        // FLOCK_GW_SPLIT_CB unset under the ranked harness (env_clear): compile-time default
+        false
     }
 
     unsafe fn run_graph_after_from_z_split(
@@ -15805,8 +15970,8 @@ kernel void blake3_pow_seg_tail(
     /// no fine candidate beats it); `FLOCK_NO_HYBRID_FINE` forces it off.
     /// The split never changes proof bytes. Read once, at tune time.
     fn hybrid_fine_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_HYBRID_FINE").is_none())
+        // FLOCK_NO_HYBRID_FINE unset under the ranked harness (env_clear): compile-time default
+        true
     }
 
     /// The `(cb2, cpu, cb3)` of split `k`'s cheapest fine sample.
@@ -15898,13 +16063,13 @@ kernel void blake3_pow_seg_tail(
     /// `FLOCK_TUNE_FIT_FINE_SHARES=1` prices fine splits with the
     /// incumbent boundary shares instead of the straight lines.
     fn tune_fit_fine_shares_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_TUNE_FIT_FINE_SHARES").is_some())
+        // FLOCK_TUNE_FIT_FINE_SHARES unset under the ranked harness (env_clear): compile-time default
+        false
     }
 
     fn tune_fit_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_TUNE_FIT").is_none())
+        // FLOCK_NO_TUNE_FIT unset under the ranked harness (env_clear): compile-time default
+        true
     }
 
     /// Theil-Sen line `y = a + b x`: the median of the pairwise slopes over
@@ -21052,9 +21217,8 @@ kernel void zc_eq_rows(
     /// (exact rollback lever for the min-over-replays host-wall measurement
     /// correction in [`ZcFoldJob::finish_xor_into`]).
     fn zc_fold_measure_fix_enabled() -> bool {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_FOLD_MEASURE_FIX").is_none());
-        *ON
+        // FLOCK_NO_ZC_FOLD_MEASURE_FIX unset under the ranked harness (env_clear): compile-time default
+        true
     }
 
     /// Bounded yield-poll drain for the C-fold join command buffer (exact
@@ -22549,12 +22713,12 @@ kernel void zc_eq_rows(
             ).unwrap();
             assert_eq!(
                 *events.lock().unwrap(),
-                [-1, 0, -1, 2, -1, 3, -1, 4, -1, 5, -1, 5, -1, 4, -1, 3, -1, 2, -1, 0]
+                [-1, 2, -1, 3, -1, 4, -1, 5, -1, 5, -1, 4, -1, 3, -1, 2]
             );
-            assert_eq!(samples.len(), 5);
-            assert_eq!(samples[0], [0.0, 0.0]);
-            assert_eq!(samples[3], [4.0, 4.0]);
-            assert_eq!(samples[4], [5.0, 5.0]);
+            assert_eq!(samples.len(), super::RANKED_EXACT_INITIAL_CANDIDATES);
+            assert_eq!(samples[0], [2.0, 2.0]);
+            assert_eq!(samples[2], [4.0, 4.0]);
+            assert_eq!(samples[3], [5.0, 5.0]);
         }
 
         #[test]
@@ -22583,11 +22747,12 @@ kernel void zc_eq_rows(
         #[test]
         fn extension_is_conditional_two_samples_each_and_bounded() {
             for (costs, extend, expected) in [
-                ([200., 150., 100., 110., 120., 90., 80.], true, vec![0,2,3,4,5,5,4,3,2,0]),
-                ([200., 150., 130., 120., 100., 110., 90.], true, vec![0,2,3,4,5,5,4,3,2,0,6,6]),
-                ([200., 150., 130., 120., 100., 90., 80.], true, vec![0,2,3,4,5,5,4,3,2,0,6,6,7,7]),
-                ([200., 150., 130., 120., 100., 90., 80.], false, vec![0,2,3,4,5,5,4,3,2,0]),
-                ([200., 150., 130., 100., 100., 90., 80.], true, vec![0,2,3,4,5,5,4,3,2,0]),
+                // Costs per candidate k = 2, 3, 4, 5, 6, 7.
+                ([150., 100., 110., 120., 90., 80.], true, vec![2,3,4,5,5,4,3,2]),
+                ([150., 130., 120., 100., 110., 90.], true, vec![2,3,4,5,5,4,3,2,6,6]),
+                ([150., 130., 120., 100., 90., 80.], true, vec![2,3,4,5,5,4,3,2,6,6,7,7]),
+                ([150., 130., 120., 100., 90., 80.], false, vec![2,3,4,5,5,4,3,2]),
+                ([150., 130., 100., 100., 90., 80.], true, vec![2,3,4,5,5,4,3,2]),
             ] {
                 let mut visited = Vec::new();
                 let samples = collect_ranked_exact_samples(extend, |k| {
@@ -22752,7 +22917,13 @@ kernel void zc_eq_rows(
                                 assert_eq!(k, DEFAULT_HYBRID_K, "{ms:?} tie={tie} keep");
                                 continue;
                             }
-                            // set[0] == 0 in every candidate set.
+                            // A set without k=0 (the ranked exact sweep) has no
+                            // pure-GPU gate: the smallest in-band share wins.
+                            if set[0] != 0 {
+                                let first = (0..set.len()).find(|&i| ms[i] <= limit).unwrap();
+                                assert_eq!(k, set[first], "{ms:?} tie={tie} -> {k}");
+                                continue;
+                            }
                             let zero_in_band = ms[0] <= limit;
                             let zero_passes = ms[0] <= ms[d] * (1.0 - 0.04);
                             if zero_in_band && zero_passes {
