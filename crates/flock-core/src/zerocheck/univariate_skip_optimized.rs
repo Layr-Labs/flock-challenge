@@ -3811,6 +3811,60 @@ fn process_one_x_hi_range_with_precomputed_ab_fold4_ab_eq_folded_with(
             bank_bits,
             banks.len(),
         );
+    // Fused contiguous-half snake-order pair16 sweep (`FLOCK_NO_ZC_AB_SNAKE_PAIR16=1`
+    // restores the per-chunk loop): splits each `w` band into two contiguous
+    // halves (`0..n_banks/2` and `n_banks/2..n_banks`, each `64 KiB` = 4 ways
+    // across all 256 P-core L1D sets alongside the `64 KiB` table), snaking
+    // half order across `w` so the active 64 KiB half-banks stay hot across
+    // `w -> w + 1`, with zero per-chunk calls, `OnceLock` checks, or `w = 0`
+    // bank loads.
+    #[cfg(target_arch = "aarch64")]
+    if hoist
+        && unscaled
+        && zc_ab_snake_pair16_enabled()
+        && kernels::ab_completion_pair16_enabled()
+        && within_outer_mask == 1
+        && bank_bits >= 2
+        && range_start < range_end
+        && (range_start & bank_mask) == 0
+        && (range_end & bank_mask) == 0
+        && b_med_counts.len() >= 2
+        && b_med_counts[0] != 0
+        && b_med_counts[1] != 0
+    {
+        let f0 = representation.first_materialized_b_med(0);
+        let e0 = representation.materialized_b_med_end(0, b_med_counts[0] as usize);
+        let f1 = representation.first_materialized_b_med(1);
+        let e1 = representation.materialized_b_med_end(1, b_med_counts[1] as usize);
+        if f0 == 2 && e0 == 16 && f1 == 0 && e1 == 14 {
+            const CHUNK_BYTES: usize = (1usize << N_INNER) * N_CHUNKS;
+            const { assert!(CHUNK_BYTES == 16 * 64) };
+            let w_start = range_start >> bank_bits;
+            let w_end = range_end >> bank_bits;
+            let n_pairs = n_banks / 2;
+            let band_bytes = n_banks * CHUNK_BYTES;
+            let x_hi_inner = x_hi << n_lo_and_inner;
+            for w in w_start..w_end {
+                let first_w = store_first && w == w_start;
+                let table_w = &tables[w * CONVERT_TABLE_SIZE..(w + 1) * CONVERT_TABLE_SIZE];
+                let x_w_base = ((w << (bank_bits + N_INNER)) | x_hi_inner) * N_CHUNKS;
+                let ab_band = &ab_inner[x_w_base..x_w_base + band_bytes];
+                unsafe {
+                    if first_w {
+                        kernels::accumulate_convert_ab_pair16_pairs::<true>(
+                            ab_band, banks, table_w, n_pairs,
+                        );
+                    } else {
+                        kernels::accumulate_convert_ab_pair16_pairs::<false>(
+                            ab_band, banks, table_w, n_pairs,
+                        );
+                    }
+                }
+            }
+            finish_ab_eq_fold_banks(eq_bot, eq_hi_val, banks, bank_deferred, partial_ab);
+            return;
+        }
+    }
     // With `hoist`, the per-index loop below keeps only the first-touch
     // prefix; every later index is seeded and goes to the hoisted sweep.
     let split = match (hoist, store_first) {
@@ -3902,6 +3956,12 @@ fn process_one_x_hi_range_with_precomputed_ab_fold4_ab_eq_folded_with(
 fn zc_ab_head_hoist_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_HEAD_HOIST").is_none())
+}
+
+#[cfg(target_arch = "aarch64")]
+fn zc_ab_snake_pair16_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_SNAKE_PAIR16").is_none())
 }
 
 /// Largest `within_outer_mask` the hoisted sweep tabulates.

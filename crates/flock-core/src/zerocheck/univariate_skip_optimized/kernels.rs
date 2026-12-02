@@ -626,6 +626,17 @@ pub(super) fn accumulate_convert_ab_nomul_seeded<const U: bool>(
     accumulate_convert_ab_nomul::<false, U>(chunk_ab_bytes, first_b_med, n_b_med, convert, bank);
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(super) unsafe fn accumulate_convert_ab_pair16_pairs<const STORE: bool>(
+    ab_band: &[u8],
+    banks: &mut [super::F128],
+    table_w: &[super::F128],
+    pair_count: usize,
+) {
+    unsafe { aarch64::accumulate_convert_ab_pair16_pairs::<STORE>(ab_band, banks, table_w, pair_count) }
+}
+
 /// Portable reference for [`accumulate_c_banks`], and the shape the aarch64
 /// kernel is tested against.
 ///

@@ -599,14 +599,9 @@ pub(crate) fn hash_ranked_blake3_parent_chunk(read: &[Hash], write: &mut [Hash])
 const BLAKE3_LEAF_QUEUE_CHUNK: usize = 240;
 
 /// Parents per queue chunk in the batched BLAKE3 parent path (see `epool`).
-/// Must be a multiple of 12 so every full group runs entirely through the
-/// twelve-way parent kernel (`hash_complete_parent_groups`) with no 4-wide
-/// tail. The previous static-rayon group size of 1024 = 12·85 + 4 dropped a
-/// 4-node remainder onto the slower path in *every* task; 1020 = 12·85
-/// eliminates that remainder. A full chunk is 1020 nodes × 64 B of children
-/// ≈ 64 KiB of input — one atomic claim amortises cleanly and an E-core tail
-/// is still sub-millisecond.
-const BLAKE3_PARENT_QUEUE_CHUNK: usize = 1020;
+/// Multiple of 16 so every full chunk runs entirely through the 16-way parent
+/// kernel (`hash_complete_parent_groups`) with no 4-wide tail.
+const BLAKE3_PARENT_QUEUE_CHUNK: usize = 1024;
 
 /// Hash one internal level: `write[i] = hash_pair(read[2i], read[2i+1])`.
 ///
@@ -791,6 +786,53 @@ enum SubtreeMode {
     CallerFirst,
 }
 
+/// Hash one aligned `sub_leaves`-leaf BLAKE3 subtree (`leaf_start..+sub_leaves`)
+/// and every internal level above it up to the subtree root directly into `tree`.
+///
+/// # Safety
+/// `tree_base` must point to a flat Merkle buffer of `2 * num_leaves - 1` hashes,
+/// `leaf_start` must be a multiple of `sub_leaves`, `sub_leaves` and `num_leaves`
+/// must be powers of two with `sub_leaves <= num_leaves`, `leaf_data.len() ==
+/// sub_leaves * leaf_size` (batchable), and no other thread may access this
+/// subtree's disjoint node ranges.
+pub(crate) unsafe fn hash_blake3_subtree_into(
+    tree_base: *mut Hash,
+    num_leaves: usize,
+    leaf_data: &[u8],
+    leaf_size: usize,
+    leaf_start: usize,
+    sub_leaves: usize,
+) {
+    debug_assert!(sub_leaves.is_power_of_two() && num_leaves.is_power_of_two());
+    debug_assert!(leaf_start.is_multiple_of(sub_leaves) && leaf_start + sub_leaves <= num_leaves);
+    debug_assert_eq!(leaf_data.len(), sub_leaves * leaf_size);
+    unsafe {
+        let leaves = core::slice::from_raw_parts_mut(tree_base.add(leaf_start), sub_leaves);
+        let batched = blake3_hash_many_leaves(leaf_data, leaf_size, leaves);
+        debug_assert!(batched);
+        let mut read_level_start = 0usize;
+        let mut read_level_len = num_leaves;
+        let mut local_start = leaf_start;
+        let mut local_len = sub_leaves;
+        while local_len > 1 {
+            let write_level_start = read_level_start + read_level_len;
+            let read = core::slice::from_raw_parts(
+                tree_base.add(read_level_start + local_start).cast::<u8>(),
+                local_len * 32,
+            );
+            let write = core::slice::from_raw_parts_mut(
+                tree_base.add(write_level_start + (local_start >> 1)),
+                local_len >> 1,
+            );
+            blake3_hash_many_parents(read, write);
+            read_level_start = write_level_start;
+            read_level_len >>= 1;
+            local_start >>= 1;
+            local_len >>= 1;
+        }
+    }
+}
+
 fn merkle_tree_into_subtrees_impl(
     mut tree: Vec<Hash>,
     data: &[u8],
@@ -817,39 +859,16 @@ fn merkle_tree_into_subtrees_impl(
     let build = |s: usize| {
         let leaf_start = s * sub_leaves;
         // SAFETY: claim `s` exclusively owns leaves `[leaf_start, +sub_leaves)`
-        // and, at level `l`, nodes `[leaf_start >> l, +sub_leaves >> l)` of
-        // that level; the reads at level `l` cover only this claim's level
-        // `l - 1` range, written earlier by this same claim. Ranges of
-        // distinct claims are pairwise disjoint and in bounds.
+        // and its aligned subtree ranges above them; distinct claims are disjoint.
         unsafe {
-            let leaves =
-                core::slice::from_raw_parts_mut(base.ptr().add(leaf_start), sub_leaves);
-            let batched = blake3_hash_many_leaves(
+            hash_blake3_subtree_into(
+                base.ptr(),
+                num_leaves,
                 &data[leaf_start * leaf_size..(leaf_start + sub_leaves) * leaf_size],
                 leaf_size,
-                leaves,
+                leaf_start,
+                sub_leaves,
             );
-            debug_assert!(batched);
-            let mut read_level_start = 0usize;
-            let mut read_level_len = num_leaves;
-            let mut local_start = leaf_start;
-            let mut local_len = sub_leaves;
-            while local_len > 1 {
-                let write_level_start = read_level_start + read_level_len;
-                let read = core::slice::from_raw_parts(
-                    base.ptr().add(read_level_start + local_start).cast::<u8>(),
-                    local_len * 32,
-                );
-                let write = core::slice::from_raw_parts_mut(
-                    base.ptr().add(write_level_start + (local_start >> 1)),
-                    local_len >> 1,
-                );
-                blake3_hash_many_parents(read, write);
-                read_level_start = write_level_start;
-                read_level_len >>= 1;
-                local_start >>= 1;
-                local_len >>= 1;
-            }
         }
     };
     // Same P+E chunk queue as the level-by-level leaf/parent passes: the

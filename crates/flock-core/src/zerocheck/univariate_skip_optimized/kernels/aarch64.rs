@@ -656,6 +656,162 @@ pub(crate) unsafe fn accumulate_convert_ab_nomul_seeded_pair16<const U: bool>(
     }
 }
 
+/// Fused 16-lane pair16 sweep over `pair_count` sequential `(even, odd)` chunk
+/// pairs (`2 * pair_count` consecutive 1 KiB chunks in both `ab_band` and
+/// `banks` for one fixed `w` table, where even chunks use rows `2..16` and odd
+/// chunks use rows `0..14`).
+///
+/// Takes typed Rust slices (`noalias` in LLVM IR) so bank stores never alias
+/// `ab_band` or `table_w`, keeps `ab_band` 100% sequential for the hardware
+/// stream prefetcher, and hoists all sixteen table row pointers outside the
+/// chunk loop with zero per-chunk calls, `OnceLock` checks, or `w = 0` bank loads.
+#[inline(never)]
+pub(crate) unsafe fn accumulate_convert_ab_pair16_pairs<const STORE: bool>(
+    ab_band: &[u8],
+    banks: &mut [F128],
+    table_w: &[F128],
+    pair_count: usize,
+) {
+    use core::arch::aarch64::*;
+
+    debug_assert_eq!(table_w.len(), 16 * 256);
+    debug_assert!(ab_band.len() >= pair_count * 2 * 1024);
+    debug_assert!(banks.len() >= pair_count * 2 * 64);
+
+    unsafe {
+        let mut ab_ptr = ab_band.as_ptr();
+        let mut slot = banks.as_mut_ptr() as *mut u8;
+        let tp = table_w.as_ptr() as *const u8;
+        let t0 = tp;
+        let t1 = tp.add(256 * 16);
+        let t2 = tp.add(2 * 256 * 16);
+        let t3 = tp.add(3 * 256 * 16);
+        let t4 = tp.add(4 * 256 * 16);
+        let t5 = tp.add(5 * 256 * 16);
+        let t6 = tp.add(6 * 256 * 16);
+        let t7 = tp.add(7 * 256 * 16);
+        let t8 = tp.add(8 * 256 * 16);
+        let t9 = tp.add(9 * 256 * 16);
+        let t10 = tp.add(10 * 256 * 16);
+        let t11 = tp.add(11 * 256 * 16);
+        let t12 = tp.add(12 * 256 * 16);
+        let t13 = tp.add(13 * 256 * 16);
+        let t14 = tp.add(14 * 256 * 16);
+        let t15 = tp.add(15 * 256 * 16);
+
+        macro_rules! fold8 {
+            ($te:expr, $to:expr, $we:expr, $wo:expr,
+             $x0:ident, $x1:ident, $x2:ident, $x3:ident,
+             $x4:ident, $x5:ident, $x6:ident, $x7:ident) => {
+                $x0 = xor3_u8($x0, ab_ld::<true, 0>($te, $we), ab_ld::<true, 0>($to, $wo));
+                $x1 = xor3_u8($x1, ab_ld::<true, 8>($te, $we), ab_ld::<true, 8>($to, $wo));
+                $x2 = xor3_u8($x2, ab_ld::<true, 16>($te, $we), ab_ld::<true, 16>($to, $wo));
+                $x3 = xor3_u8($x3, ab_ld::<true, 24>($te, $we), ab_ld::<true, 24>($to, $wo));
+                $x4 = xor3_u8($x4, ab_ld::<true, 32>($te, $we), ab_ld::<true, 32>($to, $wo));
+                $x5 = xor3_u8($x5, ab_ld::<true, 40>($te, $we), ab_ld::<true, 40>($to, $wo));
+                $x6 = xor3_u8($x6, ab_ld::<true, 48>($te, $we), ab_ld::<true, 48>($to, $wo));
+                $x7 = xor3_u8($x7, ab_ld::<true, 56>($te, $we), ab_ld::<true, 56>($to, $wo));
+            };
+        }
+        macro_rules! chunk_14 {
+            ($mid:ident, $slot:ident; $r0:expr, $r1:expr, $r2:expr, $r3:expr, $r4:expr, $r5:expr, $r6:expr, $r7:expr, $r8:expr, $r9:expr, $r10:expr, $r11:expr, $r12:expr, $r13:expr) => {{
+                for _ in 0..4 {
+                    let (
+                        mut a0, mut a1, mut a2, mut a3,
+                        mut a4, mut a5, mut a6, mut a7,
+                        mut a8, mut a9, mut a10, mut a11,
+                        mut a12, mut a13, mut a14, mut a15,
+                    );
+                    if STORE {
+                        let (e0, e1) = ab_row_pair::<0>($mid);
+                        let (o0, o1) = ab_row_pair::<1>($mid);
+                        a0 = veorq_u8(ab_ld::<true, 0>($r0, e0), ab_ld::<true, 0>($r1, o0));
+                        a1 = veorq_u8(ab_ld::<true, 8>($r0, e0), ab_ld::<true, 8>($r1, o0));
+                        a2 = veorq_u8(ab_ld::<true, 16>($r0, e0), ab_ld::<true, 16>($r1, o0));
+                        a3 = veorq_u8(ab_ld::<true, 24>($r0, e0), ab_ld::<true, 24>($r1, o0));
+                        a4 = veorq_u8(ab_ld::<true, 32>($r0, e0), ab_ld::<true, 32>($r1, o0));
+                        a5 = veorq_u8(ab_ld::<true, 40>($r0, e0), ab_ld::<true, 40>($r1, o0));
+                        a6 = veorq_u8(ab_ld::<true, 48>($r0, e0), ab_ld::<true, 48>($r1, o0));
+                        a7 = veorq_u8(ab_ld::<true, 56>($r0, e0), ab_ld::<true, 56>($r1, o0));
+                        a8 = veorq_u8(ab_ld::<true, 0>($r0, e1), ab_ld::<true, 0>($r1, o1));
+                        a9 = veorq_u8(ab_ld::<true, 8>($r0, e1), ab_ld::<true, 8>($r1, o1));
+                        a10 = veorq_u8(ab_ld::<true, 16>($r0, e1), ab_ld::<true, 16>($r1, o1));
+                        a11 = veorq_u8(ab_ld::<true, 24>($r0, e1), ab_ld::<true, 24>($r1, o1));
+                        a12 = veorq_u8(ab_ld::<true, 32>($r0, e1), ab_ld::<true, 32>($r1, o1));
+                        a13 = veorq_u8(ab_ld::<true, 40>($r0, e1), ab_ld::<true, 40>($r1, o1));
+                        a14 = veorq_u8(ab_ld::<true, 48>($r0, e1), ab_ld::<true, 48>($r1, o1));
+                        a15 = veorq_u8(ab_ld::<true, 56>($r0, e1), ab_ld::<true, 56>($r1, o1));
+                    } else {
+                        a0 = vld1q_u8($slot);
+                        a1 = vld1q_u8($slot.add(16));
+                        a2 = vld1q_u8($slot.add(32));
+                        a3 = vld1q_u8($slot.add(48));
+                        a4 = vld1q_u8($slot.add(64));
+                        a5 = vld1q_u8($slot.add(80));
+                        a6 = vld1q_u8($slot.add(96));
+                        a7 = vld1q_u8($slot.add(112));
+                        a8 = vld1q_u8($slot.add(128));
+                        a9 = vld1q_u8($slot.add(144));
+                        a10 = vld1q_u8($slot.add(160));
+                        a11 = vld1q_u8($slot.add(176));
+                        a12 = vld1q_u8($slot.add(192));
+                        a13 = vld1q_u8($slot.add(208));
+                        a14 = vld1q_u8($slot.add(224));
+                        a15 = vld1q_u8($slot.add(240));
+                        let (e0, e1) = ab_row_pair::<0>($mid);
+                        let (o0, o1) = ab_row_pair::<1>($mid);
+                        fold8!($r0, $r1, e0, o0, a0, a1, a2, a3, a4, a5, a6, a7);
+                        fold8!($r0, $r1, e1, o1, a8, a9, a10, a11, a12, a13, a14, a15);
+                    }
+                    macro_rules! pair {
+                        ($e:literal, $o:literal, $te:expr, $to:expr) => {{
+                            let (e0, e1) = ab_row_pair::<$e>($mid);
+                            let (o0, o1) = ab_row_pair::<$o>($mid);
+                            fold8!($te, $to, e0, o0, a0, a1, a2, a3, a4, a5, a6, a7);
+                            fold8!($te, $to, e1, o1, a8, a9, a10, a11, a12, a13, a14, a15);
+                        }};
+                    }
+                    pair!(2, 3, $r2, $r3);
+                    pair!(4, 5, $r4, $r5);
+                    pair!(6, 7, $r6, $r7);
+                    pair!(8, 9, $r8, $r9);
+                    pair!(10, 11, $r10, $r11);
+                    pair!(12, 13, $r12, $r13);
+
+                    vst1q_u8($slot, a0);
+                    vst1q_u8($slot.add(16), a1);
+                    vst1q_u8($slot.add(32), a2);
+                    vst1q_u8($slot.add(48), a3);
+                    vst1q_u8($slot.add(64), a4);
+                    vst1q_u8($slot.add(80), a5);
+                    vst1q_u8($slot.add(96), a6);
+                    vst1q_u8($slot.add(112), a7);
+                    vst1q_u8($slot.add(128), a8);
+                    vst1q_u8($slot.add(144), a9);
+                    vst1q_u8($slot.add(160), a10);
+                    vst1q_u8($slot.add(176), a11);
+                    vst1q_u8($slot.add(192), a12);
+                    vst1q_u8($slot.add(208), a13);
+                    vst1q_u8($slot.add(224), a14);
+                    vst1q_u8($slot.add(240), a15);
+                    $mid = $mid.add(16);
+                    $slot = $slot.add(256);
+                }
+            }};
+        }
+
+        for _ in 0..pair_count {
+            // Even chunk: rows 2..16 (`mid` starts at row 2 + 7 = 9 -> +576 B).
+            let mut mid_e = ab_ptr.add(9 * 64);
+            chunk_14!(mid_e, slot; t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15);
+            // Odd chunk (+1024 B): rows 0..14 (`mid` starts at row 0 + 7 = 7 -> +1024 + 448 B).
+            let mut mid_o = ab_ptr.add(1024 + 7 * 64);
+            chunk_14!(mid_o, slot; t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13);
+            ab_ptr = ab_ptr.add(2 * 1024);
+        }
+    }
+}
+
 /// Eight α-free single-bit-`K` C banks, NEON — straight off the packed witness.
 ///
 /// Three phases, no multiplies, no convert-table gathers, and **no per-`b_med`

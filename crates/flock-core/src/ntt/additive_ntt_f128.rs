@@ -1020,6 +1020,157 @@ impl AdditiveNttF128 {
         );
     }
 
+    /// Single-pass per-block from-message radix-8 + deep subtree + chunk callback
+    /// for small-to-medium recursive shapes (`num_ntts == 8`, `start_layer + 3 <= log_d`,
+    /// `blocks_per_job` dividing `1 << start_layer`).
+    ///
+    /// Every layer `>= start_layer` stays inside its `start_layer` outer block, so each
+    /// job reads the compact `msg`, computes its blocks with cache-allocating radix-8
+    /// stores, immediately finishes the remaining deep layers while L1D-hot, and fires
+    /// `finish_chunk(offset, chunk)` for the contiguous `blocks_per_job`-block span.
+    pub(crate) fn forward_transform_interleaved_from_message_fused3_per_block_and_then<F>(
+        &self,
+        msg: &[F128],
+        data: &mut [F128],
+        num_ntts: usize,
+        start_layer: usize,
+        blocks_per_job: usize,
+        finish_chunk: F,
+    ) where
+        F: Fn(usize, &[F128]) + Sync + Send,
+    {
+        let log_d = log2_pow2(data.len() / num_ntts);
+        assert_eq!(num_ntts, 8);
+        assert!(start_layer + 3 <= log_d);
+        assert_eq!(data.len(), msg.len() << start_layer);
+        let num_blocks = 1usize << start_layer;
+        assert!(blocks_per_job.is_power_of_two() && num_blocks.is_multiple_of(blocks_per_job));
+        let block_positions = 1usize << (log_d - start_layer);
+        let block_elems = block_positions * num_ntts;
+        let eighth = block_positions >> 3;
+        assert_eq!(msg.len(), block_elems);
+        let n_jobs = num_blocks / blocks_per_job;
+        let job_elems = blocks_per_job * block_elems;
+        let src = msg.as_ptr() as usize;
+        let dst = crate::epool::SyncPtr(data.as_mut_ptr());
+        let run_job = |job: usize| {
+            let base_block = job * blocks_per_job;
+            for b_off in 0..blocks_per_job {
+                let block = base_block + b_off;
+                let mut tw = [F128 { lo: 0, hi: 0 }; 7];
+                tw[0] = self.twiddle(start_layer, block);
+                for s in 0..2 {
+                    tw[1 + s] = self.twiddle(start_layer + 1, 2 * block + s);
+                }
+                for s in 0..4 {
+                    tw[3 + s] = self.twiddle(start_layer + 2, 4 * block + s);
+                }
+                // SAFETY: each `job` exclusively owns `blocks_per_job` contiguous
+                // blocks of `data`, while `msg` is read-only across all jobs.
+                let block_slice = unsafe {
+                    let dst_block = dst.ptr().add(block * block_elems);
+                    if block == 0 {
+                        kernels::butterfly_fused_3layer_zero_root_from_src_rows_cached(
+                            src as *const F128,
+                            dst_block,
+                            eighth,
+                            num_ntts,
+                            0,
+                            eighth,
+                            &tw,
+                        );
+                    } else {
+                        kernels::butterfly_fused_3layer_from_src_rows_cached(
+                            src as *const F128,
+                            dst_block,
+                            eighth,
+                            num_ntts,
+                            0,
+                            eighth,
+                            &tw,
+                        );
+                    }
+                    std::slice::from_raw_parts_mut(dst_block, block_elems)
+                };
+                self.forward_transform_interleaved_deep_subtree(
+                    block_slice,
+                    num_ntts,
+                    start_layer + 3,
+                    start_layer,
+                    log_d,
+                    block,
+                );
+            }
+            // SAFETY: all `blocks_per_job` blocks owned by `job` are finalized.
+            let job_slice = unsafe {
+                std::slice::from_raw_parts(dst.ptr().add(job * job_elems), job_elems)
+            };
+            finish_chunk(job * job_elems, job_slice);
+        };
+        crate::epool::run_caller_first_chunks(n_jobs, &run_job);
+    }
+
+    /// Single-pass half-block from-message fused 3-layer + deep subtree + chunk
+    /// callback (`2 << start_layer` independent 64 KiB jobs across P+E cores for
+    /// L3 `(10, 3, 4)` so every job stays inside E-core 64 KiB L1D and eliminates
+    /// the 16-block / 10-P-core tail imbalance).
+    pub(crate) fn forward_transform_interleaved_from_message_half_fused3_and_then<F>(
+        &self,
+        msg: &[F128],
+        data: &mut [F128],
+        num_ntts: usize,
+        start_layer: usize,
+        finish_chunk: F,
+    ) where
+        F: Fn(usize, &[F128]) + Sync + Send,
+    {
+        let log_d = log2_pow2(data.len() / num_ntts);
+        assert_eq!(num_ntts, 8);
+        assert!(start_layer + 3 <= log_d);
+        assert_eq!(data.len(), msg.len() << start_layer);
+        let n_jobs = 1usize << (start_layer + 1);
+        let half_positions = 1usize << (log_d - start_layer - 1);
+        let half_elems = half_positions * num_ntts;
+        let stride = half_elems >> 2;
+        assert_eq!(msg.len(), 2 * half_elems);
+        let src = msg.as_ptr() as usize;
+        let dst = crate::epool::SyncPtr(data.as_mut_ptr());
+        let run_job = |job: usize| {
+            let block = job >> 1;
+            let half_idx = job & 1;
+            let tw0 = self.twiddle(start_layer, block);
+            let c = if half_idx == 0 { tw0 } else { tw0 + F128::ONE };
+            let t1 = self.twiddle(start_layer + 1, job);
+            let t2a = self.twiddle(start_layer + 2, 2 * job);
+            let t2b = self.twiddle(start_layer + 2, 2 * job + 1);
+            // SAFETY: each `job` exclusively owns its `half_elems` slice of `data`,
+            // while `msg` is read-only across all jobs.
+            let half_slice = unsafe {
+                let dst_half = dst.ptr().add(job * half_elems);
+                kernels::butterfly_fused_3layer_half_from_src_cached(
+                    src as *const F128,
+                    dst_half,
+                    stride,
+                    c,
+                    t1,
+                    t2a,
+                    t2b,
+                );
+                std::slice::from_raw_parts_mut(dst_half, half_elems)
+            };
+            self.forward_transform_interleaved_deep_subtree(
+                half_slice,
+                num_ntts,
+                start_layer + 3,
+                start_layer + 1,
+                log_d,
+                job,
+            );
+            finish_chunk(job * half_elems, half_slice);
+        };
+        crate::epool::run_caller_first_chunks(n_jobs, &run_job);
+    }
+
     fn forward_transform_interleaved_from_message_fused3_with_helper(
         &self,
         msg: &[F128],
@@ -2159,16 +2310,18 @@ impl AdditiveNttF128 {
     ) where
         F: Fn(usize, &[F128]) + Sync + Send,
     {
-        const N_TOP: usize = 5;
-
         let log_d = log2_pow2(data.len() / num_ntts);
         debug_assert!(
             matches!((log_d, num_ntts, start_layer), (18, 8, 5) | (16, 8, 6)),
             "recursive deep helper only serves the L1/L2 ranked shapes"
         );
-        let sub_size_positions = 1usize << (log_d - N_TOP);
+        // L2 enters at layer 6, where 2^6 = 64 independent 128 KiB (1024-leaf)
+        // sub-transforms already exist — matching L1D capacity and sub_log=10
+        // Merkle subtrees while halving E-core tail latency. L1 stays at 2^5.
+        let n_top: usize = if log_d == 16 && start_layer == 6 { 6 } else { 5 };
+        let sub_size_positions = 1usize << (log_d - n_top);
         let sub_bytes = sub_size_positions * num_ntts;
-        let num_subs = 1usize << N_TOP;
+        let num_subs = 1usize << n_top;
         debug_assert_eq!(data.len(), num_subs * sub_bytes);
 
         let base = crate::epool::SyncPtr(data.as_mut_ptr());
@@ -2197,7 +2350,7 @@ impl AdditiveNttF128 {
                         std::slice::from_raw_parts_mut(base.ptr().add(job * sub_bytes), sub_bytes)
                     };
                     self.forward_transform_interleaved_deep_subtree(
-                        sub_data, num_ntts, start_layer, N_TOP, log_d, job,
+                        sub_data, num_ntts, start_layer, n_top, log_d, job,
                     );
                     finish_chunk(job * sub_bytes, sub_data);
                     return;
@@ -2220,7 +2373,7 @@ impl AdditiveNttF128 {
                         lo,
                         num_ntts,
                         start_layer + 1,
-                        N_TOP + 1,
+                        n_top + 1,
                         log_d,
                         2 * sub_idx,
                     );
@@ -2247,7 +2400,7 @@ impl AdditiveNttF128 {
                         hi,
                         num_ntts,
                         start_layer + 1,
-                        N_TOP + 1,
+                        n_top + 1,
                         log_d,
                         2 * sub_idx + 1,
                     );
@@ -2268,7 +2421,7 @@ impl AdditiveNttF128 {
                 sub_data,
                 num_ntts,
                 start_layer,
-                N_TOP,
+                n_top,
                 log_d,
                 sub_idx,
             );
@@ -3295,16 +3448,11 @@ fn butterfly_interleaved_fused_2layer_low_twiddles_rows_seq(
     let (top_half, bot_half) = block.split_at_mut(2 * stride);
     let (q1, q2) = top_half.split_at_mut(stride);
     let (q3, q4) = bot_half.split_at_mut(stride);
-    for (((row_a, row_b), row_c), row_d) in q1
-        .chunks_exact_mut(num_ntts)
-        .zip(q2.chunks_exact_mut(num_ntts))
-        .zip(q3.chunks_exact_mut(num_ntts))
-        .zip(q4.chunks_exact_mut(num_ntts))
-    {
-        kernels::butterfly_fused_2layer_low_twiddles(
-            row_a, row_b, row_c, row_d, t_outer, t_inner_a, t_inner_b,
-        );
-    }
+    // All `quarter` rows share identical twiddles and have no odd tail, so the
+    // four quarters form one contiguous `stride`-element pass per quarter.
+    kernels::butterfly_fused_2layer_low_twiddles(
+        q1, q2, q3, q4, t_outer, t_inner_a, t_inner_b,
+    );
 }
 
 /// Butterfly one block of an interleaved (SoA) buffer with shared twiddle.

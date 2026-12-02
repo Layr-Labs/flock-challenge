@@ -1545,7 +1545,7 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_pieces7<
     head_b: F128,
 ) -> bool {
     unsafe {
-        fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, true, true, XB, false>(
+        fold2_compact_and_round45_chunk_neon_8_fused_r1::<true, true, true, XB, XB>(
             table7, rho2, anchors, deltas, a_out, b_out, eq_prep, out_pairs, degen, out, bpack,
             tail_compact, head_compact, head_b,
         )
@@ -3512,10 +3512,6 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_impl<const F7: bool, con
         }
     }
 }
-
-/// [`fold_round2_compact_chunk_neon_lookahead_8_xb_impl`] through the
-/// seven-piece table at `table7` when it is non-null, else through the byte
-/// banks at `table_data`.
 ///
 /// # Safety
 /// As [`fold_round2_compact_chunk_neon_lookahead_8_xb_impl`]; a non-null
@@ -6022,6 +6018,342 @@ unsafe fn mul_prep_q(
 /// == v` for every `v`.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 #[target_feature(enable = "aes")]
+/// Ranked fast-path specialization of [`fold2_compact_and_round45_chunk_neon_8_fused_r1`]
+/// for `(DEAD_TAIL=true, PACK=true, XB=true, ONE_SKIP=true, allfused=true,
+/// head_b_one=true, bpack=true, tail_compact=true, head_compact=true, degen=true,
+/// static_one_tail=true)`.
+///
+/// Eliminates all 7 runtime mode flags, the dead non-XB accumulator (`acc`) and
+/// `stage_b`, and all per-lane `degen`/`b_flat`/`bpack` branch diamonds inside the
+/// 11 interior dense groups (`local = 2..8` and `9..14`), running them in one tight
+/// branch-free loop. Bit-exact with the general path because `table_r1[..][0] == 0`
+/// and `mul_prep86_xor1_q` is exact on zero deltas.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[target_feature(enable = "aes")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked<const F7: bool>(
+    table_r1: *const u8,
+    rho2: F128,
+    anchors0: *const F128,
+    deltas0: *const u8,
+    a_out: *mut F128,
+    b_out: *mut F128,
+    eq_prep: *const F128,
+    out_pairs: usize,
+    out: *mut F128,
+) -> bool {
+    use core::arch::aarch64::*;
+
+    #[inline(always)]
+    unsafe fn store_pair_nt_off<const OFF: usize>(dst: *mut F128, x: uint64x2_t, y: uint64x2_t) {
+        unsafe {
+            core::arch::asm!(
+                "stnp {x:q}, {y:q}, [{dst}, #{off}]",
+                dst = in(reg) dst,
+                x = in(vreg) x,
+                y = in(vreg) y,
+                off = const OFF,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    unsafe {
+        let zero = vdupq_n_u64(0);
+        let k86 = vdupq_n_u64(0x86);
+        let k87 = vdupq_n_u64(0x87);
+        let one_q = core::mem::transmute::<F128, uint64x2_t>(F128::ONE);
+        let rho2_q = core::mem::transmute::<F128, uint64x2_t>(rho2);
+        let (rho2_p0, rho2_p1) = crate::field::gf2_128::aarch64::const_prep(rho2_q);
+
+        let mut sums = LookaheadTriAcc::zero();
+        let mut stage_a = [zero; 4];
+        let mut b_ok = true;
+
+        debug_assert!(out_pairs >= 2 && out_pairs.is_multiple_of(2));
+        let n5 = out_pairs / 2;
+        debug_assert!(n5.is_multiple_of(16) && (n5 / 16).is_multiple_of(PACK_BLOCKS));
+
+        macro_rules! k_xb_flush {
+            ($wacc:expr, $wf:expr) => {{
+                let lambda = vld1q_u64(eq_prep.add(2 * ($wf) + 1).cast::<u64>());
+                let lambda_sw = swap_halves_q(lambda);
+                for (sum, w) in sums.0.iter_mut().zip($wacc.0.iter()) {
+                    let v = reduce_tri_binius_xor_q(w.ll, w.cross, w.hh, zero);
+                    tri_acc_sw(sum, lambda, lambda_sw, v);
+                }
+            }};
+        }
+
+        macro_rules! fold_lane_dense {
+            ($anchors:expr, $deltas:expr, $g:expr) => {{
+                let g = $g;
+                let ap = $anchors.add(4 * g).cast::<u64>();
+                let dp = $deltas.add(32 * g);
+                let anc_a0 = vld1q_u64(ap);
+                let anc_b0 = vld1q_u64(ap.add(2));
+                let anc_a1 = vld1q_u64(ap.add(4));
+                let anc_b1 = vld1q_u64(ap.add(6));
+                let da0 = u64::from_le(core::ptr::read_unaligned(dp.cast::<u64>()));
+                let db0 = u64::from_le(core::ptr::read_unaligned(dp.add(8).cast::<u64>()));
+                let da1 = u64::from_le(core::ptr::read_unaligned(dp.add(16).cast::<u64>()));
+                let db1 = u64::from_le(core::ptr::read_unaligned(dp.add(24).cast::<u64>()));
+                let xa0 = lookup8_acc_g::<F7>(table_r1, da0, anc_a0);
+                let xa1 = lookup8_acc_g::<F7>(table_r1, da1, anc_a1);
+                let av = mul_prep86_xor1_q(rho2_p0, rho2_p1, veorq_u64(xa0, xa1), k86, xa0);
+                let xb0 = lookup8_acc_g::<F7>(table_r1, db0, anc_b0);
+                let xb1 = lookup8_acc_g::<F7>(table_r1, db1, anc_b1);
+                let bv = mul_prep86_xor1_q(rho2_p0, rho2_p1, veorq_u64(xb0, xb1), k86, xb0);
+                (av, bv)
+            }};
+        }
+
+        macro_rules! acc8_tri {
+            ($wacc:expr, $a0:expr, $a1:expr, $a2:expr, $a3:expr, $b0:expr, $b1:expr, $b2:expr, $b3:expr) => {{
+                tri_acc_q(&mut $wacc.0[0], $a1, $b1);
+                tri_acc_q(&mut $wacc.0[1], veorq_u64($a0, $a1), veorq_u64($b0, $b1));
+                tri_acc_q(&mut $wacc.0[2], $a3, $b3);
+                tri_acc_q(&mut $wacc.0[3], veorq_u64($a2, $a3), veorq_u64($b2, $b3));
+                tri_acc_q(&mut $wacc.0[4], $a2, $b2);
+                let (e_aw, e_b) = (veorq_u64($a0, $a2), veorq_u64($b0, $b2));
+                let (o_aw, o_b) = (veorq_u64($a1, $a3), veorq_u64($b1, $b3));
+                tri_acc_q(&mut $wacc.0[5], e_aw, e_b);
+                tri_acc_q(&mut $wacc.0[6], o_aw, o_b);
+                tri_acc_q(&mut $wacc.0[7], veorq_u64(e_aw, o_aw), veorq_u64(e_b, o_b));
+            }};
+        }
+
+        for blk in 0..n5 / 16 {
+            let t0 = 16 * blk;
+            let o0 = PACK_SUPER * (blk / PACK_BLOCKS) + 60 * (blk % PACK_BLOCKS);
+            let b_main = b_out.add(B_PACK_BLOCK * blk);
+            let anchors = anchors0.wrapping_sub(HC_ANCHOR_GAP * blk + HC_ANCHOR_SHIFT);
+            let deltas = deltas0.wrapping_sub(HC_DELTA_GAP * blk + HC_DELTA_SHIFT);
+            let head_a = anchors0.add(HC_ANCHORS_PER_BLOCK * blk);
+            let head_d = deltas0.add(HC_DELTA_BYTES_PER_BLOCK * blk);
+
+            // Group 0 (`t = t0`, head_b == ONE).
+            macro_rules! fold_head_a {
+                ($gi:literal) => {{
+                    let hp = head_a.add(2 * $gi).cast::<u64>();
+                    let hd = head_d.add(16 * $gi);
+                    let xa0 = lookup8_acc_g::<F7>(
+                        table_r1,
+                        u64::from_le(core::ptr::read_unaligned(hd.cast::<u64>())),
+                        vld1q_u64(hp),
+                    );
+                    let xa1 = lookup8_acc_g::<F7>(
+                        table_r1,
+                        u64::from_le(core::ptr::read_unaligned(hd.add(8).cast::<u64>())),
+                        vld1q_u64(hp.add(2)),
+                    );
+                    mul_prep86_xor1_q(rho2_p0, rho2_p1, veorq_u64(xa0, xa1), k86, xa0)
+                }};
+            }
+            let (a0, a1) = (fold_head_a!(0), fold_head_a!(1));
+            let ao0 = a_out.add(o0);
+            store_pair_nt_off::<0>(ao0, a0, a1);
+            let (a2, a3) = (fold_head_a!(2), fold_head_a!(3));
+            store_pair_nt_off::<32>(ao0, a2, a3);
+            let mut wacc = LookaheadTriAcc::zero();
+            (wacc.0[0].ll, wacc.0[2].ll, wacc.0[4].ll) = (a1, a3, a2);
+            let mut xb_q = vdupq_n_u64(4);
+
+            // Group 1 (`t = t0 + 1`, pair 8: `db0 == 0` on lane 0; lanes 1..3 branch-free).
+            {
+                let g0 = 4 * (t0 + 1);
+                let ap = anchors.add(4 * g0).cast::<u64>();
+                let dp = deltas.add(32 * g0);
+                let anc_a0 = vld1q_u64(ap);
+                let anc_b0 = vld1q_u64(ap.add(2));
+                let anc_a1 = vld1q_u64(ap.add(4));
+                let anc_b1 = vld1q_u64(ap.add(6));
+                let da0 = u64::from_le(core::ptr::read_unaligned(dp.cast::<u64>()));
+                let db0 = u64::from_le(core::ptr::read_unaligned(dp.add(8).cast::<u64>()));
+                let da1 = u64::from_le(core::ptr::read_unaligned(dp.add(16).cast::<u64>()));
+                let db1 = u64::from_le(core::ptr::read_unaligned(dp.add(24).cast::<u64>()));
+                let xa0 = lookup8_acc_g::<F7>(table_r1, da0, anc_a0);
+                let xa1 = lookup8_acc_g::<F7>(table_r1, da1, anc_a1);
+                let a0 = mul_prep86_xor1_q(rho2_p0, rho2_p1, veorq_u64(xa0, xa1), k86, xa0);
+                let xb0 = if db0 == 0 {
+                    anc_b0
+                } else {
+                    lookup8_acc_g::<F7>(table_r1, db0, anc_b0)
+                };
+                let xb1 = lookup8_acc_g::<F7>(table_r1, db1, anc_b1);
+                let b0 = mul_prep86_xor1_q(rho2_p0, rho2_p1, veorq_u64(xb0, xb1), k86, xb0);
+                let (a1, b1) = fold_lane_dense!(anchors, deltas, g0 + 1);
+                let ao = a_out.add(o0 + 4);
+                store_pair_nt_off::<0>(ao, a0, a1);
+                store_pair_nt_off::<0>(b_main, b0, b1);
+                let (a2, b2) = fold_lane_dense!(anchors, deltas, g0 + 2);
+                let (a3, b3) = fold_lane_dense!(anchors, deltas, g0 + 3);
+                store_pair_nt_off::<32>(ao, a2, a3);
+                store_pair_nt_off::<32>(b_main, b2, b3);
+                let a0 = mul_xb_q(a0, xb_q, k87);
+                let a1 = mul_xb_q(a1, xb_q, k87);
+                let a2 = mul_xb_q(a2, xb_q, k87);
+                let a3 = mul_xb_q(a3, xb_q, k87);
+                acc8_tri!(wacc, a0, a1, a2, a3, b0, b1, b2, b3);
+                xb_q = vshlq_n_u64::<2>(xb_q);
+            }
+
+            // Shared branch-free dense loop for Window 0 (`2..8`) and Window 1 (`9..14`).
+            let mut local = 2usize;
+            for win in 0..2usize {
+                if win == 1 {
+                    // Group 8 (`t = t0 + 8`, Window 1 first: `xb_q == 1` skipped, `tri_set_q`).
+                    let g0 = 4 * (t0 + 8);
+                    let (a0, b0) = fold_lane_dense!(anchors, deltas, g0);
+                    let (a1, b1) = fold_lane_dense!(anchors, deltas, g0 + 1);
+                    let ao = a_out.add(o0 + 32);
+                    let bo = b_main.add(28);
+                    store_pair_nt_off::<0>(ao, a0, a1);
+                    store_pair_nt_off::<0>(bo, b0, b1);
+                    let (a2, b2) = fold_lane_dense!(anchors, deltas, g0 + 2);
+                    let (a3, b3) = fold_lane_dense!(anchors, deltas, g0 + 3);
+                    store_pair_nt_off::<32>(ao, a2, a3);
+                    store_pair_nt_off::<32>(bo, b2, b3);
+                    tri_set_q(&mut wacc.0[0], a1, b1);
+                    tri_set_q(&mut wacc.0[1], veorq_u64(a0, a1), veorq_u64(b0, b1));
+                    tri_set_q(&mut wacc.0[2], a3, b3);
+                    tri_set_q(&mut wacc.0[3], veorq_u64(a2, a3), veorq_u64(b2, b3));
+                    tri_set_q(&mut wacc.0[4], a2, b2);
+                    let (e_aw, e_b) = (veorq_u64(a0, a2), veorq_u64(b0, b2));
+                    let (o_aw, o_b) = (veorq_u64(a1, a3), veorq_u64(b1, b3));
+                    tri_set_q(&mut wacc.0[5], e_aw, e_b);
+                    tri_set_q(&mut wacc.0[6], o_aw, o_b);
+                    tri_set_q(&mut wacc.0[7], veorq_u64(e_aw, o_aw), veorq_u64(e_b, o_b));
+                    xb_q = vdupq_n_u64(4);
+                    local = 9;
+                }
+                let end = if win == 0 { 8usize } else { 14usize };
+                while local < end {
+                    let g0 = 4 * (t0 + local);
+                    let ao = a_out.add(o0 + 4 * local);
+                    let bo = b_main.add(4 * local - 4);
+                    let (a0, b0) = fold_lane_dense!(anchors, deltas, g0);
+                    let (a1, b1) = fold_lane_dense!(anchors, deltas, g0 + 1);
+                    store_pair_nt_off::<0>(ao, a0, a1);
+                    store_pair_nt_off::<0>(bo, b0, b1);
+                    let (a2, b2) = fold_lane_dense!(anchors, deltas, g0 + 2);
+                    let (a3, b3) = fold_lane_dense!(anchors, deltas, g0 + 3);
+                    store_pair_nt_off::<32>(ao, a2, a3);
+                    store_pair_nt_off::<32>(bo, b2, b3);
+                    let a0 = mul_xb_q(a0, xb_q, k87);
+                    let a1 = mul_xb_q(a1, xb_q, k87);
+                    let a2 = mul_xb_q(a2, xb_q, k87);
+                    let a3 = mul_xb_q(a3, xb_q, k87);
+                    acc8_tri!(wacc, a0, a1, a2, a3, b0, b1, b2, b3);
+                    xb_q = vshlq_n_u64::<2>(xb_q);
+                    local += 1;
+                }
+                if win == 0 {
+                    k_xb_flush!(wacc, t0);
+                }
+            }
+
+            // Group 14 (`t = t0 + 14`, lane 59 is `b3 == ONE`, save `b58 = b2`).
+            let b58;
+            {
+                let g0 = 4 * (t0 + 14);
+                let ao = a_out.add(o0 + 56);
+                let bo = b_main.add(52);
+                let (a0, b0) = fold_lane_dense!(anchors, deltas, g0);
+                let (a1, b1) = fold_lane_dense!(anchors, deltas, g0 + 1);
+                store_pair_nt_off::<0>(ao, a0, a1);
+                store_pair_nt_off::<0>(bo, b0, b1);
+                let (a2, b2) = fold_lane_dense!(anchors, deltas, g0 + 2);
+                // Lane 3 (`g = 4*t0 + 59`): `b3` is static 1 on the ranked BLAKE3 witness.
+                let g3 = g0 + 3;
+                let ap = anchors.add(4 * g3).cast::<u64>();
+                let dp = deltas.add(32 * g3);
+                let anc_a0 = vld1q_u64(ap);
+                let anc_b0 = vld1q_u64(ap.add(2));
+                let anc_a1 = vld1q_u64(ap.add(4));
+                let anc_b1 = vld1q_u64(ap.add(6));
+                let da0 = u64::from_le(core::ptr::read_unaligned(dp.cast::<u64>()));
+                let db0 = u64::from_le(core::ptr::read_unaligned(dp.add(8).cast::<u64>()));
+                let da1 = u64::from_le(core::ptr::read_unaligned(dp.add(16).cast::<u64>()));
+                let db1 = u64::from_le(core::ptr::read_unaligned(dp.add(24).cast::<u64>()));
+                let xa0 = lookup8_acc_g::<F7>(table_r1, da0, anc_a0);
+                let xa1 = lookup8_acc_g::<F7>(table_r1, da1, anc_a1);
+                let a3 = mul_prep86_xor1_q(rho2_p0, rho2_p1, veorq_u64(xa0, xa1), k86, xa0);
+                let b3 = if (db0 | db1) == 0 {
+                    let bd = veorq_u64(anc_b0, anc_b1);
+                    if is_zero_q(bd) {
+                        anc_b0
+                    } else {
+                        mul_prep86_xor1_q(rho2_p0, rho2_p1, bd, k86, anc_b0)
+                    }
+                } else {
+                    let xb0 = lookup8_acc_g::<F7>(table_r1, db0, anc_b0);
+                    let xb1 = lookup8_acc_g::<F7>(table_r1, db1, anc_b1);
+                    mul_prep86_xor1_q(rho2_p0, rho2_p1, veorq_u64(xb0, xb1), k86, xb0)
+                };
+                store_pair_nt_off::<32>(ao, a2, a3);
+                b58 = b2;
+                b_ok &= is_zero_q(veorq_u64(b3, one_q));
+                let a0 = mul_xb_q(a0, xb_q, k87);
+                let a1 = mul_xb_q(a1, xb_q, k87);
+                let a2 = mul_xb_q(a2, xb_q, k87);
+                let a3 = mul_xb_q(a3, xb_q, k87);
+                tri_acc_q(&mut wacc.0[0], a1, b1);
+                tri_acc_q(&mut wacc.0[1], veorq_u64(a0, a1), veorq_u64(b0, b1));
+                wacc.0[2].ll = veorq_u64(wacc.0[2].ll, a3);
+                tri_acc_q(&mut wacc.0[3], veorq_u64(a2, a3), veorq_u64(b2, b3));
+                tri_acc_q(&mut wacc.0[4], a2, b2);
+                let (e_aw, e_b) = (veorq_u64(a0, a2), veorq_u64(b0, b2));
+                let (o_aw, o_b) = (veorq_u64(a1, a3), veorq_u64(b1, b3));
+                tri_acc_q(&mut wacc.0[5], e_aw, e_b);
+                tri_acc_q(&mut wacc.0[6], o_aw, o_b);
+                tri_acc_q(&mut wacc.0[7], veorq_u64(e_aw, o_aw), veorq_u64(e_b, o_b));
+                xb_q = vshlq_n_u64::<2>(xb_q);
+            }
+
+            // Group 15 (`t = t0 + 15`, output 60 only).
+            {
+                let g = 4 * (t0 + 15);
+                let ap = anchors.add(4 * g).cast::<u64>();
+                let anc_a0 = vld1q_u64(ap);
+                let anc_b0 = vld1q_u64(ap.add(2));
+                let dp = deltas.add(32 * g);
+                let da0 = u64::from_le(core::ptr::read_unaligned(dp.cast::<u64>()));
+                let db0 = u64::from_le(core::ptr::read_unaligned(dp.add(8).cast::<u64>()));
+                let xa0 = lookup8_acc_g::<F7>(table_r1, da0, anc_a0);
+                let xb0 = lookup8_acc_g::<F7>(table_r1, db0, anc_b0);
+                let av0 = mul_prep86_xor1_q(rho2_p0, rho2_p1, xa0, k86, xa0);
+                let bv0 = mul_prep86_xor1_q(rho2_p0, rho2_p1, xb0, k86, xb0);
+                let slot = blk % PACK_BLOCKS;
+                stage_a[slot] = av0;
+                store_pair_nt_off::<0>(b_main.add(B_PACK_BLOCK - 2), b58, bv0);
+                if slot == PACK_BLOCKS - 1 {
+                    let line = PACK_SUPER * (blk / PACK_BLOCKS) + 60 * PACK_BLOCKS;
+                    let sa = a_out.add(line);
+                    store_pair_nt_off::<0>(sa, stage_a[0], stage_a[1]);
+                    store_pair_nt_off::<32>(sa, stage_a[2], stage_a[3]);
+                }
+                let a0w = mul_xb_q(av0, xb_q, k87);
+                let (ll, cross, hh) = clmul_products_q(a0w, bv0);
+                for slot in [1usize, 5, 7] {
+                    let t = &mut wacc.0[slot];
+                    t.ll = veorq_u64(t.ll, ll);
+                    t.cross = veorq_u64(t.cross, cross);
+                    t.hh = veorq_u64(t.hh, hh);
+                }
+                k_xb_flush!(wacc, t0 + 8);
+            }
+        }
+
+        let reduced = sums.reduce();
+        for (k, v) in reduced.into_iter().enumerate() {
+            *out.add(k) = v;
+        }
+        b_ok
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 // `b58` is assigned in groups of non-PACK instances that never read it.
 #[allow(unused_assignments)]
@@ -6049,6 +6381,25 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
 ) -> bool {
     const { assert!(DEAD_TAIL || !PACK) };
     const { assert!(XB || !ONE_SKIP) };
+    if DEAD_TAIL
+        && PACK
+        && XB
+        && ONE_SKIP
+        && bpack
+        && tail_compact
+        && head_compact
+        && degen
+        && head_b == F128::ONE
+        && zc_k_allfused_enabled()
+        && zc_static_one_tail_enabled()
+        && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_K_RANKED_SPEC").is_none())
+    {
+        return unsafe {
+            fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked::<F7>(
+                table_r1, rho2, anchors, deltas, a_out, b_out, eq_prep, out_pairs, out,
+            )
+        };
+    }
     use core::arch::aarch64::*;
 
     #[inline(always)]

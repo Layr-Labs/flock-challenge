@@ -151,11 +151,6 @@ pub unsafe fn transpose_8_row_pairs_to_regs(
 ) -> [core::arch::aarch64::uint8x16_t; 4] {
     use core::arch::aarch64::*;
 
-    // Output byte 8c + t comes from row t (register t / 2, half t % 2), byte c.
-    const IDX0: [u8; 16] = [0, 8, 16, 24, 32, 40, 48, 56, 1, 9, 17, 25, 33, 41, 49, 57];
-    const IDX1: [u8; 16] = [2, 10, 18, 26, 34, 42, 50, 58, 3, 11, 19, 27, 35, 43, 51, 59];
-    const IDX2: [u8; 16] = [4, 12, 20, 28, 36, 44, 52, 60, 5, 13, 21, 29, 37, 45, 53, 61];
-    const IDX3: [u8; 16] = [6, 14, 22, 30, 38, 46, 54, 62, 7, 15, 23, 31, 39, 47, 55, 63];
     // Distance 1: the low half keeps bits 0x55 and takes the high half's row
     // shifted up one; the high half keeps 0xAA and takes the low row shifted
     // down one (a negative per-byte shift count shifts right).
@@ -197,12 +192,23 @@ pub unsafe fn transpose_8_row_pairs_to_regs(
         let c45 = swap1(b45, keep1, shift1);
         let c67 = swap1(b67, keep1, shift1);
 
-        let rows = uint8x16x4_t(c01, c23, c45, c67);
+        // Pure 1-uop zip1/zip2 8x8 byte transpose (replaces 4 x 4-reg vqtbl4q_u8
+        // and eliminates 4 index constant registers and consecutive-reg moves).
+        let d02 = vzip1q_u8(c01, c23);
+        let d13 = vzip2q_u8(c01, c23);
+        let d46 = vzip1q_u8(c45, c67);
+        let d57 = vzip2q_u8(c45, c67);
+
+        let e0 = vreinterpretq_u32_u8(vzip1q_u8(d02, d13));
+        let e1 = vreinterpretq_u32_u8(vzip2q_u8(d02, d13));
+        let e2 = vreinterpretq_u32_u8(vzip1q_u8(d46, d57));
+        let e3 = vreinterpretq_u32_u8(vzip2q_u8(d46, d57));
+
         [
-            vqtbl4q_u8(rows, vld1q_u8(IDX0.as_ptr())),
-            vqtbl4q_u8(rows, vld1q_u8(IDX1.as_ptr())),
-            vqtbl4q_u8(rows, vld1q_u8(IDX2.as_ptr())),
-            vqtbl4q_u8(rows, vld1q_u8(IDX3.as_ptr())),
+            vreinterpretq_u8_u32(vzip1q_u32(e0, e2)),
+            vreinterpretq_u8_u32(vzip2q_u32(e0, e2)),
+            vreinterpretq_u8_u32(vzip1q_u32(e1, e3)),
+            vreinterpretq_u8_u32(vzip2q_u32(e1, e3)),
         ]
     }
 }
