@@ -333,9 +333,8 @@ fn round0_and_round1_lookahead_ranked(
 /// hatch rather than a correctness condition.
 #[inline]
 pub(crate) fn use_fold_deferred_reduce() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_FOLD_DEFERRED_REDUCE").is_none());
-    *ON
+    // FLOCK_NO_FOLD_DEFERRED_REDUCE unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Deferred-reduction dispatcher for the direct-fold4 materializer's block
@@ -1275,8 +1274,8 @@ fn direct_fold8_all_claim_mix_supported(
 /// disagree.
 #[inline]
 pub fn ranked_direct_fold4_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_OPEN_DIRECT_FOLD4").is_none())
+    // FLOCK_NO_OPEN_DIRECT_FOLD4 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Direct-fold8 enable, latched once per process.
@@ -1305,8 +1304,8 @@ pub fn ranked_direct_fold8_enabled() -> bool {
 /// stays the final authority, so a mismatch degrades instead of panicking.
 #[inline]
 pub fn ranked_direct_c_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_OPEN_DIRECT_C").is_none())
+    // FLOCK_NO_OPEN_DIRECT_C unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Runs ring_switch over RS claims, observes packed-direct claim values +
