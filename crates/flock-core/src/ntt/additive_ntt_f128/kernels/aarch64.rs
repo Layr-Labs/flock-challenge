@@ -985,11 +985,30 @@ unsafe fn fused3_prepared_absorb_q(
         let m5 = fused_pmull_hi_acc(fused_pmull_lo_acc(p1, r7, t[2].1), r7, t[2].1);
         let u5b = fold_x64_plus_into(l5, m5, x5);
         let r7b = veorq_u64(r7, u5b);
+        // Load t[3] and t[4] directly from `t` at Layer L+2 so LLVM keeps
+        // the remaining 10 twiddle Q-regs live with zero stack spills per lane.
+        let tp = t.as_ptr().cast::<u8>();
+        let (t3_0, t3_1): (uint64x2_t, uint64x2_t);
+        core::arch::asm!(
+            "ldp {a:q}, {b:q}, [{p}, #96]",
+            p = in(reg) tp,
+            a = out(vreg) t3_0,
+            b = out(vreg) t3_1,
+            options(pure, readonly, nostack, preserves_flags),
+        );
         // Layer L+2 (t[3..7]); every output is folded once.
-        let (o0, o1) = three_fold(u0b, u1b, t[3], q0);
+        let (o0, o1) = three_fold(u0b, u1b, (t3_0, t3_1), q0);
+        let (t4_0, t4_1): (uint64x2_t, uint64x2_t);
+        core::arch::asm!(
+            "ldp {a:q}, {b:q}, [{p}, #128]",
+            p = in(reg) tp,
+            a = out(vreg) t4_0,
+            b = out(vreg) t4_1,
+            options(pure, readonly, nostack, preserves_flags),
+        );
         // Row 2 is `u2 + u0b` with half q0: chain from u0b, u2 joins the fold.
-        let l2 = fused_pmull_hi_acc(fused_pmull_lo_acc(u0b, r3, t[4].0), r3, t[4].0);
-        let m2 = fused_pmull_hi_acc(fused_pmull_lo_acc(q0, r3, t[4].1), r3, t[4].1);
+        let l2 = fused_pmull_hi_acc(fused_pmull_lo_acc(u0b, r3, t4_0), r3, t4_0);
+        let m2 = fused_pmull_hi_acc(fused_pmull_lo_acc(q0, r3, t4_1), r3, t4_1);
         let o2 = fold_x64_plus_into(l2, m2, u2);
         let o3 = veorq_u64(r3, o2);
         // Row 4 is `u4p + x4` with half q4: x4 joins the fold.
@@ -1157,7 +1176,9 @@ pub(super) unsafe fn butterfly_fused_3layer_row(
 }
 
 /// Process a contiguous tile of row groups while keeping the seven twiddles
-/// in vector registers across the tile.
+/// in vector registers across the tile. Since rows `row_start..row_end` of
+/// `num_ntts` lanes are contiguous within each eighth, a single flat
+/// `(row_end - row_start) * num_ntts` pass avoids per-row call overhead.
 #[target_feature(enable = "aes")]
 pub(super) unsafe fn butterfly_fused_3layer_rows(
     ptr: *mut F128,
@@ -1168,20 +1189,63 @@ pub(super) unsafe fn butterfly_fused_3layer_rows(
     twiddles: &[F128; 7],
 ) {
     use core::arch::aarch64::*;
+    if row_start >= row_end || num_ntts == 0 {
+        return;
+    }
+    let total_lanes = (row_end - row_start) * num_ntts;
     unsafe {
         let t: [uint64x2_t; 7] =
             core::array::from_fn(|i| vld1q_u64((&raw const twiddles[i]).cast::<u64>()));
         if use_three_const_fold() {
             let prepared = core::array::from_fn(|i| three_coeffs(t[i]));
-            for r in row_start..row_end {
+            if use_ntt_absorb() {
+                butterfly_fused_3layer_row_with_const_q::<true>(
+                    ptr, eighth, num_ntts, total_lanes, row_start, &prepared,
+                );
+            } else {
                 butterfly_fused_3layer_row_with_const_q::<false>(
-                    ptr, eighth, num_ntts, num_ntts, r, &prepared,
+                    ptr, eighth, num_ntts, total_lanes, row_start, &prepared,
                 );
             }
         } else {
-            for r in row_start..row_end {
-                butterfly_fused_3layer_row_with_q(ptr, eighth, num_ntts, num_ntts, r, &t);
+            butterfly_fused_3layer_row_with_q(ptr, eighth, num_ntts, total_lanes, row_start, &t);
+        }
+    }
+}
+
+/// Out-of-line zero-root prepared lane sweep with hoisted `three_coeffs`
+/// (zero `LazyLock` checks and zero `three_coeffs` recomputation per lane).
+#[target_feature(enable = "aes")]
+#[inline(never)]
+unsafe fn butterfly_fused_3layer_zero_root_row_prepared_q(
+    ptr: *mut F128,
+    eighth: usize,
+    num_ntts: usize,
+    lanes: usize,
+    r: usize,
+    t2: Prep,
+    t4: Prep,
+    t5: Prep,
+    t6: Prep,
+) {
+    use core::arch::aarch64::*;
+    if lanes == 0 {
+        return;
+    }
+    unsafe {
+        let step = eighth * num_ntts;
+        let ends: [*mut u8; 8] =
+            core::array::from_fn(|i| ptr.add(r * num_ntts + i * step + lanes).cast::<u8>());
+        let mut off = -((lanes * core::mem::size_of::<F128>()) as isize);
+        while off != 0 {
+            let mut v: [uint64x2_t; 8] =
+                core::array::from_fn(|i| vld1q_u64(ends[i].offset(off).cast::<u64>()));
+            fused3_zero_root_prepared_q(&mut v, t2, t4, t5, t6);
+            // v[0] is unchanged by all three layers; skip its store.
+            for (i, value) in v.into_iter().enumerate().skip(1) {
+                vst1q_u64(ends[i].offset(off).cast::<u64>(), value);
             }
+            off = next_lane_off(off);
         }
     }
 }
@@ -1208,25 +1272,26 @@ unsafe fn butterfly_fused_3layer_zero_root_row_with_q(
 ) {
     use core::arch::aarch64::*;
     unsafe {
+        if use_const_ext() {
+            butterfly_fused_3layer_zero_root_row_prepared_q(
+                ptr,
+                eighth,
+                num_ntts,
+                lanes,
+                r,
+                three_coeffs(t2),
+                three_coeffs(t4),
+                three_coeffs(t5),
+                three_coeffs(t6),
+            );
+            return;
+        }
+        let step = eighth * num_ntts;
         for lane in 0..lanes {
             let base = ptr.add(r * num_ntts + lane);
-            let step = eighth * num_ntts;
-
             let mut v: [uint64x2_t; 8] =
                 core::array::from_fn(|i| vld1q_u64(base.add(i * step).cast::<u64>()));
-
-            if use_const_ext() {
-                fused3_zero_root_prepared_q(
-                    &mut v,
-                    three_coeffs(t2),
-                    three_coeffs(t4),
-                    three_coeffs(t5),
-                    three_coeffs(t6),
-                );
-            } else {
-                fused3_zero_root_q(&mut v, t2, t4, t5, t6);
-            }
-
+            fused3_zero_root_q(&mut v, t2, t4, t5, t6);
             // v[0] is unchanged by all three layers; skip its store.
             for (i, value) in v.iter().enumerate().skip(1) {
                 vst1q_u64(base.add(i * step).cast::<u64>(), *value);
@@ -1269,6 +1334,10 @@ pub(super) unsafe fn butterfly_fused_3layer_zero_root_rows(
     twiddles: &[F128; 7],
 ) {
     use core::arch::aarch64::*;
+    if row_start >= row_end || num_ntts == 0 {
+        return;
+    }
+    let total_lanes = (row_end - row_start) * num_ntts;
     unsafe {
         debug_assert_eq!(twiddles[0], F128::ZERO);
         debug_assert_eq!(twiddles[1], F128::ZERO);
@@ -1277,19 +1346,15 @@ pub(super) unsafe fn butterfly_fused_3layer_zero_root_rows(
         let t4 = vld1q_u64((&raw const twiddles[4]).cast::<u64>());
         let t5 = vld1q_u64((&raw const twiddles[5]).cast::<u64>());
         let t6 = vld1q_u64((&raw const twiddles[6]).cast::<u64>());
-        for r in row_start..row_end {
-            butterfly_fused_3layer_zero_root_row_with_q(
-                ptr, eighth, num_ntts, num_ntts, r, t2, t4, t5, t6,
-            );
-        }
+        butterfly_fused_3layer_zero_root_row_with_q(
+            ptr, eighth, num_ntts, total_lanes, row_start, t2, t4, t5, t6,
+        );
     }
 }
 
 /// All `eighth` row groups of one block of the deep subtree's radix-8 lead:
-/// the tile loop of [`butterfly_fused_3layer_zero_root_rows`] when
-/// `zero_root`, else that of [`butterfly_fused_3layer_rows`], with the same
-/// per-row kernels. A function of its own (never inlined), so the existing
-/// callers of those two loops compile as before.
+/// collapses `0..eighth` × `0..num_ntts` into one flat `eighth * num_ntts`
+/// pass with hoisted twiddle prep and absorbed sums (`use_ntt_absorb()`).
 ///
 /// # Safety
 /// As [`butterfly_fused_3layer_rows`] over rows `0..eighth`; with
@@ -1304,6 +1369,10 @@ pub(super) unsafe fn butterfly_fused_3layer_lead_rows(
     zero_root: bool,
 ) {
     use core::arch::aarch64::*;
+    if eighth == 0 || num_ntts == 0 {
+        return;
+    }
+    let total_lanes = eighth * num_ntts;
     unsafe {
         let ld = |i: usize| vld1q_u64((&raw const twiddles[i]).cast::<u64>());
         if zero_root {
@@ -1311,11 +1380,9 @@ pub(super) unsafe fn butterfly_fused_3layer_lead_rows(
             debug_assert_eq!(twiddles[1], F128::ZERO);
             debug_assert_eq!(twiddles[3], F128::ZERO);
             let (t2, t4, t5, t6) = (ld(2), ld(4), ld(5), ld(6));
-            for r in 0..eighth {
-                butterfly_fused_3layer_zero_root_row_with_q(
-                    ptr, eighth, num_ntts, num_ntts, r, t2, t4, t5, t6,
-                );
-            }
+            butterfly_fused_3layer_zero_root_row_with_q(
+                ptr, eighth, num_ntts, total_lanes, 0, t2, t4, t5, t6,
+            );
         } else {
             let t = [ld(0), ld(1), ld(2), ld(3), ld(4), ld(5), ld(6)];
             if use_three_const_fold() {
@@ -1328,15 +1395,17 @@ pub(super) unsafe fn butterfly_fused_3layer_lead_rows(
                     three_coeffs(t[5]),
                     three_coeffs(t[6]),
                 ];
-                for r in 0..eighth {
+                if use_ntt_absorb() {
+                    butterfly_fused_3layer_row_with_const_q::<true>(
+                        ptr, eighth, num_ntts, total_lanes, 0, &prepared,
+                    );
+                } else {
                     butterfly_fused_3layer_row_with_const_q::<false>(
-                        ptr, eighth, num_ntts, num_ntts, r, &prepared,
+                        ptr, eighth, num_ntts, total_lanes, 0, &prepared,
                     );
                 }
             } else {
-                for r in 0..eighth {
-                    butterfly_fused_3layer_row_with_q(ptr, eighth, num_ntts, num_ntts, r, &t);
-                }
+                butterfly_fused_3layer_row_with_q(ptr, eighth, num_ntts, total_lanes, 0, &t);
             }
         }
     }
@@ -2366,15 +2435,27 @@ pub(super) unsafe fn butterfly_fused_2layer(
         let ta = vld1q_u64((&raw const t_inner_a).cast::<u64>());
         let tb = vld1q_u64((&raw const t_inner_b).cast::<u64>());
         if use_const_fold() {
-            butterfly_fused_2layer_row_with_const_q::<false>(
-                a,
-                b,
-                c,
-                d,
-                const_coeffs(to),
-                const_coeffs(ta),
-                const_coeffs(tb),
-            );
+            if use_ntt_absorb() {
+                butterfly_fused_2layer_row_with_const_q::<true>(
+                    a,
+                    b,
+                    c,
+                    d,
+                    const_coeffs(to),
+                    const_coeffs(ta),
+                    const_coeffs(tb),
+                );
+            } else {
+                butterfly_fused_2layer_row_with_const_q::<false>(
+                    a,
+                    b,
+                    c,
+                    d,
+                    const_coeffs(to),
+                    const_coeffs(ta),
+                    const_coeffs(tb),
+                );
+            }
         } else {
             butterfly_fused_2layer_row_with_q(a, b, c, d, to, ta, tb);
         }

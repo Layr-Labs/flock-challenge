@@ -8496,27 +8496,25 @@ unsafe fn tri_tile_accum_26_kara(
             let ma_p = ma.as_mut_ptr().cast::<[uint64x2_t; 8]>();
             let mb_p = mb.as_mut_ptr().cast::<[uint64x2_t; 8]>();
 
-            // Pass 1 (half=0: slots 0,1,4,5 on [0..4]; half=1: slots 2,3,6,7 on [4..8]).
-            // Computes and caches packed mids `[mid(t0), mid(t1)]` inline; 4 accs = 12 Q regs.
-            for half in 0..2 {
-                let o = 4 * half;
-                let mut e0 = acc[2 * half];
-                let mut e1 = acc[2 * half + 1];
-                let mut e4 = acc[4 + 2 * half];
-                let mut e5 = acc[5 + 2 * half];
+            // Pass 1 (q=0..4: slots q, 4+q on disjoint pairs [2q, 2q+1]).
+            // 2 accumulators (6 Q regs) per loop -> 0 spills, 0 mov_v, 0 extra memory traffic.
+            for q in 0..4 {
+                let idx = 2 * q;
+                let mut e0 = acc[q];
+                let mut e4 = acc[4 + q];
                 for i in 0..pairs {
                     let (a0, a1) = (&*ta.add(2 * i), &*ta.add(2 * i + 1));
                     let (b0, b1) = (&*tb.add(2 * i), &*tb.add(2 * i + 1));
                     let (m_a, m_b) = (&mut *ma_p.add(i), &mut *mb_p.add(i));
 
-                    let (x0, x1, y0, y1) = (a0[o], a0[o + 1], a1[o], a1[o + 1]);
-                    let (u0, u1, v0, v1) = (b0[o], b0[o + 1], b1[o], b1[o + 1]);
+                    let (x0, x1, y0, y1) = (a0[idx], a0[idx + 1], a1[idx], a1[idx + 1]);
+                    let (u0, u1, v0, v1) = (b0[idx], b0[idx + 1], b1[idx], b1[idx + 1]);
                     let (ma0, ma1) = (mid_pair_q(x0, y0), mid_pair_q(x1, y1));
                     let (mb0, mb1) = (mid_pair_q(u0, v0), mid_pair_q(u1, v1));
-                    m_a[o] = ma0;
-                    m_a[o + 1] = ma1;
-                    m_b[o] = mb0;
-                    m_b[o + 1] = mb1;
+                    m_a[idx] = ma0;
+                    m_a[idx + 1] = ma1;
+                    m_b[idx] = mb0;
+                    m_b[idx + 1] = mb1;
                     kara_two_mid_q(&mut e0, x1, u1, y1, v1, ma1, mb1);
                     kara_two_mid_q(
                         &mut e4,
@@ -8527,37 +8525,30 @@ unsafe fn tri_tile_accum_26_kara(
                         veorq_u64(ma0, ma1),
                         veorq_u64(mb0, mb1),
                     );
-
-                    let (x0, x1, y0, y1) = (a0[o + 2], a0[o + 3], a1[o + 2], a1[o + 3]);
-                    let (u0, u1, v0, v1) = (b0[o + 2], b0[o + 3], b1[o + 2], b1[o + 3]);
-                    let (ma0, ma1) = (mid_pair_q(x0, y0), mid_pair_q(x1, y1));
-                    let (mb0, mb1) = (mid_pair_q(u0, v0), mid_pair_q(u1, v1));
-                    m_a[o + 2] = ma0;
-                    m_a[o + 3] = ma1;
-                    m_b[o + 2] = mb0;
-                    m_b[o + 3] = mb1;
-                    kara_two_mid_q(&mut e1, x1, u1, y1, v1, ma1, mb1);
-                    kara_two_mid_q(
-                        &mut e5,
-                        veorq_u64(x0, x1),
-                        veorq_u64(u0, u1),
-                        veorq_u64(y0, y1),
-                        veorq_u64(v0, v1),
-                        veorq_u64(ma0, ma1),
-                        veorq_u64(mb0, mb1),
-                    );
                 }
-                acc[2 * half] = e0;
-                acc[2 * half + 1] = e1;
-                acc[4 + 2 * half] = e4;
-                acc[5 + 2 * half] = e5;
+                acc[q] = e0;
+                acc[4 + q] = e4;
             }
 
-            // Pass 2 (k=0: slots 8,10,12,14 on [0..4]; k=1: slots 9,11,13,15 on [4..8]).
-            // Zero uzp1/uzp2: derives all mids from ma/mb via 1-op eor.
+            // Pass 2a (slots 8, 9 on [2], [6]): 2 accumulators = 6 Q regs -> 0 spills, 0 mov_v.
+            {
+                let mut l0a = acc[8];
+                let mut l0b = acc[9];
+                for i in 0..pairs {
+                    let (a0, a1) = (&*ta.add(2 * i), &*ta.add(2 * i + 1));
+                    let (b0, b1) = (&*tb.add(2 * i), &*tb.add(2 * i + 1));
+                    let (m_a, m_b) = (&*ma_p.add(i), &*mb_p.add(i));
+                    kara_two_mid_q(&mut l0a, a0[2], b0[2], a1[2], b1[2], m_a[2], m_b[2]);
+                    kara_two_mid_q(&mut l0b, a0[6], b0[6], a1[6], b1[6], m_a[6], m_b[6]);
+                }
+                acc[8] = l0a;
+                acc[9] = l0b;
+            }
+
+            // Pass 2b (k=0: slots 10,12,14 on [0..4]; k=1: slots 11,13,15 on [4..8]).
+            // 3 accumulators = 9 Q regs (same shape as Pass 4b) -> 0 spills, 0 mov_v.
             for k in 0..2 {
                 let o = 4 * k;
-                let mut l0 = acc[8 + k];
                 let mut l2 = acc[10 + k];
                 let mut l4 = acc[12 + k];
                 let mut l6 = acc[14 + k];
@@ -8590,7 +8581,6 @@ unsafe fn tri_tile_accum_26_kara(
                         veorq_u64(m_b[o], m_b[o + 2]),
                         veorq_u64(m_b[o + 1], m_b[o + 3]),
                     );
-                    kara_two_mid_q(&mut l0, a0[o + 2], b0[o + 2], a1[o + 2], b1[o + 2], m_a[o + 2], m_b[o + 2]);
                     kara_two_mid_q(&mut l2, ea0, eb0, ea1, eb1, mea, meb);
                     kara_two_mid_q(&mut l4, oa0, ob0, oa1, ob1, moa, mob);
                     kara_two_mid_q(
@@ -8603,19 +8593,16 @@ unsafe fn tri_tile_accum_26_kara(
                         veorq_u64(meb, mob),
                     );
                 }
-                acc[8 + k] = l0;
                 acc[10 + k] = l2;
                 acc[12 + k] = l4;
                 acc[14 + k] = l6;
             }
 
-            // Pass 3 (slots 16,17,18,20,21): 5 accumulators = 15 Q regs; updates ta/tb/ma/mb[0..4].
+            // Pass 3a (slots 16,17,20 on disjoint indices [0,1,4,5]): 3 accs = 9 Q regs -> 0 spills, 0 mov_v.
             {
                 let mut g0 = acc[16];
                 let mut g1 = acc[17];
-                let mut g2 = acc[18];
                 let mut g3 = acc[20];
-                let mut g4 = acc[21];
                 for i in 0..pairs {
                     let (a0, a1) = (&mut *ta.add(2 * i), &mut *ta.add(2 * i + 1));
                     let (b0, b1) = (&mut *tb.add(2 * i), &mut *tb.add(2 * i + 1));
@@ -8623,53 +8610,67 @@ unsafe fn tri_tile_accum_26_kara(
 
                     let (a04, a14, b04, b14) = (a0[4], a1[4], b0[4], b1[4]);
                     let (ma4, mb4) = (m_a[4], m_b[4]);
-                    let (s0a0, s1a0) = (veorq_u64(a0[0], a04), veorq_u64(a0[1], a0[5]));
-                    let (s0a1, s1a1) = (veorq_u64(a1[0], a14), veorq_u64(a1[1], a1[5]));
-                    let (s0b0, s1b0) = (veorq_u64(b0[0], b04), veorq_u64(b0[1], b0[5]));
-                    let (s0b1, s1b1) = (veorq_u64(b1[0], b14), veorq_u64(b1[1], b1[5]));
-                    let (ms0a, ms1a) = (veorq_u64(m_a[0], ma4), veorq_u64(m_a[1], m_a[5]));
-                    let (ms0b, ms1b) = (veorq_u64(m_b[0], mb4), veorq_u64(m_b[1], m_b[5]));
-                    a0[0] = s0a0;
-                    a0[1] = s1a0;
-                    a1[0] = s0a1;
-                    a1[1] = s1a1;
-                    b0[0] = s0b0;
-                    b0[1] = s1b0;
-                    b1[0] = s0b1;
-                    b1[1] = s1b1;
-                    m_a[0] = ms0a;
-                    m_a[1] = ms1a;
-                    m_b[0] = ms0b;
-                    m_b[1] = ms1b;
                     kara_two_mid_q(&mut g0, a04, b04, a14, b14, ma4, mb4);
-                    kara_two_mid_q(&mut g1, s0a0, s0b0, s0a1, s0b1, ms0a, ms0b);
-                    kara_two_mid_q(&mut g3, s1a0, s1b0, s1a1, s1b1, ms1a, ms1b);
 
-                    let (s2a0, s3a0) = (veorq_u64(a0[2], a0[6]), veorq_u64(a0[3], a0[7]));
-                    let (s2a1, s3a1) = (veorq_u64(a1[2], a1[6]), veorq_u64(a1[3], a1[7]));
-                    let (s2b0, s3b0) = (veorq_u64(b0[2], b0[6]), veorq_u64(b0[3], b0[7]));
-                    let (s2b1, s3b1) = (veorq_u64(b1[2], b1[6]), veorq_u64(b1[3], b1[7]));
-                    let (ms2a, ms3a) = (veorq_u64(m_a[2], m_a[6]), veorq_u64(m_a[3], m_a[7]));
-                    let (ms2b, ms3b) = (veorq_u64(m_b[2], m_b[6]), veorq_u64(m_b[3], m_b[7]));
-                    a0[2] = s2a0;
-                    a0[3] = s3a0;
-                    a1[2] = s2a1;
-                    a1[3] = s3a1;
-                    b0[2] = s2b0;
-                    b0[3] = s3b0;
-                    b1[2] = s2b1;
-                    b1[3] = s3b1;
-                    m_a[2] = ms2a;
-                    m_a[3] = ms3a;
-                    m_b[2] = ms2b;
-                    m_b[3] = ms3b;
-                    kara_two_mid_q(&mut g2, s2a0, s2b0, s2a1, s2b1, ms2a, ms2b);
-                    kara_two_mid_q(&mut g4, s3a0, s3b0, s3a1, s3b1, ms3a, ms3b);
+                    let (s0a0, s0a1) = (veorq_u64(a0[0], a04), veorq_u64(a1[0], a14));
+                    let (s0b0, s0b1) = (veorq_u64(b0[0], b04), veorq_u64(b1[0], b14));
+                    let (ms0a, ms0b) = (veorq_u64(m_a[0], ma4), veorq_u64(m_b[0], mb4));
+                    a0[0] = s0a0;
+                    a1[0] = s0a1;
+                    b0[0] = s0b0;
+                    b1[0] = s0b1;
+                    m_a[0] = ms0a;
+                    m_b[0] = ms0b;
+                    kara_two_mid_q(&mut g1, s0a0, s0b0, s0a1, s0b1, ms0a, ms0b);
+
+                    let (s1a0, s1a1) = (veorq_u64(a0[1], a0[5]), veorq_u64(a1[1], a1[5]));
+                    let (s1b0, s1b1) = (veorq_u64(b0[1], b0[5]), veorq_u64(b1[1], b1[5]));
+                    let (ms1a, ms1b) = (veorq_u64(m_a[1], m_a[5]), veorq_u64(m_b[1], m_b[5]));
+                    a0[1] = s1a0;
+                    a1[1] = s1a1;
+                    b0[1] = s1b0;
+                    b1[1] = s1b1;
+                    m_a[1] = ms1a;
+                    m_b[1] = ms1b;
+                    kara_two_mid_q(&mut g3, s1a0, s1b0, s1a1, s1b1, ms1a, ms1b);
                 }
                 acc[16] = g0;
                 acc[17] = g1;
-                acc[18] = g2;
                 acc[20] = g3;
+            }
+
+            // Pass 3b (slots 18,21 on disjoint indices [2,3,6,7]): 2 accs = 6 Q regs -> 0 spills, 0 mov_v.
+            {
+                let mut g2 = acc[18];
+                let mut g4 = acc[21];
+                for i in 0..pairs {
+                    let (a0, a1) = (&mut *ta.add(2 * i), &mut *ta.add(2 * i + 1));
+                    let (b0, b1) = (&mut *tb.add(2 * i), &mut *tb.add(2 * i + 1));
+                    let (m_a, m_b) = (&mut *ma_p.add(i), &mut *mb_p.add(i));
+
+                    let (s2a0, s2a1) = (veorq_u64(a0[2], a0[6]), veorq_u64(a1[2], a1[6]));
+                    let (s2b0, s2b1) = (veorq_u64(b0[2], b0[6]), veorq_u64(b1[2], b1[6]));
+                    let (ms2a, ms2b) = (veorq_u64(m_a[2], m_a[6]), veorq_u64(m_b[2], m_b[6]));
+                    a0[2] = s2a0;
+                    a1[2] = s2a1;
+                    b0[2] = s2b0;
+                    b1[2] = s2b1;
+                    m_a[2] = ms2a;
+                    m_b[2] = ms2b;
+                    kara_two_mid_q(&mut g2, s2a0, s2b0, s2a1, s2b1, ms2a, ms2b);
+
+                    let (s3a0, s3a1) = (veorq_u64(a0[3], a0[7]), veorq_u64(a1[3], a1[7]));
+                    let (s3b0, s3b1) = (veorq_u64(b0[3], b0[7]), veorq_u64(b1[3], b1[7]));
+                    let (ms3a, ms3b) = (veorq_u64(m_a[3], m_a[7]), veorq_u64(m_b[3], m_b[7]));
+                    a0[3] = s3a0;
+                    a1[3] = s3a1;
+                    b0[3] = s3b0;
+                    b1[3] = s3b1;
+                    m_a[3] = ms3a;
+                    m_b[3] = ms3b;
+                    kara_two_mid_q(&mut g4, s3a0, s3b0, s3a1, s3b1, ms3a, ms3b);
+                }
+                acc[18] = g2;
                 acc[21] = g4;
             }
 

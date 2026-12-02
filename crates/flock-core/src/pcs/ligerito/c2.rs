@@ -380,8 +380,26 @@ mod neon_c2 {
         shared_tail: bool,
     ) -> [F128; 4] {
         debug_assert!(r0.len() >= 64 && r1.len() >= 64 && r2.len() >= 64 && r3.len() >= 64);
-        let s01 = shared_tail && r0[ROW_HEAD..] == r1[ROW_HEAD..];
-        let s23 = shared_tail && r2[ROW_HEAD..] == r3[ROW_HEAD..];
+        #[inline(always)]
+        unsafe fn tail7_eq(a: *const F128, b: *const F128) -> bool {
+            unsafe {
+                let (a0, a1) = load_pair(a);
+                let (b0, b1) = load_pair(b);
+                let (a2, a3) = load_pair(a.add(2));
+                let (b2, b3) = load_pair(b.add(2));
+                let (a4, a5) = load_pair(a.add(4));
+                let (b4, b5) = load_pair(b.add(4));
+                let a6 = vld1q_u64(a.add(6).cast::<u64>());
+                let b6 = vld1q_u64(b.add(6).cast::<u64>());
+                let d0 = vorrq_u64(veorq_u64(a0, b0), veorq_u64(a1, b1));
+                let d1 = vorrq_u64(veorq_u64(a2, b2), veorq_u64(a3, b3));
+                let d2 = vorrq_u64(veorq_u64(a4, b4), veorq_u64(a5, b5));
+                let d = vorrq_u64(vorrq_u64(d0, d1), vorrq_u64(d2, veorq_u64(a6, b6)));
+                vmaxvq_u32(vreinterpretq_u32_u64(d)) == 0
+            }
+        }
+        let s01 = shared_tail && unsafe { tail7_eq(r0.as_ptr().add(ROW_HEAD), r1.as_ptr().add(ROW_HEAD)) };
+        let s23 = shared_tail && unsafe { tail7_eq(r2.as_ptr().add(ROW_HEAD), r3.as_ptr().add(ROW_HEAD)) };
         let both_shared = s01 && s23;
         if super::super::pcs_slice4_enabled() {
             return unsafe { fold_quad64_post(prep, r0, r1, r2, r3, both_shared) };
