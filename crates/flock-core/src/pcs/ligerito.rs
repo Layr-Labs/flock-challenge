@@ -6417,6 +6417,727 @@ fn expand_singleton_window_lean(
     }
 }
 
+#[inline]
+fn w7_c2_sparse_win_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W7_C2_SPARSE_WIN").is_none())
+}
+
+/// [`expand_singleton_window_lean`] with in-place live front (`window[0..half]`
+/// always holds the active sub-block; every layer only writes `window[half..2*half]`
+/// scaled by `twiddle` or `twiddle + 1`, cutting stores in half on bottom-half layers).
+fn expand_singleton_window_front(
+    ntt: &AdditiveNttF128,
+    window: &mut [F128],
+    window_index: usize,
+    prefix_k: usize,
+    log_d: usize,
+    local_pos: usize,
+    value: F128,
+) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    let use_neon = pcs_c2_neon_enabled();
+    window[0] = value;
+    for s in 0..prefix_k {
+        let layer = log_d - 1 - s;
+        let half = 1usize << s;
+        let block = local_pos >> (s + 1);
+        let twiddle = ntt.twiddle(layer, (window_index << (prefix_k - s - 1)) + block);
+        let eff_tw = if (local_pos & half) == 0 {
+            twiddle
+        } else {
+            twiddle + F128::ONE
+        };
+        let (top, bottom) = window[..half << 1].split_at_mut(half);
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+        if use_neon && half >= 4 {
+            crate::field::f128_slice::scale_slice_into(bottom, top, eff_tw);
+            continue;
+        }
+        for (t, b) in top.iter().zip(bottom.iter_mut()) {
+            *b = eff_tw * *t;
+        }
+    }
+}
+
+/// Sparse multi-query window transform: before layer `s`, butterflies stay inside
+/// disjoint width-`2^(s+1)` blocks, so sorted `positions[input_start..input_end]`
+/// identify every active block (and single-sided halves), omitting all provably
+/// zero blocks while staying bit-identical to [`transform_active_window`].
+fn transform_active_window_sparse(
+    ntt: &AdditiveNttF128,
+    window: &mut [F128],
+    window_index: usize,
+    prefix_k: usize,
+    log_d: usize,
+    positions: &[usize],
+    input_start: usize,
+    input_end: usize,
+    window_mask: usize,
+) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    let use_neon = pcs_c2_neon_enabled();
+    for s in 0..prefix_k {
+        let layer = log_d - 1 - s;
+        let half = 1usize << s;
+        let block_size = half << 1;
+        let mut idx = input_start;
+        while idx < input_end {
+            let block = (positions[idx] & window_mask) >> (s + 1);
+            let mut end = idx + 1;
+            while end < input_end && ((positions[end] & window_mask) >> (s + 1)) == block {
+                end += 1;
+            }
+            let has_top = (positions[idx] & half) == 0;
+            let has_bot = (positions[end - 1] & half) != 0;
+            let twiddle = ntt.twiddle(layer, (window_index << (prefix_k - s - 1)) + block);
+            let base = block * block_size;
+            if has_top && !has_bot {
+                let (top, bottom) = window[base..base + block_size].split_at_mut(half);
+                #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+                if use_neon && half >= 4 {
+                    crate::field::f128_slice::scale_slice_into(bottom, top, twiddle);
+                    idx = end;
+                    continue;
+                }
+                for (t, b) in top.iter().zip(bottom.iter_mut()) {
+                    *b = twiddle * *t;
+                }
+            } else if !has_top && has_bot {
+                let (top, bottom) = window[base..base + block_size].split_at_mut(half);
+                let tw1 = twiddle + F128::ONE;
+                #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+                if use_neon && half >= 4 {
+                    use core::arch::aarch64::{uint64x2_t, vld1q_u64, vst1q_u64};
+                    use crate::field::gf2_128::aarch64::{const_prep, mul_const_prep};
+                    unsafe {
+                        let p = const_prep(core::mem::transmute::<F128, uint64x2_t>(tw1));
+                        let tp = top.as_mut_ptr();
+                        let bp = bottom.as_mut_ptr();
+                        let mut i = 0usize;
+                        while i < half {
+                            let v0 = vld1q_u64(bp.add(i).cast::<u64>());
+                            let v1 = vld1q_u64(bp.add(i + 1).cast::<u64>());
+                            let v2 = vld1q_u64(bp.add(i + 2).cast::<u64>());
+                            let v3 = vld1q_u64(bp.add(i + 3).cast::<u64>());
+                            vst1q_u64(tp.add(i).cast::<u64>(), v0);
+                            vst1q_u64(tp.add(i + 1).cast::<u64>(), v1);
+                            vst1q_u64(tp.add(i + 2).cast::<u64>(), v2);
+                            vst1q_u64(tp.add(i + 3).cast::<u64>(), v3);
+                            vst1q_u64(bp.add(i).cast::<u64>(), mul_const_prep(p, v0));
+                            vst1q_u64(bp.add(i + 1).cast::<u64>(), mul_const_prep(p, v1));
+                            vst1q_u64(bp.add(i + 2).cast::<u64>(), mul_const_prep(p, v2));
+                            vst1q_u64(bp.add(i + 3).cast::<u64>(), mul_const_prep(p, v3));
+                            i += 4;
+                        }
+                    }
+                    idx = end;
+                    continue;
+                }
+                for (t, b) in top.iter_mut().zip(bottom.iter_mut()) {
+                    let v = *b;
+                    *t = v;
+                    *b = tw1 * v;
+                }
+            } else {
+                #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+                if use_neon && half >= 4 {
+                    use core::arch::aarch64::{uint64x2_t, veorq_u64, vld1q_u64, vst1q_u64};
+                    use crate::field::gf2_128::aarch64::{const_prep, mul_const_prep_xor};
+                    unsafe {
+                        let p = const_prep(core::mem::transmute::<F128, uint64x2_t>(twiddle));
+                        let tp = window.as_mut_ptr().add(base);
+                        let bp = tp.add(half);
+                        let mut row = 0usize;
+                        while row < half {
+                            let t0 = vld1q_u64(tp.add(row).cast::<u64>());
+                            let t1 = vld1q_u64(tp.add(row + 1).cast::<u64>());
+                            let t2 = vld1q_u64(tp.add(row + 2).cast::<u64>());
+                            let t3 = vld1q_u64(tp.add(row + 3).cast::<u64>());
+                            let b0 = vld1q_u64(bp.add(row).cast::<u64>());
+                            let b1 = vld1q_u64(bp.add(row + 1).cast::<u64>());
+                            let b2 = vld1q_u64(bp.add(row + 2).cast::<u64>());
+                            let b3 = vld1q_u64(bp.add(row + 3).cast::<u64>());
+                            let s0 = veorq_u64(t0, b0);
+                            let s1 = veorq_u64(t1, b1);
+                            let s2 = veorq_u64(t2, b2);
+                            let s3 = veorq_u64(t3, b3);
+                            vst1q_u64(tp.add(row).cast::<u64>(), s0);
+                            vst1q_u64(tp.add(row + 1).cast::<u64>(), s1);
+                            vst1q_u64(tp.add(row + 2).cast::<u64>(), s2);
+                            vst1q_u64(tp.add(row + 3).cast::<u64>(), s3);
+                            vst1q_u64(bp.add(row).cast::<u64>(), mul_const_prep_xor(p, s0, b0));
+                            vst1q_u64(bp.add(row + 1).cast::<u64>(), mul_const_prep_xor(p, s1, b1));
+                            vst1q_u64(bp.add(row + 2).cast::<u64>(), mul_const_prep_xor(p, s2, b2));
+                            vst1q_u64(bp.add(row + 3).cast::<u64>(), mul_const_prep_xor(p, s3, b3));
+                            row += 4;
+                        }
+                    }
+                    idx = end;
+                    continue;
+                }
+                for row in 0..half {
+                    let top = window[base + row];
+                    let bottom = window[base + row + half];
+                    let sum = top + bottom;
+                    window[base + row] = sum;
+                    window[base + row + half] = twiddle * sum + bottom;
+                }
+            }
+            idx = end;
+        }
+    }
+}
+
+/// Kill switch for Wave 8 Slice P3: fused L1D-hot sparse C2 materialize-add-into
+/// (`L0` 9-layer & `L1` 7-layer deleting 2 MiB + 512 KiB intermediate buffers,
+/// skipping zero pairs/blocks in `densify`, and `run_caller_first_chunks` on active
+/// windows + fused tiles). Read once per process.
+#[inline]
+pub(super) fn w8_c2_fused_mat_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W8_C2_FUSED_MAT").is_none())
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[inline(never)]
+#[target_feature(enable = "aes")]
+unsafe fn c2_fused3_rows_sparse(
+    srcs: &[usize; 8],
+    row_off: usize,
+    mask: u8,
+    tw: &[crate::field::gf2_128::aarch64::ConstPrep; 7],
+    dst: *mut core::arch::aarch64::uint64x2_t,
+) {
+    use core::arch::aarch64::{uint64x2_t, vdupq_n_u64, veorq_u64, vld1q_u64};
+    use crate::field::gf2_128::aarch64::{ConstPrep, mul_const_prep_xor};
+    #[inline(always)]
+    unsafe fn bfy(a: &mut uint64x2_t, b: &mut uint64x2_t, t: ConstPrep) {
+        unsafe {
+            let s = veorq_u64(*a, *b);
+            let nb = mul_const_prep_xor(t, s, *b);
+            *a = s;
+            *b = nb;
+        }
+    }
+    unsafe {
+        let z = vdupq_n_u64(0);
+        let (t0, t1, t2, t3, t4, t5, t6) = (tw[0], tw[1], tw[2], tw[3], tw[4], tw[5], tw[6]);
+        let s0 = (srcs[0] as *const F128).add(row_off);
+        let s1 = (srcs[1] as *const F128).add(row_off);
+        let s2 = (srcs[2] as *const F128).add(row_off);
+        let s3 = (srcs[3] as *const F128).add(row_off);
+        let s4 = (srcs[4] as *const F128).add(row_off);
+        let s5 = (srcs[5] as *const F128).add(row_off);
+        let s6 = (srcs[6] as *const F128).add(row_off);
+        let s7 = (srcs[7] as *const F128).add(row_off);
+        let m01 = (mask & 0x03) != 0;
+        let m23 = (mask & 0x0c) != 0;
+        let m45 = (mask & 0x30) != 0;
+        let m67 = (mask & 0xc0) != 0;
+        let m_lo = (mask & 0x0f) != 0;
+        let m_hi = (mask & 0xf0) != 0;
+        for lr in 0..8usize {
+            let (mut x0, mut x1) = if m01 {
+                let mut a = vld1q_u64(s0.add(lr).cast::<u64>());
+                let mut b = vld1q_u64(s1.add(lr).cast::<u64>());
+                bfy(&mut a, &mut b, t3);
+                (a, b)
+            } else {
+                (z, z)
+            };
+            let (mut x2, mut x3) = if m23 {
+                let mut a = vld1q_u64(s2.add(lr).cast::<u64>());
+                let mut b = vld1q_u64(s3.add(lr).cast::<u64>());
+                bfy(&mut a, &mut b, t4);
+                (a, b)
+            } else {
+                (z, z)
+            };
+            let (mut x4, mut x5) = if m45 {
+                let mut a = vld1q_u64(s4.add(lr).cast::<u64>());
+                let mut b = vld1q_u64(s5.add(lr).cast::<u64>());
+                bfy(&mut a, &mut b, t5);
+                (a, b)
+            } else {
+                (z, z)
+            };
+            let (mut x6, mut x7) = if m67 {
+                let mut a = vld1q_u64(s6.add(lr).cast::<u64>());
+                let mut b = vld1q_u64(s7.add(lr).cast::<u64>());
+                bfy(&mut a, &mut b, t6);
+                (a, b)
+            } else {
+                (z, z)
+            };
+            if m_lo {
+                bfy(&mut x0, &mut x2, t1);
+                bfy(&mut x1, &mut x3, t1);
+            }
+            if m_hi {
+                bfy(&mut x4, &mut x6, t2);
+                bfy(&mut x5, &mut x7, t2);
+            }
+            bfy(&mut x0, &mut x4, t0);
+            bfy(&mut x1, &mut x5, t0);
+            bfy(&mut x2, &mut x6, t0);
+            bfy(&mut x3, &mut x7, t0);
+            dst.add(lr).write(x0);
+            dst.add(8 + lr).write(x1);
+            dst.add(16 + lr).write(x2);
+            dst.add(24 + lr).write(x3);
+            dst.add(32 + lr).write(x4);
+            dst.add(40 + lr).write(x5);
+            dst.add(48 + lr).write(x6);
+            dst.add(56 + lr).write(x7);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[inline(never)]
+#[target_feature(enable = "aes")]
+unsafe fn c2_l0_pass2_8rows(
+    m1: *const core::arch::aarch64::uint64x2_t, // [e=0..8][q=0..8][lr=0..8] (stride 64 per e, 8 per q)
+    b3_mask: u8,
+    tw: &[crate::field::gf2_128::aarch64::ConstPrep; 7],
+    m2_b3: *mut core::arch::aarch64::uint64x2_t, // m2[eq][b3][lr], eq stride = 64
+) {
+    use core::arch::aarch64::{uint64x2_t, vdupq_n_u64, veorq_u64};
+    use crate::field::gf2_128::aarch64::{ConstPrep, mul_const_prep_xor};
+    #[inline(always)]
+    unsafe fn bfy(a: &mut uint64x2_t, b: &mut uint64x2_t, t: ConstPrep) {
+        unsafe {
+            let s = veorq_u64(*a, *b);
+            let nb = mul_const_prep_xor(t, s, *b);
+            *a = s;
+            *b = nb;
+        }
+    }
+    unsafe {
+        let z = vdupq_n_u64(0);
+        if b3_mask == 0 {
+            for eq in 0..64usize {
+                let dp = m2_b3.add(eq * 64);
+                for lr in 0..8usize {
+                    dp.add(lr).write(z);
+                }
+            }
+            return;
+        }
+        let (t0, t1, t2, t3, t4, t5, t6) = (tw[0], tw[1], tw[2], tw[3], tw[4], tw[5], tw[6]);
+        let m01 = (b3_mask & 0x03) != 0;
+        let m23 = (b3_mask & 0x0c) != 0;
+        let m45 = (b3_mask & 0x30) != 0;
+        let m67 = (b3_mask & 0xc0) != 0;
+        let m_lo = (b3_mask & 0x0f) != 0;
+        let m_hi = (b3_mask & 0xf0) != 0;
+        for q in 0..8usize {
+            let q_off = q * 8;
+            let dst_q = m2_b3.add(q * 64);
+            for lr in 0..8usize {
+                let off = q_off + lr;
+                let (mut x0, mut x1) = if m01 {
+                    let mut a = m1.add(off).read();
+                    let mut b = m1.add(64 + off).read();
+                    bfy(&mut a, &mut b, t3);
+                    (a, b)
+                } else {
+                    (z, z)
+                };
+                let (mut x2, mut x3) = if m23 {
+                    let mut a = m1.add(128 + off).read();
+                    let mut b = m1.add(192 + off).read();
+                    bfy(&mut a, &mut b, t4);
+                    (a, b)
+                } else {
+                    (z, z)
+                };
+                let (mut x4, mut x5) = if m45 {
+                    let mut a = m1.add(256 + off).read();
+                    let mut b = m1.add(320 + off).read();
+                    bfy(&mut a, &mut b, t5);
+                    (a, b)
+                } else {
+                    (z, z)
+                };
+                let (mut x6, mut x7) = if m67 {
+                    let mut a = m1.add(384 + off).read();
+                    let mut b = m1.add(448 + off).read();
+                    bfy(&mut a, &mut b, t6);
+                    (a, b)
+                } else {
+                    (z, z)
+                };
+                if m_lo {
+                    bfy(&mut x0, &mut x2, t1);
+                    bfy(&mut x1, &mut x3, t1);
+                }
+                if m_hi {
+                    bfy(&mut x4, &mut x6, t2);
+                    bfy(&mut x5, &mut x7, t2);
+                }
+                bfy(&mut x0, &mut x4, t0);
+                bfy(&mut x1, &mut x5, t0);
+                bfy(&mut x2, &mut x6, t0);
+                bfy(&mut x3, &mut x7, t0);
+                dst_q.add(lr).write(x0);
+                dst_q.add(512 + lr).write(x1);
+                dst_q.add(1024 + lr).write(x2);
+                dst_q.add(1536 + lr).write(x3);
+                dst_q.add(2048 + lr).write(x4);
+                dst_q.add(2560 + lr).write(x5);
+                dst_q.add(3072 + lr).write(x6);
+                dst_q.add(3584 + lr).write(x7);
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[inline(never)]
+#[target_feature(enable = "aes")]
+unsafe fn c2_l0_final3_add_8rows(
+    m2: *const core::arch::aarch64::uint64x2_t, // [eq=0..64][b3=0..8][lr=0..8]
+    r_tile: usize,
+    constants: [crate::field::gf2_128::aarch64::ConstPrep; 4],
+    dst: *mut F128,
+) {
+    use core::arch::aarch64::{veorq_u64, vld1q_u64, vst1q_u64};
+    unsafe {
+        for eq in 0..64usize {
+            let mp = m2.add(eq * 64);
+            let row_base = eq * 256 + r_tile;
+            for pair in 0..4usize {
+                let lr = 2 * pair;
+                let mut va = [core::arch::aarch64::vdupq_n_u64(0); 8];
+                let mut vb = [core::arch::aarch64::vdupq_n_u64(0); 8];
+                for b3 in 0..8usize {
+                    let bp = mp.add(b3 * 8 + lr);
+                    va[b3] = bp.read();
+                    vb[b3] = bp.add(1).read();
+                }
+                let ra = l0_factored_final3_prepared_row_q(va, constants);
+                let rb = l0_factored_final3_prepared_row_q(vb, constants);
+                let row = row_base + lr;
+                for i in 0..4usize {
+                    let dp = dst.add(row + i * 16384).cast::<u64>();
+                    vst1q_u64(dp, veorq_u64(vld1q_u64(dp), ra[i]));
+                    vst1q_u64(dp.add(2), veorq_u64(vld1q_u64(dp.add(2)), rb[i]));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+fn transpose_forward_ntt_c2_l0_fused9_add_into(
+    ntt: &AdditiveNttF128,
+    arena: &[F128],
+    groups: &[ActiveWindow],
+    dst: &mut [F128],
+) {
+    use core::arch::aarch64::{uint64x2_t, vdupq_n_u64};
+    use crate::field::gf2_128::aarch64::const_prep;
+
+    debug_assert_eq!(dst.len(), 65536);
+    let window_to_arena = active_window_to_arena(groups, 512);
+    let tw6_owned;
+    let tw6: &[[Fused3Twiddle; 7]] = match fused3_twiddles_cached(ntt, 6) {
+        Some(kept) => kept,
+        None => {
+            tw6_owned = fused3_twiddles_uncached(ntt, 6);
+            &tw6_owned
+        }
+    };
+    let tw3_owned;
+    let tw3: &[[Fused3Twiddle; 7]] = match fused3_twiddles_cached(ntt, 3) {
+        Some(kept) => kept,
+        None => {
+            tw3_owned = fused3_twiddles_uncached(ntt, 3);
+            &tw3_owned
+        }
+    };
+    let layer_1_tw1 = ntt.twiddle(1, 1);
+    let layer_2_tw1 = ntt.twiddle(2, 1);
+    let layer_2_tw2 = ntt.twiddle(2, 2);
+    let layer_2_tw3 = ntt.twiddle(2, 3);
+    debug_assert_eq!(ntt.twiddle(1, 0), F128::ZERO);
+    debug_assert_eq!(ntt.twiddle(2, 0), F128::ZERO);
+    debug_assert_eq!(layer_2_tw3, layer_2_tw1 + layer_2_tw2);
+    let constants = unsafe {
+        [layer_2_tw1, layer_2_tw2, layer_2_tw3, layer_1_tw1]
+            .map(|t| const_prep(core::mem::transmute::<F128, uint64x2_t>(t)))
+    };
+
+    static ZERO_WINDOW_256: [F128; 256] = [F128::ZERO; 256];
+    let mut active_mask = [0u8; 64];
+    let mut b3_mask = [0u8; 8];
+    let mut block_srcs = [[ZERO_WINDOW_256.as_ptr() as usize; 8]; 64];
+    for b6 in 0..64usize {
+        let mut m = 0u8;
+        for q in 0..8usize {
+            let ai = window_to_arena[8 * b6 + q];
+            if ai != INACTIVE_WINDOW {
+                m |= 1u8 << q;
+                block_srcs[b6][q] = unsafe { arena.as_ptr().add(ai * 256) } as usize;
+            }
+        }
+        active_mask[b6] = m;
+        if m != 0 {
+            b3_mask[b6 >> 3] |= 1u8 << (b6 & 7);
+        }
+    }
+
+    let dst_ptr = dst.as_mut_ptr() as usize;
+    let run_tile = |tile: usize| {
+        let r_tile = tile * 8;
+        unsafe {
+            let z = vdupq_n_u64(0);
+            let mut m1 = [core::mem::MaybeUninit::<uint64x2_t>::uninit(); 8 * 8 * 8];
+            let mut m2 = [core::mem::MaybeUninit::<uint64x2_t>::uninit(); 64 * 8 * 8];
+            let m1_p = m1.as_mut_ptr().cast::<uint64x2_t>();
+            let m2_p = m2.as_mut_ptr().cast::<uint64x2_t>();
+            for b3 in 0..8usize {
+                let bm = b3_mask[b3];
+                if bm != 0 {
+                    for e in 0..8usize {
+                        let b6 = b3 * 8 + e;
+                        let m = active_mask[b6];
+                        let dst_e = m1_p.add(e * 64);
+                        if m == 0 {
+                            for k in 0..64usize {
+                                dst_e.add(k).write(z);
+                            }
+                        } else {
+                            c2_fused3_rows_sparse(&block_srcs[b6], r_tile, m, &tw6[b6], dst_e);
+                        }
+                    }
+                }
+                c2_l0_pass2_8rows(m1_p, bm, &tw3[b3], m2_p.add(b3 * 8));
+            }
+            c2_l0_final3_add_8rows(m2_p, r_tile, constants, dst_ptr as *mut F128);
+        }
+    };
+    if rayon::current_num_threads() <= 1 {
+        for tile in 0..32usize {
+            run_tile(tile);
+        }
+    } else {
+        crate::epool::run_caller_first_chunks(32, &run_tile);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[inline(never)]
+#[target_feature(enable = "aes")]
+unsafe fn c2_l1_final4_add_8rows(
+    staged: *const core::arch::aarch64::uint64x2_t, // [q=0..8][lr=0..8][coset=0..4][c=0..4]
+    r_base: usize,
+    pc: &C2L1FactoredPrepC,
+    dst: *mut F128,
+) {
+    use core::arch::aarch64::{uint64x2_t, veorq_u64, vld1q_u64, vst1q_u64};
+    use crate::field::gf2_128::aarch64::{fold_lm, pmull_pair_acc, pmull_pair_sum};
+    #[inline(always)]
+    unsafe fn xor3(a: uint64x2_t, b: uint64x2_t, c: uint64x2_t) -> uint64x2_t {
+        #[cfg(target_feature = "sha3")]
+        {
+            unsafe { core::arch::aarch64::veor3q_u64(a, b, c) }
+        }
+        #[cfg(not(target_feature = "sha3"))]
+        {
+            unsafe { veorq_u64(veorq_u64(a, b), c) }
+        }
+    }
+    unsafe {
+        for q in 0..8usize {
+            for lr in 0..8usize {
+                let sp = staged.add((q * 8 + lr) * 16);
+                let q0_0 = sp.read();
+                let q0_1 = sp.add(4).read();
+                let q0_2 = sp.add(8).read();
+                let q0_3 = sp.add(12).read();
+                let p_b0 = veorq_u64(q0_1, q0_3);
+                let p_b1 = veorq_u64(q0_2, q0_3);
+                let p = xor3(q0_0, q0_2, p_b0);
+                let p01 = q0_3;
+
+                let q1_0 = sp.add(1).read();
+                let q1_1 = sp.add(5).read();
+                let q1_2 = sp.add(9).read();
+                let q1_3 = sp.add(13).read();
+                let r_b0 = veorq_u64(q1_1, q1_3);
+                let r_b1 = veorq_u64(q1_2, q1_3);
+                let r = xor3(q1_0, q1_2, r_b0);
+
+                let q2_0 = sp.add(2).read();
+                let q2_1 = sp.add(6).read();
+                let q2_2 = sp.add(10).read();
+                let q2_3 = sp.add(14).read();
+                let d_b0 = veorq_u64(q2_1, q2_3);
+                let d_b1 = veorq_u64(q2_2, q2_3);
+                let d = xor3(q2_0, q2_2, d_b0);
+
+                let q3_0 = sp.add(3).read();
+                let q3_1 = sp.add(7).read();
+                let q3_2 = sp.add(11).read();
+                let q3_3 = sp.add(15).read();
+                let b1 = veorq_u64(veorq_u64(q3_0, q3_1), veorq_u64(q3_2, q3_3));
+
+                let l_dr = pmull_pair_sum(r, pc.delta.0);
+                let m_dr = pmull_pair_sum(r, pc.delta.1);
+
+                let mut l1 = veorq_u64(d, l_dr);
+                let mut m1 = m_dr;
+                l1 = pmull_pair_acc(l1, p_b0, pc.a[0].0);
+                m1 = pmull_pair_acc(m1, p_b0, pc.a[0].1);
+                l1 = pmull_pair_acc(l1, p_b1, pc.a[1].0);
+                m1 = pmull_pair_acc(m1, p_b1, pc.a[1].1);
+                let v1 = fold_lm(l1, m1);
+
+                let l2 = pmull_pair_acc(r, p_b0, pc.b[0].0);
+                let m2 = pmull_pair_sum(p_b0, pc.b[0].1);
+                let l2 = pmull_pair_acc(l2, p_b1, pc.b[1].0);
+                let m2 = pmull_pair_acc(m2, p_b1, pc.b[1].1);
+                let v2 = fold_lm(l2, m2);
+
+                let mut l3 = veorq_u64(b1, l_dr);
+                let mut m3 = m_dr;
+                l3 = pmull_pair_acc(l3, p_b0, pc.g[0].0);
+                m3 = pmull_pair_acc(m3, p_b0, pc.g[0].1);
+                l3 = pmull_pair_acc(l3, p_b1, pc.g[1].0);
+                m3 = pmull_pair_acc(m3, p_b1, pc.g[1].1);
+                l3 = pmull_pair_acc(l3, p01, pc.h01.0);
+                m3 = pmull_pair_acc(m3, p01, pc.h01.1);
+                l3 = pmull_pair_acc(l3, r_b0, pc.e[0].0);
+                m3 = pmull_pair_acc(m3, r_b0, pc.e[0].1);
+                l3 = pmull_pair_acc(l3, r_b1, pc.e[1].0);
+                m3 = pmull_pair_acc(m3, r_b1, pc.e[1].1);
+                l3 = pmull_pair_acc(l3, d_b0, pc.b[0].0);
+                m3 = pmull_pair_acc(m3, d_b0, pc.b[0].1);
+                l3 = pmull_pair_acc(l3, d_b1, pc.b[1].0);
+                m3 = pmull_pair_acc(m3, d_b1, pc.b[1].1);
+                let v3 = fold_lm(l3, m3);
+
+                let row = q * 256 + r_base + lr;
+                let d0 = dst.add(row).cast::<u64>();
+                let d1 = dst.add(2048 + row).cast::<u64>();
+                let d2 = dst.add(4096 + row).cast::<u64>();
+                let d3 = dst.add(6144 + row).cast::<u64>();
+                vst1q_u64(d0, veorq_u64(vld1q_u64(d0), p));
+                vst1q_u64(d1, veorq_u64(vld1q_u64(d1), v1));
+                vst1q_u64(d2, veorq_u64(vld1q_u64(d2), v2));
+                vst1q_u64(d3, veorq_u64(vld1q_u64(d3), v3));
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+fn transpose_forward_ntt_c2_l1_fused7_add_into(
+    ntt: &AdditiveNttF128,
+    arena: &[F128],
+    groups: &[ActiveWindow],
+    dst: &mut [F128],
+) {
+    use core::arch::aarch64::{uint64x2_t, vdupq_n_u64, veorq_u64};
+    use crate::field::gf2_128::aarch64::const_prep;
+
+    debug_assert_eq!(dst.len(), 8192);
+    let window_to_arena = active_window_to_arena(groups, 128);
+    let tw4_owned;
+    let tw4: &[[Fused3Twiddle; 7]] = match fused3_twiddles_cached(ntt, 4) {
+        Some(kept) => kept,
+        None => {
+            tw4_owned = fused3_twiddles_uncached(ntt, 4);
+            &tw4_owned
+        }
+    };
+    let delta = ntt.twiddle(3, 1);
+    let a = [ntt.twiddle(3, 2), ntt.twiddle(3, 4)];
+    let b = [ntt.twiddle(2, 1), ntt.twiddle(2, 2)];
+    debug_assert_eq!(ntt.twiddle(3, 0), F128::ZERO);
+    debug_assert_eq!(ntt.twiddle(2, 0), F128::ZERO);
+    let g = [b[0] * a[0], b[1] * a[1]];
+    let e = [b[0] * delta + a[0], b[1] * delta + a[1]];
+    let h01 = (b[0] + b[1]) * (a[0] + a[1]) + g[0] + g[1];
+    let prep = |f: F128| unsafe { const_prep(core::mem::transmute::<F128, uint64x2_t>(f)) };
+    let pc = C2L1FactoredPrepC {
+        delta: prep(delta),
+        a: a.map(prep),
+        b: b.map(prep),
+        g: g.map(prep),
+        e: e.map(prep),
+        h01: prep(h01),
+    };
+
+    static ZERO_WINDOW_256: [F128; 256] = [F128::ZERO; 256];
+    let mut active_mask = [0u8; 16];
+    let mut block_srcs = [[ZERO_WINDOW_256.as_ptr() as usize; 8]; 16];
+    for b4 in 0..16usize {
+        let mut m = 0u8;
+        for q in 0..8usize {
+            let ai = window_to_arena[8 * b4 + q];
+            if ai != INACTIVE_WINDOW {
+                m |= 1u8 << q;
+                block_srcs[b4][q] = unsafe { arena.as_ptr().add(ai * 256) } as usize;
+            }
+        }
+        active_mask[b4] = m;
+    }
+
+    let dst_ptr = dst.as_mut_ptr() as usize;
+    let run_tile = |tile: usize| {
+        let r_base = tile * 8;
+        unsafe {
+            let z = vdupq_n_u64(0);
+            let mut m1 = [core::mem::MaybeUninit::<uint64x2_t>::uninit(); 4 * 8 * 8];
+            let mut staged = [core::mem::MaybeUninit::<uint64x2_t>::uninit(); 8 * 8 * 16];
+            let m1_p = m1.as_mut_ptr().cast::<uint64x2_t>();
+            let st_p = staged.as_mut_ptr().cast::<uint64x2_t>();
+            for coset in 0..4usize {
+                for sub_b in 0..4usize {
+                    let b4 = coset * 4 + sub_b;
+                    let m = active_mask[b4];
+                    let dst_s = m1_p.add(sub_b * 64);
+                    if m == 0 {
+                        for k in 0..64usize {
+                            dst_s.add(k).write(z);
+                        }
+                    } else {
+                        c2_fused3_rows_sparse(&block_srcs[b4], r_base, m, &tw4[b4], dst_s);
+                    }
+                }
+                for q in 0..8usize {
+                    for lr in 0..8usize {
+                        let off = q * 8 + lr;
+                        let x0 = m1_p.add(off).read();
+                        let x1 = m1_p.add(64 + off).read();
+                        let x2 = m1_p.add(128 + off).read();
+                        let x3 = m1_p.add(192 + off).read();
+                        let p0 = veorq_u64(x0, x1);
+                        let p1 = veorq_u64(x2, x3);
+                        let dp = st_p.add(off * 16 + coset * 4);
+                        dp.write(veorq_u64(p0, p1));
+                        dp.add(1).write(p1);
+                        dp.add(2).write(veorq_u64(x1, x3));
+                        dp.add(3).write(x3);
+                    }
+                }
+            }
+            c2_l1_final4_add_8rows(st_p, r_base, &pc, dst_ptr as *mut F128);
+        }
+    };
+    if rayon::current_num_threads() <= 1 {
+        for tile in 0..32usize {
+            run_tile(tile);
+        }
+    } else {
+        crate::epool::run_caller_first_chunks(32, &run_tile);
+    }
+}
+
 /// [`scatter_active_windows`] + [`transform_active_windows`] on an arena with
 /// unspecified contents: a multi-input window is zeroed and scattered (same
 /// inputs, same order) inside its own parallel job before the dense window
@@ -6435,33 +7156,78 @@ fn transform_active_windows_lean(
     use rayon::prelude::*;
     let window_len = 1usize << prefix_k;
     let window_mask = window_len - 1;
+    let sparse_win = w7_c2_sparse_win_enabled();
     debug_assert_eq!(arena.len(), groups.len() * window_len);
     let run_win = |(window, group): (&mut [F128], &ActiveWindow)| {
         if group.input_end - group.input_start == 1 {
             let input = group.input_start;
-            expand_singleton_window_lean(
-                ntt,
-                window,
-                group.window_index,
-                prefix_k,
-                log_d,
-                positions[input] & window_mask,
-                values[input],
-            );
+            if sparse_win {
+                expand_singleton_window_front(
+                    ntt,
+                    window,
+                    group.window_index,
+                    prefix_k,
+                    log_d,
+                    positions[input] & window_mask,
+                    values[input],
+                );
+            } else {
+                expand_singleton_window_lean(
+                    ntt,
+                    window,
+                    group.window_index,
+                    prefix_k,
+                    log_d,
+                    positions[input] & window_mask,
+                    values[input],
+                );
+            }
         } else {
             window.fill(F128::ZERO);
             for input_index in group.input_start..group.input_end {
                 window[positions[input_index] & window_mask] += values[input_index];
             }
-            transform_active_window(ntt, window, group.window_index, prefix_k, log_d);
+            if sparse_win {
+                transform_active_window_sparse(
+                    ntt,
+                    window,
+                    group.window_index,
+                    prefix_k,
+                    log_d,
+                    positions,
+                    group.input_start,
+                    group.input_end,
+                    window_mask,
+                );
+            } else {
+                transform_active_window(ntt, window, group.window_index, prefix_k, log_d);
+            }
         }
     };
     if pcs_slice4_enabled() {
-        if groups.len() <= 32 {
+        if groups.len() <= 32 || rayon::current_num_threads() <= 1 {
             arena
                 .chunks_exact_mut(window_len)
                 .zip(groups.iter())
                 .for_each(run_win);
+        } else if w8_c2_fused_mat_enabled() {
+            const WIN_CHUNK: usize = 8;
+            let n_groups = groups.len();
+            let n_chunks = n_groups.div_ceil(WIN_CHUNK);
+            let arena_base = crate::epool::SyncPtr(arena.as_mut_ptr());
+            crate::epool::run_caller_first_chunks(n_chunks, &|ci| {
+                let start = ci * WIN_CHUNK;
+                let end = (start + WIN_CHUNK).min(n_groups);
+                for gi in start..end {
+                    let window = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            arena_base.ptr().add(gi * window_len),
+                            window_len,
+                        )
+                    };
+                    run_win((window, &groups[gi]));
+                }
+            });
         } else {
             arena
                 .par_chunks_mut(window_len)
@@ -6598,37 +7364,36 @@ fn transpose_forward_ntt_sparse_retained_with(
     Some(retained)
 }
 
-/// Fused variant of [`transpose_forward_ntt_sparse_retained`] that XOR-adds
-/// the retained basis straight into `dst` (skipping the intermediate `retained`
-/// allocation, write, readback, and `xor_slice_add_assign` pass on C2 merges).
-fn transpose_forward_ntt_sparse_retained_add_into(
+/// Prepare the intermediate `2^log_d` buffer for the `drop_log == 1`
+/// `low_half_final` C2 materialize path up to (but excluding) the final 3-layer
+/// low-half fold, so this work can overlap `sc.fold(r)` inside `rayon::join`
+/// before [`transpose_forward_ntt_factored_final_3layer_low_half_add_into`]
+/// XOR-adds the final 3 layers directly into `sc.combined_basis`.
+pub(super) fn transpose_forward_ntt_sparse_pre_final_low_half(
     ntt: &AdditiveNttF128,
     positions: &[usize],
     values: &[F128],
     log_d: usize,
     drop_log: usize,
-    dst: &mut [F128],
-) -> bool {
+) -> Option<Vec<F128>> {
     let lean = c2_lean_windows_enabled();
-    if drop_log == 0
+    if drop_log != 1
         || drop_log >= log_d
         || positions.len() != values.len()
         || !positions_are_sorted(positions)
-        || dst.len() != (1usize << (log_d - drop_log))
     {
-        return false;
+        return None;
     }
     let n = 1usize << log_d;
     let k = if log_d >= 12 { 8usize.min(log_d) } else { 0 };
     if log_d - k < drop_log {
-        return false;
+        return None;
     }
     let mut remaining = log_d - k;
-    let low_half_final = drop_log == 1 && remaining >= 3 && remaining.is_multiple_of(3);
-    if low_half_final {
-        return false;
+    if remaining < 3 || !remaining.is_multiple_of(3) {
+        return None;
     }
-    let fuse_first = lean && k > 0 && remaining >= drop_log + 3;
+    let fuse_first = lean && k > 0 && remaining > 3;
     let mut data: Vec<F128> = if k == 0 {
         let mut data = vec![F128::ZERO; n];
         for (&p, &v) in positions.iter().zip(values) {
@@ -6656,6 +7421,107 @@ fn transpose_forward_ntt_sparse_retained_add_into(
     };
     if fuse_first {
         remaining -= 3;
+    }
+    while remaining > 3 {
+        remaining -= 3;
+        transpose_forward_ntt_fused_3layer(ntt, &mut data, log_d, remaining);
+    }
+    Some(data)
+}
+
+/// Fused variant of [`transpose_forward_ntt_sparse_retained`] that XOR-adds
+/// the retained basis straight into `dst` (skipping the intermediate `retained`
+/// allocation, write, readback, and `xor_slice_add_assign` pass on C2 merges).
+fn transpose_forward_ntt_sparse_retained_add_into(
+    ntt: &AdditiveNttF128,
+    positions: &[usize],
+    values: &[F128],
+    log_d: usize,
+    drop_log: usize,
+    dst: &mut [F128],
+) -> bool {
+    let lean = c2_lean_windows_enabled();
+    if drop_log == 0
+        || drop_log >= log_d
+        || positions.len() != values.len()
+        || !positions_are_sorted(positions)
+        || dst.len() != (1usize << (log_d - drop_log))
+    {
+        return false;
+    }
+    let n = 1usize << log_d;
+    let k = if log_d >= 12 { 8usize.min(log_d) } else { 0 };
+    if log_d - k < drop_log {
+        return false;
+    }
+    let mut remaining = log_d - k;
+    let low_half_final = drop_log == 1 && remaining >= 3 && remaining.is_multiple_of(3);
+    if low_half_final && !c2::w7_screc_enabled() {
+        return false;
+    }
+    let fuse_first = lean
+        && k > 0
+        && if low_half_final {
+            remaining > 3
+        } else {
+            remaining >= drop_log + 3
+        };
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if lean
+        && k == 8
+        && pcs_c2_neon_enabled()
+        && pcs_slice3_enabled()
+        && w8_c2_fused_mat_enabled()
+        && ((log_d == 17 && drop_log == 1 && c2::w7_screc_enabled())
+            || (log_d == 15 && drop_log == 2))
+    {
+        let groups = group_sorted_positions(positions, 8);
+        let mut arena = take_c2_window_arena(groups.len() << 8);
+        transform_active_windows_lean(ntt, &mut arena, &groups, positions, values, 8, log_d);
+        if log_d == 17 {
+            transpose_forward_ntt_c2_l0_fused9_add_into(ntt, &arena, &groups, dst);
+        } else {
+            transpose_forward_ntt_c2_l1_fused7_add_into(ntt, &arena, &groups, dst);
+        }
+        give_c2_window_arena(arena);
+        return true;
+    }
+    let mut data: Vec<F128> = if k == 0 {
+        let mut data = vec![F128::ZERO; n];
+        for (&p, &v) in positions.iter().zip(values) {
+            data[p] += v;
+        }
+        data
+    } else if lean {
+        let groups = group_sorted_positions(positions, k);
+        let mut arena = take_c2_window_arena(groups.len() << k);
+        transform_active_windows_lean(ntt, &mut arena, &groups, positions, values, k, log_d);
+        let data = if fuse_first {
+            densify_c2_windows_fused_first_3layer(
+                ntt, &arena, &groups, log_d, k, drop_log, positions.len(),
+            )
+        } else {
+            densify_active_windows(&arena, &groups, log_d, k)
+        };
+        give_c2_window_arena(arena);
+        data
+    } else {
+        let groups = group_sorted_positions(positions, k);
+        let mut arena = scatter_active_windows(&groups, positions, values, k);
+        transform_active_windows(ntt, &mut arena, &groups, positions, values, k, log_d);
+        densify_active_windows(&arena, &groups, log_d, k)
+    };
+    if fuse_first {
+        remaining -= 3;
+    }
+    if low_half_final {
+        while remaining > 3 {
+            remaining -= 3;
+            transpose_forward_ntt_fused_3layer(ntt, &mut data, log_d, remaining);
+        }
+        transpose_forward_ntt_factored_final_3layer_low_half_add_into(ntt, &data, log_d, dst);
+        crate::scratch::give_sparse_ntt_data(data);
+        return true;
     }
     while remaining >= drop_log + 3 {
         remaining -= 3;
@@ -6849,6 +7715,102 @@ fn transpose_forward_ntt_factored_final_3layer_low_half(
                 for (i, value) in retained.into_iter().enumerate() {
                     *ptr.add(row + i * eighth) = value;
                 }
+            }
+        });
+}
+
+/// Fused XOR-add variant of [`transpose_forward_ntt_factored_final_3layer_low_half`]
+/// that writes directly into `dst` (`dst[row + i*eighth] ^= retained[i]`), deleting
+/// the intermediate `1 MiB` write/reload and separate XOR dispatch on L0 C2 merge.
+pub(super) fn transpose_forward_ntt_factored_final_3layer_low_half_add_into(
+    ntt: &AdditiveNttF128,
+    data: &[F128],
+    log_d: usize,
+    dst: &mut [F128],
+) {
+    use rayon::prelude::*;
+
+    assert!(log_d >= 3);
+    assert_eq!(data.len(), 1usize << log_d);
+    assert_eq!(dst.len(), data.len() >> 1);
+    let eighth = data.len() >> 3;
+    let layer_1_twiddles = [ntt.twiddle(1, 0), ntt.twiddle(1, 1)];
+    let layer_2_twiddles: [F128; 4] = core::array::from_fn(|block| ntt.twiddle(2, block));
+    assert_eq!(layer_1_twiddles[0], F128::ZERO);
+    assert_eq!(layer_2_twiddles[0], F128::ZERO);
+    assert_eq!(
+        layer_2_twiddles[3],
+        layer_2_twiddles[1] + layer_2_twiddles[2]
+    );
+    let constants = L0FactoredFinal3Constants {
+        a: layer_2_twiddles[1],
+        d: layer_2_twiddles[2],
+        a_plus_d: layer_2_twiddles[3],
+        b: layer_1_twiddles[1],
+    };
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    let constants = {
+        use core::arch::aarch64::uint64x2_t;
+        use crate::field::gf2_128::aarch64::const_prep;
+        unsafe {
+            [constants.a, constants.d, constants.a_plus_d, constants.b]
+                .map(|t| const_prep(core::mem::transmute::<F128, uint64x2_t>(t)))
+        }
+    };
+    let src_ptr = data.as_ptr() as usize;
+    let dst_ptr = dst.as_mut_ptr() as usize;
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if pcs_slice4_enabled() && eighth.is_multiple_of(2) {
+        use core::arch::aarch64::{veorq_u64, vld1q_u64, vst1q_u64};
+        let n_pairs = eighth / 2;
+        let run_chunk = |ci: usize| {
+            let p_start = ci * 256;
+            let p_end = (p_start + 256).min(n_pairs);
+            let s_base = src_ptr as *const F128;
+            let d_base = dst_ptr as *mut F128;
+            unsafe {
+                for pair in p_start..p_end {
+                    let row = 2 * pair;
+                    let mut va = [core::arch::aarch64::vdupq_n_u64(0); 8];
+                    let mut vb = [core::arch::aarch64::vdupq_n_u64(0); 8];
+                    for i in 0..8 {
+                        let p = s_base.add(row + i * eighth).cast::<u64>();
+                        va[i] = vld1q_u64(p);
+                        vb[i] = vld1q_u64(p.add(2));
+                    }
+                    let ra = l0_factored_final3_prepared_row_q(va, constants);
+                    let rb = l0_factored_final3_prepared_row_q(vb, constants);
+                    for i in 0..4 {
+                        let dp = d_base.add(row + i * eighth).cast::<u64>();
+                        vst1q_u64(dp, veorq_u64(vld1q_u64(dp), ra[i]));
+                        vst1q_u64(dp.add(2), veorq_u64(vld1q_u64(dp.add(2)), rb[i]));
+                    }
+                }
+            }
+        };
+        let n_chunks = n_pairs.div_ceil(256);
+        if n_chunks <= 1 || rayon::current_num_threads() <= 1 {
+            for ci in 0..n_chunks {
+                run_chunk(ci);
+            }
+        } else {
+            crate::epool::run_caller_first_chunks(n_chunks, &run_chunk);
+        }
+        return;
+    }
+    (0..eighth)
+        .into_par_iter()
+        .with_min_len(small_ntt_min_jobs(8))
+        .for_each(|row| unsafe {
+            let s_base = src_ptr as *const F128;
+            let d_base = dst_ptr as *mut F128;
+            let values = core::array::from_fn(|i| *s_base.add(row + i * eighth));
+            #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+            let retained = l0_factored_final3_prepared_row(values, constants);
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
+            let retained = l0_factored_final3_retained_row(values, constants);
+            for (i, value) in retained.into_iter().enumerate() {
+                *d_base.add(row + i * eighth) += value;
             }
         });
 }
@@ -7890,6 +8852,239 @@ mod l1_l2_ntt {
         }
     }
 
+    #[inline]
+    fn w8_rad8_direct_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W8_RAD8_DIRECT").is_none())
+    }
+
+    /// Alias-free 2-lane interleaved radix-8 for the 1 MiB L1 lead sweep (`eighth = 1024`,
+    /// stride = 128 KiB): gathers all 8 cache lines into 1 KiB stack `buf` via fixed-offset
+    /// `ldp`/`stp`, evaluates 4 lane pairs interleaved in-place in `buf` (full 2-lane PMULL ILP,
+    /// zero 128 KiB L1D set thrashing on 64 KiB E-cores/P-cores), then drains each 128 B cache
+    /// line whole back to `p0..p7` via fixed-offset `ldp`/`stp`.
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    unsafe fn radix8_staged_2lane_direct<const ZERO_ROOT: bool>(
+        ptr: *mut F128,
+        eighth: usize,
+        tw: &[F128; 7],
+    ) {
+        unsafe {
+            let p: [Prep; 7] = core::array::from_fn(|i| three_coeffs(transmute(tw[i])));
+            let mut buf = [core::mem::MaybeUninit::<F128>::uninit(); 64];
+            let step = eighth * 8;
+            let mut p0 = ptr;
+            let mut p1 = p0.add(step);
+            let mut p2 = p1.add(step);
+            let mut p3 = p2.add(step);
+            let mut p4 = p3.add(step);
+            let mut p5 = p4.add(step);
+            let mut p6 = p5.add(step);
+            let mut p7 = p6.add(step);
+            let bptr = buf.as_mut_ptr().cast::<F128>();
+            let mut r = eighth;
+            while r != 0 {
+                macro_rules! gather128 {
+                    ($sp:ident, $off:expr) => {{
+                        let (a0, a1) = load_pair_q_off::<0>($sp);
+                        let (a2, a3) = load_pair_q_off::<32>($sp);
+                        let (a4, a5) = load_pair_q_off::<64>($sp);
+                        let (a6, a7) = load_pair_q_off::<96>($sp);
+                        store_pair_q_off::<{ $off }>(bptr, a0, a1);
+                        store_pair_q_off::<{ $off + 32 }>(bptr, a2, a3);
+                        store_pair_q_off::<{ $off + 64 }>(bptr, a4, a5);
+                        store_pair_q_off::<{ $off + 96 }>(bptr, a6, a7);
+                    }};
+                }
+                gather128!(p0, 0);
+                gather128!(p1, 128);
+                gather128!(p2, 256);
+                gather128!(p3, 384);
+                gather128!(p4, 512);
+                gather128!(p5, 640);
+                gather128!(p6, 768);
+                gather128!(p7, 896);
+
+                let mut bp = bptr;
+                let mut pair = 4usize;
+                while pair != 0 {
+                    if ZERO_ROOT {
+                        let (a0, b0) = load_pair_q_off::<0>(bp);
+                        let (a1, b1) = load_pair_q_off::<128>(bp);
+                        let (a2, b2) = load_pair_q_off::<256>(bp);
+                        let (a3, b3) = load_pair_q_off::<384>(bp);
+                        let (a4, b4) = load_pair_q_off::<512>(bp);
+                        let (a5, b5) = load_pair_q_off::<640>(bp);
+                        let (a6, b6) = load_pair_q_off::<768>(bp);
+                        let (a7, b7) = load_pair_q_off::<896>(bp);
+                        let (t2, t4, t5, t6) = (p[2], p[4], p[5], p[6]);
+                        store_pair_q_off::<128>(bp, veorq_u64(a0, a1), veorq_u64(b0, b1));
+                        let (oa2, oa3) =
+                            three_fold_zero(veorq_u64(a0, a2), veorq_u64(a1, a3), t4);
+                        let (ob2, ob3) =
+                            three_fold_zero(veorq_u64(b0, b2), veorq_u64(b1, b3), t4);
+                        store_pair_q_off::<256>(bp, oa2, ob2);
+                        store_pair_q_off::<384>(bp, oa3, ob3);
+                        let v4a = veorq_u64(a0, a4);
+                        let v4b = veorq_u64(b0, b4);
+                        let v5a = veorq_u64(a1, a5);
+                        let v5b = veorq_u64(b1, b5);
+                        let v6a = veorq_u64(a2, a6);
+                        let v6b = veorq_u64(b2, b6);
+                        let v7a = veorq_u64(a3, a7);
+                        let v7b = veorq_u64(b3, b7);
+                        let u4a =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(v4a, v6a, t2.0), v6a, t2.0);
+                        let u4b =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(v4b, v6b, t2.0), v6b, t2.0);
+                        let p4a = cross_sum_q(v6a, t2.1);
+                        let p4b = cross_sum_q(v6b, t2.1);
+                        let r6a = veorq_u64(v6a, u4a);
+                        let r6b = veorq_u64(v6b, u4b);
+                        let (u5a, r7a) = three_fold_zero(v5a, v7a, t2);
+                        let (u5b, r7b) = three_fold_zero(v5b, v7b, t2);
+                        let (oa4, oa5) = three_fold(u4a, u5a, t5, p4a);
+                        let (ob4, ob5) = three_fold(u4b, u5b, t5, p4b);
+                        store_pair_q_off::<512>(bp, oa4, ob4);
+                        store_pair_q_off::<640>(bp, oa5, ob5);
+                        let (oa6, oa7) = three_fold(r6a, r7a, t6, p4a);
+                        let (ob6, ob7) = three_fold(r6b, r7b, t6, p4b);
+                        store_pair_q_off::<768>(bp, oa6, ob6);
+                        store_pair_q_off::<896>(bp, oa7, ob7);
+                    } else {
+                        let t0 = p[0];
+                        let (a0, b0) = load_pair_q_off::<0>(bp);
+                        let (a4, b4) = load_pair_q_off::<512>(bp);
+                        let ua0 = fused_pmull_hi_acc(fused_pmull_lo_acc(a0, a4, t0.0), a4, t0.0);
+                        let ub0 = fused_pmull_hi_acc(fused_pmull_lo_acc(b0, b4, t0.0), b4, t0.0);
+                        let pa0 = cross_sum_q(a4, t0.1);
+                        let pb0 = cross_sum_q(b4, t0.1);
+                        let (a1, b1) = load_pair_q_off::<128>(bp);
+                        let (a5, b5) = load_pair_q_off::<640>(bp);
+                        let ua1 = fused_pmull_hi_acc(fused_pmull_lo_acc(a1, a5, t0.0), a5, t0.0);
+                        let ub1 = fused_pmull_hi_acc(fused_pmull_lo_acc(b1, b5, t0.0), b5, t0.0);
+                        let pa1 = cross_sum_q(a5, t0.1);
+                        let pb1 = cross_sum_q(b5, t0.1);
+                        let (a2, b2) = load_pair_q_off::<256>(bp);
+                        let (a6, b6) = load_pair_q_off::<768>(bp);
+                        let (ua2, ra6) = three_fold_zero(a2, a6, t0);
+                        let (ub2, rb6) = three_fold_zero(b2, b6, t0);
+                        let (a3, b3) = load_pair_q_off::<384>(bp);
+                        let (a7, b7) = load_pair_q_off::<896>(bp);
+                        let (ua3, ra7) = three_fold_zero(a3, a7, t0);
+                        let (ub3, rb7) = three_fold_zero(b3, b7, t0);
+
+                        let t1 = p[1];
+                        let u0ba =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(ua0, ua2, t1.0), ua2, t1.0);
+                        let u0bb =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(ub0, ub2, t1.0), ub2, t1.0);
+                        let q0a =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(pa0, ua2, t1.1), ua2, t1.1);
+                        let q0b =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(pb0, ub2, t1.1), ub2, t1.1);
+                        let (u1ba, ra3) = three_fold(ua1, ua3, t1, pa1);
+                        let (u1bb, rb3) = three_fold(ub1, ub3, t1, pb1);
+                        let t3 = p[3];
+                        let (oa0, oa1) = three_fold(u0ba, u1ba, t3, q0a);
+                        let (ob0, ob1) = three_fold(u0bb, u1bb, t3, q0b);
+                        store_pair_q_off::<0>(bp, oa0, ob0);
+                        store_pair_q_off::<128>(bp, oa1, ob1);
+                        let t4 = p[4];
+                        let l2a =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(u0ba, ra3, t4.0), ra3, t4.0);
+                        let l2b =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(u0bb, rb3, t4.0), rb3, t4.0);
+                        let m2a =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(q0a, ra3, t4.1), ra3, t4.1);
+                        let m2b =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(q0b, rb3, t4.1), rb3, t4.1);
+                        let oa2 = fold_x64_plus_into(l2a, m2a, ua2);
+                        let ob2 = fold_x64_plus_into(l2b, m2b, ub2);
+                        store_pair_q_off::<256>(bp, oa2, ob2);
+                        store_pair_q_off::<384>(bp, veorq_u64(ra3, oa2), veorq_u64(rb3, ob2));
+
+                        let t2 = p[2];
+                        let u4pa =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(ua0, ra6, t2.0), ra6, t2.0);
+                        let u4pb =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(ub0, rb6, t2.0), rb6, t2.0);
+                        let q4a =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(pa0, ra6, t2.1), ra6, t2.1);
+                        let q4b =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(pb0, rb6, t2.1), rb6, t2.1);
+                        let (a4r, b4r) = load_pair_q_off::<512>(bp);
+                        let r6ba = xor3(ra6, u4pa, a4r);
+                        let r6bb = xor3(rb6, u4pb, b4r);
+                        let l5a =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(ua1, ra7, t2.0), ra7, t2.0);
+                        let l5b =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(ub1, rb7, t2.0), rb7, t2.0);
+                        let m5a =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(pa1, ra7, t2.1), ra7, t2.1);
+                        let m5b =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(pb1, rb7, t2.1), rb7, t2.1);
+                        let (a5r, b5r) = load_pair_q_off::<640>(bp);
+                        let u5ba = fold_x64_plus_into(l5a, m5a, a5r);
+                        let u5bb = fold_x64_plus_into(l5b, m5b, b5r);
+                        let r7ba = veorq_u64(ra7, u5ba);
+                        let r7bb = veorq_u64(rb7, u5bb);
+                        let t5 = p[5];
+                        let l4a =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(u4pa, u5ba, t5.0), u5ba, t5.0);
+                        let l4b =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(u4pb, u5bb, t5.0), u5bb, t5.0);
+                        let m4a =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(q4a, u5ba, t5.1), u5ba, t5.1);
+                        let m4b =
+                            fused_pmull_hi_acc(fused_pmull_lo_acc(q4b, u5bb, t5.1), u5bb, t5.1);
+                        let oa4 = fold_x64_plus_into(l4a, m4a, a4r);
+                        let ob4 = fold_x64_plus_into(l4b, m4b, b4r);
+                        store_pair_q_off::<512>(bp, oa4, ob4);
+                        store_pair_q_off::<640>(bp, veorq_u64(u5ba, oa4), veorq_u64(u5bb, ob4));
+                        let t6 = p[6];
+                        let (oa6, oa7) = three_fold(r6ba, r7ba, t6, q4a);
+                        let (ob6, ob7) = three_fold(r6bb, r7bb, t6, q4b);
+                        store_pair_q_off::<768>(bp, oa6, ob6);
+                        store_pair_q_off::<896>(bp, oa7, ob7);
+                    }
+                    bp = bp.add(2);
+                    pair -= 1;
+                }
+
+                // Drain each 128 B cache line whole (4 consecutive `stp` per eighth) so 64 KiB
+                // 4-way/8-way E-core/P-core L1Ds never suffer set thrashing across 128 KiB strides.
+                macro_rules! scatter128 {
+                    ($dp:ident, $off:expr) => {{
+                        let (a0, a1) = load_pair_q_off::<{ $off }>(bptr);
+                        let (a2, a3) = load_pair_q_off::<{ $off + 32 }>(bptr);
+                        let (a4, a5) = load_pair_q_off::<{ $off + 64 }>(bptr);
+                        let (a6, a7) = load_pair_q_off::<{ $off + 96 }>(bptr);
+                        store_pair_q_off::<0>($dp, a0, a1);
+                        store_pair_q_off::<32>($dp, a2, a3);
+                        store_pair_q_off::<64>($dp, a4, a5);
+                        store_pair_q_off::<96>($dp, a6, a7);
+                        $dp = $dp.add(8);
+                    }};
+                }
+                if ZERO_ROOT {
+                    p0 = p0.add(8);
+                } else {
+                    scatter128!(p0, 0);
+                }
+                scatter128!(p1, 128);
+                scatter128!(p2, 256);
+                scatter128!(p3, 384);
+                scatter128!(p4, 512);
+                scatter128!(p5, 640);
+                scatter128!(p6, 768);
+                scatter128!(p7, 896);
+                r -= 1;
+            }
+        }
+    }
+
     /// Alias-free 1 KiB stack-staged radix-8 for the 1 MiB L1 lead sweep (`eighth = 1024`,
     /// stride = 128 KiB): reads each 128 B cache line completely before touching the next
     /// eighth, eliminating 8-way L1D set thrashing and 16 KiB false store-to-load aliasing.
@@ -8392,11 +9587,6 @@ mod l1_l2_ntt {
         }
     }
 
-    /// 10-layer 128 KiB block (`1024` rows x 8 lanes): five 2-lane `ldp`/`stp` `ABSORB=true`
-    /// radix-4 pairs (`base_layer..base_layer+10`), L1D-tiled at 32 KiB and 8 KiB with zero
-    /// `LazyLock` checks, zero `n & 1` tail branches, and zero dynamic `tw.hi == 0` checks.
-    /// Shared by L1 whole subtrees (`base_layer = 8`), L1 split halves (`base_layer = 8`),
-    /// and L2 (`base_layer = 6`, 64 x 128 KiB blocks).
     #[inline(always)]
     unsafe fn run_10layer_128kib(ptr: *mut F128, tw_table: &[F128], base_layer: usize, gb0: usize) {
         unsafe {
@@ -8411,12 +9601,49 @@ mod l1_l2_ntt {
         }
     }
 
+    #[inline(always)]
+    unsafe fn load_pair_q_off<const OFF: usize>(ptr: *const F128) -> (uint64x2_t, uint64x2_t) {
+        unsafe {
+            let a: uint64x2_t;
+            let b: uint64x2_t;
+            core::arch::asm!(
+                "ldp {a:q}, {b:q}, [{p}, #{off}]",
+                p = in(reg) ptr,
+                a = lateout(vreg) a,
+                b = lateout(vreg) b,
+                off = const OFF,
+                options(nostack, readonly, preserves_flags),
+            );
+            (a, b)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn store_pair_q_off<const OFF: usize>(ptr: *mut F128, a: uint64x2_t, b: uint64x2_t) {
+        unsafe {
+            core::arch::asm!(
+                "stp {a:q}, {b:q}, [{p}, #{off}]",
+                p = in(reg) ptr,
+                a = in(vreg) a,
+                b = in(vreg) b,
+                off = const OFF,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
     /// 13-layer 1 MiB L1 subtree (`8192` rows x 8 lanes, layers `5..18`):
     /// alias-free staged radix-8 (`5,6,7`) + 8 x 128 KiB 2-lane `ldp`/`stp` radix-4 (`8..18`).
     unsafe fn run_l1_subtree_13layers(ptr: *mut F128, tw_table: &[F128], sub_idx: usize) {
         unsafe {
             let t567 = tw7(tw_table, 5, sub_idx);
-            if sub_idx == 0 {
+            if w8_rad8_direct_enabled() {
+                if sub_idx == 0 {
+                    radix8_staged_2lane_direct::<true>(ptr, 1024, &t567);
+                } else {
+                    radix8_staged_2lane_direct::<false>(ptr, 1024, &t567);
+                }
+            } else if sub_idx == 0 {
                 radix8_staged_zero_root(ptr, 1024, &t567);
             } else {
                 radix8_staged_gen(ptr, 1024, &t567);
@@ -11972,6 +13199,12 @@ fn materialize_direct_fold8(
     };
     let z_rebuild_p_only = z_rebuild.is_some() && super::open_z_rebuild_p_only();
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    #[inline]
+    fn w6_soa_il_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W6_SOA_IL").is_none())
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     let prep_weight_soa = if z_rebuild.as_ref().is_some_and(|r| r.has_soa())
         && super::open_z_soa_enabled()
         && prep_weight.is_some()
@@ -11997,7 +13230,28 @@ fn materialize_direct_fold8(
         let mut slot = 0usize;
         #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
         if let Some(ref pw_soa) = prep_weight_soa {
-            if odd_slot_lo_tail {
+            let soa_il = w6_soa_il_enabled();
+            if soa_il && odd_slot_lo_tail {
+                while slot < block_len {
+                    unsafe { zr.produce_quad_soa(q0 + slot / 8, zs.as_mut_ptr()) };
+                    crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, true>(
+                        pw_soa,
+                        &zs[..512],
+                        &mut f_out[slot..slot + 8],
+                    );
+                    slot += 8;
+                }
+            } else if soa_il {
+                while slot < block_len {
+                    unsafe { zr.produce_quad_soa(q0 + slot / 8, zs.as_mut_ptr()) };
+                    crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, false>(
+                        pw_soa,
+                        &zs[..512],
+                        &mut f_out[slot..slot + 8],
+                    );
+                    slot += 8;
+                }
+            } else if odd_slot_lo_tail {
                 while slot < block_len {
                     unsafe { zr.produce_quad_soa(q0 + slot / 8, zs.as_mut_ptr()) };
                     crate::field::f128_slice::fold_banked_slots8_soa_prep64_into::<57, true>(
@@ -12154,7 +13408,28 @@ fn materialize_direct_fold8(
         let mut s = 0usize;
         #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
         if let Some(ref pw_soa) = prep_weight_soa {
-            if odd_slot_lo_tail {
+            let soa_il = w6_soa_il_enabled();
+            if soa_il && odd_slot_lo_tail {
+                while s < len {
+                    unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
+                    crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, true>(
+                        pw_soa,
+                        &zs[..512],
+                        &mut f_out[s..s + 8],
+                    );
+                    s += 8;
+                }
+            } else if soa_il {
+                while s < len {
+                    unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
+                    crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, false>(
+                        pw_soa,
+                        &zs[..512],
+                        &mut f_out[s..s + 8],
+                    );
+                    s += 8;
+                }
+            } else if odd_slot_lo_tail {
                 while s < len {
                     unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
                     crate::field::f128_slice::fold_banked_slots8_soa_prep64_into::<57, true>(
@@ -14567,21 +15842,39 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         } else {
             2
         };
-        let (dual, opened) = rayon::join(
-            || {
-                c2::Dual::new_sync(
-                    l0_depth,
-                    n1 + log_inv_rate_0,
-                    log_inv_rate_0,
-                    &r_lane_fold,
-                    &queries_0,
-                    &alpha_0,
-                    l0_row,
-                )
-            },
-            open_l0,
-        );
-        (opened, Some(dual), None)
+        if c2::w6_c2_open_enabled() {
+            let ((dual, enforced, opened_rows), merkle_proof) = rayon::join(
+                || {
+                    c2::Dual::new_sync_with_opened_rows(
+                        l0_depth,
+                        n1 + log_inv_rate_0,
+                        log_inv_rate_0,
+                        &r_lane_fold,
+                        &queries_0,
+                        &alpha_0,
+                        l0_row,
+                    )
+                },
+                || merkle_multi_proof_for(l0_tree, l0_block_len, &queries_0),
+            );
+            ((merkle_proof, opened_rows), Some((dual, enforced)), None)
+        } else {
+            let (dual, opened) = rayon::join(
+                || {
+                    c2::Dual::new_sync(
+                        l0_depth,
+                        n1 + log_inv_rate_0,
+                        log_inv_rate_0,
+                        &r_lane_fold,
+                        &queries_0,
+                        &alpha_0,
+                        l0_row,
+                    )
+                },
+                open_l0,
+            );
+            (opened, Some(dual), None)
+        }
     } else {
         let opened = open_l0();
         if trace {
@@ -14648,6 +15941,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     let mut recursive_roots: Vec<Hash> = vec![wtns_prev.root()];
     let mut recursive_proofs: Vec<RecursiveProof> = Vec::new();
 
+    let mut level_rs = Vec::with_capacity(config.recursive_ks.iter().copied().max().unwrap_or(0));
     for i in 0..r {
         if i + 3 == r || (r < 3 && i == 0) {
             // Publish-path warm-up (x86 fd1b67de item 20): fire the
@@ -14659,7 +15953,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             crate::spawn_publish_warm_hook();
         }
         let k_i = config.recursive_ks[i];
-        let mut level_rs = Vec::with_capacity(k_i);
+        level_rs.clear();
         let _t = std::time::Instant::now();
         for j in 0..k_i {
             // These folds fold level i+1's commitment — fold-challenge
@@ -14935,27 +16229,52 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         };
         let _t = std::time::Instant::now();
         let ((merkle_proof_i, opened_rows_i), sparse_deep_i) = if use_deep_c2 {
-            let dual_i = || {
-                c2::Dual::new_sync(
-                    3,
-                    n_next + config.log_inv_rates[i + 1],
-                    config.log_inv_rates[i + 1],
-                    &level_rs,
-                    &queries_i,
-                    &alpha_i,
-                    |q| wtns_prev.row(q),
-                )
-            };
-            // Small levels (`FLOCK_NO_SMALL_SERIAL=1` kills): the dual and the
-            // opening are a few microseconds each from the 2^15-state level
-            // down, so they run one after the other on this thread instead
-            // of as a Rayon join. Same two computations, same results.
-            let (dual, opened) = if n_next <= SMALL_SERIAL_MAX_LOG_STATE && crate::small_serial_enabled() {
-                (dual_i(), open_i())
+            if c2::w7_screc_enabled() && c2::w6_c2_open_enabled() {
+                let dual_with_rows = || {
+                    c2::Dual::new_sync_with_opened_rows(
+                        3,
+                        n_next + config.log_inv_rates[i + 1],
+                        config.log_inv_rates[i + 1],
+                        &level_rs,
+                        &queries_i,
+                        &alpha_i,
+                        |q| wtns_prev.row(q),
+                    )
+                };
+                let merkle_i = || {
+                    merkle_multi_proof_for(wtns_prev.nodes(), wtns_prev.block_len, &queries_i)
+                };
+                let ((dual, enforced, opened_rows), merkle_proof) =
+                    if n_next <= SMALL_SERIAL_MAX_LOG_STATE && crate::small_serial_enabled() {
+                        (dual_with_rows(), merkle_i())
+                    } else {
+                        rayon::join(dual_with_rows, merkle_i)
+                    };
+                ((merkle_proof, opened_rows), Some((dual, enforced)))
             } else {
-                rayon::join(dual_i, open_i)
-            };
-            (opened, Some(dual))
+                let dual_i = || {
+                    c2::Dual::new_sync(
+                        3,
+                        n_next + config.log_inv_rates[i + 1],
+                        config.log_inv_rates[i + 1],
+                        &level_rs,
+                        &queries_i,
+                        &alpha_i,
+                        |q| wtns_prev.row(q),
+                    )
+                };
+                // Small levels (`FLOCK_NO_SMALL_SERIAL=1` kills): the dual and the
+                // opening are a few microseconds each from the 2^15-state level
+                // down, so they run one after the other on this thread instead
+                // of as a Rayon join. Same two computations, same results.
+                let (dual, opened) =
+                    if n_next <= SMALL_SERIAL_MAX_LOG_STATE && crate::small_serial_enabled() {
+                        (dual_i(), open_i())
+                    } else {
+                        rayon::join(dual_i, open_i)
+                    };
+                (opened, Some(dual))
+            }
         } else {
             (open_i(), None)
         };
