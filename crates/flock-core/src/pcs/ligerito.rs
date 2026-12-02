@@ -11192,6 +11192,26 @@ fn direct_fold8_rest_claims_round0(
     super::round0_deferred(f_out, b_out)
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3"))]
+#[inline(never)]
+fn direct_fold8_pair_round0(
+    eq: [&[F128]; 2],
+    tables: [&[F128]; 2],
+    b_out: &mut [F128],
+    f_out: &[F128],
+) -> (F128, F128) {
+    use super::ring_switch::{fold_one_slot, fold_one_slot_xor_banks, table_bank_ptrs};
+
+    assert!(eq.iter().all(|lo| lo.len() == b_out.len()));
+    let banks = table_bank_ptrs(tables[1]);
+    crate::field::f128_slice::round0_assign_basis(f_out, b_out, |i| {
+        unsafe {
+            let first = fold_one_slot(*eq[0].get_unchecked(i), tables[0]);
+            fold_one_slot_xor_banks(*eq[1].get_unchecked(i), &banks, first)
+        }
+    })
+}
+
 /// Sixty-four-bank materializer. Six challenges are sampled from the direct
 /// factor state before this function binds the witness and combined basis in
 /// one N→N/64 pass. It emits M6 — the round message of the folded
@@ -11577,16 +11597,63 @@ fn materialize_direct_fold8(
     };
     let zr_blocks = std::sync::atomic::AtomicUsize::new(0);
     let zr_helper_blocks = std::sync::atomic::AtomicUsize::new(0);
+    let on_helper = || crate::epool::epool().is_some_and(|p| p.current_thread_index().is_some());
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3"))]
+    let pair_basis = {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var_os("FLOCK_NO_OPEN_PAIR_BASIS_STORE").is_none()
+        });
+        super::is_ranked_open_mat_hetero_shape(packed_witness.len(), block_len, claims.len(), has_ordinary)
+            && deferred_reduce
+            && round0_basis_fusion_enabled()
+            && super::ring_switch::rs_dual_eor3_enabled()
+            && *ON
+    };
+    let fold8_basis_only = |scratch: &mut Vec<F128>,
+                            second: &mut Vec<F128>,
+                            helper: bool,
+                            block: usize,
+                            b_out: &mut [F128],
+                            f_out: &[F128]|
+     -> (F128, F128) {
+        use super::ring_switch as rs;
+
+        debug_assert!(!has_ordinary);
+        let (first_claim, rest_claims) = claims.split_first().unwrap();
+        let (first_table, rest_tables) = direct_tables.split_first().unwrap();
+        rs::compose_fold_byte_table_into(first_claim.eq_hi[block], first_table, scratch);
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3"))]
+        if pair_basis && !helper {
+            if second.is_empty() {
+                *second = crate::alloc_uninit_f128_vec(rs::FOLD_TABLE_LEN);
+            }
+            rs::compose_fold_byte_table_into(rest_claims[0].eq_hi[block], &rest_tables[0], second);
+            return direct_fold8_pair_round0(
+                [&first_claim.eq_lo, &rest_claims[0].eq_lo],
+                [scratch, second],
+                b_out,
+                f_out,
+            );
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3")))]
+        let _ = (second, helper);
+        rs::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
+        direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out)
+    };
+    type Fold8Scratch = (Vec<F128>, Vec<F128>, Vec<F128>);
+    let new_worker_scratch = || {
+        (crate::alloc_uninit_f128_vec(super::ring_switch::FOLD_TABLE_LEN), Vec::new(), Vec::new())
+    };
     let fold8_block_rebuilt = |zr: &super::OpenZRebuild,
                                scratch: &mut Vec<F128>,
                                zs: &mut Vec<F128>,
+                               second: &mut Vec<F128>,
+                               helper: bool,
                                block: usize,
                                b_out: &mut [F128],
                                f_out: &mut [F128]|
      -> (F128, F128) {
         debug_assert!(!has_ordinary && whole_fold64 && zs.len() >= 512);
-        let (first_claim, rest_claims) = claims.split_first().unwrap();
-        let (first_table, rest_tables) = direct_tables.split_first().unwrap();
         let q0 = block * block_len / 8;
         let mut slot = 0usize;
         #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
@@ -11612,13 +11679,7 @@ fn materialize_direct_fold8(
                     slot += 8;
                 }
             }
-            super::ring_switch::compose_fold_byte_table_into(
-                first_claim.eq_hi[block],
-                first_table,
-                scratch,
-            );
-            super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
-            return direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out);
+            return fold8_basis_only(scratch, second, helper, block, b_out, f_out);
         } else if pcs_slice3_enabled() {
             if let Some(ref pw) = prep_weight {
                 while slot < block_len {
@@ -11694,23 +11755,17 @@ fn materialize_direct_fold8(
                 slot += 4;
             }
         }
-        super::ring_switch::compose_fold_byte_table_into(
-            first_claim.eq_hi[block],
-            first_table,
-            scratch,
-        );
-        super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
-        direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out)
+        fold8_basis_only(scratch, second, helper, block, b_out, f_out)
     };
     // A CPU-folded block: rebuilt rows when registered (and, under the
     // P-only knob, on a main-pool worker), else read from the buffer.
-    let fold8_cpu = |st: &mut (Vec<F128>, Vec<F128>),
+    let fold8_cpu = |st: &mut Fold8Scratch,
                      block: usize,
                      b_out: &mut [F128],
                      f_out: &mut [F128]|
      -> (F128, F128) {
         if let Some(zr) = z_rebuild.as_ref() {
-            let helper = crate::epool::epool().is_some_and(|p| p.current_thread_index().is_some());
+            let helper = on_helper();
             if !(z_rebuild_p_only && helper) {
                 if st.1.len() < 512 {
                     st.1 = crate::alloc_uninit_f128_vec(512);
@@ -11719,32 +11774,11 @@ fn materialize_direct_fold8(
                 if helper {
                     zr_helper_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                let (scratch, zs) = (&mut st.0, &mut st.1);
-                return fold8_block_rebuilt(zr, scratch, zs, block, b_out, f_out);
+                let (scratch, zs, second) = st;
+                return fold8_block_rebuilt(zr, scratch, zs, second, helper, block, b_out, f_out);
             }
         }
         fold8_block(&mut st.0, block, b_out, f_out)
-    };
-    // The same block body when `f_out` already holds the GPU's witness fold
-    // (an exact field sum, bit-identical to the banked CPU fold): only the
-    // direct basis part and the round-0 partial remain. Ranked shape only
-    // (no ordinary basis), where `fold8_block` writes b = direct parts.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let fold8_b_only = |scratch: &mut Vec<F128>,
-                        block: usize,
-                        b_out: &mut [F128],
-                        f_out: &[F128]|
-     -> (F128, F128) {
-        debug_assert!(!has_ordinary);
-        let (first_claim, rest_claims) = claims.split_first().unwrap();
-        let (first_table, rest_tables) = direct_tables.split_first().unwrap();
-        super::ring_switch::compose_fold_byte_table_into(
-            first_claim.eq_hi[block],
-            first_table,
-            scratch,
-        );
-        super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
-        direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out)
     };
 
     let mut folded_f = crate::scratch::take_f128(out_len);
@@ -11790,8 +11824,8 @@ fn materialize_direct_fold8(
         let zf_setup_ms = zf_t0.elapsed().as_secs_f64() * 1e3;
         crate::epool::run_hetero_chunks_stateful(
             n_blocks,
-            || (crate::alloc_uninit_f128_vec(super::ring_switch::FOLD_TABLE_LEN), Vec::new()),
-            |st: &mut (Vec<F128>, Vec<F128>), block| {
+            new_worker_scratch,
+            |st: &mut Fold8Scratch, block| {
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 if zf_want {
                     if !zf_launch_claimed.load(std::sync::atomic::Ordering::Relaxed)
@@ -11842,7 +11876,7 @@ fn materialize_direct_fold8(
                         let tb = zfold_debug_any().then(std::time::Instant::now);
                         let partial = if let (true, Some(job)) = (from_gpu, job) {
                             f_out.copy_from_slice(job.block_out(block));
-                            fold8_b_only(&mut st.0, block, b_out, f_out)
+                            fold8_basis_only(&mut st.0, &mut st.2, on_helper(), block, b_out, f_out)
                         } else {
                             fold8_cpu(st, block, b_out, f_out)
                         };
@@ -11934,7 +11968,7 @@ fn materialize_direct_fold8(
             .zip(folded_f.par_chunks_mut(block_len))
             .enumerate()
             .map_init(
-                || (crate::alloc_uninit_f128_vec(super::ring_switch::FOLD_TABLE_LEN), Vec::new()),
+                new_worker_scratch,
                 |st, (block, (b_out, f_out))| fold8_cpu(st, block, b_out, f_out),
             )
             .reduce(

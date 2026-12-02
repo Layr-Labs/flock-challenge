@@ -1380,19 +1380,15 @@ pub(super) unsafe fn round0(witness: &[F128], basis: &[F128]) -> (F128, F128) {
     }
 }
 
-/// [`round0`] fused with the final additive basis update: for every slot,
-/// `basis[i] += delta(i)` is stored and the updated value feeds four
-/// macro-fused [`TriNeon`] streams, so the completed basis is never re-read.
-/// `delta` is called once per slot in increasing slot order.
 ///
 /// # Safety
 /// Requires the `aes` target feature (PMULL). `witness` and `basis` must have
 /// equal lengths divisible by two.
 #[target_feature(enable = "aes")]
-pub(super) unsafe fn round0_add_basis<D: FnMut(usize) -> F128>(
+pub(super) unsafe fn round0_write_basis<const ADD: bool, D: FnMut(usize) -> F128>(
     witness: &[F128],
     basis: &mut [F128],
-    mut delta: D,
+    mut value: D,
 ) -> (F128, F128) {
     unsafe {
         debug_assert_eq!(witness.len(), basis.len());
@@ -1407,7 +1403,7 @@ pub(super) unsafe fn round0_add_basis<D: FnMut(usize) -> F128>(
         let bp = basis.as_mut_ptr();
         // SAFETY (closure): `j < n = basis.len()` at every call site below.
         let mut update = |j: usize| -> uint64x2_t {
-            let v = *bp.add(j) + delta(j);
+            let v = if ADD { *bp.add(j) + value(j) } else { value(j) };
             *bp.add(j) = v;
             transmute::<F128, uint64x2_t>(v)
         };

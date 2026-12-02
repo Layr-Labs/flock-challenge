@@ -60,7 +60,19 @@ pub(crate) fn round0_add_basis<D: FnMut(usize) -> F128>(
     assert!(witness.len().is_multiple_of(2));
     // SAFETY: the cfg gate supplies PMULL through `aes`; the checks above are
     // the complete slice-shape contract of the architecture kernel.
-    unsafe { aarch64::round0_add_basis(witness, basis, delta) }
+    unsafe { aarch64::round0_write_basis::<true, _>(witness, basis, delta) }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3"))]
+#[inline]
+pub(crate) fn round0_assign_basis<D: FnMut(usize) -> F128>(
+    witness: &[F128],
+    basis: &mut [F128],
+    value: D,
+) -> (F128, F128) {
+    assert_eq!(witness.len(), basis.len());
+    assert!(witness.len().is_multiple_of(2));
+    unsafe { aarch64::round0_write_basis::<false, _>(witness, basis, value) }
 }
 
 /// Accumulate the two sufficient statistics for a factorized LSB equality

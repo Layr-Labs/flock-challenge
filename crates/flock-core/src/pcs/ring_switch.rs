@@ -2169,6 +2169,23 @@ pub(crate) unsafe fn fold_one_slot_banks(
     }
 }
 
+///
+/// # Safety
+/// Every `banks[k]` must point to 256 valid `F128` entries.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+pub(crate) unsafe fn fold_one_slot_xor_banks(
+    elem: F128,
+    banks: &[*const F128; FOLD_N_BYTES],
+    acc: F128,
+) -> F128 {
+    use core::arch::aarch64::{uint64x2_t, veor3q_u64};
+    unsafe {
+        let (u0, u1) = fold_one_slot_halves_banks(elem, banks);
+        core::mem::transmute(veor3q_u64(u0, u1, core::mem::transmute::<F128, uint64x2_t>(acc)))
+    }
+}
+
 /// Core 16-bank reduction into `(u0, u1)` where the slot value is `u0 ^ u1`
 /// (7 `veor3q_u64` ops, depth 3). Callers either finish with `veorq_u64(u0, u1)`
 /// for assign or `veor3q_u64(u0, u1, acc)` (8th EOR3) for add-assign.
