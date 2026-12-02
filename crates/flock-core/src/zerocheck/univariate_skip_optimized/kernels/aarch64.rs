@@ -1680,7 +1680,8 @@ unsafe fn xor3_u8(
     unsafe { core::arch::aarch64::veorq_u8(a, core::arch::aarch64::veorq_u8(b, c)) }
 }
 
-/// NEON 64-byte bit-transpose. Two-stage:
+/// NEON 64-byte bit-transpose, via [`bit_transpose_64bytes_neon_regs`]
+/// (row form by default; the legacy lane form below under `FLOCK_NO_ROW_T64=1`):
 ///   1. `vqtbl4q_u8` reorders the 64 input bytes so each 8-byte group within
 ///      the output is one byte-chunk's worth of `x_small=0..8` bytes.
 ///   2. Three rounds of bit-swap at distances 7, 14, 28 across `uint64x2_t`
@@ -1705,12 +1706,57 @@ pub(crate) unsafe fn bit_transpose_64bytes_neon(input: &[u8; 64], output: &mut [
     }
 }
 
+/// Kill switch: `FLOCK_NO_ROW_T64=1` restores the lane-form transpose
+/// ([`bit_transpose_64bytes_neon_regs_lane`]) in
+/// [`bit_transpose_64bytes_neon_regs`]. Read once per process. Same bytes.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub(crate) fn row_t64_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_ROW_T64").as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
 /// Register form of [`bit_transpose_64bytes_neon`]: `v0..v3` hold input bytes
 /// 0..16, 16..32, 32..48 and 48..64; the result holds output bytes in the same
 /// order. Lets a caller fill the input straight from memory lanes.
+///
+/// Input byte `8r + c` is byte `c` of row `r`, so `v0..v3` are exactly the row
+/// pairs of [`crate::bits::transpose_8_row_pairs_to_regs`], whose output byte
+/// `8c + t` is the same transpose: its three block swaps act on whole 64-bit
+/// halves (24 vector ops) instead of the 60-op lane-form swap rounds.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) unsafe fn bit_transpose_64bytes_neon_regs(
+    v0: core::arch::aarch64::uint8x16_t,
+    v1: core::arch::aarch64::uint8x16_t,
+    v2: core::arch::aarch64::uint8x16_t,
+    v3: core::arch::aarch64::uint8x16_t,
+) -> [core::arch::aarch64::uint64x2_t; 4] {
+    use core::arch::aarch64::vreinterpretq_u64_u8;
+
+    // SAFETY: pure NEON register arithmetic (and static constant loads).
+    unsafe {
+        if row_t64_enabled() {
+            let [y0, y1, y2, y3] = crate::bits::transpose_8_row_pairs_to_regs(v0, v1, v2, v3);
+            [
+                vreinterpretq_u64_u8(y0),
+                vreinterpretq_u64_u8(y1),
+                vreinterpretq_u64_u8(y2),
+                vreinterpretq_u64_u8(y3),
+            ]
+        } else {
+            bit_transpose_64bytes_neon_regs_lane(v0, v1, v2, v3)
+        }
+    }
+}
+
+/// Legacy lane-form [`bit_transpose_64bytes_neon_regs`] (`FLOCK_NO_ROW_T64=1`).
+#[cfg(target_arch = "aarch64")]
+#[cold]
+#[inline(never)]
+pub(crate) unsafe fn bit_transpose_64bytes_neon_regs_lane(
     v0: core::arch::aarch64::uint8x16_t,
     v1: core::arch::aarch64::uint8x16_t,
     v2: core::arch::aarch64::uint8x16_t,

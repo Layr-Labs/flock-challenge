@@ -202,6 +202,131 @@ unsafe fn kara_acc_pair(
     }
 }
 
+/// Kill switch: `FLOCK_NO_OPEN_LA8_BANKS=1` restores the single-pass
+/// [`kara_acc_pair`] scan of [`round0_and_round1_lookahead`]. Read once.
+#[inline]
+fn open_la8_banks_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_OPEN_LA8_BANKS").is_none())
+}
+
+/// Kill switch: `FLOCK_NO_FOLD2_LA8_BANKS=1` restores the single-pass
+/// [`kara_acc_pair`] lookahead pass of [`fold2_two_and_msgs_impl`]. Read once.
+#[inline]
+fn fold2_la8_banks_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_FOLD2_LA8_BANKS").is_none())
+}
+
+/// `acc += xg * wg + xh * wh` through [`kara_acc_two_banks`] (in place, no
+/// `mov.16b`): banks `g` and `h` share each accumulator lane.
+#[inline(always)]
+unsafe fn kara_acc_bank_pair(
+    acc: &mut KaraNeon,
+    xg: uint64x2_t,
+    xh: uint64x2_t,
+    wg: uint64x2_t,
+    wh: uint64x2_t,
+) {
+    unsafe {
+        let w_lo = vuzp1q_u64(wg, wh);
+        let w_hi = vuzp2q_u64(wg, wh);
+        kara_acc_two_banks(acc, xg, xh, w_lo, w_hi, veorq_u64(w_lo, w_hi));
+    }
+}
+
+/// The 8-sum lookahead scan of [`round0_and_round1_lookahead`] and
+/// [`fold2_two_and_msgs_impl`] over `n` slots (`n % 8 == 0`) of `x`/`y`. Per
+/// 4-slot group `(x0..x3, y0..y3)` it adds, in order of `acc`:
+/// `x0 y0`, `x1 y1`, `(x0+x1)(y0+y1)`, `(x2+x3)(y2+y3)`, `x2 y2`,
+/// `(x0+x2)(y0+y2)`, `(x1+x3)(y1+y3)`, `(x0+x1+x2+x3)(y0+y1+y2+y3)`.
+///
+/// The single-pass form updates all 8 accumulators (24 Q-regs) once per group
+/// with [`kara_acc_pair`]: every update leaves a `mov.16b` and the register
+/// file spills. Here two passes over the (L1-hot) slots each keep only 4
+/// accumulators live, and each takes the products of two groups per step
+/// through in-place [`kara_acc_two_banks`]: 0 `mov.16b`, 0 spills, the same
+/// PMULL/EOR/UZP counts. The products and their XOR sums are unchanged, so
+/// every accumulator, and the reduced result, is bit-identical.
+#[inline(always)]
+unsafe fn la8_two_pass_banks(x: *const F128, y: *const F128, n: usize, acc: &mut [KaraNeon; 8]) {
+    unsafe {
+        debug_assert!(n.is_multiple_of(8));
+        let [mut k0, mut k1, mut k2, mut k3] = [acc[0], acc[1], acc[2], acc[3]];
+        let (mut xp, mut yp) = (x, y);
+        let mut rem = n / 8;
+        while rem != 0 {
+            let (x0g, x1g) = load_pair_off::<0>(xp);
+            let (y0g, y1g) = load_pair_off::<0>(yp);
+            let (x0h, x1h) = load_pair_off::<64>(xp);
+            let (y0h, y1h) = load_pair_off::<64>(yp);
+            kara_acc_bank_pair(&mut k0, x0g, x0h, y0g, y0h);
+            kara_acc_bank_pair(&mut k1, x1g, x1h, y1g, y1h);
+            kara_acc_bank_pair(
+                &mut k2,
+                veorq_u64(x0g, x1g),
+                veorq_u64(x0h, x1h),
+                veorq_u64(y0g, y1g),
+                veorq_u64(y0h, y1h),
+            );
+            let (x2g, x3g) = load_pair_off::<32>(xp);
+            let (y2g, y3g) = load_pair_off::<32>(yp);
+            let (x2h, x3h) = load_pair_off::<96>(xp);
+            let (y2h, y3h) = load_pair_off::<96>(yp);
+            kara_acc_bank_pair(
+                &mut k3,
+                veorq_u64(x2g, x3g),
+                veorq_u64(x2h, x3h),
+                veorq_u64(y2g, y3g),
+                veorq_u64(y2h, y3h),
+            );
+            xp = xp.add(8);
+            yp = yp.add(8);
+            rem -= 1;
+        }
+        [acc[0], acc[1], acc[2], acc[3]] = [k0, k1, k2, k3];
+        let [mut k4, mut k5, mut k6, mut k7] = [acc[4], acc[5], acc[6], acc[7]];
+        let (mut xp, mut yp) = (x, y);
+        let mut rem = n / 8;
+        while rem != 0 {
+            let (x0g, x1g) = load_pair_off::<0>(xp);
+            let (x2g, x3g) = load_pair_off::<32>(xp);
+            let (y0g, y1g) = load_pair_off::<0>(yp);
+            let (y2g, y3g) = load_pair_off::<32>(yp);
+            let (exg, oxg, eyg, oyg) = (
+                veorq_u64(x0g, x2g),
+                veorq_u64(x1g, x3g),
+                veorq_u64(y0g, y2g),
+                veorq_u64(y1g, y3g),
+            );
+            let (x0h, x1h) = load_pair_off::<64>(xp);
+            let (x2h, x3h) = load_pair_off::<96>(xp);
+            let (y0h, y1h) = load_pair_off::<64>(yp);
+            let (y2h, y3h) = load_pair_off::<96>(yp);
+            let (exh, oxh, eyh, oyh) = (
+                veorq_u64(x0h, x2h),
+                veorq_u64(x1h, x3h),
+                veorq_u64(y0h, y2h),
+                veorq_u64(y1h, y3h),
+            );
+            kara_acc_bank_pair(&mut k4, x2g, x2h, y2g, y2h);
+            kara_acc_bank_pair(&mut k5, exg, exh, eyg, eyh);
+            kara_acc_bank_pair(&mut k6, oxg, oxh, oyg, oyh);
+            kara_acc_bank_pair(
+                &mut k7,
+                veorq_u64(exg, oxg),
+                veorq_u64(exh, oxh),
+                veorq_u64(eyg, oyg),
+                veorq_u64(eyh, oyh),
+            );
+            xp = xp.add(8);
+            yp = yp.add(8);
+            rem -= 1;
+        }
+        [acc[4], acc[5], acc[6], acc[7]] = [k4, k5, k6, k7];
+    }
+}
+
 /// `acc += a * b` in [`TriNeon`] form using pre-swapped `a_sw = swap_halves(a)`:
 /// four macro-fused `pmull+eor` / `pmull2+eor` SIMD issue slots.
 #[inline(always)]
@@ -465,6 +590,20 @@ pub(super) unsafe fn round0_and_round1_lookahead(
         let mut a_c5 = KaraNeon::zero();
 
         let mut i = 0usize;
+        if open_la8_banks_enabled() {
+            // 128-slot windows keep the second pass L1-hot; the 4-slot body
+            // below finishes a `len % 8 == 4` tail.
+            const WIN: usize = 128;
+            let n8 = witness.len() & !7;
+            let mut acc = [KaraNeon::zero(); 8];
+            while i < n8 {
+                let m = (n8 - i).min(WIN);
+                la8_two_pass_banks(witness.as_ptr().add(i), basis.as_ptr().add(i), m, &mut acc);
+                i += m;
+            }
+            [a_c0, a_c1_endpoint, a_c2, a_u2_second, a_u0_second, a_c3, a_c4_endpoint, a_c5] =
+                acc;
+        }
         while i < witness.len() {
             let a0 = vld1q_u64(witness.as_ptr().add(i).cast::<u64>());
             let a1 = vld1q_u64(witness.as_ptr().add(i + 1).cast::<u64>());
@@ -2535,6 +2674,18 @@ unsafe fn fold2_two_and_msgs_impl<const NT: bool, const PREP: bool>(
             }
             // Pass 2: 8x KaraNeon lookahead accumulation over L1-hot `chunk`.
             let mut k = 0;
+            if fold2_la8_banks_enabled() {
+                let c8 = chunk & !7;
+                let (xp, yp) = if NT {
+                    (tmp_f.as_ptr().cast::<F128>(), tmp_b.as_ptr().cast::<F128>())
+                } else {
+                    (wf.as_ptr().add(t), wb.as_ptr().add(t))
+                };
+                let mut acc = [a_u0a, a_c1, a_u2a, a_u2b, a_u0b, a_c3, a_c4, a_c5];
+                la8_two_pass_banks(xp, yp, c8, &mut acc);
+                [a_u0a, a_c1, a_u2a, a_u2b, a_u0b, a_c3, a_c4, a_c5] = acc;
+                k = c8;
+            }
             while k < chunk {
                 let (f0, f1, f2, f3, b0, b1, b2, b3) = if NT {
                     (
@@ -3490,11 +3641,6 @@ unsafe fn fused_pmull_soa_pair4(
 /// Zero-transpose SOA 8-slot 64-bank Karatsuba fold for one BLAKE3 quad
 /// (four compressions × two 64-bank slots = 8 output slots).
 ///
-/// `soa` holds word-major `uint32x4_t` vectors (`soa[w]` = `[w(c0), w(c1),
-/// w(c2), w(c3)]`):
-/// - words `0..256` form banks `0..64` of the four even slots `out[0,2,4,6]`,
-/// - words `256..256 + 4*ODD_LIVE` (or `256..482` when `ODD_LIVE == 57 &&
-///   ODD_LO_TAIL`) form the live banks of the four odd slots `out[1,3,5,7]`.
 ///
 /// Unrolled 2 banks/iteration with paired `ldp` loads and in-place
 /// `fused_pmull_soa_pair4`: zero stack spills, zero loop-carried `mov.16b`,
@@ -3528,24 +3674,16 @@ pub(super) unsafe fn fold_banked_slots8_soa_prep64_into<
 
         macro_rules! soa_pair_step {
             ($a0:ident, $a1:ident, $a2:ident, $a3:ident, $wp:ident, $sp:ident) => {{
-                let (a0, a1) = load_pair_off::<0>($sp);
-                let (b0, b1) = load_pair_off::<64>($sp);
+                let (lo0_01, lo0_23) = load_pair_off::<0>($sp);
+                let (lo1_01, lo1_23) = load_pair_off::<64>($sp);
                 let (w0_lo, w1_lo) = load_pair_off::<0>($wp);
-                let lo0_01 = vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(a0), vreinterpretq_u32_u64(a1)));
-                let lo0_23 = vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(a0), vreinterpretq_u32_u64(a1)));
-                let lo1_01 = vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(b0), vreinterpretq_u32_u64(b1)));
-                let lo1_23 = vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(b0), vreinterpretq_u32_u64(b1)));
                 fused_pmull_soa_pair4(
                     &mut $a0.ll, &mut $a1.ll, &mut $a2.ll, &mut $a3.ll,
                     lo0_01, lo0_23, lo1_01, lo1_23, w0_lo, w1_lo,
                 );
-                let (a2, a3) = load_pair_off::<32>($sp);
-                let (b2, b3) = load_pair_off::<96>($sp);
+                let (hi0_01, hi0_23) = load_pair_off::<32>($sp);
+                let (hi1_01, hi1_23) = load_pair_off::<96>($sp);
                 let (w0_hi, w1_hi) = load_pair_off::<32>($wp);
-                let hi0_01 = vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(a2), vreinterpretq_u32_u64(a3)));
-                let hi0_23 = vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(a2), vreinterpretq_u32_u64(a3)));
-                let hi1_01 = vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(b2), vreinterpretq_u32_u64(b3)));
-                let hi1_23 = vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(b2), vreinterpretq_u32_u64(b3)));
                 fused_pmull_soa_pair4(
                     &mut $a0.hh, &mut $a1.hh, &mut $a2.hh, &mut $a3.hh,
                     hi0_01, hi0_23, hi1_01, hi1_23, w0_hi, w1_hi,
@@ -3601,11 +3739,7 @@ pub(super) unsafe fn fold_banked_slots8_soa_prep64_into<
             if lo_tail {
                 let w_lo = load_whole(wp);
                 let w_mid = load_whole(wp.add(4));
-                let (v0, v1) = load_pair_off::<0>(sp);
-                let v0u = vreinterpretq_u32_u64(v0);
-                let v1u = vreinterpretq_u32_u64(v1);
-                let lo01 = vreinterpretq_u64_u32(vzip1q_u32(v0u, v1u));
-                let lo23 = vreinterpretq_u64_u32(vzip2q_u32(v0u, v1u));
+                let (lo01, lo23) = load_pair_off::<0>(sp);
                 acc0.ll = fused_pmull_lo_acc(acc0.ll, lo01, w_lo);
                 acc1.ll = fused_pmull_hi_acc(acc1.ll, lo01, w_lo);
                 acc2.ll = fused_pmull_lo_acc(acc2.ll, lo23, w_lo);
@@ -3618,12 +3752,8 @@ pub(super) unsafe fn fold_banked_slots8_soa_prep64_into<
                 let w_lo = load_whole(wp);
                 let w_hi = load_whole(wp.add(2));
                 let w_mid = load_whole(wp.add(4));
-                let (v0, v1) = load_pair_off::<0>(sp);
-                let (v2, v3) = load_pair_off::<32>(sp);
-                let lo01 = vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(v0), vreinterpretq_u32_u64(v1)));
-                let lo23 = vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(v0), vreinterpretq_u32_u64(v1)));
-                let hi01 = vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(v2), vreinterpretq_u32_u64(v3)));
-                let hi23 = vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(v2), vreinterpretq_u32_u64(v3)));
+                let (lo01, lo23) = load_pair_off::<0>(sp);
+                let (hi01, hi23) = load_pair_off::<32>(sp);
                 let mid01 = veorq_u64(lo01, hi01);
                 let mid23 = veorq_u64(lo23, hi23);
                 acc0.ll = fused_pmull_lo_acc(acc0.ll, lo01, w_lo);
@@ -3662,7 +3792,6 @@ fn fold_banked_slots8_soa_matches_row_major_prep64() {
     let prep_soa = unsafe { prepare_fold_weight_64_soa(&weight) };
 
     for &(odd_live, odd_lo_tail) in &[(57usize, true), (57, false), (64, false)] {
-        // Build 4 compressions x 512 u32 words in row-major (`rows`) and SOA (`soa`).
         let mut rows_u32 = vec![0u32; 4 * 512];
         let mut soa_u32 = vec![0u32; 512 * 4];
         let live_words = if odd_lo_tail { 256 + (odd_live - 1) * 4 + 2 } else { 256 + odd_live * 4 };
@@ -3670,7 +3799,7 @@ fn fold_banked_slots8_soa_matches_row_major_prep64() {
             for w in 0..live_words {
                 let v = (next_u64() >> 32) as u32;
                 rows_u32[comp * 512 + w] = v;
-                soa_u32[w * 4 + comp] = v;
+                soa_u32[(w / 2) * 8 + 2 * comp + w % 2] = v;
             }
         }
         let rows: Vec<F128> = rows_u32
