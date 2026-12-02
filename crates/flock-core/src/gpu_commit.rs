@@ -13050,15 +13050,22 @@ kernel void blake3_pow_seg_tail(
             }
 
             gpu.set_pipeline(enc, gpu.pso_parent);
-            while read_len > 1 {
-                let write_start = read_start + read_len;
-                let n_out = read_len / 2;
-                gpu.set_buffer(enc, tree_buf, read_start * 32, 0);
-                gpu.set_buffer(enc, tree_buf, write_start * 32, 1);
-                let tpg = 256u64.min(n_out as u64);
-                gpu.dispatch(enc, n_out as u64 / tpg, tpg);
-                read_start = write_start;
-                read_len = n_out;
+            if read_len > 1 && read_len <= 64 {
+                // Fused tail on the small end only: one `parent_top` dispatch
+                // walks the last levels. Tails above 64 keep the per-level
+                // loop that measured faster there.
+                encode_merkle_tops(gpu, enc, tree_buf, gpu.pso_parent, &[(read_start, read_len, 0, read_len)]);
+            } else {
+                while read_len > 1 {
+                    let write_start = read_start + read_len;
+                    let n_out = read_len / 2;
+                    gpu.set_buffer(enc, tree_buf, read_start * 32, 0);
+                    gpu.set_buffer(enc, tree_buf, write_start * 32, 1);
+                    let tpg = 256u64.min(n_out as u64);
+                    gpu.dispatch(enc, n_out as u64 / tpg, tpg);
+                    read_start = write_start;
+                    read_len = n_out;
+                }
             }
         }
     }
