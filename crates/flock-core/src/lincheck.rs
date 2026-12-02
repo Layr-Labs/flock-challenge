@@ -1632,12 +1632,48 @@ fn sumcheck_bind_both_eval_next_caller_first(
     };
     let n_chunks = half2.div_ceil(LC_SC_CF_CHUNK);
     let parts: Vec<std::sync::OnceLock<_>> = (0..n_chunks).map(|_| std::sync::OnceLock::new()).collect();
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    let use_prep = crate::env_once_sweep!(std::env::var_os("FLOCK_NO_LC_SC_PREP").is_none());
     crate::epool::run_caller_first_chunks(n_chunks, &|ci: usize| {
         let lo = ci * LC_SC_CF_CHUNK;
         let hi = (lo + LC_SC_CF_CHUNK).min(half2);
         let (c, zs, zd) = (c_ptr as *mut F128, zs_ptr as *const F128, zd_ptr as *mut F128);
         let mut e1 = crate::field::F256Unreduced::ZERO;
         let mut einf = crate::field::F256Unreduced::ZERO;
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+        if use_prep {
+            use core::arch::aarch64::{uint64x2_t, veorq_u64, vld1q_u64, vst1q_u64};
+            use crate::field::gf2_128::aarch64::{const_prep, mul_const_prep_xor};
+            unsafe {
+                let rp = const_prep(core::mem::transmute::<F128, uint64x2_t>(r));
+                for i in lo..hi {
+                    let c0 = vld1q_u64(c.add(i).cast::<u64>());
+                    let c1 = vld1q_u64(c.add(i + half2).cast::<u64>());
+                    let c2 = vld1q_u64(c.add(i + half).cast::<u64>());
+                    let c3 = vld1q_u64(c.add(i + half + half2).cast::<u64>());
+                    let z0 = vld1q_u64(zs.add(i).cast::<u64>());
+                    let z1 = vld1q_u64(zs.add(i + half2).cast::<u64>());
+                    let z2 = vld1q_u64(zs.add(i + half).cast::<u64>());
+                    let z3 = vld1q_u64(zs.add(i + half + half2).cast::<u64>());
+                    let lo_q = mul_const_prep_xor(rp, veorq_u64(c2, c0), c0);
+                    let hi_q = mul_const_prep_xor(rp, veorq_u64(c3, c1), c1);
+                    let zlo_q = mul_const_prep_xor(rp, veorq_u64(z2, z0), z0);
+                    let zhi_q = mul_const_prep_xor(rp, veorq_u64(z3, z1), z1);
+                    vst1q_u64(c.add(i).cast::<u64>(), lo_q);
+                    vst1q_u64(c.add(i + half2).cast::<u64>(), hi_q);
+                    vst1q_u64(zd.add(i).cast::<u64>(), zlo_q);
+                    vst1q_u64(zd.add(i + half2).cast::<u64>(), zhi_q);
+                    let lo_v = core::mem::transmute::<uint64x2_t, F128>(lo_q);
+                    let hi_v = core::mem::transmute::<uint64x2_t, F128>(hi_q);
+                    let zlo = core::mem::transmute::<uint64x2_t, F128>(zlo_q);
+                    let zhi = core::mem::transmute::<uint64x2_t, F128>(zhi_q);
+                    e1 ^= hi_v.mul_unreduced(zhi);
+                    einf ^= (hi_v + lo_v).mul_unreduced(zhi + zlo);
+                }
+            }
+            let _ = parts[ci].set((e1, einf));
+            return;
+        }
         for i in lo..hi {
             // SAFETY: `i < half2`; every index below is in bounds of tables of
             // `len` lanes, this chunk alone writes lanes `i` and `i + half2`,
