@@ -3490,11 +3490,6 @@ unsafe fn fused_pmull_soa_pair4(
 /// Zero-transpose SOA 8-slot 64-bank Karatsuba fold for one BLAKE3 quad
 /// (four compressions × two 64-bank slots = 8 output slots).
 ///
-/// `soa` holds word-major `uint32x4_t` vectors (`soa[w]` = `[w(c0), w(c1),
-/// w(c2), w(c3)]`):
-/// - words `0..256` form banks `0..64` of the four even slots `out[0,2,4,6]`,
-/// - words `256..256 + 4*ODD_LIVE` (or `256..482` when `ODD_LIVE == 57 &&
-///   ODD_LO_TAIL`) form the live banks of the four odd slots `out[1,3,5,7]`.
 ///
 /// Unrolled 2 banks/iteration with paired `ldp` loads and in-place
 /// `fused_pmull_soa_pair4`: zero stack spills, zero loop-carried `mov.16b`,
@@ -3528,24 +3523,16 @@ pub(super) unsafe fn fold_banked_slots8_soa_prep64_into<
 
         macro_rules! soa_pair_step {
             ($a0:ident, $a1:ident, $a2:ident, $a3:ident, $wp:ident, $sp:ident) => {{
-                let (a0, a1) = load_pair_off::<0>($sp);
-                let (b0, b1) = load_pair_off::<64>($sp);
+                let (lo0_01, lo0_23) = load_pair_off::<0>($sp);
+                let (lo1_01, lo1_23) = load_pair_off::<64>($sp);
                 let (w0_lo, w1_lo) = load_pair_off::<0>($wp);
-                let lo0_01 = vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(a0), vreinterpretq_u32_u64(a1)));
-                let lo0_23 = vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(a0), vreinterpretq_u32_u64(a1)));
-                let lo1_01 = vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(b0), vreinterpretq_u32_u64(b1)));
-                let lo1_23 = vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(b0), vreinterpretq_u32_u64(b1)));
                 fused_pmull_soa_pair4(
                     &mut $a0.ll, &mut $a1.ll, &mut $a2.ll, &mut $a3.ll,
                     lo0_01, lo0_23, lo1_01, lo1_23, w0_lo, w1_lo,
                 );
-                let (a2, a3) = load_pair_off::<32>($sp);
-                let (b2, b3) = load_pair_off::<96>($sp);
+                let (hi0_01, hi0_23) = load_pair_off::<32>($sp);
+                let (hi1_01, hi1_23) = load_pair_off::<96>($sp);
                 let (w0_hi, w1_hi) = load_pair_off::<32>($wp);
-                let hi0_01 = vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(a2), vreinterpretq_u32_u64(a3)));
-                let hi0_23 = vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(a2), vreinterpretq_u32_u64(a3)));
-                let hi1_01 = vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(b2), vreinterpretq_u32_u64(b3)));
-                let hi1_23 = vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(b2), vreinterpretq_u32_u64(b3)));
                 fused_pmull_soa_pair4(
                     &mut $a0.hh, &mut $a1.hh, &mut $a2.hh, &mut $a3.hh,
                     hi0_01, hi0_23, hi1_01, hi1_23, w0_hi, w1_hi,
@@ -3601,11 +3588,7 @@ pub(super) unsafe fn fold_banked_slots8_soa_prep64_into<
             if lo_tail {
                 let w_lo = load_whole(wp);
                 let w_mid = load_whole(wp.add(4));
-                let (v0, v1) = load_pair_off::<0>(sp);
-                let v0u = vreinterpretq_u32_u64(v0);
-                let v1u = vreinterpretq_u32_u64(v1);
-                let lo01 = vreinterpretq_u64_u32(vzip1q_u32(v0u, v1u));
-                let lo23 = vreinterpretq_u64_u32(vzip2q_u32(v0u, v1u));
+                let (lo01, lo23) = load_pair_off::<0>(sp);
                 acc0.ll = fused_pmull_lo_acc(acc0.ll, lo01, w_lo);
                 acc1.ll = fused_pmull_hi_acc(acc1.ll, lo01, w_lo);
                 acc2.ll = fused_pmull_lo_acc(acc2.ll, lo23, w_lo);
@@ -3618,12 +3601,8 @@ pub(super) unsafe fn fold_banked_slots8_soa_prep64_into<
                 let w_lo = load_whole(wp);
                 let w_hi = load_whole(wp.add(2));
                 let w_mid = load_whole(wp.add(4));
-                let (v0, v1) = load_pair_off::<0>(sp);
-                let (v2, v3) = load_pair_off::<32>(sp);
-                let lo01 = vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(v0), vreinterpretq_u32_u64(v1)));
-                let lo23 = vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(v0), vreinterpretq_u32_u64(v1)));
-                let hi01 = vreinterpretq_u64_u32(vzip1q_u32(vreinterpretq_u32_u64(v2), vreinterpretq_u32_u64(v3)));
-                let hi23 = vreinterpretq_u64_u32(vzip2q_u32(vreinterpretq_u32_u64(v2), vreinterpretq_u32_u64(v3)));
+                let (lo01, lo23) = load_pair_off::<0>(sp);
+                let (hi01, hi23) = load_pair_off::<32>(sp);
                 let mid01 = veorq_u64(lo01, hi01);
                 let mid23 = veorq_u64(lo23, hi23);
                 acc0.ll = fused_pmull_lo_acc(acc0.ll, lo01, w_lo);
@@ -3662,7 +3641,6 @@ fn fold_banked_slots8_soa_matches_row_major_prep64() {
     let prep_soa = unsafe { prepare_fold_weight_64_soa(&weight) };
 
     for &(odd_live, odd_lo_tail) in &[(57usize, true), (57, false), (64, false)] {
-        // Build 4 compressions x 512 u32 words in row-major (`rows`) and SOA (`soa`).
         let mut rows_u32 = vec![0u32; 4 * 512];
         let mut soa_u32 = vec![0u32; 512 * 4];
         let live_words = if odd_lo_tail { 256 + (odd_live - 1) * 4 + 2 } else { 256 + odd_live * 4 };
@@ -3670,7 +3648,7 @@ fn fold_banked_slots8_soa_matches_row_major_prep64() {
             for w in 0..live_words {
                 let v = (next_u64() >> 32) as u32;
                 rows_u32[comp * 512 + w] = v;
-                soa_u32[w * 4 + comp] = v;
+                soa_u32[(w / 2) * 8 + 2 * comp + w % 2] = v;
             }
         }
         let rows: Vec<F128> = rows_u32
