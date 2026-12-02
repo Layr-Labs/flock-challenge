@@ -252,7 +252,7 @@ fn ranked_start_pause_for(
 
 /// `flock-benchmark-worker LOG2 READY PROOF`: the same test the prover crate
 /// uses to arm its ranked-only paths (executable name and argument count).
-fn is_ranked_worker_process() -> bool {
+pub(crate) fn is_ranked_worker_process() -> bool {
     let mut args = std::env::args_os();
     let Some(exe) = args.next() else {
         return false;

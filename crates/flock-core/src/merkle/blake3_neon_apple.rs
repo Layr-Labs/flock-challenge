@@ -307,6 +307,7 @@ pub(crate) fn hash_complete_pow_groups(data: &[u8], out: &mut [[u8; 32]]) -> usi
 const POW_FLAGS: u32 = 11; // CHUNK_START | CHUNK_END | ROOT
 
 /// Fixed, nonce-independent part of the PoW compression for one grind.
+#[derive(Clone, Copy)]
 struct PowFixed {
     /// Digest message words `m[0..8]`.
     dw: [u32; 8],
@@ -316,6 +317,21 @@ struct PowFixed {
     c: [u32; 16],
     /// `c[0] + c[5]`, the nonce G's first add, folded ahead of time.
     p05: u32,
+}
+
+/// Precomputed grind-invariant state + leading-zero mask for one PoW grind.
+#[derive(Clone, Copy)]
+pub(crate) struct PowPrepared {
+    fx: PowFixed,
+    mask: u32,
+}
+
+pub(crate) fn pow_prepare(state_digest: &[u8; 32], bits: u32) -> PowPrepared {
+    debug_assert!((1..=32).contains(&bits));
+    PowPrepared {
+        fx: pow_fixed(state_digest),
+        mask: word0_mask(bits),
+    }
 }
 
 /// Scalar BLAKE3 G, for the once-per-grind fixed-round precompute.
@@ -418,10 +434,10 @@ unsafe fn g3s(
     my: Msg3,
 ) {
     unsafe {
+        madd3!(v0, v1, v2, a, mx);
         v0[a] = vaddq_u32(v0[a], v0[b]);
         v1[a] = vaddq_u32(v1[a], v1[b]);
         v2[a] = vaddq_u32(v2[a], v2[b]);
-        madd3!(v0, v1, v2, a, mx);
         v0[d] = rotate16(veorq_u32(v0[d], v0[a]));
         v1[d] = rotate16(veorq_u32(v1[d], v1[a]));
         v2[d] = rotate16(veorq_u32(v2[d], v2[a]));
@@ -431,10 +447,10 @@ unsafe fn g3s(
         v0[b] = rotate12(veorq_u32(v0[b], v0[c]));
         v1[b] = rotate12(veorq_u32(v1[b], v1[c]));
         v2[b] = rotate12(veorq_u32(v2[b], v2[c]));
+        madd3!(v0, v1, v2, a, my);
         v0[a] = vaddq_u32(v0[a], v0[b]);
         v1[a] = vaddq_u32(v1[a], v1[b]);
         v2[a] = vaddq_u32(v2[a], v2[b]);
-        madd3!(v0, v1, v2, a, my);
         v0[d] = rotate8(veorq_u32(v0[d], v0[a]));
         v1[d] = rotate8(veorq_u32(v1[d], v1[a]));
         v2[d] = rotate8(veorq_u32(v2[d], v2[a]));
@@ -462,10 +478,10 @@ unsafe fn g3s_a_only(
     my: Msg3,
 ) {
     unsafe {
+        madd3!(v0, v1, v2, a, mx);
         v0[a] = vaddq_u32(v0[a], v0[b]);
         v1[a] = vaddq_u32(v1[a], v1[b]);
         v2[a] = vaddq_u32(v2[a], v2[b]);
-        madd3!(v0, v1, v2, a, mx);
         v0[d] = rotate16(veorq_u32(v0[d], v0[a]));
         v1[d] = rotate16(veorq_u32(v1[d], v1[a]));
         v2[d] = rotate16(veorq_u32(v2[d], v2[a]));
@@ -475,10 +491,10 @@ unsafe fn g3s_a_only(
         v0[b] = rotate12(veorq_u32(v0[b], v0[c]));
         v1[b] = rotate12(veorq_u32(v1[b], v1[c]));
         v2[b] = rotate12(veorq_u32(v2[b], v2[c]));
+        madd3!(v0, v1, v2, a, my);
         v0[a] = vaddq_u32(v0[a], v0[b]);
         v1[a] = vaddq_u32(v1[a], v1[b]);
         v2[a] = vaddq_u32(v2[a], v2[b]);
-        madd3!(v0, v1, v2, a, my);
     }
 }
 
@@ -497,10 +513,10 @@ unsafe fn g3s_c_only(
     my: Msg3,
 ) {
     unsafe {
+        madd3!(v0, v1, v2, a, mx);
         v0[a] = vaddq_u32(v0[a], v0[b]);
         v1[a] = vaddq_u32(v1[a], v1[b]);
         v2[a] = vaddq_u32(v2[a], v2[b]);
-        madd3!(v0, v1, v2, a, mx);
         v0[d] = rotate16(veorq_u32(v0[d], v0[a]));
         v1[d] = rotate16(veorq_u32(v1[d], v1[a]));
         v2[d] = rotate16(veorq_u32(v2[d], v2[a]));
@@ -510,10 +526,10 @@ unsafe fn g3s_c_only(
         v0[b] = rotate12(veorq_u32(v0[b], v0[c]));
         v1[b] = rotate12(veorq_u32(v1[b], v1[c]));
         v2[b] = rotate12(veorq_u32(v2[b], v2[c]));
+        madd3!(v0, v1, v2, a, my);
         v0[a] = vaddq_u32(v0[a], v0[b]);
         v1[a] = vaddq_u32(v1[a], v1[b]);
         v2[a] = vaddq_u32(v2[a], v2[b]);
-        madd3!(v0, v1, v2, a, my);
         v0[d] = rotate8(veorq_u32(v0[d], v0[a]));
         v1[d] = rotate8(veorq_u32(v1[d], v1[a]));
         v2[d] = rotate8(veorq_u32(v2[d], v2[a]));
@@ -957,6 +973,480 @@ unsafe fn pow_scan_reg_8n2s_u32(
     }
 }
 
+/// Kill switch: `FLOCK_NO_GRIND_HYBRID=1` disables the 15-way (`12N+3S`) hybrid
+/// PoW kernel, falling back to `pow_scan_reg_8n2s_u32` / `pow_scan_reg_inner`.
+#[inline]
+fn grind_hybrid_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_GRIND_HYBRID").as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+#[inline(always)]
+fn g_pow_scalar<const MX: usize, const MY: usize>(
+    s: &mut [u32; 16],
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    dw: &[u32; 8],
+    n: u32,
+) {
+    let mut va = s[a];
+    if MX < 8 {
+        va = va.wrapping_add(dw[MX]);
+    } else if MX == 8 {
+        va = va.wrapping_add(n);
+    }
+    va = va.wrapping_add(s[b]);
+    let vd = (s[d] ^ va).rotate_right(16);
+    let vc = s[c].wrapping_add(vd);
+    let vb = (s[b] ^ vc).rotate_right(12);
+    if MY < 8 {
+        va = va.wrapping_add(dw[MY]);
+    } else if MY == 8 {
+        va = va.wrapping_add(n);
+    }
+    va = va.wrapping_add(vb);
+    let vd = (vd ^ va).rotate_right(8);
+    let vc = vc.wrapping_add(vd);
+    let vb = (vb ^ vc).rotate_right(7);
+    s[a] = va;
+    s[b] = vb;
+    s[c] = vc;
+    s[d] = vd;
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn shalf_pow_u32<
+    const A0: usize, const B0: usize, const C0: usize, const D0: usize,
+    const A1: usize, const B1: usize, const C1: usize, const D1: usize,
+    const A2: usize, const B2: usize, const C2: usize, const D2: usize,
+    const A3: usize, const B3: usize, const C3: usize, const D3: usize,
+    const X0: usize, const Y0: usize, const X1: usize, const Y1: usize,
+    const X2: usize, const Y2: usize, const X3: usize, const Y3: usize,
+>(
+    s: &mut [u32; 16],
+    dw: &[u32; 8],
+    n: u32,
+) {
+    g_pow_scalar::<X0, Y0>(s, A0, B0, C0, D0, dw, n);
+    g_pow_scalar::<X1, Y1>(s, A1, B1, C1, D1, dw, n);
+    g_pow_scalar::<X2, Y2>(s, A2, B2, C2, D2, dw, n);
+    g_pow_scalar::<X3, Y3>(s, A3, B3, C3, D3, dw, n);
+}
+
+#[inline(always)]
+fn pow_s_r7_trunc(s: &[u32; 16], dw: &[u32; 8]) -> u32 {
+    let mut a0 = s[0].wrapping_add(s[5]);
+    let d0 = (s[15] ^ a0).rotate_right(16);
+    let c0 = s[10].wrapping_add(d0);
+    let b0 = (s[5] ^ c0).rotate_right(12);
+    a0 = a0.wrapping_add(b0);
+    let mut a2 = s[2].wrapping_add(dw[3]).wrapping_add(s[7]);
+    let mut d2 = (s[13] ^ a2).rotate_right(16);
+    let mut c2 = s[8].wrapping_add(d2);
+    let b2 = (s[7] ^ c2).rotate_right(12);
+    a2 = a2.wrapping_add(dw[4]).wrapping_add(b2);
+    d2 = (d2 ^ a2).rotate_right(8);
+    c2 = c2.wrapping_add(d2);
+    a0 ^ c2
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn extract_12n3s_hit(
+    t0: uint32x4_t,
+    t1: uint32x4_t,
+    t2: uint32x4_t,
+    ta: u32,
+    tb: u32,
+    tc: u32,
+    base: u64,
+) -> u64 {
+    let mut words = [0u32; 12];
+    unsafe {
+        vst1q_u32(words[0..4].as_mut_ptr(), t0);
+        vst1q_u32(words[4..8].as_mut_ptr(), t1);
+        vst1q_u32(words[8..12].as_mut_ptr(), t2);
+    }
+    for (i, w) in words.iter().enumerate() {
+        if *w == 0 {
+            return base + i as u64;
+        }
+    }
+    if ta == 0 {
+        return base + 12;
+    }
+    if tb == 0 {
+        return base + 13;
+    }
+    let _ = tc;
+    base + 14
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn pow_12n3s_step_u32(
+    fx: &PowFixed,
+    dv: &[uint32x4_t; 8],
+    cb: &[uint32x4_t; 16],
+    p05: uint32x4_t,
+    mask: u32,
+    maskv: uint32x4_t,
+    n8: [uint32x4_t; 3],
+    base: u64,
+) -> Option<u64> {
+    const Z: usize = 9;
+    const N: usize = 8;
+    let dw = &fx.dw;
+    macro_rules! s_col {
+        ($s:expr, $n:expr, $x0:expr, $y0:expr, $x1:expr, $y1:expr, $x2:expr, $y2:expr, $x3:expr, $y3:expr) => {
+            shalf_pow_u32::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, $x0,$y0, $x1,$y1, $x2,$y2, $x3,$y3>($s, dw, $n)
+        };
+    }
+    macro_rules! s_diag {
+        ($s:expr, $n:expr, $x0:expr, $y0:expr, $x1:expr, $y1:expr, $x2:expr, $y2:expr, $x3:expr, $y3:expr) => {
+            shalf_pow_u32::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, $x0,$y0, $x1,$y1, $x2,$y2, $x3,$y3>($s, dw, $n)
+        };
+    }
+    unsafe {
+        #[cfg(feature = "hash-count")]
+        crate::challenger::fs_count::POW_SHA256
+            .fetch_add(15, std::sync::atomic::Ordering::Relaxed);
+
+        let mut v0 = *cb;
+        let mut v1 = *cb;
+        let mut v2 = *cb;
+        for (k, v) in [&mut v0, &mut v1, &mut v2].into_iter().enumerate() {
+            let mut a = vaddq_u32(p05, n8[k]);
+            let mut d = rotate16(veorq_u32(cb[15], a));
+            let mut c = vaddq_u32(cb[10], d);
+            let mut b = rotate12(veorq_u32(cb[5], c));
+            a = vaddq_u32(a, b);
+            d = rotate8(veorq_u32(d, a));
+            c = vaddq_u32(c, d);
+            b = rotate7(veorq_u32(b, c));
+            v[0] = a;
+            v[5] = b;
+            v[10] = c;
+            v[15] = d;
+        }
+        let (v0, v1, v2) = (&mut v0, &mut v1, &mut v2);
+
+        // Scalar lane A (base + 12) across NEON R2..R3
+        let na = (base as u32).wrapping_add(12);
+        let mut s = s_init_pow_r1(fx, na);
+        g3s(v0, v1, v2, 0, 4, 8, 12, Msg3::S(dv[2]), Msg3::S(dv[6]));
+        s_col!(&mut s, na, 2, 6, 3, Z, 7, 0, 4, Z);
+        hybrid_fence(&mut v0[0], &mut s[0]);
+        g3s(v0, v1, v2, 1, 5, 9, 13, Msg3::S(dv[3]), Msg3::Z);
+        s_diag!(&mut s, na, 1, Z, Z, 5, Z, Z, Z, N);
+        hybrid_fence(&mut v1[1], &mut s[1]);
+        g3s(v0, v1, v2, 2, 6, 10, 14, Msg3::S(dv[7]), Msg3::S(dv[0]));
+        s_col!(&mut s, na, 3, 4, Z, Z, Z, 2, 7, Z);
+        hybrid_fence(&mut v2[2], &mut s[2]);
+        g3s(v0, v1, v2, 3, 7, 11, 15, Msg3::S(dv[4]), Msg3::Z);
+        g3s(v0, v1, v2, 0, 5, 10, 15, Msg3::S(dv[1]), Msg3::Z);
+        s_diag!(&mut s, na, 6, 5, Z, 0, Z, Z, N, 1);
+        hybrid_fence(&mut v0[0], &mut s[0]);
+        g3s(v0, v1, v2, 1, 6, 11, 12, Msg3::Z, Msg3::S(dv[5]));
+        s_col!(&mut s, na, Z, 7, Z, Z, Z, 3, Z, Z);
+        hybrid_fence(&mut v1[1], &mut s[1]);
+        g3s(v0, v1, v2, 2, 7, 8, 13, Msg3::Z, Msg3::Z);
+        s_diag!(&mut s, na, 4, 0, Z, 2, 5, N, 1, 6);
+        hybrid_fence(&mut v2[2], &mut s[2]);
+        g3s(v0, v1, v2, 3, 4, 9, 14, Msg3::Z, Msg3::P(n8));
+        g3s(v0, v1, v2, 0, 4, 8, 12, Msg3::S(dv[3]), Msg3::S(dv[4]));
+        s_col!(&mut s, na, Z, Z, Z, Z, Z, Z, Z, N);
+        hybrid_fence(&mut v0[0], &mut s[0]);
+        g3s(v0, v1, v2, 1, 5, 9, 13, Msg3::Z, Msg3::Z);
+        s_diag!(&mut s, na, 7, 2, 5, 3, 0, 1, 6, 4);
+        hybrid_fence(&mut v1[1], &mut s[1]);
+        g3s(v0, v1, v2, 2, 6, 10, 14, Msg3::Z, Msg3::S(dv[2]));
+        s_col!(&mut s, na, Z, Z, Z, 5, N, Z, Z, 1);
+        hybrid_fence(&mut v2[2], &mut s[2]);
+        g3s(v0, v1, v2, 3, 7, 11, 15, Msg3::S(dv[7]), Msg3::Z);
+        g3s(v0, v1, v2, 0, 5, 10, 15, Msg3::S(dv[6]), Msg3::S(dv[5]));
+        s_diag!(&mut s, na, Z, 3, 0, Z, 2, 6, 4, 7);
+        hybrid_fence(&mut v0[0], &mut s[0]);
+        g3s(v0, v1, v2, 1, 6, 11, 12, Msg3::Z, Msg3::S(dv[0]));
+        s_col!(&mut s, na, Z, Z, 5, 0, 1, Z, N, 6);
+        hybrid_fence(&mut v1[1], &mut s[1]);
+        g3s(v0, v1, v2, 2, 7, 8, 13, Msg3::Z, Msg3::Z);
+        let mut ta = pow_s_r7_trunc(&s, dw) & mask;
+        hybrid_fence(&mut v2[2], &mut ta);
+        g3s(v0, v1, v2, 3, 4, 9, 14, Msg3::P(n8), Msg3::S(dv[1]));
+
+        // Scalar lane B (base + 13) across NEON R4..R5
+        let nb = na.wrapping_add(1);
+        s = s_init_pow_r1(fx, nb);
+        g3s(v0, v1, v2, 0, 4, 8, 12, Msg3::Z, Msg3::S(dv[7]));
+        s_col!(&mut s, nb, 2, 6, 3, Z, 7, 0, 4, Z);
+        hybrid_fence(&mut v0[0], &mut s[0]);
+        g3s(v0, v1, v2, 1, 5, 9, 13, Msg3::Z, Msg3::Z);
+        s_diag!(&mut s, nb, 1, Z, Z, 5, Z, Z, Z, N);
+        hybrid_fence(&mut v1[1], &mut s[1]);
+        g3s(v0, v1, v2, 2, 6, 10, 14, Msg3::Z, Msg3::S(dv[3]));
+        s_col!(&mut s, nb, 3, 4, Z, Z, Z, 2, 7, Z);
+        hybrid_fence(&mut v2[2], &mut s[2]);
+        g3s(v0, v1, v2, 3, 7, 11, 15, Msg3::Z, Msg3::Z);
+        g3s(v0, v1, v2, 0, 5, 10, 15, Msg3::S(dv[4]), Msg3::S(dv[0]));
+        s_diag!(&mut s, nb, 6, 5, Z, 0, Z, Z, N, 1);
+        hybrid_fence(&mut v0[0], &mut s[0]);
+        g3s(v0, v1, v2, 1, 6, 11, 12, Msg3::Z, Msg3::S(dv[2]));
+        s_col!(&mut s, nb, Z, 7, Z, Z, Z, 3, Z, Z);
+        hybrid_fence(&mut v1[1], &mut s[1]);
+        g3s(v0, v1, v2, 2, 7, 8, 13, Msg3::S(dv[5]), Msg3::P(n8));
+        s_diag!(&mut s, nb, 4, 0, Z, 2, 5, N, 1, 6);
+        hybrid_fence(&mut v2[2], &mut s[2]);
+        g3s(v0, v1, v2, 3, 4, 9, 14, Msg3::S(dv[1]), Msg3::S(dv[6]));
+        g3s(v0, v1, v2, 0, 4, 8, 12, Msg3::Z, Msg3::Z);
+        s_col!(&mut s, nb, Z, Z, Z, Z, Z, Z, Z, N);
+        hybrid_fence(&mut v0[0], &mut s[0]);
+        g3s(v0, v1, v2, 1, 5, 9, 13, Msg3::Z, Msg3::Z);
+        s_diag!(&mut s, nb, 7, 2, 5, 3, 0, 1, 6, 4);
+        hybrid_fence(&mut v1[1], &mut s[1]);
+        g3s(v0, v1, v2, 2, 6, 10, 14, Msg3::Z, Msg3::Z);
+        s_col!(&mut s, nb, Z, Z, Z, 5, N, Z, Z, 1);
+        hybrid_fence(&mut v2[2], &mut s[2]);
+        g3s(v0, v1, v2, 3, 7, 11, 15, Msg3::Z, Msg3::P(n8));
+        g3s(v0, v1, v2, 0, 5, 10, 15, Msg3::S(dv[7]), Msg3::S(dv[2]));
+        s_diag!(&mut s, nb, Z, 3, 0, Z, 2, 6, 4, 7);
+        hybrid_fence(&mut v0[0], &mut s[0]);
+        g3s(v0, v1, v2, 1, 6, 11, 12, Msg3::S(dv[5]), Msg3::S(dv[3]));
+        s_col!(&mut s, nb, Z, Z, 5, 0, 1, Z, N, 6);
+        hybrid_fence(&mut v1[1], &mut s[1]);
+        g3s(v0, v1, v2, 2, 7, 8, 13, Msg3::S(dv[0]), Msg3::S(dv[1]));
+        let mut tb = pow_s_r7_trunc(&s, dw) & mask;
+        hybrid_fence(&mut v2[2], &mut tb);
+        g3s(v0, v1, v2, 3, 4, 9, 14, Msg3::S(dv[6]), Msg3::S(dv[4]));
+
+        // Scalar lane C (base + 14) across NEON R6..R7
+        let nc = nb.wrapping_add(1);
+        s = s_init_pow_r1(fx, nc);
+        g3s(v0, v1, v2, 0, 4, 8, 12, Msg3::Z, Msg3::Z);
+        s_col!(&mut s, nc, 2, 6, 3, Z, 7, 0, 4, Z);
+        hybrid_fence(&mut v0[0], &mut s[0]);
+        g3s(v0, v1, v2, 1, 5, 9, 13, Msg3::Z, Msg3::S(dv[5]));
+        s_diag!(&mut s, nc, 1, Z, Z, 5, Z, Z, Z, N);
+        hybrid_fence(&mut v1[1], &mut s[1]);
+        g3s(v0, v1, v2, 2, 6, 10, 14, Msg3::P(n8), Msg3::Z);
+        s_col!(&mut s, nc, 3, 4, Z, Z, Z, 2, 7, Z);
+        hybrid_fence(&mut v2[2], &mut s[2]);
+        g3s(v0, v1, v2, 3, 7, 11, 15, Msg3::Z, Msg3::S(dv[1]));
+        g3s(v0, v1, v2, 0, 5, 10, 15, Msg3::Z, Msg3::S(dv[3]));
+        s_diag!(&mut s, nc, 6, 5, Z, 0, Z, Z, N, 1);
+        hybrid_fence(&mut v0[0], &mut s[0]);
+        g3s(v0, v1, v2, 1, 6, 11, 12, Msg3::S(dv[0]), Msg3::Z);
+        s_col!(&mut s, nc, Z, 7, Z, Z, Z, 3, Z, Z);
+        hybrid_fence(&mut v1[1], &mut s[1]);
+        g3s(v0, v1, v2, 2, 7, 8, 13, Msg3::S(dv[2]), Msg3::S(dv[6]));
+        s_diag!(&mut s, nc, 4, 0, Z, 2, 5, N, 1, 6);
+        hybrid_fence(&mut v2[2], &mut s[2]);
+        g3s(v0, v1, v2, 3, 4, 9, 14, Msg3::S(dv[4]), Msg3::S(dv[7]));
+        g3s(v0, v1, v2, 0, 4, 8, 12, Msg3::Z, Msg3::Z);
+        s_col!(&mut s, nc, Z, Z, Z, Z, Z, Z, Z, N);
+        hybrid_fence(&mut v0[0], &mut s[0]);
+        g3s(v0, v1, v2, 1, 5, 9, 13, Msg3::S(dv[5]), Msg3::S(dv[0]));
+        s_diag!(&mut s, nc, 7, 2, 5, 3, 0, 1, 6, 4);
+        hybrid_fence(&mut v1[1], &mut s[1]);
+        g3s(v0, v1, v2, 2, 6, 10, 14, Msg3::S(dv[1]), Msg3::Z);
+        s_col!(&mut s, nc, Z, Z, Z, 5, N, Z, Z, 1);
+        hybrid_fence(&mut v2[2], &mut s[2]);
+        g3s(v0, v1, v2, 3, 7, 11, 15, Msg3::P(n8), Msg3::S(dv[6]));
+        g3s_a_only(v0, v1, v2, 0, 5, 10, 15, Msg3::Z, Msg3::Z);
+        s_diag!(&mut s, nc, Z, 3, 0, Z, 2, 6, 4, 7);
+        hybrid_fence(&mut v0[0], &mut s[0]);
+        g3s_c_only(v0, v1, v2, 2, 7, 8, 13, Msg3::S(dv[3]), Msg3::S(dv[4]));
+        s_col!(&mut s, nc, Z, Z, 5, 0, 1, Z, N, 6);
+        let mut tc = pow_s_r7_trunc(&s, dw) & mask;
+        hybrid_fence(&mut v2[8], &mut tc);
+
+        let t0 = vandq_u32(veorq_u32(v0[0], v0[8]), maskv);
+        let t1 = vandq_u32(veorq_u32(v1[0], v1[8]), maskv);
+        let t2 = vandq_u32(veorq_u32(v2[0], v2[8]), maskv);
+        if vminvq_u32(vminq_u32(vminq_u32(t0, t1), t2)) == 0
+            || ta == 0
+            || tb == 0
+            || tc == 0
+        {
+            return Some(extract_12n3s_hit(t0, t1, t2, ta, tb, tc, base));
+        }
+        None
+    }
+}
+
+#[inline(always)]
+unsafe fn init_n8_u32(b0: u32) -> [uint32x4_t; 3] {
+    let i0 = [b0, b0.wrapping_add(1), b0.wrapping_add(2), b0.wrapping_add(3)];
+    let i1 = [b0.wrapping_add(4), b0.wrapping_add(5), b0.wrapping_add(6), b0.wrapping_add(7)];
+    let i2 = [b0.wrapping_add(8), b0.wrapping_add(9), b0.wrapping_add(10), b0.wrapping_add(11)];
+    unsafe { [vld1q_u32(i0.as_ptr()), vld1q_u32(i1.as_ptr()), vld1q_u32(i2.as_ptr())] }
+}
+
+/// 15-way hybrid NEON+scalar PoW scan (`12N+3S`) for `u32` nonces.
+#[inline(never)]
+unsafe fn pow_scan_reg_12n3s_u32(
+    fx: &PowFixed,
+    start: u64,
+    len: u64,
+    mask: u32,
+) -> Option<u64> {
+    const Z: usize = 9;
+    const N: usize = 8;
+    unsafe {
+        let dv: [uint32x4_t; 8] = core::array::from_fn(|j| vdupq_n_u32(fx.dw[j]));
+        let cb: [uint32x4_t; 16] = core::array::from_fn(|i| vdupq_n_u32(fx.c[i]));
+        let p05 = vdupq_n_u32(fx.p05);
+        let maskv = vdupq_n_u32(mask);
+        let step15 = vdupq_n_u32(15);
+        let dw = &fx.dw;
+
+        let end = start + len;
+        let mut base = start;
+        let mut n8 = init_n8_u32(base as u32);
+        while base + 15 <= end {
+            if let Some(hit) = pow_12n3s_step_u32(fx, &dv, &cb, p05, mask, maskv, n8, base) {
+                return Some(hit);
+            }
+            n8[0] = vaddq_u32(n8[0], step15);
+            n8[1] = vaddq_u32(n8[1], step15);
+            n8[2] = vaddq_u32(n8[2], step15);
+            base += 15;
+        }
+        macro_rules! s_col {
+            ($s:expr, $n:expr, $x0:expr, $y0:expr, $x1:expr, $y1:expr, $x2:expr, $y2:expr, $x3:expr, $y3:expr) => {
+                shalf_pow_u32::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, $x0,$y0, $x1,$y1, $x2,$y2, $x3,$y3>($s, dw, $n)
+            };
+        }
+        macro_rules! s_diag {
+            ($s:expr, $n:expr, $x0:expr, $y0:expr, $x1:expr, $y1:expr, $x2:expr, $y2:expr, $x3:expr, $y3:expr) => {
+                shalf_pow_u32::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, $x0,$y0, $x1,$y1, $x2,$y2, $x3,$y3>($s, dw, $n)
+            };
+        }
+        while base < end {
+            #[cfg(feature = "hash-count")]
+            crate::challenger::fs_count::POW_SHA256
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let n = base as u32;
+            let mut s = s_init_pow_r1(fx, n);
+            s_col!(&mut s, n, 2, 6, 3, Z, 7, 0, 4, Z);
+            s_diag!(&mut s, n, 1, Z, Z, 5, Z, Z, Z, N);
+            s_col!(&mut s, n, 3, 4, Z, Z, Z, 2, 7, Z);
+            s_diag!(&mut s, n, 6, 5, Z, 0, Z, Z, N, 1);
+            s_col!(&mut s, n, Z, 7, Z, Z, Z, 3, Z, Z);
+            s_diag!(&mut s, n, 4, 0, Z, 2, 5, N, 1, 6);
+            s_col!(&mut s, n, Z, Z, Z, Z, Z, Z, Z, N);
+            s_diag!(&mut s, n, 7, 2, 5, 3, 0, 1, 6, 4);
+            s_col!(&mut s, n, Z, Z, Z, 5, N, Z, Z, 1);
+            s_diag!(&mut s, n, Z, 3, 0, Z, 2, 6, 4, 7);
+            s_col!(&mut s, n, Z, Z, 5, 0, 1, Z, N, 6);
+            if (pow_s_r7_trunc(&s, dw) & mask) == 0 {
+                return Some(base);
+            }
+            base += 1;
+        }
+        None
+    }
+}
+
+/// Persistent per-thread streaming PoW scan (any-valid-nonce): hoists `PowPrepared`
+/// and all 27 NEON broadcasts once per thread, claims disjoint `15 * 2^20`-nonce
+/// tickets (zero per-chunk atomic contention), and polls `found`/`stop`/`check_gpu`
+/// every `check_iters` 15-nonce steps.
+#[inline(never)]
+pub(crate) fn pow_scan_reg_stream(
+    prep: &PowPrepared,
+    base_offset: u64,
+    next_tid: &std::sync::atomic::AtomicU64,
+    found: &std::sync::atomic::AtomicU64,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+    check_iters: u32,
+    mut check_gpu: Option<&mut dyn FnMut() -> bool>,
+) {
+    use std::sync::atomic::Ordering;
+    const TICKET_STRIDE: u64 = 15 * (1 << 20);
+    let check_iters = check_iters.max(1) as u64;
+    let should_stop = |cg: &mut Option<&mut dyn FnMut() -> bool>| {
+        found.load(Ordering::Relaxed) != u64::MAX
+            || stop.is_some_and(|s| s.load(Ordering::Relaxed))
+            || cg.as_mut().is_some_and(|f| f())
+    };
+    if should_stop(&mut check_gpu) {
+        return;
+    }
+    let publish = |hit: u64| {
+        let _ = found.compare_exchange(u64::MAX, hit, Ordering::Release, Ordering::Relaxed);
+        if let Some(s) = stop {
+            s.store(true, Ordering::Release);
+        }
+    };
+    let hybrid12 = grind_hybrid_enabled();
+    unsafe {
+        let fx = &prep.fx;
+        let mask = prep.mask;
+        let dv: [uint32x4_t; 8] = core::array::from_fn(|j| vdupq_n_u32(fx.dw[j]));
+        let cb: [uint32x4_t; 16] = core::array::from_fn(|i| vdupq_n_u32(fx.c[i]));
+        let p05 = vdupq_n_u32(fx.p05);
+        let maskv = vdupq_n_u32(mask);
+        let step15 = vdupq_n_u32(15);
+        loop {
+            let tid = next_tid.fetch_add(1, Ordering::Relaxed);
+            let start = base_offset.saturating_add(tid.saturating_mul(TICKET_STRIDE));
+            let u32_end = hybrid12
+                .then(|| start.checked_add(TICKET_STRIDE).filter(|&e| e <= u32::MAX as u64))
+                .flatten();
+            if let Some(end) = u32_end {
+                let mut base = start;
+                let mut n8 = init_n8_u32(base as u32);
+                while base < end {
+                    let sub_end = (base + check_iters * 15).min(end);
+                    while base + 15 <= sub_end {
+                        if let Some(hit) =
+                            pow_12n3s_step_u32(fx, &dv, &cb, p05, mask, maskv, n8, base)
+                        {
+                            publish(hit);
+                            return;
+                        }
+                        n8[0] = vaddq_u32(n8[0], step15);
+                        n8[1] = vaddq_u32(n8[1], step15);
+                        n8[2] = vaddq_u32(n8[2], step15);
+                        base += 15;
+                    }
+                    if should_stop(&mut check_gpu) {
+                        return;
+                    }
+                }
+            } else {
+                let sub = check_iters * 12;
+                let mut cur = start;
+                let end = start.saturating_add(TICKET_STRIDE);
+                while cur < end {
+                    if should_stop(&mut check_gpu) {
+                        return;
+                    }
+                    let len = sub.min(end - cur);
+                    let hit = if pow_hybrid_enabled()
+                        && cur.checked_add(len).is_some_and(|e| e <= u32::MAX as u64)
+                    {
+                        pow_scan_reg_8n2s_u32(fx, cur, len, mask)
+                    } else {
+                        pow_scan_reg_inner(fx, cur, len, mask)
+                    };
+                    if let Some(hit) = hit {
+                        publish(hit);
+                        return;
+                    }
+                    cur += len;
+                }
+            }
+        }
+    }
+}
+
 /// Smallest nonce in `start .. start + len` whose BLAKE3 PoW hash has `bits`
 /// leading zero bits, or `None` — the register-resident specialization of
 /// `blake3_pow_scan` for `1 <= bits <= 32`. Byte-exact against `blake3::hash`
@@ -973,8 +1463,13 @@ pub(crate) fn pow_scan_reg(
     debug_assert!((1..=32).contains(&bits));
     let fx = pow_fixed(state_digest);
     let mask = word0_mask(bits);
-    if pow_hybrid_enabled() && start.checked_add(len).is_some_and(|e| e <= u32::MAX as u64) {
-        return unsafe { pow_scan_reg_8n2s_u32(&fx, start, len, mask) };
+    if start.checked_add(len).is_some_and(|e| e <= u32::MAX as u64) {
+        if grind_hybrid_enabled() {
+            return unsafe { pow_scan_reg_12n3s_u32(&fx, start, len, mask) };
+        }
+        if pow_hybrid_enabled() {
+            return unsafe { pow_scan_reg_8n2s_u32(&fx, start, len, mask) };
+        }
     }
     unsafe { pow_scan_reg_inner(&fx, start, len, mask) }
 }
