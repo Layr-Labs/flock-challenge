@@ -8273,6 +8273,112 @@ fn fold_tri_and_message_core<
     )
 }
 
+/// Kill switch for out-of-line 26-accumulator tile reduction in tri passes
+/// (`FLOCK_NO_TRI_TILE_OOL=1` restores the inline accumulator loops).
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+fn tri_tile_ool_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_TRI_TILE_OOL").as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+/// Out-of-line 26-accumulator tile reduction for [`fold_tri_and_message_core_with`].
+/// Keeping the four tile accumulation loops out of line isolates their 24-Q-reg
+/// `TriNeon` working sets from the fold loop's Karatsuba constants (`Fold4KaraQ` /
+/// `Fold8KaraQ`), eliminating up to 74 Q-reg stack spills/reloads per group and
+/// deduplicating the accumulator loops across all tri-pass specializations.
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+#[inline(never)]
+unsafe fn tri_tile_accum_26(
+    ta: *mut [core::arch::aarch64::uint64x2_t; 8],
+    tb: *mut [core::arch::aarch64::uint64x2_t; 8],
+    gn: usize,
+    acc: &mut [TriNeon; TRI_SLOTS],
+) {
+    use core::arch::aarch64::*;
+    unsafe {
+        {
+            let mut e = [acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7]];
+            for t in 0..gn {
+                let (aw, b) = (&*ta.add(t), &*tb.add(t));
+                for j in 0..4 {
+                    tri_acc_q(&mut e[j], aw[2 * j + 1], b[2 * j + 1]);
+                    tri_acc_q(
+                        &mut e[4 + j],
+                        veorq_u64(aw[2 * j], aw[2 * j + 1]),
+                        veorq_u64(b[2 * j], b[2 * j + 1]),
+                    );
+                }
+            }
+            acc[..8].copy_from_slice(&e);
+        }
+        {
+            let mut l = [
+                acc[8], acc[9], acc[10], acc[11], acc[12], acc[13], acc[14], acc[15],
+            ];
+            for t in 0..gn {
+                let (aw, b) = (&*ta.add(t), &*tb.add(t));
+                for k in 0..2 {
+                    let o = 4 * k;
+                    tri_acc_q(&mut l[k], aw[o + 2], b[o + 2]);
+                    let (ea, eb) = (veorq_u64(aw[o], aw[o + 2]), veorq_u64(b[o], b[o + 2]));
+                    let (oa, ob) =
+                        (veorq_u64(aw[o + 1], aw[o + 3]), veorq_u64(b[o + 1], b[o + 3]));
+                    tri_acc_q(&mut l[2 + k], ea, eb);
+                    tri_acc_q(&mut l[4 + k], oa, ob);
+                    tri_acc_q(&mut l[6 + k], veorq_u64(ea, oa), veorq_u64(eb, ob));
+                }
+            }
+            acc[8..16].copy_from_slice(&l);
+        }
+        {
+            let mut g = [acc[16], acc[17], acc[18], acc[20], acc[21]];
+            for t in 0..gn {
+                let (aw, b) = (&mut *ta.add(t), &mut *tb.add(t));
+                tri_acc_q(&mut g[0], aw[4], b[4]);
+                let (s0a, s0b) = (veorq_u64(aw[0], aw[4]), veorq_u64(b[0], b[4]));
+                let (s1a, s1b) = (veorq_u64(aw[1], aw[5]), veorq_u64(b[1], b[5]));
+                let (s2a, s2b) = (veorq_u64(aw[2], aw[6]), veorq_u64(b[2], b[6]));
+                let (s3a, s3b) = (veorq_u64(aw[3], aw[7]), veorq_u64(b[3], b[7]));
+                aw[..4].copy_from_slice(&[s0a, s1a, s2a, s3a]);
+                b[..4].copy_from_slice(&[s0b, s1b, s2b, s3b]);
+                tri_acc_q(&mut g[1], s0a, s0b);
+                tri_acc_q(&mut g[2], s2a, s2b);
+                tri_acc_q(&mut g[3], s1a, s1b);
+                tri_acc_q(&mut g[4], s3a, s3b);
+            }
+            acc[16] = g[0];
+            acc[17] = g[1];
+            acc[18] = g[2];
+            acc[20] = g[3];
+            acc[21] = g[4];
+        }
+        {
+            let mut g = [acc[19], acc[22], acc[23], acc[24], acc[25]];
+            for t in 0..gn {
+                let (aw, b) = (&*ta.add(t), &*tb.add(t));
+                let (s0a, s1a, s2a, s3a) = (aw[0], aw[1], aw[2], aw[3]);
+                let (s0b, s1b, s2b, s3b) = (b[0], b[1], b[2], b[3]);
+                let (s02a, s02b) = (veorq_u64(s0a, s2a), veorq_u64(s0b, s2b));
+                let (s13a, s13b) = (veorq_u64(s1a, s3a), veorq_u64(s1b, s3b));
+                let (s01a, s01b) = (veorq_u64(s0a, s1a), veorq_u64(s0b, s1b));
+                let (s23a, s23b) = (veorq_u64(s2a, s3a), veorq_u64(s2b, s3b));
+                tri_acc_q(&mut g[0], s02a, s02b);
+                tri_acc_q(&mut g[1], s13a, s13b);
+                tri_acc_q(&mut g[2], s01a, s01b);
+                tri_acc_q(&mut g[3], s23a, s23b);
+                tri_acc_q(&mut g[4], veorq_u64(s01a, s23a), veorq_u64(s01b, s23b));
+            }
+            acc[19] = g[0];
+            acc[22] = g[1];
+            acc[23] = g[2];
+            acc[24] = g[3];
+            acc[25] = g[4];
+        }
+    }
+}
+
 /// [`fold_tri_and_message_core`] with the prepared-product form chosen by
 /// the caller: `seeded` (only read with `FF`) runs every [`mul_prep86_q`]
 /// of the pass (the eight weighted rows of every group, and the
@@ -8291,6 +8397,41 @@ fn fold_tri_and_message_core_with<
     const INL: bool,
     const SL: bool,
     const FF: bool,
+>(
+    a_in: &[F128],
+    b_in: &[F128],
+    a_out: &mut [F128],
+    b_out: &mut [F128],
+    rho_a: F128,
+    rho_b: F128,
+    rho_c: F128,
+    eq_lo: &[F128],
+    eq_prep: &[F128],
+    seeded: bool,
+) -> [F128; TRI_SLOTS] {
+    if tri_tile_ool_enabled() {
+        fold_tri_and_message_core_with_mode::<DEPTH, NT, ABL, PACK, INL, SL, FF, true>(
+            a_in, b_in, a_out, b_out, rho_a, rho_b, rho_c, eq_lo, eq_prep, seeded,
+        )
+    } else {
+        fold_tri_and_message_core_with_mode::<DEPTH, NT, ABL, PACK, INL, SL, FF, false>(
+            a_in, b_in, a_out, b_out, rho_a, rho_b, rho_c, eq_lo, eq_prep, seeded,
+        )
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fold_tri_and_message_core_with_mode<
+    const DEPTH: usize,
+    const NT: bool,
+    const ABL: u32,
+    const PACK: bool,
+    const INL: bool,
+    const SL: bool,
+    const FF: bool,
+    const OOL: bool,
 >(
     a_in: &[F128],
     b_in: &[F128],
@@ -8649,83 +8790,92 @@ fn fold_tri_and_message_core_with<
             if ABL & 1 != 0 {
                 continue;
             }
-            {
-                let mut e = [acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7]];
-                for t in 0..gn {
-                    let (aw, b) = (ta[t].assume_init_ref(), tb[t].assume_init_ref());
-                    for j in 0..4 {
-                        tri_acc_q(&mut e[j], aw[2 * j + 1], b[2 * j + 1]);
-                        tri_acc_q(
-                            &mut e[4 + j],
-                            veorq_u64(aw[2 * j], aw[2 * j + 1]),
-                            veorq_u64(b[2 * j], b[2 * j + 1]),
-                        );
+            if OOL {
+                tri_tile_accum_26(
+                    ta.as_mut_ptr().cast::<[uint64x2_t; 8]>(),
+                    tb.as_mut_ptr().cast::<[uint64x2_t; 8]>(),
+                    gn,
+                    &mut acc,
+                );
+            } else {
+                {
+                    let mut e = [acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7]];
+                    for t in 0..gn {
+                        let (aw, b) = (ta[t].assume_init_ref(), tb[t].assume_init_ref());
+                        for j in 0..4 {
+                            tri_acc_q(&mut e[j], aw[2 * j + 1], b[2 * j + 1]);
+                            tri_acc_q(
+                                &mut e[4 + j],
+                                veorq_u64(aw[2 * j], aw[2 * j + 1]),
+                                veorq_u64(b[2 * j], b[2 * j + 1]),
+                            );
+                        }
                     }
+                    acc[..8].copy_from_slice(&e);
                 }
-                acc[..8].copy_from_slice(&e);
-            }
-            {
-                let mut l = [
-                    acc[8], acc[9], acc[10], acc[11], acc[12], acc[13], acc[14], acc[15],
-                ];
-                for t in 0..gn {
-                    let (aw, b) = (ta[t].assume_init_ref(), tb[t].assume_init_ref());
-                    for k in 0..2 {
-                        let o = 4 * k;
-                        tri_acc_q(&mut l[k], aw[o + 2], b[o + 2]);
-                        let (ea, eb) = (veorq_u64(aw[o], aw[o + 2]), veorq_u64(b[o], b[o + 2]));
-                        let (oa, ob) =
-                            (veorq_u64(aw[o + 1], aw[o + 3]), veorq_u64(b[o + 1], b[o + 3]));
-                        tri_acc_q(&mut l[2 + k], ea, eb);
-                        tri_acc_q(&mut l[4 + k], oa, ob);
-                        tri_acc_q(&mut l[6 + k], veorq_u64(ea, oa), veorq_u64(eb, ob));
+                {
+                    let mut l = [
+                        acc[8], acc[9], acc[10], acc[11], acc[12], acc[13], acc[14], acc[15],
+                    ];
+                    for t in 0..gn {
+                        let (aw, b) = (ta[t].assume_init_ref(), tb[t].assume_init_ref());
+                        for k in 0..2 {
+                            let o = 4 * k;
+                            tri_acc_q(&mut l[k], aw[o + 2], b[o + 2]);
+                            let (ea, eb) = (veorq_u64(aw[o], aw[o + 2]), veorq_u64(b[o], b[o + 2]));
+                            let (oa, ob) =
+                                (veorq_u64(aw[o + 1], aw[o + 3]), veorq_u64(b[o + 1], b[o + 3]));
+                            tri_acc_q(&mut l[2 + k], ea, eb);
+                            tri_acc_q(&mut l[4 + k], oa, ob);
+                            tri_acc_q(&mut l[6 + k], veorq_u64(ea, oa), veorq_u64(eb, ob));
+                        }
                     }
+                    acc[8..16].copy_from_slice(&l);
                 }
-                acc[8..16].copy_from_slice(&l);
-            }
-            {
-                let mut g = [acc[16], acc[17], acc[18], acc[20], acc[21]];
-                for t in 0..gn {
-                    let (aw, b) = (ta[t].assume_init_mut(), tb[t].assume_init_mut());
-                    tri_acc_q(&mut g[0], aw[4], b[4]);
-                    let (s0a, s0b) = (veorq_u64(aw[0], aw[4]), veorq_u64(b[0], b[4]));
-                    let (s1a, s1b) = (veorq_u64(aw[1], aw[5]), veorq_u64(b[1], b[5]));
-                    let (s2a, s2b) = (veorq_u64(aw[2], aw[6]), veorq_u64(b[2], b[6]));
-                    let (s3a, s3b) = (veorq_u64(aw[3], aw[7]), veorq_u64(b[3], b[7]));
-                    aw[..4].copy_from_slice(&[s0a, s1a, s2a, s3a]);
-                    b[..4].copy_from_slice(&[s0b, s1b, s2b, s3b]);
-                    tri_acc_q(&mut g[1], s0a, s0b);
-                    tri_acc_q(&mut g[2], s2a, s2b);
-                    tri_acc_q(&mut g[3], s1a, s1b);
-                    tri_acc_q(&mut g[4], s3a, s3b);
+                {
+                    let mut g = [acc[16], acc[17], acc[18], acc[20], acc[21]];
+                    for t in 0..gn {
+                        let (aw, b) = (ta[t].assume_init_mut(), tb[t].assume_init_mut());
+                        tri_acc_q(&mut g[0], aw[4], b[4]);
+                        let (s0a, s0b) = (veorq_u64(aw[0], aw[4]), veorq_u64(b[0], b[4]));
+                        let (s1a, s1b) = (veorq_u64(aw[1], aw[5]), veorq_u64(b[1], b[5]));
+                        let (s2a, s2b) = (veorq_u64(aw[2], aw[6]), veorq_u64(b[2], b[6]));
+                        let (s3a, s3b) = (veorq_u64(aw[3], aw[7]), veorq_u64(b[3], b[7]));
+                        aw[..4].copy_from_slice(&[s0a, s1a, s2a, s3a]);
+                        b[..4].copy_from_slice(&[s0b, s1b, s2b, s3b]);
+                        tri_acc_q(&mut g[1], s0a, s0b);
+                        tri_acc_q(&mut g[2], s2a, s2b);
+                        tri_acc_q(&mut g[3], s1a, s1b);
+                        tri_acc_q(&mut g[4], s3a, s3b);
+                    }
+                    acc[16] = g[0];
+                    acc[17] = g[1];
+                    acc[18] = g[2];
+                    acc[20] = g[3];
+                    acc[21] = g[4];
                 }
-                acc[16] = g[0];
-                acc[17] = g[1];
-                acc[18] = g[2];
-                acc[20] = g[3];
-                acc[21] = g[4];
-            }
-            {
-                let mut g = [acc[19], acc[22], acc[23], acc[24], acc[25]];
-                for t in 0..gn {
-                    let (aw, b) = (ta[t].assume_init_ref(), tb[t].assume_init_ref());
-                    let (s0a, s1a, s2a, s3a) = (aw[0], aw[1], aw[2], aw[3]);
-                    let (s0b, s1b, s2b, s3b) = (b[0], b[1], b[2], b[3]);
-                    let (s02a, s02b) = (veorq_u64(s0a, s2a), veorq_u64(s0b, s2b));
-                    let (s13a, s13b) = (veorq_u64(s1a, s3a), veorq_u64(s1b, s3b));
-                    let (s01a, s01b) = (veorq_u64(s0a, s1a), veorq_u64(s0b, s1b));
-                    let (s23a, s23b) = (veorq_u64(s2a, s3a), veorq_u64(s2b, s3b));
-                    tri_acc_q(&mut g[0], s02a, s02b);
-                    tri_acc_q(&mut g[1], s13a, s13b);
-                    tri_acc_q(&mut g[2], s01a, s01b);
-                    tri_acc_q(&mut g[3], s23a, s23b);
-                    tri_acc_q(&mut g[4], veorq_u64(s01a, s23a), veorq_u64(s01b, s23b));
+                {
+                    let mut g = [acc[19], acc[22], acc[23], acc[24], acc[25]];
+                    for t in 0..gn {
+                        let (aw, b) = (ta[t].assume_init_ref(), tb[t].assume_init_ref());
+                        let (s0a, s1a, s2a, s3a) = (aw[0], aw[1], aw[2], aw[3]);
+                        let (s0b, s1b, s2b, s3b) = (b[0], b[1], b[2], b[3]);
+                        let (s02a, s02b) = (veorq_u64(s0a, s2a), veorq_u64(s0b, s2b));
+                        let (s13a, s13b) = (veorq_u64(s1a, s3a), veorq_u64(s1b, s3b));
+                        let (s01a, s01b) = (veorq_u64(s0a, s1a), veorq_u64(s0b, s1b));
+                        let (s23a, s23b) = (veorq_u64(s2a, s3a), veorq_u64(s2b, s3b));
+                        tri_acc_q(&mut g[0], s02a, s02b);
+                        tri_acc_q(&mut g[1], s13a, s13b);
+                        tri_acc_q(&mut g[2], s01a, s01b);
+                        tri_acc_q(&mut g[3], s23a, s23b);
+                        tri_acc_q(&mut g[4], veorq_u64(s01a, s23a), veorq_u64(s01b, s23b));
+                    }
+                    acc[19] = g[0];
+                    acc[22] = g[1];
+                    acc[23] = g[2];
+                    acc[24] = g[3];
+                    acc[25] = g[4];
                 }
-                acc[19] = g[0];
-                acc[22] = g[1];
-                acc[23] = g[2];
-                acc[24] = g[3];
-                acc[25] = g[4];
             }
         }
         if ABL != 0 {
