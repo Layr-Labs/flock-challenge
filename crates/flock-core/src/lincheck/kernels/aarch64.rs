@@ -724,6 +724,248 @@ unsafe fn process_tile_block16_neon_sha3_unscaled(
     tile_block16_asm!(("{r0}", "{r1}", "{t0}", "{t1}"), ("{r2}", "{r3}", "{t2}", "{t3}"), ("{r4}", "{r5}", "{t4}", "{t5}"), ("{r6}", "{r7}", "{t6}", "{t7}"));
 }
 
+/// Kill switch: `FLOCK_NO_LC_PF1=1` keeps the incumbent per-block `prfm` + `add`
+/// loop in [`process_tile_block16_neon_sha3_unscaled`].
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+fn lc_pf1_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_LC_PF1").is_none())
+}
+
+/// Kill switch: `FLOCK_NO_LC_REDUCE_EOR3=1` restores the multi-pass scalar
+/// XOR reduction over worker partials.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+fn lc_reduce_eor3_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_LC_REDUCE_EOR3").is_none())
+}
+
+/// Whole-tile Block16 drain with 1 `prfm` per 128-byte cache line (8 blocks),
+/// post-indexed `ldp x, x, [r], #±16` (removing 8 `add`s per block), and an
+/// `INIT` specialization that initializes `out_ptr` directly on a worker's
+/// first tile without zero-filling or loading `out_ptr`.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(never)]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn process_tile_block16_neon_sha3_pf1<const REV: bool, const INIT: bool>(
+    row_ptr: *const u8,
+    row_stride: usize,
+    tables_ptr: *const u8,
+    out_ptr: *mut F128,
+    n_blocks: usize,
+) {
+    use std::arch::asm;
+    debug_assert!(n_blocks > 0);
+    const TABLE_BYTES: usize = 256 * core::mem::size_of::<F128>();
+    let off = if REV { (n_blocks - 1) * 16 } else { 0 };
+    let (r_start, a_start) = (row_ptr.add(off), out_ptr.add(off));
+    let rstep: isize = if REV { -16 } else { 16 };
+    macro_rules! emit {
+        ($step:literal, $pf_imm:literal) => {
+            macro_rules! pair_first {
+                ($ra:literal, $rb:literal, $ta:literal, $tb:literal) => {
+                    concat!(
+                        "ldp x11, x12, [", $ra, "], #", $step, "\nldp x13, x14, [", $rb, "], #", $step, "\n",
+                        "ubfiz x16, x11, #4, #8\nubfiz x17, x13, #4, #8\nldr q24, [", $ta, ", x16]\nldr q25, [", $tb, ", x17]\n",
+                        "and x16, {mask}, x11, lsr #4\nand x17, {mask}, x13, lsr #4\nldr q26, [", $ta, ", x16]\nldr q27, [", $tb, ", x17]\n",
+                        "eor.16b v0, v24, v25\neor.16b v1, v26, v27\n",
+                        "and x16, {mask}, x11, lsr #12\nand x17, {mask}, x13, lsr #12\nldr q24, [", $ta, ", x16]\nldr q25, [", $tb, ", x17]\n",
+                        "and x16, {mask}, x11, lsr #20\nand x17, {mask}, x13, lsr #20\nldr q26, [", $ta, ", x16]\nldr q27, [", $tb, ", x17]\n",
+                        "eor.16b v2, v24, v25\neor.16b v3, v26, v27\n",
+                        "and x16, {mask}, x11, lsr #28\nand x17, {mask}, x13, lsr #28\nldr q24, [", $ta, ", x16]\nldr q25, [", $tb, ", x17]\n",
+                        "and x16, {mask}, x11, lsr #36\nand x17, {mask}, x13, lsr #36\nldr q26, [", $ta, ", x16]\nldr q27, [", $tb, ", x17]\n",
+                        "eor.16b v4, v24, v25\neor.16b v5, v26, v27\n",
+                        "and x16, {mask}, x11, lsr #44\nand x17, {mask}, x13, lsr #44\nldr q24, [", $ta, ", x16]\nldr q25, [", $tb, ", x17]\n",
+                        "and x16, {mask}, x11, lsr #52\nand x17, {mask}, x13, lsr #52\nldr q26, [", $ta, ", x16]\nldr q27, [", $tb, ", x17]\n",
+                        "eor.16b v6, v24, v25\neor.16b v7, v26, v27\n",
+                        "ubfiz x16, x12, #4, #8\nubfiz x17, x14, #4, #8\nldr q24, [", $ta, ", x16]\nldr q25, [", $tb, ", x17]\n",
+                        "and x16, {mask}, x12, lsr #4\nand x17, {mask}, x14, lsr #4\nldr q26, [", $ta, ", x16]\nldr q27, [", $tb, ", x17]\n",
+                        "eor.16b v16, v24, v25\neor.16b v17, v26, v27\n",
+                        "and x16, {mask}, x12, lsr #12\nand x17, {mask}, x14, lsr #12\nldr q24, [", $ta, ", x16]\nldr q25, [", $tb, ", x17]\n",
+                        "and x16, {mask}, x12, lsr #20\nand x17, {mask}, x14, lsr #20\nldr q26, [", $ta, ", x16]\nldr q27, [", $tb, ", x17]\n",
+                        "eor.16b v18, v24, v25\neor.16b v19, v26, v27\n",
+                        "and x16, {mask}, x12, lsr #28\nand x17, {mask}, x14, lsr #28\nldr q24, [", $ta, ", x16]\nldr q25, [", $tb, ", x17]\n",
+                        "and x16, {mask}, x12, lsr #36\nand x17, {mask}, x14, lsr #36\nldr q26, [", $ta, ", x16]\nldr q27, [", $tb, ", x17]\n",
+                        "eor.16b v20, v24, v25\neor.16b v21, v26, v27\n",
+                        "and x16, {mask}, x12, lsr #44\nand x17, {mask}, x14, lsr #44\nldr q24, [", $ta, ", x16]\nldr q25, [", $tb, ", x17]\n",
+                        "and x16, {mask}, x12, lsr #52\nand x17, {mask}, x14, lsr #52\nldr q26, [", $ta, ", x16]\nldr q27, [", $tb, ", x17]\n",
+                        "eor.16b v22, v24, v25\neor.16b v23, v26, v27\n",
+                    )
+                };
+            }
+            macro_rules! pair_acc {
+                ($ra:literal, $rb:literal, $ta:literal, $tb:literal) => {
+                    concat!(
+                        "ldp x11, x12, [", $ra, "], #", $step, "\nldp x13, x14, [", $rb, "], #", $step, "\n",
+                        "ubfiz x16, x11, #4, #8\nubfiz x17, x13, #4, #8\nldr q24, [", $ta, ", x16]\nldr q25, [", $tb, ", x17]\n",
+                        "and x16, {mask}, x11, lsr #4\nand x17, {mask}, x13, lsr #4\nldr q26, [", $ta, ", x16]\nldr q27, [", $tb, ", x17]\n",
+                        "eor3.16b v0, v0, v24, v25\neor3.16b v1, v1, v26, v27\n",
+                        "and x16, {mask}, x11, lsr #12\nand x17, {mask}, x13, lsr #12\nldr q24, [", $ta, ", x16]\nldr q25, [", $tb, ", x17]\n",
+                        "and x16, {mask}, x11, lsr #20\nand x17, {mask}, x13, lsr #20\nldr q26, [", $ta, ", x16]\nldr q27, [", $tb, ", x17]\n",
+                        "eor3.16b v2, v2, v24, v25\neor3.16b v3, v3, v26, v27\n",
+                        "and x16, {mask}, x11, lsr #28\nand x17, {mask}, x13, lsr #28\nldr q24, [", $ta, ", x16]\nldr q25, [", $tb, ", x17]\n",
+                        "and x16, {mask}, x11, lsr #36\nand x17, {mask}, x13, lsr #36\nldr q26, [", $ta, ", x16]\nldr q27, [", $tb, ", x17]\n",
+                        "eor3.16b v4, v4, v24, v25\neor3.16b v5, v5, v26, v27\n",
+                        "and x16, {mask}, x11, lsr #44\nand x17, {mask}, x13, lsr #44\nldr q24, [", $ta, ", x16]\nldr q25, [", $tb, ", x17]\n",
+                        "and x16, {mask}, x11, lsr #52\nand x17, {mask}, x13, lsr #52\nldr q26, [", $ta, ", x16]\nldr q27, [", $tb, ", x17]\n",
+                        "eor3.16b v6, v6, v24, v25\neor3.16b v7, v7, v26, v27\n",
+                        "ubfiz x16, x12, #4, #8\nubfiz x17, x14, #4, #8\nldr q24, [", $ta, ", x16]\nldr q25, [", $tb, ", x17]\n",
+                        "and x16, {mask}, x12, lsr #4\nand x17, {mask}, x14, lsr #4\nldr q26, [", $ta, ", x16]\nldr q27, [", $tb, ", x17]\n",
+                        "eor3.16b v16, v16, v24, v25\neor3.16b v17, v17, v26, v27\n",
+                        "and x16, {mask}, x12, lsr #12\nand x17, {mask}, x14, lsr #12\nldr q24, [", $ta, ", x16]\nldr q25, [", $tb, ", x17]\n",
+                        "and x16, {mask}, x12, lsr #20\nand x17, {mask}, x14, lsr #20\nldr q26, [", $ta, ", x16]\nldr q27, [", $tb, ", x17]\n",
+                        "eor3.16b v18, v18, v24, v25\neor3.16b v19, v19, v26, v27\n",
+                        "and x16, {mask}, x12, lsr #28\nand x17, {mask}, x14, lsr #28\nldr q24, [", $ta, ", x16]\nldr q25, [", $tb, ", x17]\n",
+                        "and x16, {mask}, x12, lsr #36\nand x17, {mask}, x14, lsr #36\nldr q26, [", $ta, ", x16]\nldr q27, [", $tb, ", x17]\n",
+                        "eor3.16b v20, v20, v24, v25\neor3.16b v21, v21, v26, v27\n",
+                        "and x16, {mask}, x12, lsr #44\nand x17, {mask}, x14, lsr #44\nldr q24, [", $ta, ", x16]\nldr q25, [", $tb, ", x17]\n",
+                        "and x16, {mask}, x12, lsr #52\nand x17, {mask}, x14, lsr #52\nldr q26, [", $ta, ", x16]\nldr q27, [", $tb, ", x17]\n",
+                        "eor3.16b v22, v22, v24, v25\neor3.16b v23, v23, v26, v27\n",
+                    )
+                };
+            }
+            if INIT {
+                asm!(
+                    "2:",
+                    "tst {n}, #7",
+                    "b.ne 3f",
+                    concat!("prfm pldl1keep, [{r0}, ", $pf_imm, "]"),
+                    concat!("prfm pldl1keep, [{r1}, ", $pf_imm, "]"),
+                    concat!("prfm pldl1keep, [{r2}, ", $pf_imm, "]"),
+                    concat!("prfm pldl1keep, [{r3}, ", $pf_imm, "]"),
+                    concat!("prfm pldl1keep, [{r4}, ", $pf_imm, "]"),
+                    concat!("prfm pldl1keep, [{r5}, ", $pf_imm, "]"),
+                    concat!("prfm pldl1keep, [{r6}, ", $pf_imm, "]"),
+                    concat!("prfm pldl1keep, [{r7}, ", $pf_imm, "]"),
+                    "3:",
+                    pair_first!("{r0}", "{r1}", "{t0}", "{t1}"),
+                    pair_acc!("{r2}", "{r3}", "{t2}", "{t3}"),
+                    pair_acc!("{r4}", "{r5}", "{t4}", "{t5}"),
+                    pair_acc!("{r6}", "{r7}", "{t6}", "{t7}"),
+                    "stp q2, q3, [{acc}, #32]\nstp q4, q5, [{acc}, #64]\nstp q6, q7, [{acc}, #96]\nstp q16, q17, [{acc}, #128]",
+                    "stp q18, q19, [{acc}, #160]\nstp q20, q21, [{acc}, #192]\nstp q22, q23, [{acc}, #224]\nstp q0, q1, [{acc}]",
+                    "add {acc}, {acc}, {rstep}, lsl #4\nsubs {n}, {n}, #1\nb.ne 2b",
+                    acc = inout(reg) a_start => _, n = inout(reg) n_blocks => _, rstep = in(reg) rstep,
+                    r0 = inout(reg) r_start => _, r1 = inout(reg) r_start.add(row_stride) => _,
+                    r2 = inout(reg) r_start.add(2 * row_stride) => _, r3 = inout(reg) r_start.add(3 * row_stride) => _,
+                    r4 = inout(reg) r_start.add(4 * row_stride) => _, r5 = inout(reg) r_start.add(5 * row_stride) => _,
+                    r6 = inout(reg) r_start.add(6 * row_stride) => _, r7 = inout(reg) r_start.add(7 * row_stride) => _,
+                    t0 = in(reg) tables_ptr, t1 = in(reg) tables_ptr.add(TABLE_BYTES),
+                    t2 = in(reg) tables_ptr.add(2 * TABLE_BYTES), t3 = in(reg) tables_ptr.add(3 * TABLE_BYTES),
+                    t4 = in(reg) tables_ptr.add(4 * TABLE_BYTES), t5 = in(reg) tables_ptr.add(5 * TABLE_BYTES),
+                    t6 = in(reg) tables_ptr.add(6 * TABLE_BYTES), t7 = in(reg) tables_ptr.add(7 * TABLE_BYTES),
+                    mask = in(reg) 0xff0u64,
+                    out("x11") _, out("x12") _, out("x13") _, out("x14") _, out("x16") _, out("x17") _,
+                    out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+                    out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                    out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+                    options(nostack),
+                );
+            } else {
+                asm!(
+                    "2:",
+                    "tst {n}, #7",
+                    "b.ne 3f",
+                    concat!("prfm pldl1keep, [{r0}, ", $pf_imm, "]"),
+                    concat!("prfm pldl1keep, [{r1}, ", $pf_imm, "]"),
+                    concat!("prfm pldl1keep, [{r2}, ", $pf_imm, "]"),
+                    concat!("prfm pldl1keep, [{r3}, ", $pf_imm, "]"),
+                    concat!("prfm pldl1keep, [{r4}, ", $pf_imm, "]"),
+                    concat!("prfm pldl1keep, [{r5}, ", $pf_imm, "]"),
+                    concat!("prfm pldl1keep, [{r6}, ", $pf_imm, "]"),
+                    concat!("prfm pldl1keep, [{r7}, ", $pf_imm, "]"),
+                    "3:",
+                    "ldp q0, q1, [{acc}]\nldp q2, q3, [{acc}, #32]\nldp q4, q5, [{acc}, #64]\nldp q6, q7, [{acc}, #96]",
+                    "ldp q16, q17, [{acc}, #128]\nldp q18, q19, [{acc}, #160]\nldp q20, q21, [{acc}, #192]\nldp q22, q23, [{acc}, #224]",
+                    pair_acc!("{r0}", "{r1}", "{t0}", "{t1}"),
+                    pair_acc!("{r2}", "{r3}", "{t2}", "{t3}"),
+                    pair_acc!("{r4}", "{r5}", "{t4}", "{t5}"),
+                    pair_acc!("{r6}", "{r7}", "{t6}", "{t7}"),
+                    "stp q2, q3, [{acc}, #32]\nstp q4, q5, [{acc}, #64]\nstp q6, q7, [{acc}, #96]\nstp q16, q17, [{acc}, #128]",
+                    "stp q18, q19, [{acc}, #160]\nstp q20, q21, [{acc}, #192]\nstp q22, q23, [{acc}, #224]\nstp q0, q1, [{acc}]",
+                    "add {acc}, {acc}, {rstep}, lsl #4\nsubs {n}, {n}, #1\nb.ne 2b",
+                    acc = inout(reg) a_start => _, n = inout(reg) n_blocks => _, rstep = in(reg) rstep,
+                    r0 = inout(reg) r_start => _, r1 = inout(reg) r_start.add(row_stride) => _,
+                    r2 = inout(reg) r_start.add(2 * row_stride) => _, r3 = inout(reg) r_start.add(3 * row_stride) => _,
+                    r4 = inout(reg) r_start.add(4 * row_stride) => _, r5 = inout(reg) r_start.add(5 * row_stride) => _,
+                    r6 = inout(reg) r_start.add(6 * row_stride) => _, r7 = inout(reg) r_start.add(7 * row_stride) => _,
+                    t0 = in(reg) tables_ptr, t1 = in(reg) tables_ptr.add(TABLE_BYTES),
+                    t2 = in(reg) tables_ptr.add(2 * TABLE_BYTES), t3 = in(reg) tables_ptr.add(3 * TABLE_BYTES),
+                    t4 = in(reg) tables_ptr.add(4 * TABLE_BYTES), t5 = in(reg) tables_ptr.add(5 * TABLE_BYTES),
+                    t6 = in(reg) tables_ptr.add(6 * TABLE_BYTES), t7 = in(reg) tables_ptr.add(7 * TABLE_BYTES),
+                    mask = in(reg) 0xff0u64,
+                    out("x11") _, out("x12") _, out("x13") _, out("x14") _, out("x16") _, out("x17") _,
+                    out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+                    out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                    out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+                    options(nostack),
+                );
+            }
+        };
+    }
+    if REV { emit!("-16", "{rstep}, lsl #3"); } else { emit!("16", "#256"); }
+}
+
+/// Single-pass 4-vector SHA3 `eor3.16b` XOR-reduction across `parts` into `dst`.
+/// Writes `dst` once per 4 elements (zero intermediate store/reload passes).
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(never)]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn reduce_band_eor3(parts: &[&[F128]], lo: usize, dst: &mut [F128]) {
+    use core::arch::aarch64::*;
+    let n = dst.len();
+    let np = parts.len();
+    let dp = dst.as_mut_ptr().cast::<u64>();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let p0 = parts[0].as_ptr().add(lo + i).cast::<u64>();
+        let mut v0 = vld1q_u64(p0);
+        let mut v1 = vld1q_u64(p0.add(2));
+        let mut v2 = vld1q_u64(p0.add(4));
+        let mut v3 = vld1q_u64(p0.add(6));
+        let mut p = 1usize;
+        while p + 1 < np {
+            let pa = parts[p].as_ptr().add(lo + i).cast::<u64>();
+            let pb = parts[p + 1].as_ptr().add(lo + i).cast::<u64>();
+            let (a0, b0) = (vld1q_u64(pa), vld1q_u64(pb));
+            let (a1, b1) = (vld1q_u64(pa.add(2)), vld1q_u64(pb.add(2)));
+            let (a2, b2) = (vld1q_u64(pa.add(4)), vld1q_u64(pb.add(4)));
+            let (a3, b3) = (vld1q_u64(pa.add(6)), vld1q_u64(pb.add(6)));
+            std::arch::asm!(
+                "eor3.16b {v0:v}, {v0:v}, {a0:v}, {b0:v}",
+                "eor3.16b {v1:v}, {v1:v}, {a1:v}, {b1:v}",
+                "eor3.16b {v2:v}, {v2:v}, {a2:v}, {b2:v}",
+                "eor3.16b {v3:v}, {v3:v}, {a3:v}, {b3:v}",
+                v0 = inout(vreg) v0, v1 = inout(vreg) v1, v2 = inout(vreg) v2, v3 = inout(vreg) v3,
+                a0 = in(vreg) a0, b0 = in(vreg) b0, a1 = in(vreg) a1, b1 = in(vreg) b1,
+                a2 = in(vreg) a2, b2 = in(vreg) b2, a3 = in(vreg) a3, b3 = in(vreg) b3,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+            p += 2;
+        }
+        if p < np {
+            let pa = parts[p].as_ptr().add(lo + i).cast::<u64>();
+            v0 = veorq_u64(v0, vld1q_u64(pa));
+            v1 = veorq_u64(v1, vld1q_u64(pa.add(2)));
+            v2 = veorq_u64(v2, vld1q_u64(pa.add(4)));
+            v3 = veorq_u64(v3, vld1q_u64(pa.add(6)));
+        }
+        vst1q_u64(dp.add(2 * i), v0);
+        vst1q_u64(dp.add(2 * i + 2), v1);
+        vst1q_u64(dp.add(2 * i + 4), v2);
+        vst1q_u64(dp.add(2 * i + 6), v3);
+        i += 4;
+    }
+    while i < n {
+        let mut acc = parts[0][lo + i];
+        for part in &parts[1..] {
+            acc += part[lo + i];
+        }
+        dst[i] = acc;
+        i += 1;
+    }
+}
+
 /// Whole-tile Block16 drain (default on). `FLOCK_NO_LC_TILE_ROWS=1` (exact
 /// `"1"`) restores the per-block calls. Only the unscaled load form has a
 /// tile-rows kernel, so `FLOCK_NO_LC_UNSCALED=1` also takes the per-block
@@ -1379,10 +1621,14 @@ fn oblock_padded_tiled_impl<const TILE_T: usize>(
     // block); decided once per fold.
     #[cfg(target_feature = "sha3")]
     let tile_rows = block16 && lc_tile_rows_enabled();
+    #[cfg(target_feature = "sha3")]
+    let use_pf1 = tile_rows && (useful / 16) > 0 && lc_pf1_enabled();
+    #[cfg(not(target_feature = "sha3"))]
+    let use_pf1 = false;
     // The tables from registers (`FLOCK_NO_LC_TABLE_REGS=1` keeps the
     // doubling); decided once per fold.
     let table_regs = lc_table_regs_enabled();
-    let fold_tiles = |partial: *mut F128, tile_lo: usize, tile_hi: usize| {
+    let fold_tiles = |partial: *mut F128, tile_lo: usize, tile_hi: usize, mut init_first: bool| {
         // TILE_T × 256 F128 tables, L1-resident on stack, built once per tile.
         let mut tables_uninit = core::mem::MaybeUninit::<[[F128; 256]; TILE_T]>::uninit();
         let tables_ptr = tables_uninit.as_mut_ptr() as *const u8;
@@ -1411,17 +1657,62 @@ fn oblock_padded_tiled_impl<const TILE_T: usize>(
             if block16 {
                 let n16 = useful / 16;
                 if tile_rows && n16 > 0 {
-                    // Alternating forward/reverse (snake) tile scan keeps ~96 KiB of `partial` L1D-hot.
-                    let reverse = (tile & 1) != 0;
-                    if reverse {
-                        let mut tbs = 16 * n16;
-                        while tbs < useful {
-                            unsafe { process_block_neon_single::<TILE_T>(z_base, k, tbs, tables_ptr, partial.add(tbs)) };
-                            tbs += BLOCK_K;
+                    if use_pf1 {
+                        if init_first {
+                            // Initialize `[0..16*n16)` directly without loading zeros,
+                            // and zero only the small `[16*n16..useful)` tail.
+                            if 16 * n16 < useful {
+                                unsafe {
+                                    std::ptr::write_bytes(partial.add(16 * n16), 0, useful - 16 * n16);
+                                }
+                            }
+                            unsafe {
+                                process_tile_block16_neon_sha3_pf1::<false, true>(
+                                    z_base, k, tables_ptr, partial, n16,
+                                );
+                            }
+                            init_first = false;
+                            bs = 16 * n16;
+                        } else {
+                            let reverse = (tile & 1) != 0;
+                            if reverse {
+                                let mut tbs = 16 * n16;
+                                while tbs < useful {
+                                    unsafe {
+                                        process_block_neon_single::<TILE_T>(
+                                            z_base, k, tbs, tables_ptr, partial.add(tbs),
+                                        );
+                                    }
+                                    tbs += BLOCK_K;
+                                }
+                                unsafe {
+                                    process_tile_block16_neon_sha3_pf1::<true, false>(
+                                        z_base, k, tables_ptr, partial, n16,
+                                    );
+                                }
+                                bs = useful;
+                            } else {
+                                unsafe {
+                                    process_tile_block16_neon_sha3_pf1::<false, false>(
+                                        z_base, k, tables_ptr, partial, n16,
+                                    );
+                                }
+                                bs = 16 * n16;
+                            }
                         }
+                    } else {
+                        // Alternating forward/reverse (snake) tile scan keeps ~96 KiB of `partial` L1D-hot.
+                        let reverse = (tile & 1) != 0;
+                        if reverse {
+                            let mut tbs = 16 * n16;
+                            while tbs < useful {
+                                unsafe { process_block_neon_single::<TILE_T>(z_base, k, tbs, tables_ptr, partial.add(tbs)) };
+                                tbs += BLOCK_K;
+                            }
+                        }
+                        unsafe { process_tile_block16_neon_sha3_unscaled(z_base, k, tables_ptr, partial, n16, reverse) };
+                        bs = if reverse { useful } else { 16 * n16 };
                     }
-                    unsafe { process_tile_block16_neon_sha3_unscaled(z_base, k, tables_ptr, partial, n16, reverse) };
-                    bs = if reverse { useful } else { 16 * n16 };
                 }
                 while bs + 16 <= useful {
                     unsafe {
@@ -1431,7 +1722,7 @@ fn oblock_padded_tiled_impl<const TILE_T: usize>(
                 }
             }
             #[cfg(not(target_feature = "sha3"))]
-            let _ = block16;
+            let _ = (block16, init_first);
             while bs < useful {
                 unsafe {
                     process_block_neon_single::<TILE_T>(z_base, k, bs, tables_ptr, partial.add(bs));
@@ -1445,6 +1736,8 @@ fn oblock_padded_tiled_impl<const TILE_T: usize>(
     // column bands: each worker owns a band of the output, copies partial 0,
     // and XORs the rest, so the band lands in registers/L1 once and is written
     // without an up-front zero-fill of `out`.
+    #[cfg(target_feature = "sha3")]
+    let use_reduce_eor3 = lc_reduce_eor3_enabled();
     let reduce = |parts: &[&[F128]]| -> Vec<F128> {
         let band = useful.div_ceil(rayon::current_num_threads().max(1)).max(1024);
         let mut out = crate::scratch::take_lincheck_z_vec(k);
@@ -1454,6 +1747,12 @@ fn oblock_padded_tiled_impl<const TILE_T: usize>(
             .enumerate()
             .for_each(|(bi, dst)| {
                 let lo = bi * band;
+                #[cfg(target_feature = "sha3")]
+                if use_reduce_eor3 {
+                    // SAFETY: `parts` slices each cover `0..useful` and `lo + dst.len() <= useful`.
+                    unsafe { reduce_band_eor3(parts, lo, dst) };
+                    return;
+                }
                 dst.copy_from_slice(&parts[0][lo..lo + dst.len()]);
                 for part in &parts[1..] {
                     let src = &part[lo..lo + dst.len()];
@@ -1466,25 +1765,6 @@ fn oblock_padded_tiled_impl<const TILE_T: usize>(
     };
 
     if lincheck_worker_partials_enabled() {
-        // Worker-owned partials over fine sub-claims. The claim range (the
-        // unit the GPU prefix split is expressed in) is unchanged, but the
-        // CPU queue hands out `SUB_CLAIM_TILES`-tile sub-claims and each
-        // worker accumulates every sub-claim it runs into ONE private
-        // length-k partial, taken from a per-drain slot table on its first
-        // claim. A 64-tile claim is several milliseconds on an efficiency
-        // core, so the drain used to wait for whichever helper claimed one
-        // near the end; a quarter-size claim cuts that join tail, and the
-        // reduction reads one partial per participating worker instead of
-        // one per claim.
-        //
-        // Exact: every tile's contribution is XORed into exactly one partial
-        // and the partials are XOR-summed. GF(2^128) addition is XOR
-        // (associative and commutative), so the result does not depend on
-        // the tile -> worker assignment or the summation order; it equals
-        // the per-claim schedule bit for bit. `FLOCK_NO_LINCHECK_WORKER_PARTIALS=1`
-        // (exact '1') restores the per-claim schedule.
-        //
-        // The caller picks the sub-claim size (`sub_claim_tiles`).
         let tile_lo_all = claim_lo * TILES_PER_CLAIM;
         let tile_hi_all = (claim_hi * TILES_PER_CLAIM).min(n_tiles);
         let n_sub = (tile_hi_all - tile_lo_all).div_ceil(sub_claim_tiles);
@@ -1501,6 +1781,9 @@ fn oblock_padded_tiled_impl<const TILE_T: usize>(
             n_sub,
             || None::<crate::epool::SyncPtr<F128>>,
             |slot, sub| {
+                let tile_lo = tile_lo_all + sub * sub_claim_tiles;
+                let tile_hi = (tile_lo + sub_claim_tiles).min(tile_hi_all);
+                let mut init_first = false;
                 let partial = slot
                     .get_or_insert_with(|| {
                         let i = next_slot.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1514,15 +1797,17 @@ fn oblock_padded_tiled_impl<const TILE_T: usize>(
                             overflow.lock().unwrap_or_else(|e| e.into_inner()).push(own);
                             ptr
                         };
-                        // SAFETY: all-zero bytes are F128::ZERO; only
-                        // `[0..useful)` is ever read or written.
-                        unsafe { std::ptr::write_bytes(ptr, 0, useful) };
+                        if use_pf1 && tile_lo < tile_hi {
+                            init_first = true;
+                        } else {
+                            // SAFETY: all-zero bytes are F128::ZERO; only
+                            // `[0..useful)` is ever read or written.
+                            unsafe { std::ptr::write_bytes(ptr, 0, useful) };
+                        }
                         crate::epool::SyncPtr(ptr)
                     })
                     .ptr();
-                let tile_lo = tile_lo_all + sub * sub_claim_tiles;
-                let tile_hi = (tile_lo + sub_claim_tiles).min(tile_hi_all);
-                fold_tiles(partial, tile_lo, tile_hi);
+                fold_tiles(partial, tile_lo, tile_hi, init_first);
             },
         );
         // The queue join published every slot write.
@@ -1545,16 +1830,17 @@ fn oblock_padded_tiled_impl<const TILE_T: usize>(
         let tile_lo = claim * TILES_PER_CLAIM;
         let tile_hi = ((claim + 1) * TILES_PER_CLAIM).min(n_tiles);
         // SAFETY: the queue hands out each claim index exactly once; claim
-        // `c` exclusively owns `partials[c·k .. (c+1)·k]`, and zeroes the
-        // `[0..useful)` prefix below before any read. The queue join publishes
-        // all writes before the reduction reads them.
+        // `c` exclusively owns `partials[c·k .. (c+1)·k]`.
         let partial = unsafe { partials_base.ptr().add(c * k) };
-        // SAFETY: F128 is Copy and all-zero bytes are valid F128::ZERO; only
-        // `[0..useful)` is ever read or written by the tile loops.
-        unsafe {
-            std::ptr::write_bytes(partial, 0, useful);
+        let init_first = use_pf1 && tile_lo < tile_hi;
+        if !init_first {
+            // SAFETY: F128 is Copy and all-zero bytes are valid F128::ZERO; only
+            // `[0..useful)` is ever read or written by the tile loops.
+            unsafe {
+                std::ptr::write_bytes(partial, 0, useful);
+            }
         }
-        fold_tiles(partial, tile_lo, tile_hi);
+        fold_tiles(partial, tile_lo, tile_hi, init_first);
     });
     let parts: Vec<&[F128]> = (0..n_claims).map(|c| &partials[c * k..c * k + useful]).collect();
     let out = reduce(&parts);

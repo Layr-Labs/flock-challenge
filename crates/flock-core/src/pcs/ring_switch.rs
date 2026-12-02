@@ -3992,6 +3992,7 @@ pub(crate) fn prove_batched_padded_with_owned_canonical_fold8<Ch: Challenger>(
                         // then reuse the owned `fold8` allocation for `w_state`.
                         let mut a_state = crate::alloc_uninit_f128_vec(64 * n_packed);
                         let mut w_state = crate::alloc_uninit_f128_vec(64 * n_packed);
+                        let mut eq_split_early: Option<(Vec<F128>, Vec<F128>)> = None;
                         if rs_fold8_par_enabled() && rs_fold8_direct_state_enabled() {
                             // Same two parallel families as the arm below,
                             // but every task stores its values straight into
@@ -4003,7 +4004,80 @@ pub(crate) fn prove_batched_padded_with_owned_canonical_fold8<Ch: Challenger>(
                             let a_base = crate::epool::SyncPtr(a_state.as_mut_ptr());
                             let w_base = crate::epool::SyncPtr(w_state.as_mut_ptr());
                             let (fold8, table) = (&fold8, &table);
-                            rayon::join(
+                            if super::ligerito::pcs_slice7_enabled() {
+                                // Balanced 3-way split inside the outer 2-opening par_iter (6 clean
+                                // ~14 us tasks total): overlaps `build_eq_split` behind `w_state`
+                                // halves (0..32 and 32..64, disjoint 512 B cache-line spans per row)
+                                // and eliminates nested par_iter contention across 10+ threads.
+                                let tail = &suffix[6..];
+                                let run_w_half = |lo: usize, hi: usize| {
+                                    #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+                                    if rs_dual_eor3_enabled()
+                                        && super::ligerito::pcs_slice3_enabled()
+                                        && n_packed % 2 == 0
+                                    {
+                                        let banks = table_bank_ptrs(table);
+                                        for d_low in lo..hi {
+                                            let mut bp = low_eq[d_low];
+                                            let mut bit = 0usize;
+                                            unsafe {
+                                                while bit < n_packed {
+                                                    let bp0 = bp;
+                                                    let bp1 = mul_by_x(bp0);
+                                                    let v0 = fold_one_slot_banks(bp0, &banks);
+                                                    let v1 = fold_one_slot_banks(bp1, &banks);
+                                                    w_base.ptr().add(bit * 64 + d_low).write(v0);
+                                                    w_base.ptr().add((bit + 1) * 64 + d_low).write(v1);
+                                                    bp = mul_by_x(bp1);
+                                                    bit += 2;
+                                                }
+                                            }
+                                        }
+                                        return;
+                                    }
+                                    for d_low in lo..hi {
+                                        let mut basis_product = low_eq[d_low];
+                                        unsafe {
+                                            w_base.ptr().add(d_low).write(fold_one_slot(basis_product, table));
+                                        }
+                                        for bit in 1..n_packed {
+                                            basis_product = mul_by_x(basis_product);
+                                            unsafe {
+                                                w_base.ptr().add(bit * 64 + d_low).write(fold_one_slot(basis_product, table));
+                                            }
+                                        }
+                                    }
+                                };
+                                let (eq_built, _) = rayon::join(
+                                    || {
+                                        for e in 0..64usize {
+                                            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                                            if super::ligerito::pcs_slice3_enabled() {
+                                                unsafe {
+                                                    tensor_algebra_transpose_into_neon(
+                                                        &fold8[e * n_packed..(e + 1) * n_packed],
+                                                        a_base.ptr().add(e),
+                                                        64,
+                                                    );
+                                                }
+                                                continue;
+                                            }
+                                            let mut transposed = [F128::ZERO; 1 << LOG_PACKING];
+                                            tensor_algebra_transpose_into(
+                                                &fold8[e * n_packed..(e + 1) * n_packed],
+                                                &mut transposed,
+                                            );
+                                            for (bit, &value) in transposed.iter().enumerate() {
+                                                unsafe { a_base.ptr().add(bit * 64 + e).write(value) };
+                                            }
+                                        }
+                                        build_eq_split(tail, deferred_split_n_lo(tail.len()))
+                                    },
+                                    || rayon::join(|| run_w_half(0, 32), || run_w_half(32, 64)),
+                                );
+                                eq_split_early = Some(eq_built);
+                            } else {
+                                rayon::join(
                                 || {
                                     (0..64usize).into_par_iter().with_min_len(8).for_each(|e| {
                                         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -4100,6 +4174,7 @@ pub(crate) fn prove_batched_padded_with_owned_canonical_fold8<Ch: Challenger>(
                                     )
                                 },
                             );
+                            }
                         } else if rs_fold8_par_enabled() {
                             use rayon::prelude::*;
                             let (banks, cols): (Vec<[F128; 1 << LOG_PACKING]>, Vec<[F128; 1 << LOG_PACKING]>) =
@@ -4166,7 +4241,8 @@ pub(crate) fn prove_batched_padded_with_owned_canonical_fold8<Ch: Challenger>(
                         }
                         let round0 = super::round0_deferred(&a_state, &w_state);
                         let tail = &suffix[6..];
-                        let (eq_lo, eq_hi) = build_eq_split(tail, deferred_split_n_lo(tail.len()));
+                        let (eq_lo, eq_hi) = eq_split_early
+                            .unwrap_or_else(|| build_eq_split(tail, deferred_split_n_lo(tail.len())));
                         Some(DirectFold8Factors {
                             eq_lo,
                             eq_hi,

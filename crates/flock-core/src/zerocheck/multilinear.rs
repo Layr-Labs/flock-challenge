@@ -2122,29 +2122,57 @@ unsafe fn r2_rebuild_quad_walk(
             let mut primed = s.primed_id.get() == r.id;
             let mut out = [F128::ZERO; 8];
             let base_unit = x_hi * units;
-            for j in 0..units {
-                unsafe { r.produce_into(base_unit + j, a_mut, b_mut, primed) };
-                primed = true;
-                let at = j * pairs;
-                let blocks = at / 128;
-                let (anchor_at, delta_at) = if !head.is_null() {
-                    (blocks * kernels::aarch64::HC_ANCHORS_PER_BLOCK,
-                     blocks * kernels::aarch64::HC_DELTA_BYTES_PER_BLOCK)
-                } else if tail {
-                    (blocks * kernels::aarch64::TC_ANCHORS_PER_BLOCK,
-                     blocks * kernels::aarch64::TC_DELTA_BYTES_PER_BLOCK)
-                } else {
-                    (2 * at, 16 * at)
-                };
-                let mut part = [F128::ZERO; 8];
-                unsafe {
-                    kernels::aarch64::fold_round2_compact_chunk_neon_lookahead_8_xb(
-                        table, fold7 as *const u8, a, b, anchors.add(anchor_at), deltas.add(delta_at),
-                        eq.add(at), xb_rho, pairs, true, tail, head, skip_pure,
-                        part.as_mut_ptr(),
-                    );
+            if unsafe {
+                kernels::aarch64::r2_xb_ranked_eligible(
+                    table, fold7 as *const u8, true, tail, head, skip_pure,
+                )
+            } {
+                let mut acc = unsafe { kernels::aarch64::R2XbRankedAcc::new() };
+                for j in 0..units {
+                    unsafe { r.produce_into(base_unit + j, a_mut, b_mut, primed) };
+                    primed = true;
+                    let at = j * pairs;
+                    let blocks = at / 128;
+                    unsafe {
+                        acc.fold_unit(
+                            table,
+                            fold7 as *const u8,
+                            a,
+                            b,
+                            anchors.add(blocks * kernels::aarch64::HC_ANCHORS_PER_BLOCK),
+                            deltas.add(blocks * kernels::aarch64::HC_DELTA_BYTES_PER_BLOCK),
+                            eq.add(at),
+                            xb_rho,
+                            pairs,
+                        );
+                    }
                 }
-                for lane in 0..8 { out[lane] += part[lane]; }
+                unsafe { acc.finish(head, out.as_mut_ptr()) };
+            } else {
+                for j in 0..units {
+                    unsafe { r.produce_into(base_unit + j, a_mut, b_mut, primed) };
+                    primed = true;
+                    let at = j * pairs;
+                    let blocks = at / 128;
+                    let (anchor_at, delta_at) = if !head.is_null() {
+                        (blocks * kernels::aarch64::HC_ANCHORS_PER_BLOCK,
+                         blocks * kernels::aarch64::HC_DELTA_BYTES_PER_BLOCK)
+                    } else if tail {
+                        (blocks * kernels::aarch64::TC_ANCHORS_PER_BLOCK,
+                         blocks * kernels::aarch64::TC_DELTA_BYTES_PER_BLOCK)
+                    } else {
+                        (2 * at, 16 * at)
+                    };
+                    let mut part = [F128::ZERO; 8];
+                    unsafe {
+                        kernels::aarch64::fold_round2_compact_chunk_neon_lookahead_8_xb(
+                            table, fold7 as *const u8, a, b, anchors.add(anchor_at), deltas.add(delta_at),
+                            eq.add(at), xb_rho, pairs, true, tail, head, skip_pure,
+                            part.as_mut_ptr(),
+                        );
+                    }
+                    for lane in 0..8 { out[lane] += part[lane]; }
+                }
             }
             if units > 0 {
                 s.primed_id.set(r.id);

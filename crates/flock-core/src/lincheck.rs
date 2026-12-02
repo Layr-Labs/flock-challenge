@@ -654,6 +654,13 @@ pub(crate) fn build_eq_table_optimized(point: &[F128]) -> Vec<F128> {
     out
 }
 
+/// Kill switch: `FLOCK_NO_LC_EQ_COARSE=1` restores the heap-allocated `rayon::join`
+/// + per-row fine `par_chunks_mut` schedule in [`build_eq_table_optimized_into`].
+fn lc_eq_coarse_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_LC_EQ_COARSE").is_none())
+}
+
 /// Caller-provided-storage variant of [`build_eq_table_optimized`].
 pub(crate) fn build_eq_table_optimized_into(point: &[F128], out: &mut [F128]) {
     use rayon::prelude::*;
@@ -662,6 +669,35 @@ pub(crate) fn build_eq_table_optimized_into(point: &[F128], out: &mut [F128]) {
     let d = point.len();
     if d >= 14 {
         let a = d / 2;
+        if d <= 20 && lc_eq_coarse_enabled() {
+            // Both halves have <= 1024 entries (<= 16 KiB): build them serially on
+            // the stack (zero heap allocs, zero `rayon::join` overhead) and batch
+            // outer-product rows into ~2 coarse tasks per worker to avoid tiny-task
+            // stealing.
+            let lo_len = 1usize << a;
+            let hi_len = 1usize << (d - a);
+            let mut lo_buf = core::mem::MaybeUninit::<[F128; 1024]>::uninit();
+            let mut hi_buf = core::mem::MaybeUninit::<[F128; 1024]>::uninit();
+            // SAFETY: `lo_len <= 1024`, `hi_len <= 1024`, and `build_eq_table_optimized_into`
+            // fully initializes every element of the passed slice before returning.
+            let (lo, hi) = unsafe {
+                let lo_s = core::slice::from_raw_parts_mut(lo_buf.as_mut_ptr().cast::<F128>(), lo_len);
+                let hi_s = core::slice::from_raw_parts_mut(hi_buf.as_mut_ptr().cast::<F128>(), hi_len);
+                build_eq_table_optimized_into(&point[..a], lo_s);
+                build_eq_table_optimized_into(&point[a..], hi_s);
+                (&*lo_s, &*hi_s)
+            };
+            let threads = rayon::current_num_threads().max(1);
+            let group = (hi_len / (threads * 2)).clamp(1, 32);
+            out.par_chunks_mut(group * lo_len)
+                .zip(hi.par_chunks(group))
+                .for_each(|(chunk, hs)| {
+                    for (dst, &s) in chunk.chunks_exact_mut(lo_len).zip(hs.iter()) {
+                        crate::field::f128_slice::scale_slice_into(dst, lo, s);
+                    }
+                });
+            return;
+        }
         let mut lo = crate::alloc_uninit_f128_vec(1usize << a);
         let mut hi = crate::alloc_uninit_f128_vec(1usize << (d - a));
         rayon::join(

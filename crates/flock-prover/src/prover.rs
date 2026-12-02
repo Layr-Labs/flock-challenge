@@ -1732,12 +1732,38 @@ unsafe fn emit_root_rows_ab_s256(a: *const u8, b: *const u8, dst: *mut u8, ops: 
 /// # Safety
 /// As [`emit_root_rows_ab_s256`] for the row program `prog` was built from.
 #[cfg(target_arch = "aarch64")]
-#[inline(never)]
+#[inline(always)]
 unsafe fn emit_root_rows_ab_s256_segments(a: *const u8, b: *const u8, dst: *mut u8, prog: &StripeSegmentProgram) {
+    if flock_core::bits::zip_transpose_enabled() {
+        unsafe { emit_root_rows_ab_s256_segments_zip(a, b, dst, prog) }
+    } else {
+        unsafe { emit_root_rows_ab_s256_segments_tbl(a, b, dst, prog) }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+unsafe fn emit_root_rows_ab_s256_segments_zip(a: *const u8, b: *const u8, dst: *mut u8, prog: &StripeSegmentProgram) {
+    unsafe { emit_root_rows_ab_s256_segments_impl::<true>(a, b, dst, prog) }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[cold]
+#[inline(never)]
+unsafe fn emit_root_rows_ab_s256_segments_tbl(a: *const u8, b: *const u8, dst: *mut u8, prog: &StripeSegmentProgram) {
+    unsafe { emit_root_rows_ab_s256_segments_impl::<false>(a, b, dst, prog) }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn emit_root_rows_ab_s256_segments_impl<const ZIP: bool>(
+    a: *const u8,
+    b: *const u8,
+    dst: *mut u8,
+    prog: &StripeSegmentProgram,
+) {
     use core::arch::aarch64::*;
     const LANE: usize = AB_STRIPE_WORDS * 8;
-    // The gather indices, the distance-1 keep mask and the distance-1 shifts
-    // (`-1` as `0xff`) of `transpose_8_row_pairs_to_regs`.
     const IDX: [[u8; 16]; 4] = [
         [0, 8, 16, 24, 32, 40, 48, 56, 1, 9, 17, 25, 33, 41, 49, 57],
         [2, 10, 18, 26, 34, 42, 50, 58, 3, 11, 19, 27, 35, 43, 51, 59],
@@ -1747,7 +1773,6 @@ unsafe fn emit_root_rows_ab_s256_segments(a: *const u8, b: *const u8, dst: *mut 
     const KEEP1: [u8; 16] = [0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa];
     const SHIFT1: [u8; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
 
-    /// The transpose's constants, held in registers across the program.
     #[derive(Clone, Copy)]
     struct Consts {
         m33: uint8x16_t,
@@ -1767,16 +1792,23 @@ unsafe fn emit_root_rows_ab_s256_segments(a: *const u8, b: *const u8, dst: *mut 
         }
     }
     #[inline(always)]
-    unsafe fn put(dst: *mut u8, r: [uint64x2_t; 4]) {
+    unsafe fn put<const Z: bool>(dst: *mut u8, r: [uint64x2_t; 4]) {
         unsafe {
-            let [y0, y1, y2, y3] = flock_core::bits::transpose_8_row_pairs_to_regs(
-                vreinterpretq_u8_u64(r[0]),
-                vreinterpretq_u8_u64(r[1]),
-                vreinterpretq_u8_u64(r[2]),
-                vreinterpretq_u8_u64(r[3]),
-            );
-            // `.p2align 4`: the two stores of a 64-byte write sit in one
-            // 16-byte fetch group wherever the caller lands in the binary.
+            let [y0, y1, y2, y3] = if Z {
+                flock_core::bits::transpose_8_row_pairs_to_regs_zip(
+                    vreinterpretq_u8_u64(r[0]),
+                    vreinterpretq_u8_u64(r[1]),
+                    vreinterpretq_u8_u64(r[2]),
+                    vreinterpretq_u8_u64(r[3]),
+                )
+            } else {
+                flock_core::bits::transpose_8_row_pairs_to_regs_tbl(
+                    vreinterpretq_u8_u64(r[0]),
+                    vreinterpretq_u8_u64(r[1]),
+                    vreinterpretq_u8_u64(r[2]),
+                    vreinterpretq_u8_u64(r[3]),
+                )
+            };
             core::arch::asm!(
                 ".p2align 4",
                 "stnp {y0:q}, {y1:q}, [{dst}]",
@@ -1790,311 +1822,239 @@ unsafe fn emit_root_rows_ab_s256_segments(a: *const u8, b: *const u8, dst: *mut 
             );
         }
     }
-    /// The Pair op on the two words at `pa + OFF` / `pb + OFF` of the eight
-    /// lanes, writing its two 64-byte rows at `out + OUT`. Lane `l`'s
-    /// `a AND b` sits in `v16 + l`; the distance-4, 2 and 1 exchanges pair
-    /// lanes `l`/`l + 4`, `l`/`l + 2` and `l`/`l + 1` (`SLI`+`SRI` on a copy,
-    /// then `SHL`+`BIT` and `USHR`+`BIF` against `0x33` / `0x55`); `ZIP1`
-    /// (first word) and `ZIP2` (second word) of lanes `2k`/`2k + 1` fill the
-    /// table registers `v28..v31`. 88 instructions.
-    #[inline(always)]
-    unsafe fn pair_op<const OFF: usize, const OUT: usize>(pa: *const u8, pb: *const u8, out: *mut u8, k: &Consts) {
-        // SAFETY: the caller guarantees the 16-byte reads of the eight lanes
-        // and the 128-byte write; v16..v31 are declared clobbered.
-        unsafe {
+
+    macro_rules! pair_op_body {
+        ($pa:expr, $pb:expr, $out:expr, $off:expr, $out_off:expr, $k:expr, $tail:literal $(, $extra_k:ident = in(vreg) $extra_v:expr)*) => {
             core::arch::asm!(
-                "ldr q16, [{pa}, #{o0}]",
-                "ldr q24, [{pb}, #{o0}]",
-                "ldr q17, [{pa}, #{o1}]",
-                "ldr q25, [{pb}, #{o1}]",
-                "ldr q18, [{pa}, #{o2}]",
-                "ldr q26, [{pb}, #{o2}]",
-                "ldr q19, [{pa}, #{o3}]",
-                "ldr q27, [{pb}, #{o3}]",
-                "ldr q20, [{pa}, #{o4}]",
-                "ldr q28, [{pb}, #{o4}]",
-                "ldr q21, [{pa}, #{o5}]",
-                "ldr q29, [{pb}, #{o5}]",
-                "ldr q22, [{pa}, #{o6}]",
-                "ldr q30, [{pb}, #{o6}]",
-                "ldr q23, [{pa}, #{o7}]",
-                "ldr q31, [{pb}, #{o7}]",
-                "and v16.16b, v16.16b, v24.16b",
-                "and v17.16b, v17.16b, v25.16b",
-                "and v18.16b, v18.16b, v26.16b",
-                "and v19.16b, v19.16b, v27.16b",
-                "and v20.16b, v20.16b, v28.16b",
-                "and v21.16b, v21.16b, v29.16b",
-                "and v22.16b, v22.16b, v30.16b",
-                "and v23.16b, v23.16b, v31.16b",
-                "mov v24.16b, v16.16b",
-                "sli v24.16b, v20.16b, #4",
-                "sri v20.16b, v16.16b, #4",
-                "mov v25.16b, v17.16b",
-                "sli v25.16b, v21.16b, #4",
-                "sri v21.16b, v17.16b, #4",
-                "mov v26.16b, v18.16b",
-                "sli v26.16b, v22.16b, #4",
-                "sri v22.16b, v18.16b, #4",
-                "mov v27.16b, v19.16b",
-                "sli v27.16b, v23.16b, #4",
-                "sri v23.16b, v19.16b, #4",
-                "shl v16.16b, v26.16b, #2",
-                "bit v16.16b, v24.16b, {m33:v}.16b",
-                "ushr v24.16b, v24.16b, #2",
-                "bif v24.16b, v26.16b, {m33:v}.16b",
-                "shl v17.16b, v27.16b, #2",
-                "bit v17.16b, v25.16b, {m33:v}.16b",
-                "ushr v25.16b, v25.16b, #2",
-                "bif v25.16b, v27.16b, {m33:v}.16b",
-                "shl v18.16b, v22.16b, #2",
-                "bit v18.16b, v20.16b, {m33:v}.16b",
-                "ushr v20.16b, v20.16b, #2",
-                "bif v20.16b, v22.16b, {m33:v}.16b",
-                "shl v19.16b, v23.16b, #2",
-                "bit v19.16b, v21.16b, {m33:v}.16b",
-                "ushr v21.16b, v21.16b, #2",
-                "bif v21.16b, v23.16b, {m33:v}.16b",
-                "shl v26.16b, v17.16b, #1",
-                "bit v26.16b, v16.16b, {m55:v}.16b",
-                "ushr v16.16b, v16.16b, #1",
-                "bif v16.16b, v17.16b, {m55:v}.16b",
-                "shl v27.16b, v25.16b, #1",
-                "bit v27.16b, v24.16b, {m55:v}.16b",
-                "ushr v24.16b, v24.16b, #1",
-                "bif v24.16b, v25.16b, {m55:v}.16b",
-                "shl v22.16b, v19.16b, #1",
-                "bit v22.16b, v18.16b, {m55:v}.16b",
-                "ushr v18.16b, v18.16b, #1",
-                "bif v18.16b, v19.16b, {m55:v}.16b",
-                "shl v23.16b, v21.16b, #1",
-                "bit v23.16b, v20.16b, {m55:v}.16b",
-                "ushr v20.16b, v20.16b, #1",
-                "bif v20.16b, v21.16b, {m55:v}.16b",
-                "zip1 v28.2d, v26.2d, v16.2d",
-                "zip1 v29.2d, v27.2d, v24.2d",
-                "zip1 v30.2d, v22.2d, v18.2d",
-                "zip1 v31.2d, v23.2d, v20.2d",
-                "tbl v17.16b, {{v28.16b, v29.16b, v30.16b, v31.16b}}, {i0:v}.16b",
-                "tbl v25.16b, {{v28.16b, v29.16b, v30.16b, v31.16b}}, {i1:v}.16b",
-                "tbl v19.16b, {{v28.16b, v29.16b, v30.16b, v31.16b}}, {i2:v}.16b",
-                "tbl v21.16b, {{v28.16b, v29.16b, v30.16b, v31.16b}}, {i3:v}.16b",
-                "stnp q17, q25, [{out}, #{s0}]",
-                "stnp q19, q21, [{out}, #{s1}]",
-                "zip2 v28.2d, v26.2d, v16.2d",
-                "zip2 v29.2d, v27.2d, v24.2d",
-                "zip2 v30.2d, v22.2d, v18.2d",
-                "zip2 v31.2d, v23.2d, v20.2d",
-                "tbl v17.16b, {{v28.16b, v29.16b, v30.16b, v31.16b}}, {i0:v}.16b",
-                "tbl v25.16b, {{v28.16b, v29.16b, v30.16b, v31.16b}}, {i1:v}.16b",
-                "tbl v19.16b, {{v28.16b, v29.16b, v30.16b, v31.16b}}, {i2:v}.16b",
-                "tbl v21.16b, {{v28.16b, v29.16b, v30.16b, v31.16b}}, {i3:v}.16b",
-                "stnp q17, q25, [{out}, #{s2}]",
-                "stnp q19, q21, [{out}, #{s3}]",
-                pa = in(reg) pa,
-                pb = in(reg) pb,
-                out = in(reg) out,
-                o0 = const OFF + 0 * LANE,
-                o1 = const OFF + 1 * LANE,
-                o2 = const OFF + 2 * LANE,
-                o3 = const OFF + 3 * LANE,
-                o4 = const OFF + 4 * LANE,
-                o5 = const OFF + 5 * LANE,
-                o6 = const OFF + 6 * LANE,
-                o7 = const OFF + 7 * LANE,
-                s0 = const OUT,
-                s1 = const OUT + 32,
-                s2 = const OUT + 64,
-                s3 = const OUT + 96,
-                m33 = in(vreg) k.m33,
-                m55 = in(vreg) k.m55,
-                i0 = in(vreg) k.idx[0],
-                i1 = in(vreg) k.idx[1],
-                i2 = in(vreg) k.idx[2],
-                i3 = in(vreg) k.idx[3],
-                out("v16") _,
-                out("v17") _,
-                out("v18") _,
-                out("v19") _,
-                out("v20") _,
-                out("v21") _,
-                out("v22") _,
-                out("v23") _,
-                out("v24") _,
-                out("v25") _,
-                out("v26") _,
-                out("v27") _,
-                out("v28") _,
-                out("v29") _,
-                out("v30") _,
-                out("v31") _,
+                "ldr q16, [{pa}, #{o0}]\nldr q24, [{pb}, #{o0}]",
+                "ldr q17, [{pa}, #{o1}]\nldr q25, [{pb}, #{o1}]",
+                "ldr q18, [{pa}, #{o2}]\nldr q26, [{pb}, #{o2}]",
+                "ldr q19, [{pa}, #{o3}]\nldr q27, [{pb}, #{o3}]",
+                "ldr q20, [{pa}, #{o4}]\nldr q28, [{pb}, #{o4}]",
+                "ldr q21, [{pa}, #{o5}]\nldr q29, [{pb}, #{o5}]",
+                "ldr q22, [{pa}, #{o6}]\nldr q30, [{pb}, #{o6}]",
+                "ldr q23, [{pa}, #{o7}]\nldr q31, [{pb}, #{o7}]",
+                "and v16.16b, v16.16b, v24.16b\nand v17.16b, v17.16b, v25.16b",
+                "and v18.16b, v18.16b, v26.16b\nand v19.16b, v19.16b, v27.16b",
+                "and v20.16b, v20.16b, v28.16b\nand v21.16b, v21.16b, v29.16b",
+                "and v22.16b, v22.16b, v30.16b\nand v23.16b, v23.16b, v31.16b",
+                "mov v24.16b, v16.16b\nsli v24.16b, v20.16b, #4\nsri v20.16b, v16.16b, #4",
+                "mov v25.16b, v17.16b\nsli v25.16b, v21.16b, #4\nsri v21.16b, v17.16b, #4",
+                "mov v26.16b, v18.16b\nsli v26.16b, v22.16b, #4\nsri v22.16b, v18.16b, #4",
+                "mov v27.16b, v19.16b\nsli v27.16b, v23.16b, #4\nsri v23.16b, v19.16b, #4",
+                "shl v16.16b, v26.16b, #2\nbit v16.16b, v24.16b, {m33:v}.16b",
+                "ushr v24.16b, v24.16b, #2\nbif v24.16b, v26.16b, {m33:v}.16b",
+                "shl v17.16b, v27.16b, #2\nbit v17.16b, v25.16b, {m33:v}.16b",
+                "ushr v25.16b, v25.16b, #2\nbif v25.16b, v27.16b, {m33:v}.16b",
+                "shl v18.16b, v22.16b, #2\nbit v18.16b, v20.16b, {m33:v}.16b",
+                "ushr v20.16b, v20.16b, #2\nbif v20.16b, v22.16b, {m33:v}.16b",
+                "shl v19.16b, v23.16b, #2\nbit v19.16b, v21.16b, {m33:v}.16b",
+                "ushr v21.16b, v21.16b, #2\nbif v21.16b, v23.16b, {m33:v}.16b",
+                "shl v26.16b, v17.16b, #1\nbit v26.16b, v16.16b, {m55:v}.16b",
+                "ushr v16.16b, v16.16b, #1\nbif v16.16b, v17.16b, {m55:v}.16b",
+                "shl v27.16b, v25.16b, #1\nbit v27.16b, v24.16b, {m55:v}.16b",
+                "ushr v24.16b, v24.16b, #1\nbif v24.16b, v25.16b, {m55:v}.16b",
+                "shl v22.16b, v19.16b, #1\nbit v22.16b, v18.16b, {m55:v}.16b",
+                "ushr v18.16b, v18.16b, #1\nbif v18.16b, v19.16b, {m55:v}.16b",
+                "shl v23.16b, v21.16b, #1\nbit v23.16b, v20.16b, {m55:v}.16b",
+                "ushr v20.16b, v20.16b, #1\nbif v20.16b, v21.16b, {m55:v}.16b",
+                $tail,
+                pa = in(reg) $pa, pb = in(reg) $pb, out = in(reg) $out,
+                o0 = const $off + 0 * LANE, o1 = const $off + 1 * LANE,
+                o2 = const $off + 2 * LANE, o3 = const $off + 3 * LANE,
+                o4 = const $off + 4 * LANE, o5 = const $off + 5 * LANE,
+                o6 = const $off + 6 * LANE, o7 = const $off + 7 * LANE,
+                s0 = const $out_off, s1 = const $out_off + 32,
+                s2 = const $out_off + 64, s3 = const $out_off + 96,
+                m33 = in(vreg) $k.m33, m55 = in(vreg) $k.m55,
+                $($extra_k = in(vreg) $extra_v,)*
+                out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+                out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+                out("v28") _, out("v29") _, out("v30") _, out("v31") _,
                 options(nostack, preserves_flags),
             );
+        };
+    }
+
+    #[inline(always)]
+    unsafe fn pair_op<const Z: bool, const OFF: usize, const OUT: usize>(
+        pa: *const u8,
+        pb: *const u8,
+        out: *mut u8,
+        k: &Consts,
+    ) {
+        unsafe {
+            if Z {
+                // Pure single-µop 3-stage zip1/zip2 transpose for w0 then w1:
+                // 24 single-µop instructions, zero 4-reg `tbl`, zero index regs.
+                pair_op_body!(
+                    pa, pb, out, OFF, OUT, k,
+                    "zip1 v28.16b, v26.16b, v16.16b\nzip1 v29.16b, v27.16b, v24.16b\n\
+                     zip1 v30.16b, v22.16b, v18.16b\nzip1 v31.16b, v23.16b, v20.16b\n\
+                     zip1 v17.8h, v28.8h, v29.8h\nzip2 v19.8h, v28.8h, v29.8h\n\
+                     zip1 v21.8h, v30.8h, v31.8h\nzip2 v25.8h, v30.8h, v31.8h\n\
+                     zip1 v28.4s, v17.4s, v21.4s\nzip2 v29.4s, v17.4s, v21.4s\n\
+                     zip1 v30.4s, v19.4s, v25.4s\nzip2 v31.4s, v19.4s, v25.4s\n\
+                     stnp q28, q29, [{out}, #{s0}]\nstnp q30, q31, [{out}, #{s1}]\n\
+                     zip2 v28.16b, v26.16b, v16.16b\nzip2 v29.16b, v27.16b, v24.16b\n\
+                     zip2 v30.16b, v22.16b, v18.16b\nzip2 v31.16b, v23.16b, v20.16b\n\
+                     zip1 v17.8h, v28.8h, v29.8h\nzip2 v19.8h, v28.8h, v29.8h\n\
+                     zip1 v21.8h, v30.8h, v31.8h\nzip2 v25.8h, v30.8h, v31.8h\n\
+                     zip1 v28.4s, v17.4s, v21.4s\nzip2 v29.4s, v17.4s, v21.4s\n\
+                     zip1 v30.4s, v19.4s, v25.4s\nzip2 v31.4s, v19.4s, v25.4s\n\
+                     stnp q28, q29, [{out}, #{s2}]\nstnp q30, q31, [{out}, #{s3}]"
+                );
+            } else {
+                pair_op_body!(
+                    pa, pb, out, OFF, OUT, k,
+                    "zip1 v28.2d, v26.2d, v16.2d\nzip1 v29.2d, v27.2d, v24.2d\n\
+                     zip1 v30.2d, v22.2d, v18.2d\nzip1 v31.2d, v23.2d, v20.2d\n\
+                     tbl v17.16b, {{v28.16b, v29.16b, v30.16b, v31.16b}}, {i0:v}.16b\n\
+                     tbl v25.16b, {{v28.16b, v29.16b, v30.16b, v31.16b}}, {i1:v}.16b\n\
+                     tbl v19.16b, {{v28.16b, v29.16b, v30.16b, v31.16b}}, {i2:v}.16b\n\
+                     tbl v21.16b, {{v28.16b, v29.16b, v30.16b, v31.16b}}, {i3:v}.16b\n\
+                     stnp q17, q25, [{out}, #{s0}]\nstnp q19, q21, [{out}, #{s1}]\n\
+                     zip2 v28.2d, v26.2d, v16.2d\nzip2 v29.2d, v27.2d, v24.2d\n\
+                     zip2 v30.2d, v22.2d, v18.2d\nzip2 v31.2d, v23.2d, v20.2d\n\
+                     tbl v17.16b, {{v28.16b, v29.16b, v30.16b, v31.16b}}, {i0:v}.16b\n\
+                     tbl v25.16b, {{v28.16b, v29.16b, v30.16b, v31.16b}}, {i1:v}.16b\n\
+                     tbl v19.16b, {{v28.16b, v29.16b, v30.16b, v31.16b}}, {i2:v}.16b\n\
+                     tbl v21.16b, {{v28.16b, v29.16b, v30.16b, v31.16b}}, {i3:v}.16b\n\
+                     stnp q17, q25, [{out}, #{s2}]\nstnp q19, q21, [{out}, #{s3}]",
+                    i0 = in(vreg) k.idx[0], i1 = in(vreg) k.idx[1],
+                    i2 = in(vreg) k.idx[2], i3 = in(vreg) k.idx[3]
+                );
+            }
         }
     }
-    /// The Split op on the two words at `pa + OFF` / `pb + OFF` (the first
-    /// where `msk` is set, else the second), writing its 64-byte row at
-    /// `out + OUT`: each register pair of lanes is `ZIP1` then `BIF` with the
-    /// `ZIP2`, the distance-4 and 2 exchanges run between registers and the
-    /// distance-1 one in register, straight into the table registers
-    /// `v20..v23`. 68 instructions.
+
+    macro_rules! split_op_body {
+        ($pa:expr, $pb:expr, $out:expr, $off:expr, $out_off:expr, $msk:expr, $k:expr, $tail:literal $(, $extra_k:ident = in(vreg) $extra_v:expr)*) => {
+            core::arch::asm!(
+                "ldr q16, [{pa}, #{o0}]\nldr q24, [{pb}, #{o0}]",
+                "ldr q17, [{pa}, #{o1}]\nldr q25, [{pb}, #{o1}]",
+                "ldr q18, [{pa}, #{o2}]\nldr q26, [{pb}, #{o2}]",
+                "ldr q19, [{pa}, #{o3}]\nldr q27, [{pb}, #{o3}]",
+                "ldr q20, [{pa}, #{o4}]\nldr q28, [{pb}, #{o4}]",
+                "ldr q21, [{pa}, #{o5}]\nldr q29, [{pb}, #{o5}]",
+                "ldr q22, [{pa}, #{o6}]\nldr q30, [{pb}, #{o6}]",
+                "ldr q23, [{pa}, #{o7}]\nldr q31, [{pb}, #{o7}]",
+                "and v16.16b, v16.16b, v24.16b\nand v17.16b, v17.16b, v25.16b",
+                "and v18.16b, v18.16b, v26.16b\nand v19.16b, v19.16b, v27.16b",
+                "and v20.16b, v20.16b, v28.16b\nand v21.16b, v21.16b, v29.16b",
+                "and v22.16b, v22.16b, v30.16b\nand v23.16b, v23.16b, v31.16b",
+                "zip1 v24.2d, v16.2d, v17.2d\nzip2 v25.2d, v16.2d, v17.2d\nbif v24.16b, v25.16b, {msk:v}.16b",
+                "zip1 v26.2d, v18.2d, v19.2d\nzip2 v27.2d, v18.2d, v19.2d\nbif v26.16b, v27.16b, {msk:v}.16b",
+                "zip1 v28.2d, v20.2d, v21.2d\nzip2 v29.2d, v20.2d, v21.2d\nbif v28.16b, v29.16b, {msk:v}.16b",
+                "zip1 v30.2d, v22.2d, v23.2d\nzip2 v31.2d, v22.2d, v23.2d\nbif v30.16b, v31.16b, {msk:v}.16b",
+                "mov v16.16b, v24.16b\nsli v16.16b, v28.16b, #4\nsri v28.16b, v24.16b, #4",
+                "mov v17.16b, v26.16b\nsli v17.16b, v30.16b, #4\nsri v30.16b, v26.16b, #4",
+                "shl v18.16b, v17.16b, #2\nbit v18.16b, v16.16b, {m33:v}.16b",
+                "ushr v16.16b, v16.16b, #2\nbif v16.16b, v17.16b, {m33:v}.16b",
+                "shl v19.16b, v30.16b, #2\nbit v19.16b, v28.16b, {m33:v}.16b",
+                "ushr v28.16b, v28.16b, #2\nbif v28.16b, v30.16b, {m33:v}.16b",
+                "ext v20.16b, v18.16b, v18.16b, #8\nushl v20.16b, v20.16b, {shift1:v}.16b\nbit v20.16b, v18.16b, {keep1:v}.16b",
+                "ext v21.16b, v16.16b, v16.16b, #8\nushl v21.16b, v21.16b, {shift1:v}.16b\nbit v21.16b, v16.16b, {keep1:v}.16b",
+                "ext v22.16b, v19.16b, v19.16b, #8\nushl v22.16b, v22.16b, {shift1:v}.16b\nbit v22.16b, v19.16b, {keep1:v}.16b",
+                "ext v23.16b, v28.16b, v28.16b, #8\nushl v23.16b, v23.16b, {shift1:v}.16b\nbit v23.16b, v28.16b, {keep1:v}.16b",
+                $tail,
+                pa = in(reg) $pa, pb = in(reg) $pb, out = in(reg) $out,
+                o0 = const $off + 0 * LANE, o1 = const $off + 1 * LANE,
+                o2 = const $off + 2 * LANE, o3 = const $off + 3 * LANE,
+                o4 = const $off + 4 * LANE, o5 = const $off + 5 * LANE,
+                o6 = const $off + 6 * LANE, o7 = const $off + 7 * LANE,
+                s0 = const $out_off, s1 = const $out_off + 32,
+                msk = in(vreg) $msk, m33 = in(vreg) $k.m33,
+                keep1 = in(vreg) $k.keep1, shift1 = in(vreg) $k.shift1,
+                $($extra_k = in(vreg) $extra_v,)*
+                out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+                out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+                out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+                options(nostack, preserves_flags),
+            );
+        };
+    }
+
     #[inline(always)]
-    unsafe fn split_op<const OFF: usize, const OUT: usize>(
+    unsafe fn split_op<const Z: bool, const OFF: usize, const OUT: usize>(
         pa: *const u8,
         pb: *const u8,
         out: *mut u8,
         msk: uint8x16_t,
         k: &Consts,
     ) {
-        // SAFETY: as `pair_op`, with a 64-byte write.
         unsafe {
-            core::arch::asm!(
-                "ldr q16, [{pa}, #{o0}]",
-                "ldr q24, [{pb}, #{o0}]",
-                "ldr q17, [{pa}, #{o1}]",
-                "ldr q25, [{pb}, #{o1}]",
-                "ldr q18, [{pa}, #{o2}]",
-                "ldr q26, [{pb}, #{o2}]",
-                "ldr q19, [{pa}, #{o3}]",
-                "ldr q27, [{pb}, #{o3}]",
-                "ldr q20, [{pa}, #{o4}]",
-                "ldr q28, [{pb}, #{o4}]",
-                "ldr q21, [{pa}, #{o5}]",
-                "ldr q29, [{pb}, #{o5}]",
-                "ldr q22, [{pa}, #{o6}]",
-                "ldr q30, [{pb}, #{o6}]",
-                "ldr q23, [{pa}, #{o7}]",
-                "ldr q31, [{pb}, #{o7}]",
-                "and v16.16b, v16.16b, v24.16b",
-                "and v17.16b, v17.16b, v25.16b",
-                "and v18.16b, v18.16b, v26.16b",
-                "and v19.16b, v19.16b, v27.16b",
-                "and v20.16b, v20.16b, v28.16b",
-                "and v21.16b, v21.16b, v29.16b",
-                "and v22.16b, v22.16b, v30.16b",
-                "and v23.16b, v23.16b, v31.16b",
-                "zip1 v24.2d, v16.2d, v17.2d",
-                "zip2 v25.2d, v16.2d, v17.2d",
-                "bif v24.16b, v25.16b, {msk:v}.16b",
-                "zip1 v26.2d, v18.2d, v19.2d",
-                "zip2 v27.2d, v18.2d, v19.2d",
-                "bif v26.16b, v27.16b, {msk:v}.16b",
-                "zip1 v28.2d, v20.2d, v21.2d",
-                "zip2 v29.2d, v20.2d, v21.2d",
-                "bif v28.16b, v29.16b, {msk:v}.16b",
-                "zip1 v30.2d, v22.2d, v23.2d",
-                "zip2 v31.2d, v22.2d, v23.2d",
-                "bif v30.16b, v31.16b, {msk:v}.16b",
-                "mov v16.16b, v24.16b",
-                "sli v16.16b, v28.16b, #4",
-                "sri v28.16b, v24.16b, #4",
-                "mov v17.16b, v26.16b",
-                "sli v17.16b, v30.16b, #4",
-                "sri v30.16b, v26.16b, #4",
-                "shl v18.16b, v17.16b, #2",
-                "bit v18.16b, v16.16b, {m33:v}.16b",
-                "ushr v16.16b, v16.16b, #2",
-                "bif v16.16b, v17.16b, {m33:v}.16b",
-                "shl v19.16b, v30.16b, #2",
-                "bit v19.16b, v28.16b, {m33:v}.16b",
-                "ushr v28.16b, v28.16b, #2",
-                "bif v28.16b, v30.16b, {m33:v}.16b",
-                "ext v20.16b, v18.16b, v18.16b, #8",
-                "ushl v20.16b, v20.16b, {shift1:v}.16b",
-                "bit v20.16b, v18.16b, {keep1:v}.16b",
-                "ext v21.16b, v16.16b, v16.16b, #8",
-                "ushl v21.16b, v21.16b, {shift1:v}.16b",
-                "bit v21.16b, v16.16b, {keep1:v}.16b",
-                "ext v22.16b, v19.16b, v19.16b, #8",
-                "ushl v22.16b, v22.16b, {shift1:v}.16b",
-                "bit v22.16b, v19.16b, {keep1:v}.16b",
-                "ext v23.16b, v28.16b, v28.16b, #8",
-                "ushl v23.16b, v23.16b, {shift1:v}.16b",
-                "bit v23.16b, v28.16b, {keep1:v}.16b",
-                "tbl v24.16b, {{v20.16b, v21.16b, v22.16b, v23.16b}}, {i0:v}.16b",
-                "tbl v25.16b, {{v20.16b, v21.16b, v22.16b, v23.16b}}, {i1:v}.16b",
-                "tbl v26.16b, {{v20.16b, v21.16b, v22.16b, v23.16b}}, {i2:v}.16b",
-                "tbl v27.16b, {{v20.16b, v21.16b, v22.16b, v23.16b}}, {i3:v}.16b",
-                "stnp q24, q25, [{out}, #{s0}]",
-                "stnp q26, q27, [{out}, #{s1}]",
-                pa = in(reg) pa,
-                pb = in(reg) pb,
-                out = in(reg) out,
-                o0 = const OFF + 0 * LANE,
-                o1 = const OFF + 1 * LANE,
-                o2 = const OFF + 2 * LANE,
-                o3 = const OFF + 3 * LANE,
-                o4 = const OFF + 4 * LANE,
-                o5 = const OFF + 5 * LANE,
-                o6 = const OFF + 6 * LANE,
-                o7 = const OFF + 7 * LANE,
-                s0 = const OUT,
-                s1 = const OUT + 32,
-                msk = in(vreg) msk,
-                m33 = in(vreg) k.m33,
-                keep1 = in(vreg) k.keep1,
-                shift1 = in(vreg) k.shift1,
-                i0 = in(vreg) k.idx[0],
-                i1 = in(vreg) k.idx[1],
-                i2 = in(vreg) k.idx[2],
-                i3 = in(vreg) k.idx[3],
-                out("v16") _,
-                out("v17") _,
-                out("v18") _,
-                out("v19") _,
-                out("v20") _,
-                out("v21") _,
-                out("v22") _,
-                out("v23") _,
-                out("v24") _,
-                out("v25") _,
-                out("v26") _,
-                out("v27") _,
-                out("v28") _,
-                out("v29") _,
-                out("v30") _,
-                out("v31") _,
-                options(nostack, preserves_flags),
-            );
+            if Z {
+                // Pure single-µop 12-op zip1/zip2 transpose: zero 4-reg `tbl`, zero index regs.
+                split_op_body!(
+                    pa, pb, out, OFF, OUT, msk, k,
+                    "zip1 v24.16b, v20.16b, v21.16b\nzip2 v25.16b, v20.16b, v21.16b\n\
+                     zip1 v26.16b, v22.16b, v23.16b\nzip2 v27.16b, v22.16b, v23.16b\n\
+                     zip1 v28.16b, v24.16b, v25.16b\nzip2 v29.16b, v24.16b, v25.16b\n\
+                     zip1 v30.16b, v26.16b, v27.16b\nzip2 v31.16b, v26.16b, v27.16b\n\
+                     zip1 v24.4s, v28.4s, v30.4s\nzip2 v25.4s, v28.4s, v30.4s\n\
+                     zip1 v26.4s, v29.4s, v31.4s\nzip2 v27.4s, v29.4s, v31.4s\n\
+                     stnp q24, q25, [{out}, #{s0}]\nstnp q26, q27, [{out}, #{s1}]"
+                );
+            } else {
+                split_op_body!(
+                    pa, pb, out, OFF, OUT, msk, k,
+                    "tbl v24.16b, {{v20.16b, v21.16b, v22.16b, v23.16b}}, {i0:v}.16b\n\
+                     tbl v25.16b, {{v20.16b, v21.16b, v22.16b, v23.16b}}, {i1:v}.16b\n\
+                     tbl v26.16b, {{v20.16b, v21.16b, v22.16b, v23.16b}}, {i2:v}.16b\n\
+                     tbl v27.16b, {{v20.16b, v21.16b, v22.16b, v23.16b}}, {i3:v}.16b\n\
+                     stnp q24, q25, [{out}, #{s0}]\nstnp q26, q27, [{out}, #{s1}]",
+                    i0 = in(vreg) k.idx[0], i1 = in(vreg) k.idx[1],
+                    i2 = in(vreg) k.idx[2], i3 = in(vreg) k.idx[3]
+                );
+            }
         }
     }
+
     #[inline(always)]
-    unsafe fn full_op(pa: *const u8, pb: *const u8, out: *mut u8) {
-        unsafe { put(out, [pair(pa, pb, 0), pair(pa, pb, 2), pair(pa, pb, 4), pair(pa, pb, 6)]) }
+    unsafe fn full_op<const Z: bool>(pa: *const u8, pb: *const u8, out: *mut u8) {
+        unsafe { put::<Z>(out, [pair(pa, pb, 0), pair(pa, pb, 2), pair(pa, pb, 4), pair(pa, pb, 6)]) }
     }
 
     unsafe {
+        let zero = vdupq_n_u8(0);
         let k = Consts {
             m33: vdupq_n_u8(0x33),
             m55: vdupq_n_u8(0x55),
             keep1: vld1q_u8(KEEP1.as_ptr()),
             shift1: vld1q_u8(SHIFT1.as_ptr()),
-            idx: [
-                vld1q_u8(IDX[0].as_ptr()),
-                vld1q_u8(IDX[1].as_ptr()),
-                vld1q_u8(IDX[2].as_ptr()),
-                vld1q_u8(IDX[3].as_ptr()),
-            ],
+            idx: if ZIP {
+                [zero; 4]
+            } else {
+                [
+                    vld1q_u8(IDX[0].as_ptr()),
+                    vld1q_u8(IDX[1].as_ptr()),
+                    vld1q_u8(IDX[2].as_ptr()),
+                    vld1q_u8(IDX[3].as_ptr()),
+                ]
+            },
         };
         for &(off, out) in prog.pairs.iter() {
-            pair_op::<0, 0>(a.add(off as usize), b.add(off as usize), dst.add(out as usize), &k);
+            pair_op::<ZIP, 0, 0>(a.add(off as usize), b.add(off as usize), dst.add(out as usize), &k);
         }
         for &(off, out) in prog.fulls.iter() {
-            full_op(a.add(off as usize), b.add(off as usize), dst.add(out as usize));
+            full_op::<ZIP>(a.add(off as usize), b.add(off as usize), dst.add(out as usize));
         }
         for seg in prog.segments.iter() {
             let (pa, pb, out) = (a.add(seg.off as usize), b.add(seg.off as usize), dst.add(seg.out as usize));
-            split_op::<0, 0>(pa, pb, out, vreinterpretq_u8_u64(vdupq_n_u64(seg.mask)), &k);
+            split_op::<ZIP, 0, 0>(pa, pb, out, vreinterpretq_u8_u64(vdupq_n_u64(seg.mask)), &k);
             if seg.pair {
-                pair_op::<16, 64>(pa, pb, out, &k);
+                pair_op::<ZIP, 16, 64>(pa, pb, out, &k);
             } else {
-                full_op(pa.add(16), pb.add(16), out.add(64));
+                full_op::<ZIP>(pa.add(16), pb.add(16), out.add(64));
             }
         }
         if let Some((off, out, mask)) = prog.masked {
             let (pa, pb) = (a.add(off as usize), b.add(off as usize));
             let m = vdupq_n_u64(mask);
-            put(
+            put::<ZIP>(
                 dst.add(out as usize),
                 [
                     vandq_u64(pair(pa, pb, 0), m),

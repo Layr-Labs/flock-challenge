@@ -138,9 +138,24 @@ unsafe fn lane_pair(lo: *const u64, hi: *const u64) -> core::arch::aarch64::uint
     unsafe { vreinterpretq_u8_u64(vcombine_u64(vld1_u64(lo), vld1_u64(hi))) }
 }
 
+/// Kill switch: `FLOCK_NO_ZIP_TRANSPOSE=1` restores the 4-register `vqtbl4q_u8`
+/// byte gather in [`transpose_8_row_pairs_to_regs`] and
+/// `prover::emit_root_rows_ab_s256_segments`. Read once per process.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub fn zip_transpose_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_ZIP_TRANSPOSE").as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
 /// The bit transpose of [`transpose_8_strided_u64s_to_regs`] on its four row
+/// pairs, using pure single-µop `zip1`/`zip2` byte/word shuffles (or the
+/// legacy `vqtbl4q_u8` gather under `FLOCK_NO_ZIP_TRANSPOSE=1`).
 ///
 /// # Safety
+/// Pure NEON register arithmetic (and static constant loads).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub unsafe fn transpose_8_row_pairs_to_regs(
@@ -149,13 +164,22 @@ pub unsafe fn transpose_8_row_pairs_to_regs(
     r45: core::arch::aarch64::uint8x16_t,
     r67: core::arch::aarch64::uint8x16_t,
 ) -> [core::arch::aarch64::uint8x16_t; 4] {
-    use core::arch::aarch64::*;
+    if zip_transpose_enabled() {
+        unsafe { transpose_8_row_pairs_to_regs_zip(r01, r23, r45, r67) }
+    } else {
+        unsafe { transpose_8_row_pairs_to_regs_tbl(r01, r23, r45, r67) }
+    }
+}
 
-    // Output byte 8c + t comes from row t (register t / 2, half t % 2), byte c.
-    const IDX0: [u8; 16] = [0, 8, 16, 24, 32, 40, 48, 56, 1, 9, 17, 25, 33, 41, 49, 57];
-    const IDX1: [u8; 16] = [2, 10, 18, 26, 34, 42, 50, 58, 3, 11, 19, 27, 35, 43, 51, 59];
-    const IDX2: [u8; 16] = [4, 12, 20, 28, 36, 44, 52, 60, 5, 13, 21, 29, 37, 45, 53, 61];
-    const IDX3: [u8; 16] = [6, 14, 22, 30, 38, 46, 54, 62, 7, 15, 23, 31, 39, 47, 55, 63];
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn transpose_8_row_pairs_bit_stages(
+    r01: core::arch::aarch64::uint8x16_t,
+    r23: core::arch::aarch64::uint8x16_t,
+    r45: core::arch::aarch64::uint8x16_t,
+    r67: core::arch::aarch64::uint8x16_t,
+) -> [core::arch::aarch64::uint8x16_t; 4] {
+    use core::arch::aarch64::*;
     // Distance 1: the low half keeps bits 0x55 and takes the high half's row
     // shifted up one; the high half keeps 0xAA and takes the low row shifted
     // down one (a negative per-byte shift count shifts right).
@@ -173,7 +197,6 @@ pub unsafe fn transpose_8_row_pairs_to_regs(
         }
     }
 
-    // SAFETY: register arithmetic and loads of the constant tables only.
     unsafe {
         // Distance 4: row r keeps bits 0..4 and takes row r+4's bits 0..4 as
         // its bits 4..8; row r+4 keeps bits 4..8 and takes row r's bits 4..8.
@@ -192,11 +215,62 @@ pub unsafe fn transpose_8_row_pairs_to_regs(
         // Distance 1: rows r and r+1 are the two halves of one register.
         let keep1 = vld1q_u8(KEEP1.as_ptr());
         let shift1 = vld1q_s8(SHIFT1.as_ptr());
-        let c01 = swap1(b01, keep1, shift1);
-        let c23 = swap1(b23, keep1, shift1);
-        let c45 = swap1(b45, keep1, shift1);
-        let c67 = swap1(b67, keep1, shift1);
+        [
+            swap1(b01, keep1, shift1),
+            swap1(b23, keep1, shift1),
+            swap1(b45, keep1, shift1),
+            swap1(b67, keep1, shift1),
+        ]
+    }
+}
 
+/// Pure single-µop `zip1`/`zip2` byte/word 8×8 transpose (12 single-µop
+/// shuffles, zero index tables, zero 4-register `tbl` cracking).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub unsafe fn transpose_8_row_pairs_to_regs_zip(
+    r01: core::arch::aarch64::uint8x16_t,
+    r23: core::arch::aarch64::uint8x16_t,
+    r45: core::arch::aarch64::uint8x16_t,
+    r67: core::arch::aarch64::uint8x16_t,
+) -> [core::arch::aarch64::uint8x16_t; 4] {
+    use core::arch::aarch64::*;
+    unsafe {
+        let [c01, c23, c45, c67] = transpose_8_row_pairs_bit_stages(r01, r23, r45, r67);
+        let u0 = vzip1q_u8(c01, c23);
+        let u1 = vzip2q_u8(c01, c23);
+        let u2 = vzip1q_u8(c45, c67);
+        let u3 = vzip2q_u8(c45, c67);
+        let v0 = vreinterpretq_u32_u8(vzip1q_u8(u0, u1));
+        let v1 = vreinterpretq_u32_u8(vzip2q_u8(u0, u1));
+        let v2 = vreinterpretq_u32_u8(vzip1q_u8(u2, u3));
+        let v3 = vreinterpretq_u32_u8(vzip2q_u8(u2, u3));
+        [
+            vreinterpretq_u8_u32(vzip1q_u32(v0, v2)),
+            vreinterpretq_u8_u32(vzip2q_u32(v0, v2)),
+            vreinterpretq_u8_u32(vzip1q_u32(v1, v3)),
+            vreinterpretq_u8_u32(vzip2q_u32(v1, v3)),
+        ]
+    }
+}
+
+/// Legacy 4-register `vqtbl4q_u8` gather (`FLOCK_NO_ZIP_TRANSPOSE=1`).
+#[cfg(target_arch = "aarch64")]
+#[cold]
+#[inline(never)]
+pub unsafe fn transpose_8_row_pairs_to_regs_tbl(
+    r01: core::arch::aarch64::uint8x16_t,
+    r23: core::arch::aarch64::uint8x16_t,
+    r45: core::arch::aarch64::uint8x16_t,
+    r67: core::arch::aarch64::uint8x16_t,
+) -> [core::arch::aarch64::uint8x16_t; 4] {
+    use core::arch::aarch64::*;
+    const IDX0: [u8; 16] = [0, 8, 16, 24, 32, 40, 48, 56, 1, 9, 17, 25, 33, 41, 49, 57];
+    const IDX1: [u8; 16] = [2, 10, 18, 26, 34, 42, 50, 58, 3, 11, 19, 27, 35, 43, 51, 59];
+    const IDX2: [u8; 16] = [4, 12, 20, 28, 36, 44, 52, 60, 5, 13, 21, 29, 37, 45, 53, 61];
+    const IDX3: [u8; 16] = [6, 14, 22, 30, 38, 46, 54, 62, 7, 15, 23, 31, 39, 47, 55, 63];
+    unsafe {
+        let [c01, c23, c45, c67] = transpose_8_row_pairs_bit_stages(r01, r23, r45, r67);
         let rows = uint8x16x4_t(c01, c23, c45, c67);
         [
             vqtbl4q_u8(rows, vld1q_u8(IDX0.as_ptr())),

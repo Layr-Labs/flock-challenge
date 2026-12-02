@@ -1336,6 +1336,41 @@ impl Dual {
         basis.truncate(1usize << (reduced_log_d - self.log_inv_rate));
         basis
     }
+
+    /// Materialize the dual's basis and XOR-add it directly into `dst`,
+    /// avoiding the intermediate `retained` allocation and `xor_slice_add_assign` pass.
+    pub(super) fn materialize_add_into(&mut self, rs: &[F128], dst: &mut [F128]) {
+        let d = self.depth;
+        assert_eq!(rs.len(), d);
+        if self.step_depth != d {
+            for ((&alpha, qscales), w0) in
+                self.weights.iter().zip(&self.scales).zip(&mut self.w0_pows)
+            {
+                let mut v = alpha;
+                for (s, &r_s) in rs.iter().enumerate() {
+                    v = mul(v, F128::ONE + mul(r_s, qscales[s]));
+                }
+                *w0 = v;
+            }
+        }
+        let reduced_log_d = self.log_d - d;
+        assert_eq!(dst.len(), 1usize << (reduced_log_d - self.log_inv_rate));
+        if c2_retained_transpose_enabled()
+            && super::transpose_forward_ntt_sparse_retained_add_into(
+                &self.ntt,
+                &self.positions,
+                &self.w0_pows,
+                reduced_log_d,
+                self.log_inv_rate,
+                dst,
+            )
+        {
+            return;
+        }
+        let basis = self.materialize(rs);
+        xor_slice_add_assign(dst, &basis);
+        crate::scratch::give_sparse_ntt_data(basis);
+    }
 }
 
 #[inline]
@@ -1449,10 +1484,14 @@ impl Pending {
                     && sc.pending_fold_basis.is_none()
                     && sc.pending_ood_eq.is_none()
             );
-            let basis = self.dual.materialize(&self.challenges);
-            assert_eq!(basis.len(), sc.combined_basis.len());
-            xor_slice_add_assign(&mut sc.combined_basis, &basis);
-            crate::scratch::give_sparse_ntt_data(basis);
+            if super::pcs_slice7_enabled() {
+                self.dual.materialize_add_into(&self.challenges, &mut sc.combined_basis);
+            } else {
+                let basis = self.dual.materialize(&self.challenges);
+                assert_eq!(basis.len(), sc.combined_basis.len());
+                xor_slice_add_assign(&mut sc.combined_basis, &basis);
+                crate::scratch::give_sparse_ntt_data(basis);
+            }
             return (message, true);
         }
         if complete {
