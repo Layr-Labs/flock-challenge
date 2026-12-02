@@ -1931,13 +1931,7 @@ pub(crate) fn build_fold_byte_table(eq_r_dprime: &[F128]) -> Vec<F128> {
     for byte_idx in 0..FOLD_N_BYTES {
         let bit_base = byte_idx * 8;
         let table = &mut tables[byte_idx * FOLD_TABLE_SIZE..(byte_idx + 1) * FOLD_TABLE_SIZE];
-        table[0] = F128::ZERO;
-        for (bit_in_byte, &generator) in eq_r_dprime[bit_base..bit_base + 8].iter().enumerate() {
-            let half = 1usize << bit_in_byte;
-            for value in 0..half {
-                table[value + half] = table[value] + generator;
-            }
-        }
+        fill_composed_byte_bank(&eq_r_dprime[bit_base..bit_base + 8], table);
     }
     tables
 }
@@ -1990,6 +1984,58 @@ pub(crate) fn fold_one_slot(elem: F128, tables: &[F128]) -> F128 {
         let u1 = veor3q_u64(t3, t4, load(15, hi >> 56));
         core::mem::transmute::<uint64x2_t, F128>(veorq_u64(u0, u1))
     }
+}
+
+/// Fused `acc + fold_one_slot(elem, tables)` folding `acc` directly into the
+/// root `EOR3` (`8 EOR3`, saving 1 `EOR` per slot on direct-fold8 claims).
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+pub(crate) fn fold_one_slot_xor(elem: F128, tables: &[F128], acc: F128) -> F128 {
+    use core::arch::aarch64::{uint64x2_t, veor3q_u64, vld1q_u64};
+    debug_assert_eq!(tables.len(), FOLD_N_BYTES * FOLD_TABLE_SIZE);
+    let lo = elem.lo as usize;
+    let hi = elem.hi as usize;
+    let ptr = tables.as_ptr();
+    unsafe {
+        let load = |bank: usize, byte: usize| -> uint64x2_t {
+            vld1q_u64(ptr.add(bank * FOLD_TABLE_SIZE + byte).cast::<u64>())
+        };
+        let t0 = veor3q_u64(
+            load(0, lo & 0xff),
+            load(1, (lo >> 8) & 0xff),
+            load(2, (lo >> 16) & 0xff),
+        );
+        let t1 = veor3q_u64(
+            load(3, (lo >> 24) & 0xff),
+            load(4, (lo >> 32) & 0xff),
+            load(5, (lo >> 40) & 0xff),
+        );
+        let t2 = veor3q_u64(
+            load(6, (lo >> 48) & 0xff),
+            load(7, lo >> 56),
+            load(8, hi & 0xff),
+        );
+        let u0 = veor3q_u64(t0, t1, t2);
+        let t3 = veor3q_u64(
+            load(9, (hi >> 8) & 0xff),
+            load(10, (hi >> 16) & 0xff),
+            load(11, (hi >> 24) & 0xff),
+        );
+        let t4 = veor3q_u64(
+            load(12, (hi >> 32) & 0xff),
+            load(13, (hi >> 40) & 0xff),
+            load(14, (hi >> 48) & 0xff),
+        );
+        let u1 = veor3q_u64(t3, t4, load(15, hi >> 56));
+        let acc_q = core::mem::transmute::<F128, uint64x2_t>(acc);
+        core::mem::transmute::<uint64x2_t, F128>(veor3q_u64(u0, u1, acc_q))
+    }
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "sha3")))]
+#[inline(always)]
+pub(crate) fn fold_one_slot_xor(elem: F128, tables: &[F128], acc: F128) -> F128 {
+    acc + fold_one_slot(elem, tables)
 }
 
 /// One folded output slot: portable fallback when AArch64 SHA3/EOR3 is absent.

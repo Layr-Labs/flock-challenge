@@ -35,6 +35,184 @@ unsafe fn reduce_tri_q(value: TriNeon) -> core::arch::aarch64::uint64x2_t {
     }
 }
 
+/// Deferred Karatsuba product accumulator `(ll, hh, mm)` where
+/// `cross = mm ^ ll ^ hh`, saving 25% of PMULL issue slots when paired.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+struct KaraNeon {
+    ll: core::arch::aarch64::uint64x2_t,
+    hh: core::arch::aarch64::uint64x2_t,
+    mm: core::arch::aarch64::uint64x2_t,
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn kara_to_tri_q(value: KaraNeon) -> TriNeon {
+    unsafe {
+        TriNeon {
+            ll: value.ll,
+            cross: xor3_u64(value.mm, value.ll, value.hh),
+            hh: value.hh,
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn reduce_kara_q(value: KaraNeon) -> core::arch::aarch64::uint64x2_t {
+    unsafe { reduce_tri_q(kara_to_tri_q(value)) }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn pmull_lo_q(
+    a: core::arch::aarch64::uint64x2_t,
+    b: core::arch::aarch64::uint64x2_t,
+) -> core::arch::aarch64::uint64x2_t {
+    let out: core::arch::aarch64::uint64x2_t;
+    unsafe {
+        core::arch::asm!(
+            "pmull {o:v}.1q, {a:v}.1d, {b:v}.1d",
+            a = in(vreg) a,
+            b = in(vreg) b,
+            o = lateout(vreg) out,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    out
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn pmull_hi_q(
+    a: core::arch::aarch64::uint64x2_t,
+    b: core::arch::aarch64::uint64x2_t,
+) -> core::arch::aarch64::uint64x2_t {
+    let out: core::arch::aarch64::uint64x2_t;
+    unsafe {
+        core::arch::asm!(
+            "pmull2 {o:v}.1q, {a:v}.2d, {b:v}.2d",
+            a = in(vreg) a,
+            b = in(vreg) b,
+            o = lateout(vreg) out,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    out
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn kara_acc_pair_q(
+    acc0: &mut KaraNeon,
+    acc1: &mut KaraNeon,
+    a0: core::arch::aarch64::uint64x2_t,
+    b0: core::arch::aarch64::uint64x2_t,
+    a1: core::arch::aarch64::uint64x2_t,
+    b1: core::arch::aarch64::uint64x2_t,
+) {
+    use core::arch::aarch64::*;
+    unsafe {
+        let ma = veorq_u64(vuzp1q_u64(a0, a1), vuzp2q_u64(a0, a1));
+        let mb = veorq_u64(vuzp1q_u64(b0, b1), vuzp2q_u64(b0, b1));
+        acc0.ll = fused_pmull_lo_acc(acc0.ll, a0, b0);
+        acc0.hh = fused_pmull_hi_acc(acc0.hh, a0, b0);
+        acc0.mm = fused_pmull_lo_acc(acc0.mm, ma, mb);
+        acc1.ll = fused_pmull_lo_acc(acc1.ll, a1, b1);
+        acc1.hh = fused_pmull_hi_acc(acc1.hh, a1, b1);
+        acc1.mm = fused_pmull_hi_acc(acc1.mm, ma, mb);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn kara_set_pair_q(
+    acc0: &mut KaraNeon,
+    acc1: &mut KaraNeon,
+    a0: core::arch::aarch64::uint64x2_t,
+    b0: core::arch::aarch64::uint64x2_t,
+    a1: core::arch::aarch64::uint64x2_t,
+    b1: core::arch::aarch64::uint64x2_t,
+) {
+    use core::arch::aarch64::*;
+    unsafe {
+        let ma = veorq_u64(vuzp1q_u64(a0, a1), vuzp2q_u64(a0, a1));
+        let mb = veorq_u64(vuzp1q_u64(b0, b1), vuzp2q_u64(b0, b1));
+        acc0.ll = pmull_lo_q(a0, b0);
+        acc0.hh = pmull_hi_q(a0, b0);
+        acc0.mm = pmull_lo_q(ma, mb);
+        acc1.ll = pmull_lo_q(a1, b1);
+        acc1.hh = pmull_hi_q(a1, b1);
+        acc1.mm = pmull_hi_q(ma, mb);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn kara_acc_single_q(
+    acc: &mut KaraNeon,
+    a: core::arch::aarch64::uint64x2_t,
+    b: core::arch::aarch64::uint64x2_t,
+) {
+    use core::arch::aarch64::*;
+    unsafe {
+        let am = veorq_u64(a, swap_halves_q(a));
+        let bm = veorq_u64(b, swap_halves_q(b));
+        acc.ll = fused_pmull_lo_acc(acc.ll, a, b);
+        acc.hh = fused_pmull_hi_acc(acc.hh, a, b);
+        acc.mm = fused_pmull_lo_acc(acc.mm, am, bm);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn kara_set_single_q(
+    acc: &mut KaraNeon,
+    a: core::arch::aarch64::uint64x2_t,
+    b: core::arch::aarch64::uint64x2_t,
+) {
+    use core::arch::aarch64::*;
+    unsafe {
+        let am = veorq_u64(a, swap_halves_q(a));
+        let bm = veorq_u64(b, swap_halves_q(b));
+        acc.ll = pmull_lo_q(a, b);
+        acc.hh = pmull_hi_q(a, b);
+        acc.mm = pmull_lo_q(am, bm);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", not(target_feature = "sha3")))]
+#[inline(always)]
+unsafe fn kara_acc_pair_q(
+    acc0: &mut KaraNeon,
+    acc1: &mut KaraNeon,
+    a0: core::arch::aarch64::uint64x2_t,
+    b0: core::arch::aarch64::uint64x2_t,
+    a1: core::arch::aarch64::uint64x2_t,
+    b1: core::arch::aarch64::uint64x2_t,
+) {
+    unsafe {
+        kara_acc_single_q(acc0, a0, b0);
+        kara_acc_single_q(acc1, a1, b1);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", not(target_feature = "sha3")))]
+#[inline(always)]
+unsafe fn kara_acc_single_q(
+    acc: &mut KaraNeon,
+    a: core::arch::aarch64::uint64x2_t,
+    b: core::arch::aarch64::uint64x2_t,
+) {
+    use core::arch::aarch64::*;
+    unsafe {
+        let (ll, cross, hh) = clmul_products_q(a, b);
+        acc.ll = veorq_u64(acc.ll, ll);
+        acc.hh = veorq_u64(acc.hh, hh);
+        acc.mm = xor3_u64(acc.mm, cross, veorq_u64(ll, hh));
+    }
+}
+
 // The SHA3 extension includes EOR3; retain the two-EOR form for generic
 // AArch64 builds that do not enable it.
 #[cfg(target_feature = "sha3")]
@@ -3285,14 +3463,15 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_impl<const F7: bool, con
                 // Window 0 has sixteen live groups per parity; window 1 has
                 // fourteen, then group 60 (even, `b = 14`) with its second
                 // pair padded; groups 61..64 are dead.
-                let mut p1_even = tri_zero;
-                let mut pinf_even = tri_zero;
-                let mut p1_odd = tri_zero;
-                let mut pinf_odd = tri_zero;
-                let mut w0 = tri_zero;
-                let mut w3 = tri_zero;
-                let mut w4 = tri_zero;
-                let mut w5 = tri_zero;
+                let kara_zero = KaraNeon { ll: zero, hh: zero, mm: zero };
+                let mut p1_even = kara_zero;
+                let mut pinf_even = kara_zero;
+                let mut p1_odd = kara_zero;
+                let mut pinf_odd = kara_zero;
+                let mut w0 = kara_zero;
+                let mut w3 = kara_zero;
+                let mut w4 = kara_zero;
+                let mut w5 = kara_zero;
                 // `x^b` in both lanes, and the prepared pair of `rho x^b`.
                 let mut xb = vdupq_n_u64(1);
                 let mut pr = rho_prep;
@@ -3313,41 +3492,71 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_impl<const F7: bool, con
                         if !$pad1 && deg0 & deg1 & ones_is_one {
                             // b == 1 across the group: W3, W4, W5 and both
                             // G(inf) terms vanish and every other product is
-                            // the scaled `a_i`.
-                            p1_even.ll = if $first { scale(a1) } else { veorq_u64(p1_even.ll, scale(a1)) };
-                            p1_odd.ll = if $first { scale(a3) } else { veorq_u64(p1_odd.ll, scale(a3)) };
-                            w0.ll = if $first { scale(a2) } else { veorq_u64(w0.ll, scale(a2)) };
+                            // the scaled `a_i` (in KaraNeon, a*1 adds a to both ll and mm).
+                            let s1 = scale(a1);
+                            let s3 = scale(a3);
+                            let s2 = scale(a2);
+                            if $first {
+                                (p1_even.ll, p1_even.mm) = (s1, s1);
+                                (p1_odd.ll, p1_odd.mm) = (s3, s3);
+                                (w0.ll, w0.mm) = (s2, s2);
+                            } else {
+                                p1_even.ll = veorq_u64(p1_even.ll, s1);
+                                p1_even.mm = veorq_u64(p1_even.mm, s1);
+                                p1_odd.ll = veorq_u64(p1_odd.ll, s3);
+                                p1_odd.mm = veorq_u64(p1_odd.mm, s3);
+                                w0.ll = veorq_u64(w0.ll, s2);
+                                w0.mm = veorq_u64(w0.mm, s2);
+                            }
                         } else {
                             let a0w = scale(a0);
                             let a1w = scale(a1);
                             let (a2w, a3w) = if $pad1 { (zero, zero) } else { (scale(a2), scale(a3)) };
-                            macro_rules! pacc {
-                                ($acc:expr, $x:expr, $y:expr) => {
-                                    if $first { tri_set_q($acc, $x, $y) } else { tri_acc_q($acc, $x, $y) }
+                            macro_rules! kpair {
+                                ($k0:expr, $k1:expr, $x0:expr, $y0:expr, $x1:expr, $y1:expr) => {
+                                    if $first {
+                                        kara_set_pair_q($k0, $k1, $x0, $y0, $x1, $y1)
+                                    } else {
+                                        kara_acc_pair_q($k0, $k1, $x0, $y0, $x1, $y1)
+                                    }
+                                };
+                            }
+                            macro_rules! ksingle {
+                                ($k0:expr, $x0:expr, $y0:expr) => {
+                                    if $first {
+                                        kara_set_single_q($k0, $x0, $y0)
+                                    } else {
+                                        kara_acc_single_q($k0, $x0, $y0)
+                                    }
                                 };
                             }
                             if $p1one && static_one_tail && deg0 && ones_is_one {
-                                p1_even.ll = if $first { a1w } else { veorq_u64(p1_even.ll, a1w) };
-                            } else {
-                                pacc!(&mut p1_even, a1w, b1);
-                            }
-                            if !deg0 {
-                                pacc!(&mut pinf_even, veorq_u64(a0w, a1w), veorq_u64(b0, b1));
-                            }
-                            if !$pad1 {
-                                pacc!(&mut p1_odd, a3w, b3);
-                                if !deg1 {
-                                    pacc!(&mut pinf_odd, veorq_u64(a2w, a3w), veorq_u64(b2, b3));
+                                if $first {
+                                    (p1_even.ll, p1_even.mm) = (a1w, a1w);
+                                } else {
+                                    p1_even.ll = veorq_u64(p1_even.ll, a1w);
+                                    p1_even.mm = veorq_u64(p1_even.mm, a1w);
                                 }
-                                pacc!(&mut w0, a2w, b2);
+                            } else if !deg0 {
+                                kpair!(&mut p1_even, &mut pinf_even, a1w, b1, veorq_u64(a0w, a1w), veorq_u64(b0, b1));
+                            } else {
+                                ksingle!(&mut p1_even, a1w, b1);
                             }
                             let e_aw = veorq_u64(a0w, a2w);
                             let o_aw = veorq_u64(a1w, a3w);
                             let e_b = veorq_u64(b0, b2);
                             let o_b = veorq_u64(b1, b3);
-                            pacc!(&mut w3, e_aw, e_b);
-                            pacc!(&mut w4, o_aw, o_b);
-                            pacc!(&mut w5, veorq_u64(e_aw, o_aw), veorq_u64(e_b, o_b));
+                            if !$pad1 {
+                                if !deg1 {
+                                    kpair!(&mut p1_odd, &mut pinf_odd, a3w, b3, veorq_u64(a2w, a3w), veorq_u64(b2, b3));
+                                } else {
+                                    ksingle!(&mut p1_odd, a3w, b3);
+                                }
+                                kpair!(&mut w0, &mut w3, a2w, b2, e_aw, e_b);
+                            } else {
+                                ksingle!(&mut w3, e_aw, e_b);
+                            }
+                            kpair!(&mut w4, &mut w5, o_aw, o_b, veorq_u64(e_aw, o_aw), veorq_u64(e_b, o_b));
                         }
                     }};
                 }
@@ -3475,11 +3684,15 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_impl<const F7: bool, con
                         );
                         if row1_zero {
                             let a0w = mul_xb_q(a0, xb, k87);
-                            let (ll, cross, hh) = clmul_products_q(a0w, b0);
+                            let am = veorq_u64(a0w, swap_halves_q(a0w));
+                            let bm = veorq_u64(b0, swap_halves_q(b0));
+                            let ll = pmull_lo_q(a0w, b0);
+                            let hh = pmull_hi_q(a0w, b0);
+                            let mm = pmull_lo_q(am, bm);
                             for acc in [&mut pinf_even, &mut w3, &mut w5] {
                                 acc.ll = veorq_u64(acc.ll, ll);
-                                acc.cross = veorq_u64(acc.cross, cross);
                                 acc.hh = veorq_u64(acc.hh, hh);
+                                acc.mm = veorq_u64(acc.mm, mm);
                             }
                         } else {
                             products!((a0, a1, b0, b1, deg0), (zero, zero, zero, zero, false), true, false, |v| mul_xb_q(v, xb, k87));
@@ -3499,7 +3712,8 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_impl<const F7: bool, con
                     .iter_mut()
                     .zip([p1_even, pinf_even, p1_odd, pinf_odd, w0, w3, w4, w5])
                 {
-                    let v = reduce_tri_binius_xor_q(acc.ll, acc.cross, acc.hh, zero);
+                    let cross = xor3_u64(acc.mm, acc.ll, acc.hh);
+                    let v = reduce_tri_binius_xor_q(acc.ll, cross, acc.hh, zero);
                     tri_acc_sw(sum, lambda, lambda_sw, v);
                 }
             }
@@ -8369,10 +8583,10 @@ fn fold_tri_and_message_core_with<
         } else {
             (zero, zero)
         };
-        let mut acc = [TriNeon {
+        let mut acc = [KaraNeon {
             ll: zero,
-            cross: zero,
             hh: zero,
+            mm: zero,
         }; TRI_SLOTS];
         let mut sink = zero;
         let a_ip = a_in.as_ptr();
@@ -8654,9 +8868,12 @@ fn fold_tri_and_message_core_with<
                 for t in 0..gn {
                     let (aw, b) = (ta[t].assume_init_ref(), tb[t].assume_init_ref());
                     for j in 0..4 {
-                        tri_acc_q(&mut e[j], aw[2 * j + 1], b[2 * j + 1]);
-                        tri_acc_q(
-                            &mut e[4 + j],
+                        let (lo, hi) = e.split_at_mut(4);
+                        kara_acc_pair_q(
+                            &mut lo[j],
+                            &mut hi[j],
+                            aw[2 * j + 1],
+                            b[2 * j + 1],
                             veorq_u64(aw[2 * j], aw[2 * j + 1]),
                             veorq_u64(b[2 * j], b[2 * j + 1]),
                         );
@@ -8672,13 +8889,21 @@ fn fold_tri_and_message_core_with<
                     let (aw, b) = (ta[t].assume_init_ref(), tb[t].assume_init_ref());
                     for k in 0..2 {
                         let o = 4 * k;
-                        tri_acc_q(&mut l[k], aw[o + 2], b[o + 2]);
                         let (ea, eb) = (veorq_u64(aw[o], aw[o + 2]), veorq_u64(b[o], b[o + 2]));
                         let (oa, ob) =
                             (veorq_u64(aw[o + 1], aw[o + 3]), veorq_u64(b[o + 1], b[o + 3]));
-                        tri_acc_q(&mut l[2 + k], ea, eb);
-                        tri_acc_q(&mut l[4 + k], oa, ob);
-                        tri_acc_q(&mut l[6 + k], veorq_u64(ea, oa), veorq_u64(eb, ob));
+                        let (l0, l1) = l.split_at_mut(4);
+                        let (l0a, l0b) = l0.split_at_mut(2);
+                        let (l1a, l1b) = l1.split_at_mut(2);
+                        kara_acc_pair_q(&mut l0a[k], &mut l0b[k], aw[o + 2], b[o + 2], ea, eb);
+                        kara_acc_pair_q(
+                            &mut l1a[k],
+                            &mut l1b[k],
+                            oa,
+                            ob,
+                            veorq_u64(ea, oa),
+                            veorq_u64(eb, ob),
+                        );
                     }
                 }
                 acc[8..16].copy_from_slice(&l);
@@ -8687,17 +8912,20 @@ fn fold_tri_and_message_core_with<
                 let mut g = [acc[16], acc[17], acc[18], acc[20], acc[21]];
                 for t in 0..gn {
                     let (aw, b) = (ta[t].assume_init_mut(), tb[t].assume_init_mut());
-                    tri_acc_q(&mut g[0], aw[4], b[4]);
-                    let (s0a, s0b) = (veorq_u64(aw[0], aw[4]), veorq_u64(b[0], b[4]));
+                    let (a4, b4) = (aw[4], b[4]);
+                    let (s0a, s0b) = (veorq_u64(aw[0], a4), veorq_u64(b[0], b4));
                     let (s1a, s1b) = (veorq_u64(aw[1], aw[5]), veorq_u64(b[1], b[5]));
                     let (s2a, s2b) = (veorq_u64(aw[2], aw[6]), veorq_u64(b[2], b[6]));
                     let (s3a, s3b) = (veorq_u64(aw[3], aw[7]), veorq_u64(b[3], b[7]));
                     aw[..4].copy_from_slice(&[s0a, s1a, s2a, s3a]);
                     b[..4].copy_from_slice(&[s0b, s1b, s2b, s3b]);
-                    tri_acc_q(&mut g[1], s0a, s0b);
-                    tri_acc_q(&mut g[2], s2a, s2b);
-                    tri_acc_q(&mut g[3], s1a, s1b);
-                    tri_acc_q(&mut g[4], s3a, s3b);
+                    let (g0, rest) = g.split_at_mut(1);
+                    let (g12, g34) = rest.split_at_mut(2);
+                    let (g1, g2) = g12.split_at_mut(1);
+                    let (g3, g4) = g34.split_at_mut(1);
+                    kara_acc_single_q(&mut g0[0], a4, b4);
+                    kara_acc_pair_q(&mut g1[0], &mut g2[0], s0a, s0b, s2a, s2b);
+                    kara_acc_pair_q(&mut g3[0], &mut g4[0], s1a, s1b, s3a, s3b);
                 }
                 acc[16] = g[0];
                 acc[17] = g[1];
@@ -8715,11 +8943,13 @@ fn fold_tri_and_message_core_with<
                     let (s13a, s13b) = (veorq_u64(s1a, s3a), veorq_u64(s1b, s3b));
                     let (s01a, s01b) = (veorq_u64(s0a, s1a), veorq_u64(s0b, s1b));
                     let (s23a, s23b) = (veorq_u64(s2a, s3a), veorq_u64(s2b, s3b));
-                    tri_acc_q(&mut g[0], s02a, s02b);
-                    tri_acc_q(&mut g[1], s13a, s13b);
-                    tri_acc_q(&mut g[2], s01a, s01b);
-                    tri_acc_q(&mut g[3], s23a, s23b);
-                    tri_acc_q(&mut g[4], veorq_u64(s01a, s23a), veorq_u64(s01b, s23b));
+                    let (g01, rest) = g.split_at_mut(2);
+                    let (g0, g1) = g01.split_at_mut(1);
+                    let (g23, g4) = rest.split_at_mut(2);
+                    let (g2, g3) = g23.split_at_mut(1);
+                    kara_acc_pair_q(&mut g0[0], &mut g1[0], s02a, s02b, s13a, s13b);
+                    kara_acc_pair_q(&mut g2[0], &mut g3[0], s01a, s01b, s23a, s23b);
+                    kara_acc_single_q(&mut g4[0], veorq_u64(s01a, s23a), veorq_u64(s01b, s23b));
                 }
                 acc[19] = g[0];
                 acc[22] = g[1];
@@ -8731,7 +8961,7 @@ fn fold_tri_and_message_core_with<
         if ABL != 0 {
             core::hint::black_box(sink);
         }
-        acc.map(|t| core::mem::transmute::<uint64x2_t, F128>(reduce_tri_q(t)))
+        acc.map(|t| core::mem::transmute::<uint64x2_t, F128>(reduce_kara_q(t)))
     }
 }
 
