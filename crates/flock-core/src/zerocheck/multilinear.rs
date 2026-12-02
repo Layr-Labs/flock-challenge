@@ -4008,6 +4008,7 @@ fn fold2_compact_and_round45_into_packed_b(
                 share,
                 out_chunk / 256 * 244,
                 out_chunk / 64 * b_block,
+                k_xb,
             )
         } else {
             None
@@ -4157,7 +4158,9 @@ fn fold2_compact_and_round45_into_packed_b(
             crate::field::f128_slice::scale_slice_into(&mut *partials_base.ptr().add(x_hi), &outv, eq_h);
         }
     };
+    let t_k_cpu = std::time::Instant::now();
     crate::epool::run_hetero_chunks(hi_size - cpu_base, |i| chunk_body(cpu_base + i));
+    let k_cpu_ms = t_k_cpu.elapsed().as_secs_f64() * 1e3;
 
     // Join the GPU prefix (it was submitted first and is normally done).
     #[allow(unused_mut)]
@@ -4166,7 +4169,7 @@ fn fold2_compact_and_round45_into_packed_b(
     if let Some(job) = gpu_job {
         let calibration = job.calibration();
         let chunks = job.chunks();
-        match crate::gpu_commit::zc_k_wait(job, hi_size) {
+        match crate::gpu_commit::zc_k_wait(job, hi_size, k_cpu_ms) {
             crate::gpu_commit::ZcKResult::Prefix { parts, a, b, len_a, len_b, b_ones } => {
                 if !b_ones {
                     // A b output of the GPU's chunks that the pack skips is
@@ -4186,7 +4189,7 @@ fn fold2_compact_and_round45_into_packed_b(
                             && ga == &a_out[..len_a]
                             && gb == &b_out[..len_b]
                             && parts.as_slice() == &partials[..chunks];
-                        crate::gpu_commit::zc_k_verdict(equal, chunks, hi_size);
+                        crate::gpu_commit::zc_k_verdict(equal, chunks, hi_size, k_cpu_ms);
                         // With the 5+6 GPU arm on, an admitted probe hands its
                         // buffers (byte-equal to the CPU's outputs above) to
                         // the 5+6 pass, so that arm's own first launch, its

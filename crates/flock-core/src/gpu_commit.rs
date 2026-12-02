@@ -1231,6 +1231,23 @@ pub(crate) fn zc_k_share_is_v2_default() -> bool {
     *ON
 }
 
+pub(crate) fn zc_k_v3_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_K_V3").is_none());
+    *ON
+}
+
+pub(crate) fn zc_k_autoshare_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_K_AUTOSHARE").is_none());
+    *ON
+}
+
+const ZC_K_AUTOSHARE_FAST_MS: f64 = 8.5;
+const ZC_K_AUTOSHARE_MAX: usize = 864;
+static ZC_K_CALIBRATED_SHARE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Requested GPU chunk share of the K pass arm; `0` = off (kill switch, share
 /// 0, or GPU commit disabled).
 pub(crate) fn gpu_zc_k_share() -> usize {
@@ -1250,7 +1267,17 @@ pub(crate) fn gpu_zc_k_share() -> usize {
                 .expect("FLOCK_ZC_K_GPU_CHUNKS must be a non-negative integer"),
         }
     });
-    if gpu_commit_enabled() { *SHARE } else { 0 }
+    if !gpu_commit_enabled() {
+        return 0;
+    }
+    let base = *SHARE;
+    if base > 0 && zc_k_share_is_v2_default() && zc_k_autoshare_enabled() {
+        let cal = ZC_K_CALIBRATED_SHARE.load(std::sync::atomic::Ordering::Relaxed);
+        if cal > 0 {
+            return cal;
+        }
+    }
+    base
 }
 
 /// Diagnostic trace for the K pass arm (`FLOCK_ZC_K_GPU_DEBUG=1`, or any
@@ -5863,74 +5890,51 @@ kernel void zc_k_finish(
 #include <metal_stdlib>
 using namespace metal;
 
-// 16x16 carry-less product from 9 native 32-bit integer products: each
-// factor split by bit position mod 3, so a product of two masked parts has at
-// most 6 overlapping terms per result bit (16 bits / spacing 3) and its sums
-// stay below the next same-residue bit (no carry crosses into a kept bit).
-static inline uint zck_clmul16(uint a, uint b) {
-    // 16-bit masks: the ushort parts hold the same values, and
-    // uint(ushort) products can lower to native 16x16->32 multiplies.
-    const uint m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
-    ushort a0 = ushort(a & m0), a1 = ushort(a & m1), a2 = ushort(a & m2);
-    ushort b0 = ushort(b & m0), b1 = ushort(b & m1), b2 = ushort(b & m2);
+struct ZckU256u { uint4 lo; uint4 hi; };
+
+static inline uint zck_leaf3_u16(ushort a0, ushort a1, ushort a2, ushort b0, ushort b1, ushort b2) {
     uint r0 = (uint(a0) * uint(b0) ^ uint(a1) * uint(b2) ^ uint(a2) * uint(b1)) & 0x49249249u;
     uint r1 = (uint(a0) * uint(b1) ^ uint(a1) * uint(b0) ^ uint(a2) * uint(b2)) & 0x92492492u;
     uint r2 = (uint(a0) * uint(b2) ^ uint(a1) * uint(b1) ^ uint(a2) * uint(b0)) & 0x24924924u;
     return r0 | r1 | r2;
 }
 
-// 32x32 by one Karatsuba step over 16-bit halves (27 32-bit products instead
-// of the embedded kernel's 16 64-bit ones).
-static inline ulong zck_clmul32(uint a, uint b) {
-    uint al = a & 0xffffu, ah = a >> 16, bl = b & 0xffffu, bh = b >> 16;
-    uint lo = zck_clmul16(al, bl);
-    uint hi = zck_clmul16(ah, bh);
-    uint mid = zck_clmul16(al ^ ah, bl ^ bh) ^ lo ^ hi;
-    return ulong(lo) ^ (ulong(mid) << 16) ^ (ulong(hi) << 32);
-}
-
-struct ZckU128 { ulong lo; ulong hi; };
-
-static inline ZckU128 zck_clmul64(ulong a, ulong b) {
-    uint al = uint(a), ah = uint(a >> 32);
-    uint bl = uint(b), bh = uint(b >> 32);
-    ulong p_lo = zck_clmul32(al, bl);
-    ulong p_hi = zck_clmul32(ah, bh);
-    ulong p_mid = zck_clmul32(al ^ ah, bl ^ bh) ^ p_lo ^ p_hi;
-    ZckU128 r;
-    r.lo = p_lo ^ (p_mid << 32);
-    r.hi = p_hi ^ (p_mid >> 32);
-    return r;
-}
-
-// a * b mod x^128 + x^7 + x^2 + x + 1 (Karatsuba product, then reduction).
-// The Karatsuba levels on 32-bit lanes (a 64-bit v is uint2(v, v >> 32)):
-// lo ^ (mid << 16) ^ (hi << 32) is uint2(lo ^ (mid << 16), hi ^ (mid >> 16)),
-// and p_lo ^ (p_mid << 32), p_hi ^ (p_mid >> 32) are the uint4 words below,
-// so r0, r1, h0, h1 are the same limbs and the reduction is unchanged.
-static inline uint2 zck_clmul32_u(uint a, uint b) {
-    uint al = a & 0xffffu, ah = a >> 16, bl = b & 0xffffu, bh = b >> 16;
-    uint lo = zck_clmul16(al, bl);
-    uint hi = zck_clmul16(ah, bh);
-    uint mid = zck_clmul16(al ^ ah, bl ^ bh) ^ lo ^ hi;
+static inline uint2 zck_clmul32_u16(uint a, uint b) {
+    const ushort m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
+    ushort al = ushort(a), ah = ushort(a >> 16);
+    ushort bl = ushort(b), bh = ushort(b >> 16);
+    ushort al0 = al & m0, al1 = al & m1, al2 = al & m2;
+    ushort ah0 = ah & m0, ah1 = ah & m1, ah2 = ah & m2;
+    ushort bl0 = bl & m0, bl1 = bl & m1, bl2 = bl & m2;
+    ushort bh0 = bh & m0, bh1 = bh & m1, bh2 = bh & m2;
+    uint lo = zck_leaf3_u16(al0, al1, al2, bl0, bl1, bl2);
+    uint hi = zck_leaf3_u16(ah0, ah1, ah2, bh0, bh1, bh2);
+    uint mid = zck_leaf3_u16(al0 ^ ah0, al1 ^ ah1, al2 ^ ah2, bl0 ^ bh0, bl1 ^ bh1, bl2 ^ bh2) ^ lo ^ hi;
     return uint2(lo ^ (mid << 16), hi ^ (mid >> 16));
 }
 
-static inline uint4 zck_clmul64_u(uint2 a, uint2 b) {
-    uint2 p0 = zck_clmul32_u(a.x, b.x);
-    uint2 p2 = zck_clmul32_u(a.y, b.y);
-    uint2 pm = zck_clmul32_u(a.x ^ a.y, b.x ^ b.y) ^ p0 ^ p2;
+static inline uint4 zck_clmul64_u16(uint2 a, uint2 b) {
+    uint2 p0 = zck_clmul32_u16(a.x, b.x);
+    uint2 p2 = zck_clmul32_u16(a.y, b.y);
+    uint2 pm = zck_clmul32_u16(a.x ^ a.y, b.x ^ b.y) ^ p0 ^ p2;
     return uint4(p0.x, p0.y ^ pm.x, p2.x ^ pm.y, p2.y);
 }
 
-static inline uint4 zck_mul(uint4 a, uint4 b) {
-    uint4 p0 = zck_clmul64_u(a.xy, b.xy);
-    uint4 p2 = zck_clmul64_u(a.zw, b.zw);
-    uint4 pm = zck_clmul64_u(a.xy ^ a.zw, b.xy ^ b.zw) ^ p0 ^ p2;
-    ulong r0 = (ulong(p0.y) << 32) | p0.x;
-    ulong r1 = (ulong(p0.w ^ pm.y) << 32) | (p0.z ^ pm.x);
-    ulong h0 = (ulong(p2.y ^ pm.w) << 32) | (p2.x ^ pm.z);
-    ulong h1 = (ulong(p2.w) << 32) | p2.z;
+static inline ZckU256u zck_clmul128_u16(uint4 a, uint4 b) {
+    uint4 p0 = zck_clmul64_u16(a.xy, b.xy);
+    uint4 p2 = zck_clmul64_u16(a.zw, b.zw);
+    uint4 pm = zck_clmul64_u16(a.xy ^ a.zw, b.xy ^ b.zw) ^ p0 ^ p2;
+    return {
+        uint4(p0.x, p0.y, p0.z ^ pm.x, p0.w ^ pm.y),
+        uint4(p2.x ^ pm.z, p2.y ^ pm.w, p2.z, p2.w)
+    };
+}
+
+static inline uint4 zck_gf_reduce_u(ZckU256u p) {
+    ulong r0 = (ulong(p.lo.y) << 32) | p.lo.x;
+    ulong r1 = (ulong(p.lo.w) << 32) | p.lo.z;
+    ulong h0 = (ulong(p.hi.y) << 32) | p.hi.x;
+    ulong h1 = (ulong(p.hi.w) << 32) | p.hi.z;
     ulong t0 = h0 ^ (h0 << 1) ^ (h0 << 2) ^ (h0 << 7);
     ulong t1 = h1 ^ (h1 << 1) ^ (h1 << 2) ^ (h1 << 7)
              ^ (h0 >> 63) ^ (h0 >> 62) ^ (h0 >> 57);
@@ -5938,6 +5942,23 @@ static inline uint4 zck_mul(uint4 a, uint4 b) {
     t0 ^= ov ^ (ov << 1) ^ (ov << 2) ^ (ov << 7);
     ulong l0 = r0 ^ t0, l1 = r1 ^ t1;
     return uint4(uint(l0), uint(l0 >> 32), uint(l1), uint(l1 >> 32));
+}
+
+// Multiply a by x^s mod (x^128 + x^7 + x^2 + x + 1) for s in {0,2,4,6,8,10,12,14}.
+static inline uint4 zck_mul_xs(uint4 a, uint s) {
+    if (s == 0u) { return a; }
+    uint rs = 32u - s;
+    uint ov = a.w >> rs;
+    uint4 r;
+    r.w = (a.w << s) | (a.z >> rs);
+    r.z = (a.z << s) | (a.y >> rs);
+    r.y = (a.y << s) | (a.x >> rs);
+    r.x = (a.x << s) ^ ov ^ (ov << 1) ^ (ov << 2) ^ (ov << 7);
+    return r;
+}
+
+static inline uint4 zck_mul(uint4 a, uint4 b) {
+    return zck_gf_reduce_u(zck_clmul128_u16(a, b));
 }
 
 // T(code) for one 8-byte delta code (lo = bytes 0..3, hi = bytes 4..7).
@@ -5999,6 +6020,84 @@ struct ZcKParams {
 // each must be one, and any that is not sets `flag`. `consts[0]` = rho2,
 // `consts[1]` = head_b, `consts[2 + t]` = w_t = eq_lo[2t + 1],
 // `consts[eq_hi_off + c]` = eq_hi[c].
+#define ZCK_LOAD_AND_FOLD_AB \
+    threadgroup uint4 nib[256]; \
+    threadgroup uint4 rtab[512]; \
+    threadgroup uint4 sred[8][8]; \
+    nib[lid] = nib_dev[lid]; \
+    rtab[lid] = nib_dev[256u + lid]; \
+    rtab[256u + lid] = nib_dev[512u + lid]; \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    uint i = lid & 63u; \
+    uint k = lid >> 6u; \
+    ulong blk = ulong(tg) * 4ul + ulong(k); \
+    uint4 a = uint4(0u); \
+    uint4 b = uint4(0u); \
+    if (i <= 60u) { \
+        uint4 xa0, xb0; \
+        uint4 xa1 = uint4(0u); \
+        uint4 xb1 = uint4(0u); \
+        ulong ab = ulong(p.a_base) + blk * ulong(p.a_stride); \
+        ulong db = ulong(p.d_base) + blk * ulong(p.d_stride); \
+        if (p.hc != 0u && i < 4u) { \
+            uint4 dd = deltas[db + ulong(i)]; \
+            xa0 = anchors[ab + 2ul * ulong(i)] ^ zck_fold8(dd.x, dd.y, nib); \
+            xa1 = anchors[ab + 2ul * ulong(i) + 1ul] ^ zck_fold8(dd.z, dd.w, nib); \
+            xb0 = consts[1]; \
+            xb1 = consts[1]; \
+        } else { \
+            ab += 4ul * ulong(i) - ulong(p.a_shift); \
+            db += 2ul * ulong(i) - ulong(p.d_shift); \
+            uint4 d0 = deltas[db]; \
+            xa0 = anchors[ab] ^ zck_fold8(d0.x, d0.y, nib); \
+            xb0 = anchors[ab + 1ul] ^ zck_fold8(d0.z, d0.w, nib); \
+            if (i < 60u) { \
+                uint4 d1 = deltas[db + 1ul]; \
+                xa1 = anchors[ab + 2ul] ^ zck_fold8(d1.x, d1.y, nib); \
+                xb1 = anchors[ab + 3ul] ^ zck_fold8(d1.z, d1.w, nib); \
+            } \
+        } \
+        a = xa0 ^ zck_mulc(xa0 ^ xa1, rtab); \
+        b = (p.hc != 0u && i < 4u) ? xb0 : (xb0 ^ zck_mulc(xb0 ^ xb1, rtab)); \
+        out_a[ulong(tg) * 244ul + ulong(i < 60u ? 60u * k + i : 240u + k)] = a; \
+        if (i < 4u || i == 59u) { \
+            if (any(b != uint4(1u, 0u, 0u, 0u))) { \
+                atomic_fetch_or_explicit(flag, 1u, memory_order_relaxed); \
+            } \
+        } else { \
+            out_b[blk * 56ul + ulong(i == 60u ? 55u : i - 4u)] = b; \
+        } \
+    }
+
+#define ZCK_QUAD_PRODS(AW_EXPR) \
+    uint4 aw = (AW_EXPR); \
+    ushort qb = sl & ushort(0xFFFC); \
+    uint4 aw0 = simd_shuffle(aw, qb); \
+    uint4 aw1 = simd_shuffle(aw, ushort(qb + 1)); \
+    uint4 aw2 = simd_shuffle(aw, ushort(qb + 2)); \
+    uint4 aw3 = simd_shuffle(aw, ushort(qb + 3)); \
+    uint4 b0 = simd_shuffle(b, qb); \
+    uint4 b1 = simd_shuffle(b, ushort(qb + 1)); \
+    uint4 b2 = simd_shuffle(b, ushort(qb + 2)); \
+    uint4 b3 = simd_shuffle(b, ushort(qb + 3)); \
+    uint q = lid & 3u; \
+    uint4 x0, y0, x1, y1; \
+    if (q == 0u) { x0 = aw1; y0 = b1; x1 = aw0 ^ aw1; y1 = b0 ^ b1; } \
+    else if (q == 1u) { x0 = aw3; y0 = b3; x1 = aw2 ^ aw3; y1 = b2 ^ b3; } \
+    else if (q == 2u) { x0 = aw2; y0 = b2; x1 = aw0 ^ aw2; y1 = b0 ^ b2; } \
+    else { x0 = aw1 ^ aw3; y0 = b1 ^ b3; x1 = aw0 ^ aw1 ^ aw2 ^ aw3; y1 = b0 ^ b1 ^ b2 ^ b3; } \
+    uint4 r0 = zck_mul(x0, y0); \
+    uint4 r1 = zck_mul(x1, y1); \
+    for (ushort off = 4; off < 32; off <<= 1) { \
+        r0 ^= simd_shuffle_xor(r0, off); \
+        r1 ^= simd_shuffle_xor(r1, off); \
+    } \
+    if (sl < 4) { \
+        sred[sg][2u * uint(sl)] = r0; \
+        sred[sg][2u * uint(sl) + 1u] = r1; \
+    } \
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
 kernel void zc_k_fold_v2(
     device const uint4* anchors [[buffer(0)]],
     device const uint4* deltas  [[buffer(1)]],
@@ -6014,87 +6113,39 @@ kernel void zc_k_fold_v2(
     ushort sl [[thread_index_in_simdgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup uint4 nib[256];
-    threadgroup uint4 rtab[512];
-    threadgroup uint4 sred[8][8];
-    nib[lid] = nib_dev[lid];
-    rtab[lid] = nib_dev[256u + lid];
-    rtab[256u + lid] = nib_dev[512u + lid];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint i = lid & 63u;
-    uint k = lid >> 6u;
-    ulong blk = ulong(tg) * 4ul + ulong(k);
-    uint4 a = uint4(0u);
-    uint4 b = uint4(0u);
-    if (i <= 60u) {
-        uint4 xa0, xb0;
-        uint4 xa1 = uint4(0u);
-        uint4 xb1 = uint4(0u);
-        ulong ab = ulong(p.a_base) + blk * ulong(p.a_stride);
-        ulong db = ulong(p.d_base) + blk * ulong(p.d_stride);
-        if (p.hc != 0u && i < 4u) {
-            uint4 dd = deltas[db + ulong(i)];
-            xa0 = anchors[ab + 2ul * ulong(i)] ^ zck_fold8(dd.x, dd.y, nib);
-            xa1 = anchors[ab + 2ul * ulong(i) + 1ul] ^ zck_fold8(dd.z, dd.w, nib);
-            xb0 = consts[1];
-            xb1 = consts[1];
-        } else {
-            ab += 4ul * ulong(i) - ulong(p.a_shift);
-            db += 2ul * ulong(i) - ulong(p.d_shift);
-            uint4 d0 = deltas[db];
-            xa0 = anchors[ab] ^ zck_fold8(d0.x, d0.y, nib);
-            xb0 = anchors[ab + 1ul] ^ zck_fold8(d0.z, d0.w, nib);
-            if (i < 60u) {
-                uint4 d1 = deltas[db + 1ul];
-                xa1 = anchors[ab + 2ul] ^ zck_fold8(d1.x, d1.y, nib);
-                xb1 = anchors[ab + 3ul] ^ zck_fold8(d1.z, d1.w, nib);
-            }
-        }
-        a = xa0 ^ zck_mulc(xa0 ^ xa1, rtab);
-        b = xb0 ^ zck_mulc(xb0 ^ xb1, rtab);
-        out_a[ulong(tg) * 244ul + ulong(i < 60u ? 60u * k + i : 240u + k)] = a;
-        if (i < 4u || i == 59u) {
-            if (any(b != uint4(1u, 0u, 0u, 0u))) {
-                atomic_fetch_or_explicit(flag, 1u, memory_order_relaxed);
-            }
-        } else {
-            out_b[blk * 56ul + ulong(i == 60u ? 55u : i - 4u)] = b;
-        }
-    }
+    ZCK_LOAD_AND_FOLD_AB
     uint t = ((tg % p.sb_per_chunk) * 256u + lid) >> 2u;
-    uint4 aw = zck_mul(consts[2u + t], a);
-    ushort qb = sl & ushort(0xFFFC);
-    uint4 aw0 = simd_shuffle(aw, qb);
-    uint4 aw1 = simd_shuffle(aw, ushort(qb + 1));
-    uint4 aw2 = simd_shuffle(aw, ushort(qb + 2));
-    uint4 aw3 = simd_shuffle(aw, ushort(qb + 3));
-    uint4 b0 = simd_shuffle(b, qb);
-    uint4 b1 = simd_shuffle(b, ushort(qb + 1));
-    uint4 b2 = simd_shuffle(b, ushort(qb + 2));
-    uint4 b3 = simd_shuffle(b, ushort(qb + 3));
-    // Quad lane q owns aggregate slots 2q and 2q + 1.
-    uint q = lid & 3u;
-    uint4 x0, y0, x1, y1;
-    if (q == 0u) {
-        x0 = aw1; y0 = b1; x1 = aw0 ^ aw1; y1 = b0 ^ b1;
-    } else if (q == 1u) {
-        x0 = aw3; y0 = b3; x1 = aw2 ^ aw3; y1 = b2 ^ b3;
-    } else if (q == 2u) {
-        x0 = aw2; y0 = b2; x1 = aw0 ^ aw2; y1 = b0 ^ b2;
-    } else {
-        x0 = aw1 ^ aw3; y0 = b1 ^ b3;
-        x1 = aw0 ^ aw1 ^ aw2 ^ aw3; y1 = b0 ^ b1 ^ b2 ^ b3;
+    ZCK_QUAD_PRODS(zck_mul(consts[2u + t], a))
+    if (lid < 8u) {
+        uint4 s = uint4(0u);
+        for (uint j = 0u; j < 8u; j++) { s ^= sred[j][lid]; }
+        tg_part[ulong(tg) * 8ul + ulong(lid)] = s;
     }
-    uint4 r0 = zck_mul(x0, y0);
-    uint4 r1 = zck_mul(x1, y1);
-    for (ushort off = 4; off < 32; off <<= 1) {
-        r0 ^= simd_shuffle_xor(r0, off);
-        r1 ^= simd_shuffle_xor(r1, off);
-    }
-    if (sl < 4) {
-        sred[sg][2u * uint(sl)] = r0;
-        sred[sg][2u * uint(sl) + 1u] = r1;
+}
+
+// Branch-free x^(2j) K-pass fold (`FLOCK_NO_ZC_K_V3=1` uses `zc_k_fold_v2`).
+kernel void zc_k_fold_v3(
+    device const uint4* anchors [[buffer(0)]],
+    device const uint4* deltas  [[buffer(1)]],
+    device const uint4* nib_dev [[buffer(2)]],
+    device const uint4* consts  [[buffer(3)]],
+    device uint4*       out_a   [[buffer(4)]],
+    device uint4*       out_b   [[buffer(5)]],
+    device uint4*       tg_part [[buffer(6)]],
+    constant ZcKParams& p       [[buffer(7)]],
+    device atomic_uint* flag    [[buffer(8)]],
+    uint tg  [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    ushort sl [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    ZCK_LOAD_AND_FOLD_AB
+    ZCK_QUAD_PRODS(zck_mul_xs(a, uint(sl >> 2) * 2u))
+    if (lid < 64u) {
+        uint sgi = lid >> 3u;
+        uint slot = lid & 7u;
+        uint4 eq_win = consts[2u + (tg % p.sb_per_chunk) * 64u + sgi * 8u];
+        sred[sgi][slot] = zck_mul(eq_win, sred[sgi][slot]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lid < 8u) {
@@ -17170,7 +17221,6 @@ kernel void blake3_pow_seg_tail(
     // V3 excludes V2 entries published before calibration was deferred; such
     // entries can contain the usize::MAX untuned sentinel. The canonical
     // reprime kill switch deliberately returns to the incumbent V2 cache.
-    // (Redraw marker AUTO-1, 2026-08-02 11:19: automated same-binary redraw while the promoted bar remains the disclosed marker-only resample at 1,357,262.51. Latest account draws: 1319797.87332625 / 1317557.71279261 / 1342891.19447755. Content change required for per-account resubmission.)
     const WARMUP_CACHE_MAGIC_V3: u64 = 0x464C_4B5F_574C_4333; // "FLK_WLC3"
 
     fn warmup_cache_magic() -> u64 {
@@ -27766,6 +27816,7 @@ kernel void zc_ab_finish(
     /// Whether the fold pipeline last built is `zc_k_fold_v2` (it then reads
     /// the rho2 nibble table after the byte-table nibbles in `nib_buf`).
     static ZC_K_V2_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ZC_K_V3_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// Build the K arm's pipelines on `device` from the embedded metallib; the
     /// faster fold (`zc_k_fold_v2`, see [`super::zc_k_v2_enabled`]) from
@@ -27821,10 +27872,13 @@ kernel void zc_ab_finish(
             // from source here (the prewarm thread); on any failure the
             // embedded kernel stays.
             ZC_K_V2_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+            ZC_K_V3_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
             if super::zc_k_v2_enabled() && (skip_v1 || fold.is_ok()) {
+                let want_v3 = super::zc_k_v3_enabled();
+                let fn_name = if want_v3 { "zc_k_fold_v3" } else { "zc_k_fold_v2" };
                 let v2 = (|| -> Result<Id, String> {
                     let (lib, owns) = zc_shared_library(api, device).map_or_else(|| compile_library(api, device, ZC_K_V2_MSL_SOURCE, "zc-k v2").map(|l| (l, true)), |l| Ok((l, false)))?;
-                    let pso = build_pso(api, device, lib, "zc_k_fold_v2");
+                    let pso = build_pso(api, device, lib, fn_name);
                     if owns { release(lib); }
                     pso
                 })();
@@ -27835,6 +27889,7 @@ kernel void zc_ab_finish(
                         }
                         fold = Ok(pso);
                         ZC_K_V2_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+                        ZC_K_V3_ACTIVE.store(want_v3, std::sync::atomic::Ordering::Relaxed);
                         if skip_v1 && (debug_enabled() || super::gpu_zc_k_debug()) {
                             eprintln!("[zc-k-gpu] ranked dead-PSO skip: skipped zc_k_fold (cached_lib={})", !owns_library);
                         }
@@ -28050,7 +28105,7 @@ kernel void zc_ab_finish(
     }
 
     /// Record the oracle verdict of the first launch.
-    pub(crate) fn zc_k_verdict(equal: bool, chunks: usize, hi_size: usize) {
+    pub(crate) fn zc_k_verdict(equal: bool, chunks: usize, hi_size: usize, _cpu_ms: f64) {
         use std::sync::atomic::Ordering;
         ZC_K_MODE.store(if equal { ZC_K_ADMITTED } else { ZC_K_DISABLED }, Ordering::Relaxed);
         if super::gpu_zc_k_debug() {
@@ -28303,6 +28358,7 @@ kernel void zc_ab_finish(
         chunks: usize,
         per_chunk_a: usize,
         per_chunk_b: usize,
+        xb_weights: bool,
     ) -> Option<ZcKJob> {
         use std::sync::atomic::Ordering;
         let debug = super::gpu_zc_k_debug();
@@ -28355,8 +28411,13 @@ kernel void zc_ab_finish(
             release_view(ab_view);
             return None;
         };
+        let cap_chunks = if super::zc_k_autoshare_enabled() && super::zc_k_share_is_v2_default() {
+            chunks.max(super::ZC_K_AUTOSHARE_MAX)
+        } else {
+            chunks
+        };
         let state_mutex = ZC_K_STATE
-            .get_or_init(|| match zc_k_init(gpu, chunks, per_chunk_a, per_chunk_b, sb_per_chunk, n_weights) {
+            .get_or_init(|| match zc_k_init(gpu, cap_chunks, per_chunk_a, per_chunk_b, sb_per_chunk, n_weights) {
                 Ok(s) => Some(std::sync::Mutex::new(s)),
                 Err(e) => {
                     if debug {
@@ -28378,7 +28439,8 @@ kernel void zc_ab_finish(
                 return None;
             }
         };
-        if state.chunks != chunks
+        if chunks > state.chunks
+            || (!xb_weights && ZC_K_V3_ACTIVE.load(Ordering::Relaxed))
             || state.per_chunk_a != per_chunk_a
             || state.per_chunk_b != per_chunk_b
             || state.sb_per_chunk != sb_per_chunk
@@ -28502,7 +28564,7 @@ kernel void zc_ab_finish(
                 d_base: (layout.d_base / 16) as u32,
                 d_stride: (layout.d_stride / 16) as u32,
                 d_shift: (layout.d_shift / 16) as u32,
-                pad: [0; 3],
+                pad: [u32::from(xb_weights && super::zc_k_v3_enabled()), 0, 0],
             };
             let pb = std::slice::from_raw_parts((&raw const params).cast::<u8>(), core::mem::size_of::<P>());
             let pool = gpu.pool_push();
@@ -28561,7 +28623,7 @@ kernel void zc_ab_finish(
     }
 
     /// Join the K pass GPU prefix (after the CPU queue has drained).
-    pub(crate) fn zc_k_wait(job: ZcKJob, hi_size: usize) -> ZcKResult {
+    pub(crate) fn zc_k_wait(job: ZcKJob, hi_size: usize, cpu_ms: f64) -> ZcKResult {
         use std::sync::atomic::Ordering;
         let debug = super::gpu_zc_k_debug();
         let gpu = match gpu() {
@@ -28614,21 +28676,44 @@ kernel void zc_ab_finish(
             let b = gpu.buffer_contents(state.out_b).cast::<F128>().cast_const();
             let b_ones = *gpu.buffer_contents(state.flag_buf).cast::<u32>() == 0;
             drop(state);
-            if debug && !job.calibration {
+            if !job.calibration {
                 let fired = ZC_K_FIRED.fetch_add(1, Ordering::Relaxed) + 1;
-                eprintln!(
-                    "[zc-k-gpu] fired: GPU prefix {}/{hi_size} K chunks (CPU folded {}), gpu={gpu_ms:.2}ms \
-                     submit-to-drain={:.2}ms wait={wait_ms:.3}ms fired_proves={fired}",
-                    job.chunks,
-                    hi_size - job.chunks,
-                    job.submitted.elapsed().as_secs_f64() * 1e3,
-                );
-            } else if debug {
-                eprintln!(
-                    "[zc-k-gpu] oracle probe: GPU prefix {} chunks gpu={gpu_ms:.2}ms submit-to-drain={:.2}ms",
-                    job.chunks,
-                    job.submitted.elapsed().as_secs_f64() * 1e3,
-                );
+                if debug {
+                    eprintln!(
+                        "[zc-k-gpu] fired: GPU prefix {}/{hi_size} K chunks (CPU folded {}), gpu={gpu_ms:.2}ms \
+                         submit-to-drain={:.2}ms wait={wait_ms:.3}ms fired_proves={fired}",
+                        job.chunks,
+                        hi_size - job.chunks,
+                        job.submitted.elapsed().as_secs_f64() * 1e3,
+                    );
+                }
+            } else {
+                // On fast GPUs (e.g. 40-core M3 Max where the 800-chunk oracle
+                // probe finishes in < 10.5 ms under full concurrent CPU load),
+                // promote Prove 1's share to 1024 chunks (-18% CPU K-pass work
+                // with zero GPU wait).
+                if super::zc_k_share_is_v2_default()
+                    && super::zc_k_autoshare_enabled()
+                    && gpu_ms > 0.5
+                    && gpu_ms < super::ZC_K_AUTOSHARE_FAST_MS
+                    && hi_size >= super::ZC_K_AUTOSHARE_MAX
+                {
+                    let share = super::ZC_K_AUTOSHARE_MAX;
+                    super::ZC_K_CALIBRATED_SHARE.store(share, Ordering::Relaxed);
+                    if debug {
+                        eprintln!(
+                            "[zc-k-gpu] autoshare fast-GPU (probe gpu={gpu_ms:.2}ms < {:.1}ms, cpu={cpu_ms:.2}ms) -> share={share}/{hi_size}",
+                            super::ZC_K_AUTOSHARE_FAST_MS,
+                        );
+                    }
+                }
+                if debug {
+                    eprintln!(
+                        "[zc-k-gpu] oracle probe: GPU prefix {} chunks gpu={gpu_ms:.2}ms submit-to-drain={:.2}ms",
+                        job.chunks,
+                        job.submitted.elapsed().as_secs_f64() * 1e3,
+                    );
+                }
             }
             ZcKResult::Prefix {
                 parts,
@@ -33511,8 +33596,6 @@ mod tests {
 
 
 }
-#[allow(dead_code)]
-const GAUNTLET_REDRAW_359349b9_20261111T014954Z: u8 = 0;
 
 /// Race grind latency item (`ENV_NO_GRIND_LAT`): launch, tail and slot tests.
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]

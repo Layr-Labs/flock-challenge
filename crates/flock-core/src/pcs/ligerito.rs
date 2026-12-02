@@ -4373,6 +4373,10 @@ fn densify_active_windows_fused_first_3layer(
     log_d: usize,
     prefix_k: usize,
 ) -> Vec<F128> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if crate::env_once_sweep!(std::env::var_os("FLOCK_NO_DENSIFY_PREP").is_none()) {
+        return densify_c2_windows_prepared_first_3layer(ntt, arena, groups, log_d, prefix_k);
+    }
     // Off AES aarch64 the kept prepared rows are these plain rows.
     #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
     let kept = log_d
@@ -5154,6 +5158,125 @@ fn transpose_forward_ntt_final_5layer_low_eighth_factored(
     let mut retained = Vec::<F128>::with_capacity(eighth);
     let retained_ptr = retained.as_mut_ptr() as usize;
 
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if crate::env_once_sweep!(std::env::var_os("FLOCK_NO_L2_FACTORED_Q").is_none()) {
+        use core::arch::aarch64::{uint64x2_t, veorq_u64, vld1q_u64, vst1q_u64};
+        use crate::field::gf2_128::aarch64::{
+            ConstPrep, const_prep, fold_lm, mul_three_const_sum_prep_xor, pmull_pair_acc,
+            pmull_pair_sum,
+        };
+        #[derive(Clone, Copy)]
+        struct PrepC {
+            delta: ConstPrep,
+            a: [ConstPrep; 3],
+            b: [ConstPrep; 3],
+            g: [ConstPrep; 3],
+            e: [ConstPrep; 3],
+            h: [ConstPrep; 3],
+        }
+        let prep = |f: F128| unsafe { const_prep(core::mem::transmute::<F128, uint64x2_t>(f)) };
+        let pc = PrepC {
+            delta: prep(constants.delta),
+            a: constants.a.map(prep),
+            b: constants.b.map(prep),
+            g: constants.g.map(prep),
+            e: constants.e.map(prep),
+            h: constants.h.map(prep),
+        };
+        (0..quarter / L2_FACTORED_FINAL5_ROW_TILE)
+            .into_par_iter()
+            .for_each(|tile| {
+                let row_start = tile * L2_FACTORED_FINAL5_ROW_TILE;
+                let mut staged = [[[core::mem::MaybeUninit::<uint64x2_t>::uninit();
+                    L2_FACTORED_FINAL5_CHANNELS];
+                    L2_FACTORED_FINAL5_ROW_TILE];
+                    L2_FACTORED_FINAL5_COSETS];
+                unsafe {
+                    let src = data_ptr as *const F128;
+                    for coset in 0..L2_FACTORED_FINAL5_COSETS {
+                        for lr in 0..L2_FACTORED_FINAL5_ROW_TILE {
+                            let base = coset * eighth + row_start + lr;
+                            let x0 = vld1q_u64(src.add(base).cast::<u64>());
+                            let x1 = vld1q_u64(src.add(base + quarter).cast::<u64>());
+                            let x2 = vld1q_u64(src.add(base + 2 * quarter).cast::<u64>());
+                            let x3 = vld1q_u64(src.add(base + 3 * quarter).cast::<u64>());
+                            let p0 = veorq_u64(x0, x1);
+                            let p1 = veorq_u64(x2, x3);
+                            staged[coset][lr][0].write(veorq_u64(p0, p1));
+                            staged[coset][lr][1].write(p1);
+                            staged[coset][lr][2].write(veorq_u64(x1, x3));
+                            staged[coset][lr][3].write(x3);
+                        }
+                    }
+                    let dst = retained_ptr as *mut F128;
+                    for lr in 0..L2_FACTORED_FINAL5_ROW_TILE {
+                        let ch = |c: usize| -> [uint64x2_t; 8] {
+                            core::array::from_fn(|k| staged[k][lr][c].assume_init())
+                        };
+                        let q0 = ch(0);
+                        let (s01, s23, s45, s67) = (
+                            veorq_u64(q0[0], q0[1]), veorq_u64(q0[2], q0[3]),
+                            veorq_u64(q0[4], q0[5]), veorq_u64(q0[6], q0[7]),
+                        );
+                        let p_up = veorq_u64(s45, s67);
+                        let p = veorq_u64(veorq_u64(s01, s23), p_up);
+                        let p_b0 = veorq_u64(veorq_u64(q0[1], q0[3]), veorq_u64(q0[5], q0[7]));
+                        let p_b1 = veorq_u64(s23, s67);
+                        let pi = [p_b0, p_b1, p_up];
+                        let pij = [veorq_u64(q0[3], q0[7]), veorq_u64(q0[5], q0[7]), s67];
+                        let m1 = |q: [uint64x2_t; 8]| -> (uint64x2_t, [uint64x2_t; 3]) {
+                            let (a, b, c, d) = (
+                                veorq_u64(q[0], q[1]), veorq_u64(q[2], q[3]),
+                                veorq_u64(q[4], q[5]), veorq_u64(q[6], q[7]),
+                            );
+                            let up = veorq_u64(c, d);
+                            (
+                                veorq_u64(veorq_u64(a, b), up),
+                                [veorq_u64(veorq_u64(q[1], q[3]), veorq_u64(q[5], q[7])), veorq_u64(b, d), up],
+                            )
+                        };
+                        let (r, ri) = m1(ch(1));
+                        let (d, di) = m1(ch(2));
+                        let q3 = ch(3);
+                        let b1 = veorq_u64(
+                            veorq_u64(veorq_u64(q3[0], q3[1]), veorq_u64(q3[2], q3[3])),
+                            veorq_u64(veorq_u64(q3[4], q3[5]), veorq_u64(q3[6], q3[7])),
+                        );
+                        let l_dr = pmull_pair_sum(r, pc.delta.0);
+                        let m_dr = pmull_pair_sum(r, pc.delta.1);
+                        let mut l1 = veorq_u64(d, l_dr);
+                        let mut m1_ = m_dr;
+                        for i in 0..3 {
+                            l1 = pmull_pair_acc(l1, pi[i], pc.a[i].0);
+                            m1_ = pmull_pair_acc(m1_, pi[i], pc.a[i].1);
+                        }
+                        let v1 = fold_lm(l1, m1_);
+                        let v2 = mul_three_const_sum_prep_xor(pc.b[0], pi[0], pc.b[1], pi[1], pc.b[2], pi[2], r);
+                        let mut l3 = veorq_u64(b1, l_dr);
+                        let mut m3 = m_dr;
+                        for i in 0..3 {
+                            l3 = pmull_pair_acc(l3, pi[i], pc.g[i].0);
+                            m3 = pmull_pair_acc(m3, pi[i], pc.g[i].1);
+                            l3 = pmull_pair_acc(l3, ri[i], pc.e[i].0);
+                            m3 = pmull_pair_acc(m3, ri[i], pc.e[i].1);
+                            l3 = pmull_pair_acc(l3, di[i], pc.b[i].0);
+                            m3 = pmull_pair_acc(m3, di[i], pc.b[i].1);
+                            l3 = pmull_pair_acc(l3, pij[i], pc.h[i].0);
+                            m3 = pmull_pair_acc(m3, pij[i], pc.h[i].1);
+                        }
+                        let v3 = fold_lm(l3, m3);
+                        let row = row_start + lr;
+                        vst1q_u64(dst.add(row).cast::<u64>(), p);
+                        vst1q_u64(dst.add(quarter + row).cast::<u64>(), v1);
+                        vst1q_u64(dst.add(2 * quarter + row).cast::<u64>(), v2);
+                        vst1q_u64(dst.add(3 * quarter + row).cast::<u64>(), v3);
+                    }
+                }
+            });
+        unsafe { retained.set_len(eighth) };
+        return retained;
+    }
+
     (0..quarter / L2_FACTORED_FINAL5_ROW_TILE)
         .into_par_iter()
         .for_each(|tile| {
@@ -5588,6 +5711,11 @@ fn transpose_forward_ntt_sparse_retained_with(
     for layer in (drop_log..remaining).rev() {
         transpose_forward_ntt_single_layer_flat(ntt, &mut data, log_d, layer);
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+    if crate::env_once_sweep!(std::env::var_os("FLOCK_NO_XOR_COLLAPSE_EOR3").is_none()) {
+        xor_collapse_cosets_in_place_eor3(&mut data, log_d - drop_log);
+        return Some(data);
+    }
     let retained = xor_collapse_cosets(&data, log_d - drop_log);
     crate::scratch::give_sparse_ntt_data(data);
     Some(retained)
@@ -5689,6 +5817,73 @@ fn transpose_forward_ntt_factored_final_3layer_low_half(
                 }
             }
         });
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+fn xor_collapse_cosets_in_place_eor3(data: &mut Vec<F128>, keep_log: usize) {
+    use core::arch::aarch64::{veor3q_u64, veorq_u64, vld1q_u64, vst1q_u64};
+    use rayon::prelude::*;
+
+    let keep = 1usize << keep_log;
+    assert!(data.len().is_power_of_two() && data.len() >= keep);
+    let cosets = data.len() >> keep_log;
+    if cosets > 1 {
+        let (dst, rest) = data.split_at_mut(keep);
+        let collapse_chunk = |base: usize, chunk: &mut [F128]| {
+            let len = chunk.len();
+            let dst_ptr = chunk.as_mut_ptr().cast::<u64>();
+            let rest_ptr = rest.as_ptr().cast::<u64>();
+            let mut i = 0usize;
+            while i + 4 <= len {
+                unsafe {
+                    let dp = dst_ptr.add(2 * i);
+                    let mut a0 = vld1q_u64(dp);
+                    let mut a1 = vld1q_u64(dp.add(2));
+                    let mut a2 = vld1q_u64(dp.add(4));
+                    let mut a3 = vld1q_u64(dp.add(6));
+                    let mut c = 0usize;
+                    let n_rest = cosets - 1;
+                    while c + 2 <= n_rest {
+                        let p0 = rest_ptr.add(2 * (c * keep + base + i));
+                        let p1 = rest_ptr.add(2 * ((c + 1) * keep + base + i));
+                        a0 = veor3q_u64(a0, vld1q_u64(p0), vld1q_u64(p1));
+                        a1 = veor3q_u64(a1, vld1q_u64(p0.add(2)), vld1q_u64(p1.add(2)));
+                        a2 = veor3q_u64(a2, vld1q_u64(p0.add(4)), vld1q_u64(p1.add(4)));
+                        a3 = veor3q_u64(a3, vld1q_u64(p0.add(6)), vld1q_u64(p1.add(6)));
+                        c += 2;
+                    }
+                    if c < n_rest {
+                        let p0 = rest_ptr.add(2 * (c * keep + base + i));
+                        a0 = veorq_u64(a0, vld1q_u64(p0));
+                        a1 = veorq_u64(a1, vld1q_u64(p0.add(2)));
+                        a2 = veorq_u64(a2, vld1q_u64(p0.add(4)));
+                        a3 = veorq_u64(a3, vld1q_u64(p0.add(6)));
+                    }
+                    vst1q_u64(dp, a0);
+                    vst1q_u64(dp.add(2), a1);
+                    vst1q_u64(dp.add(4), a2);
+                    vst1q_u64(dp.add(6), a3);
+                }
+                i += 4;
+            }
+            while i < len {
+                let mut acc = chunk[i];
+                for c in 0..(cosets - 1) {
+                    acc += rest[c * keep + base + i];
+                }
+                chunk[i] = acc;
+                i += 1;
+            }
+        };
+        if keep >= 2 * SMALL_NTT_MIN_ELEMS {
+            dst.par_chunks_mut(SMALL_NTT_MIN_ELEMS)
+                .enumerate()
+                .for_each(|(ci, chunk)| collapse_chunk(ci * SMALL_NTT_MIN_ELEMS, chunk));
+        } else {
+            collapse_chunk(0, dst);
+        }
+    }
+    data.truncate(keep);
 }
 
 fn xor_collapse_cosets(data: &[F128], keep_log: usize) -> Vec<F128> {
@@ -21619,136 +21814,6 @@ mod tests {
 // RealAdii sample 5 on c52fba6.
 // RealAdii sample 6 on c52fba6.
 // RealAdii sample 7 on c52fba6.
-// RealAdii sample 8 on c52fba6.
-// RealAdii sample 9 on c52fba6.
-// RealAdii fresh-tree pull 1 on cc1d811.
-// RealAdii frontier pull 2 on cc1d811.
-// RealAdii frontier pull 3 on cc1d811.
-// welttowelt disclosed cadence resample 4 of the record tree on f027957 (previous draw: 1703434.61020512; zero-diff marker per board protocol).
-// RealAdii sample 1 on 368da6d.
-// angelx lane-warm draw 31 on frontier 2d89d2b (resample 31).
-// angelx lane-warm draw 49 on frontier d9b4232 (resample 49).
-// RealAdii next sample on 90b93d6 (marker 22229).
-
-// angel resample r463 of the current bar tree (629d733, JH-321 zerocheck) — measurement draw 2 (bar 1764890.73).
-// RealAdii next sample on 17c0767 (marker 5149).
-// RealAdii next sample on 8697f1c (marker 26269).
-
-// r475 official cadence marker: promoted r472 tree, fresh draw after benchmark lifecycle interruption.
-
-// r491: explicit-benchmark-ID submission probe; archive-distinct, no semantic change.
-
-// r492: archive-distinct candidate marker; no runtime effect.
-
-// r493: archive identity marker for Hilbert credential-route experiment.
-
-// r496 archive identity: authenticated Hilbert cadence retry with unchanged semantics.
-
-// r499 archive identity marker; intentionally no runtime effect.
-
-// Competition candidate r500: archive-distinct no-op marker; arithmetic semantics unchanged.
-
-// r502: preserve the benchmarked packing path; archive-distinct cadence marker.
-
-// Submission r503: archive identity marker; no runtime effect.
-// r504: archive-distinct cadence marker; no runtime effect.
-
-// Submission archive nonce r508: preserves semantics while distinguishing the candidate.
-
-// Submission archive nonce r509: cadence retry after validator/rate-limit turnover; semantics unchanged.
-// Submission archive nonce r510: post-cooldown authenticated cadence; semantics unchanged.
-
-// competition archive nonce r513 20260806T024104Z
-// competition archive nonce r515 20260806T024255Z: unchanged benchmark semantics.
-
-// r516 archive nonce: 20260806T024342Z
-
-// Submission archive nonce r517: 20260806T024511Z
-
-// Submission archive nonce r518.
-
-// r519 archive nonce 20260806T024708Z
-
-// r520 archive nonce: 20260806T024805Z
-
-// r521 archive nonce: 20260806T024929Z
-
-// r522 archive nonce: 20260806T025056Z
-// r524 archive nonce: cooldown-expiry cadence; benchmark semantics unchanged.
-
-// r525 archive nonce: 20260806T025431Z; benchmark semantics unchanged.
-
-// Archive nonce r526: cooldown-expiry submission cadence.
-
-// Archive nonce r527: 20260806T025626Z; benchmark semantics unchanged.
-
-// Submission archive nonce r533: preserve optimized implementation semantics.
-
-// r534 submission nonce: 20260806T030337Z
-
-// submission archive nonce r535 20260806T030429Z
-
-// submission archive nonce r536 20260806T030638Z
-
-// Submission archive nonce r537: hot-slot retry after effec75 validation window.
-
-// Submission nonce r539: preserves semantics while making the editable archive distinct.
-
-// Submission archive nonce r540: validator sample follow-up.
-
-// Submission archive nonce r541: 20260806T031450Z
-
-// Submission nonce r542: preserve semantics while keeping the candidate archive distinct.
-
-// Submission nonce r543: 20260806T031951Z; semantics unchanged.
-
-// r544 archive nonce: test verifier portability and live submission gate.
-
-// r545 archive nonce: 20260806T032427Z; benchmark semantics unchanged.
-
-// Submission cadence nonce r546: preserves semantics while producing a distinct editable archive.
-
-// r547 cadence nonce: 20260806T033044Z
-
-// r548 cadence nonce: 20260806T033235Z
-
-// r549 cadence nonce: 20260806T033504Z; semantics unchanged.
-
-// chewy cadence nonce r550
-
-// Competition candidate r551: archive-distinct cadence nonce 20260806T033949Z.
-
-// r552 cadence nonce: poll-after-queue experiment
-
-// r554 cadence nonce: 20260806T034654Z; semantics unchanged.
-// r564 cadence nonce: 20260806T041230Z
-
-// r565: archive-distinct hot-line candidate; semantics unchanged.
-
-// r566: archive-distinct cadence marker; no semantic effect.
-
-// r568 archive nonce: 20260806T042222Z; semantics unchanged.
-
-// r569 hot-line archive nonce: 20260806T042512Z; semantics unchanged.
-
-// r570 hot-line archive nonce: 20260806T042745Z; semantics unchanged.
-
-// r571 hot-line archive nonce: 20260806T043105Z; semantics unchanged.
-
-// r572 chewy cadence: distinct submission archive, semantics unchanged.
-
-// r573 submission-cadence marker: preserves semantics.
-// r574 chewy hot-line nonce: 20260806T043827Z; semantics unchanged.
-
-// r575: source-distinct competition candidate; preserves kernel semantics.
-
-// r576 chewy hot-line nonce: 20260806T044306Z; semantics unchanged.
-
-// r580: archive-distinct candidate; no semantic change.
-
-// r583 chewy hot-line nonce: 20260806T050013Z; semantics unchanged.
-// RealAdii next sample on eda4129 (marker 23601).
-
 /// `FLOCK_NO_RECOMPUTE_CACHE`: the kept rows and slices equal the per-call
 /// builds, and the kernels that read them give the same bytes as on an NTT
 /// that is never cached (same basis, own tables).

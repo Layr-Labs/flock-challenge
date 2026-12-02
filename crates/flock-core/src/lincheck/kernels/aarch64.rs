@@ -1407,11 +1407,61 @@ fn oblock_padded_tiled_impl<const TILE_T: usize>(
         let band = useful.div_ceil(rayon::current_num_threads().max(1)).max(1024);
         let mut out = crate::scratch::take_lincheck_z_vec(k);
         out[useful..k].fill(F128::ZERO);
+        #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+        let use_eor3 = parts.len() >= 2
+            && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_LC_REDUCE_EOR3").is_none());
         out[..useful]
             .par_chunks_mut(band)
             .enumerate()
             .for_each(|(bi, dst)| {
                 let lo = bi * band;
+                #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+                if use_eor3 {
+                    use core::arch::aarch64::*;
+                    let n = dst.len();
+                    let dptr = dst.as_mut_ptr();
+                    let mut i = 0usize;
+                    while i + 4 <= n {
+                        unsafe {
+                            let p0 = parts[0].as_ptr().add(lo + i);
+                            let mut a0 = vld1q_u64(p0.cast::<u64>());
+                            let mut a1 = vld1q_u64(p0.add(1).cast::<u64>());
+                            let mut a2 = vld1q_u64(p0.add(2).cast::<u64>());
+                            let mut a3 = vld1q_u64(p0.add(3).cast::<u64>());
+                            let mut p = 1usize;
+                            while p + 1 < parts.len() {
+                                let pa = parts[p].as_ptr().add(lo + i);
+                                let pb = parts[p + 1].as_ptr().add(lo + i);
+                                a0 = veor3q_u64(a0, vld1q_u64(pa.cast::<u64>()), vld1q_u64(pb.cast::<u64>()));
+                                a1 = veor3q_u64(a1, vld1q_u64(pa.add(1).cast::<u64>()), vld1q_u64(pb.add(1).cast::<u64>()));
+                                a2 = veor3q_u64(a2, vld1q_u64(pa.add(2).cast::<u64>()), vld1q_u64(pb.add(2).cast::<u64>()));
+                                a3 = veor3q_u64(a3, vld1q_u64(pa.add(3).cast::<u64>()), vld1q_u64(pb.add(3).cast::<u64>()));
+                                p += 2;
+                            }
+                            if p < parts.len() {
+                                let pa = parts[p].as_ptr().add(lo + i);
+                                a0 = veorq_u64(a0, vld1q_u64(pa.cast::<u64>()));
+                                a1 = veorq_u64(a1, vld1q_u64(pa.add(1).cast::<u64>()));
+                                a2 = veorq_u64(a2, vld1q_u64(pa.add(2).cast::<u64>()));
+                                a3 = veorq_u64(a3, vld1q_u64(pa.add(3).cast::<u64>()));
+                            }
+                            vst1q_u64(dptr.add(i).cast::<u64>(), a0);
+                            vst1q_u64(dptr.add(i + 1).cast::<u64>(), a1);
+                            vst1q_u64(dptr.add(i + 2).cast::<u64>(), a2);
+                            vst1q_u64(dptr.add(i + 3).cast::<u64>(), a3);
+                        }
+                        i += 4;
+                    }
+                    while i < n {
+                        let mut acc = parts[0][lo + i];
+                        for part in &parts[1..] {
+                            acc += part[lo + i];
+                        }
+                        dst[i] = acc;
+                        i += 1;
+                    }
+                    return;
+                }
                 dst.copy_from_slice(&parts[0][lo..lo + dst.len()]);
                 for part in &parts[1..] {
                     let src = &part[lo..lo + dst.len()];
