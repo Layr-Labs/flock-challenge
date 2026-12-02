@@ -3821,6 +3821,492 @@ unsafe fn r2_pair_fold_and_store_straight_off<const F7: bool, const CODE: usize,
     }
 }
 
+/// Single-block bounded-temporary 2-row fold through the 7-piece table:
+/// holds only the 2 output Q-regs and 2 scratch Q-regs (`t0`, `t1`), keeping
+/// lookup live ranges strictly bounded inside the 24-accumulator round-two loop.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn r2_fold_two_q7_bounded(
+    table7: *const u8,
+    r0: u64,
+    r1: u64,
+) -> (
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+) {
+    let (a0, a1): (
+        core::arch::aarch64::uint64x2_t,
+        core::arch::aarch64::uint64x2_t,
+    );
+    unsafe {
+        let p0 = table7;
+        let p1 = table7.add(FOLD7_BASES[1] * 16);
+        let p2 = table7.add(FOLD7_BASES[2] * 16);
+        let p3 = table7.add(FOLD7_BASES[3] * 16);
+        let p4 = table7.add(FOLD7_BASES[4] * 16);
+        let p5 = table7.add(FOLD7_BASES[5] * 16);
+        let p6 = table7.add(FOLD7_BASES[6] * 16);
+        core::arch::asm!(
+            "ubfiz {i0}, {r0}, #4, #10",
+            "ubfiz {i1}, {r1}, #4, #10",
+            "ldr   {a0:q}, [{p0}, {i0}]",
+            "ldr   {a1:q}, [{p0}, {i1}]",
+            "and   {i0}, {m}, {r0}, lsr #6",
+            "and   {i1}, {m}, {r0}, lsr #15",
+            "ldr   {t0:q}, [{p1}, {i0}]",
+            "ldr   {t1:q}, [{p2}, {i1}]",
+            "eor3  {a0:v}.16b, {a0:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r1}, lsr #6",
+            "and   {i1}, {m}, {r1}, lsr #15",
+            "ldr   {t0:q}, [{p1}, {i0}]",
+            "ldr   {t1:q}, [{p2}, {i1}]",
+            "eor3  {a1:v}.16b, {a1:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r0}, lsr #24",
+            "and   {i1}, {m}, {r0}, lsr #33",
+            "ldr   {t0:q}, [{p3}, {i0}]",
+            "ldr   {t1:q}, [{p4}, {i1}]",
+            "eor3  {a0:v}.16b, {a0:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r1}, lsr #24",
+            "and   {i1}, {m}, {r1}, lsr #33",
+            "ldr   {t0:q}, [{p3}, {i0}]",
+            "ldr   {t1:q}, [{p4}, {i1}]",
+            "eor3  {a1:v}.16b, {a1:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r0}, lsr #42",
+            "and   {i1}, {m}, {r0}, lsr #51",
+            "ldr   {t0:q}, [{p5}, {i0}]",
+            "ldr   {t1:q}, [{p6}, {i1}]",
+            "eor3  {a0:v}.16b, {a0:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r1}, lsr #42",
+            "and   {i1}, {m}, {r1}, lsr #51",
+            "ldr   {t0:q}, [{p5}, {i0}]",
+            "ldr   {t1:q}, [{p6}, {i1}]",
+            "eor3  {a1:v}.16b, {a1:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            p0 = in(reg) p0, p1 = in(reg) p1, p2 = in(reg) p2, p3 = in(reg) p3,
+            p4 = in(reg) p4, p5 = in(reg) p5, p6 = in(reg) p6,
+            m = in(reg) Q7_INDEX_MASK,
+            r0 = in(reg) r0, r1 = in(reg) r1,
+            i0 = out(reg) _, i1 = out(reg) _,
+            a0 = out(vreg) a0, a1 = out(vreg) a1,
+            t0 = out(vreg) _, t1 = out(vreg) _,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+    }
+    (a0, a1)
+}
+
+/// Single-block bounded-temporary 4-row fold through the 7-piece table:
+/// holds only the 4 output Q-regs and 2 scratch Q-regs (`t0`, `t1`).
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn r2_fold_four_q7_bounded(
+    table7: *const u8,
+    r0: u64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+) -> (
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+) {
+    let (a0, a1, a2, a3): (
+        core::arch::aarch64::uint64x2_t,
+        core::arch::aarch64::uint64x2_t,
+        core::arch::aarch64::uint64x2_t,
+        core::arch::aarch64::uint64x2_t,
+    );
+    unsafe {
+        let p0 = table7;
+        let p1 = table7.add(FOLD7_BASES[1] * 16);
+        let p2 = table7.add(FOLD7_BASES[2] * 16);
+        let p3 = table7.add(FOLD7_BASES[3] * 16);
+        let p4 = table7.add(FOLD7_BASES[4] * 16);
+        let p5 = table7.add(FOLD7_BASES[5] * 16);
+        let p6 = table7.add(FOLD7_BASES[6] * 16);
+        core::arch::asm!(
+            "ubfiz {i0}, {r0}, #4, #10",
+            "ubfiz {i1}, {r1}, #4, #10",
+            "ldr   {a0:q}, [{p0}, {i0}]",
+            "ldr   {a1:q}, [{p0}, {i1}]",
+            "ubfiz {i0}, {r2}, #4, #10",
+            "ubfiz {i1}, {r3}, #4, #10",
+            "ldr   {a2:q}, [{p0}, {i0}]",
+            "ldr   {a3:q}, [{p0}, {i1}]",
+            "and   {i0}, {m}, {r0}, lsr #6",
+            "and   {i1}, {m}, {r0}, lsr #15",
+            "ldr   {t0:q}, [{p1}, {i0}]",
+            "ldr   {t1:q}, [{p2}, {i1}]",
+            "eor3  {a0:v}.16b, {a0:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r1}, lsr #6",
+            "and   {i1}, {m}, {r1}, lsr #15",
+            "ldr   {t0:q}, [{p1}, {i0}]",
+            "ldr   {t1:q}, [{p2}, {i1}]",
+            "eor3  {a1:v}.16b, {a1:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r2}, lsr #6",
+            "and   {i1}, {m}, {r2}, lsr #15",
+            "ldr   {t0:q}, [{p1}, {i0}]",
+            "ldr   {t1:q}, [{p2}, {i1}]",
+            "eor3  {a2:v}.16b, {a2:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r3}, lsr #6",
+            "and   {i1}, {m}, {r3}, lsr #15",
+            "ldr   {t0:q}, [{p1}, {i0}]",
+            "ldr   {t1:q}, [{p2}, {i1}]",
+            "eor3  {a3:v}.16b, {a3:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r0}, lsr #24",
+            "and   {i1}, {m}, {r0}, lsr #33",
+            "ldr   {t0:q}, [{p3}, {i0}]",
+            "ldr   {t1:q}, [{p4}, {i1}]",
+            "eor3  {a0:v}.16b, {a0:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r1}, lsr #24",
+            "and   {i1}, {m}, {r1}, lsr #33",
+            "ldr   {t0:q}, [{p3}, {i0}]",
+            "ldr   {t1:q}, [{p4}, {i1}]",
+            "eor3  {a1:v}.16b, {a1:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r2}, lsr #24",
+            "and   {i1}, {m}, {r2}, lsr #33",
+            "ldr   {t0:q}, [{p3}, {i0}]",
+            "ldr   {t1:q}, [{p4}, {i1}]",
+            "eor3  {a2:v}.16b, {a2:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r3}, lsr #24",
+            "and   {i1}, {m}, {r3}, lsr #33",
+            "ldr   {t0:q}, [{p3}, {i0}]",
+            "ldr   {t1:q}, [{p4}, {i1}]",
+            "eor3  {a3:v}.16b, {a3:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r0}, lsr #42",
+            "and   {i1}, {m}, {r0}, lsr #51",
+            "ldr   {t0:q}, [{p5}, {i0}]",
+            "ldr   {t1:q}, [{p6}, {i1}]",
+            "eor3  {a0:v}.16b, {a0:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r1}, lsr #42",
+            "and   {i1}, {m}, {r1}, lsr #51",
+            "ldr   {t0:q}, [{p5}, {i0}]",
+            "ldr   {t1:q}, [{p6}, {i1}]",
+            "eor3  {a1:v}.16b, {a1:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r2}, lsr #42",
+            "and   {i1}, {m}, {r2}, lsr #51",
+            "ldr   {t0:q}, [{p5}, {i0}]",
+            "ldr   {t1:q}, [{p6}, {i1}]",
+            "eor3  {a2:v}.16b, {a2:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r3}, lsr #42",
+            "and   {i1}, {m}, {r3}, lsr #51",
+            "ldr   {t0:q}, [{p5}, {i0}]",
+            "ldr   {t1:q}, [{p6}, {i1}]",
+            "eor3  {a3:v}.16b, {a3:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            p0 = in(reg) p0, p1 = in(reg) p1, p2 = in(reg) p2, p3 = in(reg) p3,
+            p4 = in(reg) p4, p5 = in(reg) p5, p6 = in(reg) p6,
+            m = in(reg) Q7_INDEX_MASK,
+            r0 = in(reg) r0, r1 = in(reg) r1, r2 = in(reg) r2, r3 = in(reg) r3,
+            i0 = out(reg) _, i1 = out(reg) _,
+            a0 = out(vreg) a0, a1 = out(vreg) a1, a2 = out(vreg) a2, a3 = out(vreg) a3,
+            t0 = out(vreg) _, t1 = out(vreg) _,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+    }
+    (a0, a1, a2, a3)
+}
+
+/// Single-block bounded-temporary 2-row fold through the 8 byte-bank table:
+/// holds only the 2 output Q-regs and 2 scratch Q-regs (`t0`, `t1`).
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn r2_fold_two_q8_bounded(
+    table: *const u8,
+    r0: u64,
+    r1: u64,
+) -> (
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+) {
+    let (a0, a1): (
+        core::arch::aarch64::uint64x2_t,
+        core::arch::aarch64::uint64x2_t,
+    );
+    unsafe {
+        const S: usize = 256 * 16;
+        let p0 = table;
+        let p1 = table.add(S);
+        let p2 = table.add(2 * S);
+        let p3 = table.add(3 * S);
+        let p4 = table.add(4 * S);
+        let p5 = table.add(5 * S);
+        let p6 = table.add(6 * S);
+        let p7 = table.add(7 * S);
+        core::arch::asm!(
+            "ubfiz {i0}, {r0}, #4, #8",
+            "ubfiz {i1}, {r1}, #4, #8",
+            "ldr   {a0:q}, [{p0}, {i0}]",
+            "ldr   {a1:q}, [{p0}, {i1}]",
+            "and   {i0}, {m}, {r0}, lsr #4",
+            "and   {i1}, {m}, {r0}, lsr #12",
+            "ldr   {t0:q}, [{p1}, {i0}]",
+            "ldr   {t1:q}, [{p2}, {i1}]",
+            "eor3  {a0:v}.16b, {a0:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r1}, lsr #4",
+            "and   {i1}, {m}, {r1}, lsr #12",
+            "ldr   {t0:q}, [{p1}, {i0}]",
+            "ldr   {t1:q}, [{p2}, {i1}]",
+            "eor3  {a1:v}.16b, {a1:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r0}, lsr #20",
+            "and   {i1}, {m}, {r0}, lsr #28",
+            "ldr   {t0:q}, [{p3}, {i0}]",
+            "ldr   {t1:q}, [{p4}, {i1}]",
+            "eor3  {a0:v}.16b, {a0:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r1}, lsr #20",
+            "and   {i1}, {m}, {r1}, lsr #28",
+            "ldr   {t0:q}, [{p3}, {i0}]",
+            "ldr   {t1:q}, [{p4}, {i1}]",
+            "eor3  {a1:v}.16b, {a1:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r0}, lsr #36",
+            "and   {i1}, {m}, {r0}, lsr #44",
+            "ldr   {t0:q}, [{p5}, {i0}]",
+            "ldr   {t1:q}, [{p6}, {i1}]",
+            "eor3  {a0:v}.16b, {a0:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r1}, lsr #36",
+            "and   {i1}, {m}, {r1}, lsr #44",
+            "ldr   {t0:q}, [{p5}, {i0}]",
+            "ldr   {t1:q}, [{p6}, {i1}]",
+            "eor3  {a1:v}.16b, {a1:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r0}, lsr #52",
+            "and   {i1}, {m}, {r1}, lsr #52",
+            "ldr   {t0:q}, [{p7}, {i0}]",
+            "ldr   {t1:q}, [{p7}, {i1}]",
+            "eor   {a0:v}.16b, {a0:v}.16b, {t0:v}.16b",
+            "eor   {a1:v}.16b, {a1:v}.16b, {t1:v}.16b",
+            p0 = in(reg) p0, p1 = in(reg) p1, p2 = in(reg) p2, p3 = in(reg) p3,
+            p4 = in(reg) p4, p5 = in(reg) p5, p6 = in(reg) p6, p7 = in(reg) p7,
+            m = in(reg) Q_INDEX_MASK,
+            r0 = in(reg) r0, r1 = in(reg) r1,
+            i0 = out(reg) _, i1 = out(reg) _,
+            a0 = out(vreg) a0, a1 = out(vreg) a1,
+            t0 = out(vreg) _, t1 = out(vreg) _,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+    }
+    (a0, a1)
+}
+
+/// Single-block bounded-temporary 4-row fold through the 8 byte-bank table:
+/// holds only the 4 output Q-regs and 2 scratch Q-regs (`t0`, `t1`).
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn r2_fold_four_q8_bounded(
+    table: *const u8,
+    r0: u64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+) -> (
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+) {
+    let (a0, a1, a2, a3): (
+        core::arch::aarch64::uint64x2_t,
+        core::arch::aarch64::uint64x2_t,
+        core::arch::aarch64::uint64x2_t,
+        core::arch::aarch64::uint64x2_t,
+    );
+    unsafe {
+        const S: usize = 256 * 16;
+        let p0 = table;
+        let p1 = table.add(S);
+        let p2 = table.add(2 * S);
+        let p3 = table.add(3 * S);
+        let p4 = table.add(4 * S);
+        let p5 = table.add(5 * S);
+        let p6 = table.add(6 * S);
+        let p7 = table.add(7 * S);
+        core::arch::asm!(
+            "ubfiz {i0}, {r0}, #4, #8",
+            "ubfiz {i1}, {r1}, #4, #8",
+            "ldr   {a0:q}, [{p0}, {i0}]",
+            "ldr   {a1:q}, [{p0}, {i1}]",
+            "ubfiz {i0}, {r2}, #4, #8",
+            "ubfiz {i1}, {r3}, #4, #8",
+            "ldr   {a2:q}, [{p0}, {i0}]",
+            "ldr   {a3:q}, [{p0}, {i1}]",
+            "and   {i0}, {m}, {r0}, lsr #4",
+            "and   {i1}, {m}, {r0}, lsr #12",
+            "ldr   {t0:q}, [{p1}, {i0}]",
+            "ldr   {t1:q}, [{p2}, {i1}]",
+            "eor3  {a0:v}.16b, {a0:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r1}, lsr #4",
+            "and   {i1}, {m}, {r1}, lsr #12",
+            "ldr   {t0:q}, [{p1}, {i0}]",
+            "ldr   {t1:q}, [{p2}, {i1}]",
+            "eor3  {a1:v}.16b, {a1:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r2}, lsr #4",
+            "and   {i1}, {m}, {r2}, lsr #12",
+            "ldr   {t0:q}, [{p1}, {i0}]",
+            "ldr   {t1:q}, [{p2}, {i1}]",
+            "eor3  {a2:v}.16b, {a2:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r3}, lsr #4",
+            "and   {i1}, {m}, {r3}, lsr #12",
+            "ldr   {t0:q}, [{p1}, {i0}]",
+            "ldr   {t1:q}, [{p2}, {i1}]",
+            "eor3  {a3:v}.16b, {a3:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r0}, lsr #20",
+            "and   {i1}, {m}, {r0}, lsr #28",
+            "ldr   {t0:q}, [{p3}, {i0}]",
+            "ldr   {t1:q}, [{p4}, {i1}]",
+            "eor3  {a0:v}.16b, {a0:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r1}, lsr #20",
+            "and   {i1}, {m}, {r1}, lsr #28",
+            "ldr   {t0:q}, [{p3}, {i0}]",
+            "ldr   {t1:q}, [{p4}, {i1}]",
+            "eor3  {a1:v}.16b, {a1:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r2}, lsr #20",
+            "and   {i1}, {m}, {r2}, lsr #28",
+            "ldr   {t0:q}, [{p3}, {i0}]",
+            "ldr   {t1:q}, [{p4}, {i1}]",
+            "eor3  {a2:v}.16b, {a2:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r3}, lsr #20",
+            "and   {i1}, {m}, {r3}, lsr #28",
+            "ldr   {t0:q}, [{p3}, {i0}]",
+            "ldr   {t1:q}, [{p4}, {i1}]",
+            "eor3  {a3:v}.16b, {a3:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r0}, lsr #36",
+            "and   {i1}, {m}, {r0}, lsr #44",
+            "ldr   {t0:q}, [{p5}, {i0}]",
+            "ldr   {t1:q}, [{p6}, {i1}]",
+            "eor3  {a0:v}.16b, {a0:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r1}, lsr #36",
+            "and   {i1}, {m}, {r1}, lsr #44",
+            "ldr   {t0:q}, [{p5}, {i0}]",
+            "ldr   {t1:q}, [{p6}, {i1}]",
+            "eor3  {a1:v}.16b, {a1:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r2}, lsr #36",
+            "and   {i1}, {m}, {r2}, lsr #44",
+            "ldr   {t0:q}, [{p5}, {i0}]",
+            "ldr   {t1:q}, [{p6}, {i1}]",
+            "eor3  {a2:v}.16b, {a2:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r3}, lsr #36",
+            "and   {i1}, {m}, {r3}, lsr #44",
+            "ldr   {t0:q}, [{p5}, {i0}]",
+            "ldr   {t1:q}, [{p6}, {i1}]",
+            "eor3  {a3:v}.16b, {a3:v}.16b, {t0:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r0}, lsr #52",
+            "and   {i1}, {m}, {r1}, lsr #52",
+            "ldr   {t0:q}, [{p7}, {i0}]",
+            "ldr   {t1:q}, [{p7}, {i1}]",
+            "eor   {a0:v}.16b, {a0:v}.16b, {t0:v}.16b",
+            "eor   {a1:v}.16b, {a1:v}.16b, {t1:v}.16b",
+            "and   {i0}, {m}, {r2}, lsr #52",
+            "and   {i1}, {m}, {r3}, lsr #52",
+            "ldr   {t0:q}, [{p7}, {i0}]",
+            "ldr   {t1:q}, [{p7}, {i1}]",
+            "eor   {a2:v}.16b, {a2:v}.16b, {t0:v}.16b",
+            "eor   {a3:v}.16b, {a3:v}.16b, {t1:v}.16b",
+            p0 = in(reg) p0, p1 = in(reg) p1, p2 = in(reg) p2, p3 = in(reg) p3,
+            p4 = in(reg) p4, p5 = in(reg) p5, p6 = in(reg) p6, p7 = in(reg) p7,
+            m = in(reg) Q_INDEX_MASK,
+            r0 = in(reg) r0, r1 = in(reg) r1, r2 = in(reg) r2, r3 = in(reg) r3,
+            i0 = out(reg) _, i1 = out(reg) _,
+            a0 = out(vreg) a0, a1 = out(vreg) a1, a2 = out(vreg) a2, a3 = out(vreg) a3,
+            t0 = out(vreg) _, t1 = out(vreg) _,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+    }
+    (a0, a1, a2, a3)
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn r2_fold_two_rows_sel<const F7: bool, const BOUNDED: bool>(
+    table: *const u8,
+    r0: u64,
+    r1: u64,
+) -> (
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+) {
+    unsafe {
+        if BOUNDED {
+            if F7 { r2_fold_two_q7_bounded(table, r0, r1) } else { r2_fold_two_q8_bounded(table, r0, r1) }
+        } else {
+            fold_two_rows_g::<F7>(table, r0, r1)
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn r2_fold_four_rows_sel<const F7: bool, const BOUNDED: bool>(
+    table: *const u8,
+    r0: u64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+) -> (
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+) {
+    unsafe {
+        if BOUNDED {
+            if F7 {
+                r2_fold_four_q7_bounded(table, r0, r1, r2, r3)
+            } else {
+                r2_fold_four_q8_bounded(table, r0, r1, r2, r3)
+            }
+        } else {
+            fold_four_rows_g::<F7>(table, r0, r1, r2, r3)
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn r2_pair_fold_and_store_straight_off_b<
+    const F7: bool,
+    const BOUNDED: bool,
+    const CODE: usize,
+    const ANC: usize,
+>(
+    table_data: *const u8,
+    a_row: *const u8,
+    b_row: *const u8,
+    anchors: *mut F128,
+    deltas: *mut u8,
+) -> (
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+) {
+    unsafe {
+        let a0_code = u64::from_le(core::ptr::read_unaligned(a_row.add(CODE).cast::<u64>()));
+        let a1_code = u64::from_le(core::ptr::read_unaligned(a_row.add(CODE + 8).cast::<u64>()));
+        let b0_code = u64::from_le(core::ptr::read_unaligned(b_row.add(CODE).cast::<u64>()));
+        let b1_code = u64::from_le(core::ptr::read_unaligned(b_row.add(CODE + 8).cast::<u64>()));
+        let (a0, mut a1, b0, mut b1) =
+            r2_fold_four_rows_sel::<F7, BOUNDED>(table_data, a0_code, a1_code, b0_code, b1_code);
+        store_anchor_pair_nt_off::<ANC>(anchors, a0, b0);
+        store_delta_pair_gpr_nt_off::<CODE>(deltas, a0_code, a1_code, b0_code, b1_code);
+        if !BOUNDED {
+            core::arch::asm!(
+                "// {0} {1}",
+                inout(vreg) a1,
+                inout(vreg) b1,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        (a0, a1, b0, b1)
+    }
+}
+
+/// Kill switch: `FLOCK_NO_R2_BOUNDED_GATHER=1` disables the single-block
+/// 2-temporary bounded lookup helpers and `F7=true` streaming body in
+/// [`fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl`].
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+fn r2_bounded_gather_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_R2_BOUNDED_GATHER").is_none())
+}
+
 /// Persistent unreduced chunk accumulator for the ranked round-two walk
 /// (`FLOCK_NO_R2_RANKED_SPEC=1` restores the generic `xb_impl` path).
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
@@ -3854,30 +4340,55 @@ impl R2XbRankedAcc {
         lo_size: usize,
     ) {
         unsafe {
+            let bounded = r2_bounded_gather_enabled();
             if table7.is_null() {
                 if !r2_stream_acc_enabled() {
-                    fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<false, 0>(
+                    fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<false, 0, false>(
                         table_data, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size,
                         &mut self.sums, &mut self.head_ok,
                     );
                 } else if r2_p_opt_enabled() {
-                    fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<false, 2>(
+                    if bounded {
+                        fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<false, 2, true>(
+                            table_data, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size,
+                            &mut self.sums, &mut self.head_ok,
+                        );
+                    } else {
+                        fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<false, 2, false>(
+                            table_data, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size,
+                            &mut self.sums, &mut self.head_ok,
+                        );
+                    }
+                } else if bounded {
+                    fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<false, 1, true>(
                         table_data, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size,
                         &mut self.sums, &mut self.head_ok,
                     );
                 } else {
-                    fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<false, 1>(
+                    fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<false, 1, false>(
                         table_data, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size,
                         &mut self.sums, &mut self.head_ok,
                     );
                 }
             } else if r2_p_opt_enabled() {
-                fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<true, 2>(
+                if bounded {
+                    fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<true, 2, true>(
+                        table7, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size,
+                        &mut self.sums, &mut self.head_ok,
+                    );
+                } else {
+                    fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<true, 2, false>(
+                        table7, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size,
+                        &mut self.sums, &mut self.head_ok,
+                    );
+                }
+            } else if bounded && r2_stream_acc_enabled() {
+                fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<true, 1, true>(
                     table7, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size,
                     &mut self.sums, &mut self.head_ok,
                 );
             } else {
-                fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<true, 0>(
+                fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<true, 0, false>(
                     table7, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size,
                     &mut self.sums, &mut self.head_ok,
                 );
@@ -3973,6 +4484,7 @@ fn r2_p_opt_enabled() -> bool {
 unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
     const F7: bool,
     const MODE: u8,
+    const BOUNDED: bool,
 >(
     table_data: *const u8,
     a_packed: *const u8,
@@ -4137,7 +4649,7 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
                     if full_stream {
                         // Even group: stream r0 -> p1_even/pinf_even -> (a2,b2) -> w0/w3 -> (a3,b3) -> p1_odd/pinf_odd/w4/w5.
                         {
-                            let (a0, a1, b0, b1) = r2_pair_fold_and_store_straight_off::<F7, 0, 0>(
+                            let (a0, a1, b0, b1) = r2_pair_fold_and_store_straight_off_b::<F7, BOUNDED, 0, 0>(
                                 table_data, pa, pb, pn, pd,
                             );
                             let a0w = mul_xb_q(a0, $xb, k87);
@@ -4150,7 +4662,7 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
                             let b2_code = u64::from_le(core::ptr::read_unaligned(pb.add(16).cast::<u64>()));
                             let b3_code = u64::from_le(core::ptr::read_unaligned(pb.add(24).cast::<u64>()));
                             store_delta_pair_gpr_nt_off::<16>(pd, a2_code, a3_code, b2_code, b3_code);
-                            let (a2, b2) = fold_two_rows_g::<F7>(table_data, a2_code, b2_code);
+                            let (a2, b2) = r2_fold_two_rows_sel::<F7, BOUNDED>(table_data, a2_code, b2_code);
                             store_anchor_pair_nt_off::<32>(pn, a2, b2);
                             let a2w = mul_xb_q(a2, $xb, k87);
                             tri_acc_q(&mut w0, a2w, b2);
@@ -4158,7 +4670,7 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
                             let e_b = veorq_u64(b0, b2);
                             tri_acc_q(&mut w3, e_aw, e_b);
 
-                            let (a3, b3) = fold_two_rows_g::<F7>(table_data, a3_code, b3_code);
+                            let (a3, b3) = r2_fold_two_rows_sel::<F7, BOUNDED>(table_data, a3_code, b3_code);
                             let a3w = mul_xb_q(a3, $xb, k87);
                             tri_acc_q(&mut p1_odd, a3w, b3);
                             tri_acc_q(&mut pinf_odd, veorq_u64(a2w, a3w), veorq_u64(b2, b3));
@@ -4169,7 +4681,7 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
                         }
                         // Odd group: load (p0, p1) after r0, stream r1 as (a2,b2) -> (a3,b3).
                         {
-                            let (a0, a1, b0, b1) = r2_pair_fold_and_store_straight_off::<F7, 32, 64>(
+                            let (a0, a1, b0, b1) = r2_pair_fold_and_store_straight_off_b::<F7, BOUNDED, 32, 64>(
                                 table_data, pa, pb, pn, pd,
                             );
                             let (p0, p1) = (
@@ -4186,7 +4698,7 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
                             let b2_code = u64::from_le(core::ptr::read_unaligned(pb.add(48).cast::<u64>()));
                             let b3_code = u64::from_le(core::ptr::read_unaligned(pb.add(56).cast::<u64>()));
                             store_delta_pair_gpr_nt_off::<48>(pd, a2_code, a3_code, b2_code, b3_code);
-                            let (a2, b2) = fold_two_rows_g::<F7>(table_data, a2_code, b2_code);
+                            let (a2, b2) = r2_fold_two_rows_sel::<F7, BOUNDED>(table_data, a2_code, b2_code);
                             store_anchor_pair_nt_off::<96>(pn, a2, b2);
                             step_ptrs!($xb, $pr);
                             let a2w = mul_p86!(p0, p1, a2);
@@ -4195,7 +4707,7 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
                             let e_b = veorq_u64(b0, b2);
                             tri_acc_q(&mut w3, e_aw, e_b);
 
-                            let (a3, b3) = fold_two_rows_g::<F7>(table_data, a3_code, b3_code);
+                            let (a3, b3) = r2_fold_two_rows_sel::<F7, BOUNDED>(table_data, a3_code, b3_code);
                             let a3w = mul_p86!(p0, p1, a3);
                             tri_acc_q(&mut p1_odd, a3w, b3);
                             tri_acc_q(&mut pinf_odd, veorq_u64(a2w, a3w), veorq_u64(b2, b3));
