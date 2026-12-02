@@ -3692,6 +3692,16 @@ fn zc_ab_k7_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_K7").is_none())
 }
 
+/// Kill switch: `FLOCK_NO_AB_K7_B6=1` keeps `bank_bits = 7` (`128 KiB` banks +
+/// `32` k7 tables) instead of `bank_bits = 6` (`64 KiB` banks + `28 KiB` hot
+/// k7 table = `92 KiB <= 128 KiB` P-core L1D, `64` tables = `1.75 MiB` L2,
+/// half bank-finalize work).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn ab_k7_b6_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_K7_B6").is_none())
+}
+
 /// 7-bank twin of [`build_ab_eq_fold_tables`]: builds only banks `0..7`
 /// (`28 KiB` per `w`) because `convert[b] = x^b * convert[0]` lets the sweep
 /// evaluate a 14-row span as two 7-row halves bridged by one `mul_by_x7`.
@@ -4146,6 +4156,21 @@ fn finish_ab_eq_fold_banks(
             .try_into()
             .expect("ranked deferred fold has exactly 128 weights");
         crate::field::f128_slice::fold_bank_major_128x64_rows2(weights, banks, partial_ab);
+    } else if cfg!(all(target_arch = "aarch64", target_feature = "aes"))
+        && zc_ab_bank_deferred_enabled()
+        && eq_bot.len() == 64
+        && banks.len() == 64 * ELL
+    {
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        {
+            let weights: &[F128; 64] = eq_bot
+                .try_into()
+                .expect("64-bank deferred fold has exactly 64 weights");
+            // SAFETY: cfg gate supplies `aes` (PMULL) and `banks.len() == 64 * 64`.
+            unsafe {
+                kernels::aarch64::fold_bank_major_64x64_neon(weights, banks, partial_ab);
+            }
+        }
     } else {
         partial_ab.fill(F128::ZERO);
         for (bank, eq_bot_val) in banks.chunks_exact(ELL).zip(eq_bot) {
@@ -4572,7 +4597,7 @@ where
     let r_outer = &r[k_skip + N_INNER..];
     let n_hi = fold4_n_hi.min(r_outer.len());
     let n_lo = r_outer.len() - n_hi;
-    let bank_bits = fold.bank_bits(n_lo);
+    let mut bank_bits = fold.bank_bits(n_lo);
     let (within_outer_mask, b_med_counts) = build_b_med_counts(padding);
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     let k7_spec: Option<(usize, usize)> = if cfg!(target_feature = "aes")
@@ -4604,6 +4629,15 @@ where
     };
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     let k7_spec: Option<(usize, usize)> = None;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if k7_spec.is_some()
+        && matches!(fold, AbEqFold::On(None))
+        && ab_k7_b6_enabled()
+        && bank_bits == Some(7)
+        && n_lo == 12
+    {
+        bank_bits = Some(6);
+    }
     // GPU prefix arm (`FLOCK_NO_GPU_ZC_AB_COMPLETION` kills): submitted first
     // so the GPU starts while the CPU builds its tables. Folded drain only.
     let gpu_prefix = if bank_bits.is_some() && n_hi > 0 {
