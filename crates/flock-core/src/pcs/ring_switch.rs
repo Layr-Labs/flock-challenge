@@ -1792,45 +1792,42 @@ unsafe fn tensor_algebra_transpose_into_neon(
     use core::arch::aarch64::*;
     debug_assert_eq!(s_hat_v.len(), 1 << LOG_PACKING);
     unsafe {
-        let mut lo_tiles = [[vdupq_n_u8(0); 16]; 4];
-        let mut hi_tiles = [[vdupq_n_u8(0); 16]; 4];
-        let sp = s_hat_v.as_ptr();
-        for rg in 0..16 {
-            let p = sp.add(rg * 8);
-            let d0 = vld2q_u64(p.cast());
-            let d1 = vld2q_u64(p.add(2).cast());
-            let d2 = vld2q_u64(p.add(4).cast());
-            let d3 = vld2q_u64(p.add(6).cast());
-            let lr = crate::bits::transpose_8_row_pairs_to_regs(
-                vreinterpretq_u8_u64(d0.0),
-                vreinterpretq_u8_u64(d1.0),
-                vreinterpretq_u8_u64(d2.0),
-                vreinterpretq_u8_u64(d3.0),
-            );
-            let hr = crate::bits::transpose_8_row_pairs_to_regs(
-                vreinterpretq_u8_u64(d0.1),
-                vreinterpretq_u8_u64(d1.1),
-                vreinterpretq_u8_u64(d2.1),
-                vreinterpretq_u8_u64(d3.1),
-            );
-            for q in 0..4 {
-                lo_tiles[q][rg] = lr[q];
-                hi_tiles[q][rg] = hr[q];
+        // Transpose byte coordinates, keeping eight low row bitslices per byte.
+        let mut tiles = [[core::mem::MaybeUninit::uninit(); 8]; 16];
+        for low_row in 0..8 {
+            let mut rows = std::array::from_fn(|i| {
+                vld1q_u8(s_hat_v.as_ptr().add(8 * i + low_row).cast())
+            });
+            transpose_16x16_u8_neon(&mut rows);
+            for (tile, row) in tiles.iter_mut().zip(rows) {
+                tile[low_row].write(row);
             }
         }
-        for q in 0..4 {
-            transpose_16x16_u8_neon(&mut lo_tiles[q]);
-            for k in 0..16 {
-                vst1q_u8(dst_base.add((q * 16 + k) * stride).cast(), lo_tiles[q][k]);
+        // Exchange the remaining three bit coordinates inside every byte.
+        for (byte, tile) in tiles.iter().enumerate() {
+            // Every tile received all eight rows in the loop above.
+            let mut rows = tile.map(|row| row.assume_init());
+            for i in 0..4 {
+                let (a, b) = (rows[i], rows[i + 4]);
+                rows[i] = vsliq_n_u8::<4>(a, b);
+                rows[i + 4] = vsriq_n_u8::<4>(b, a);
             }
-        }
-        for q in 0..4 {
-            transpose_16x16_u8_neon(&mut hi_tiles[q]);
-            for k in 0..16 {
-                vst1q_u8(
-                    dst_base.add((64 + q * 16 + k) * stride).cast(),
-                    hi_tiles[q][k],
-                );
+            macro_rules! swap_bits {
+                ($gap:literal, $mask:literal) => {
+                    for block in rows.chunks_exact_mut(2 * $gap) {
+                        for i in 0..$gap {
+                            let (a, b) = (block[i], block[i + $gap]);
+                            let keep = vdupq_n_u8($mask);
+                            block[i] = vbslq_u8(keep, a, vshlq_n_u8::<$gap>(b));
+                            block[i + $gap] = vbslq_u8(keep, vshrq_n_u8::<$gap>(a), b);
+                        }
+                    }
+                };
+            }
+            swap_bits!(2, 0x33);
+            swap_bits!(1, 0x55);
+            for (bit, row) in rows.into_iter().enumerate() {
+                vst1q_u8(dst_base.add((byte * 8 + bit) * stride).cast(), row);
             }
         }
     }
