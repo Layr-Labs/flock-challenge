@@ -82,706 +82,6 @@ fn one_plus_scale(ntt: &AdditiveNttF128, log_d: usize, s: usize, query: usize) -
     val
 }
 
-#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-mod neon_c2 {
-    use super::{F128, ROW_HEAD};
-    use core::arch::aarch64::*;
-    use core::mem::transmute;
-    use crate::field::gf2_128::aarch64::{const_prep, mul_const_prep, mul_const_prep_xor};
-
-    #[derive(Clone, Copy)]
-    pub(super) struct Kara {
-        ll: uint64x2_t,
-        hh: uint64x2_t,
-        mm: uint64x2_t,
-    }
-
-    impl Kara {
-        #[inline(always)]
-        pub(super) unsafe fn zero() -> Self {
-            let z = unsafe { vdupq_n_u64(0) };
-            Self { ll: z, hh: z, mm: z }
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn xor3(a: uint64x2_t, b: uint64x2_t, c: uint64x2_t) -> uint64x2_t {
-        #[cfg(target_feature = "sha3")]
-        {
-            unsafe { veor3q_u64(a, b, c) }
-        }
-        #[cfg(not(target_feature = "sha3"))]
-        {
-            unsafe { veorq_u64(veorq_u64(a, b), c) }
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn fused_pmull_lo_acc(acc: uint64x2_t, a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-        let out: uint64x2_t;
-        unsafe {
-            core::arch::asm!(
-                "pmull {o:v}.1q, {a:v}.1d, {b:v}.1d",
-                "eor {o:v}.16b, {o:v}.16b, {c:v}.16b",
-                a = in(vreg) a,
-                b = in(vreg) b,
-                c = in(vreg) acc,
-                o = out(vreg) out,
-                options(pure, nomem, nostack, preserves_flags),
-            );
-        }
-        out
-    }
-
-    #[inline(always)]
-    unsafe fn fused_pmull_hi_acc(acc: uint64x2_t, a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-        let out: uint64x2_t;
-        unsafe {
-            core::arch::asm!(
-                "pmull2 {o:v}.1q, {a:v}.2d, {b:v}.2d",
-                "eor {o:v}.16b, {o:v}.16b, {c:v}.16b",
-                a = in(vreg) a,
-                b = in(vreg) b,
-                c = in(vreg) acc,
-                o = out(vreg) out,
-                options(pure, nomem, nostack, preserves_flags),
-            );
-        }
-        out
-    }
-
-    #[inline(always)]
-    unsafe fn fused_cross_acc(acc: uint64x2_t, a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-        let mut out = acc;
-        unsafe {
-            core::arch::asm!(
-                "pmull {p:v}.1q, {t:v}.1d, {b:v}.1d",
-                "eor {p:v}.16b, {p:v}.16b, {o:v}.16b",
-                "pmull2 {o:v}.1q, {t:v}.2d, {b:v}.2d",
-                "eor {o:v}.16b, {o:v}.16b, {p:v}.16b",
-                t = in(vreg) a,
-                b = in(vreg) b,
-                p = out(vreg) _,
-                o = inout(vreg) out,
-                options(pure, nomem, nostack, preserves_flags),
-            );
-        }
-        out
-    }
-
-    #[inline(always)]
-    unsafe fn load_pair(p: *const F128) -> (uint64x2_t, uint64x2_t) {
-        let x0: uint64x2_t;
-        let x1: uint64x2_t;
-        unsafe {
-            core::arch::asm!(
-                "ldp {x0:q}, {x1:q}, [{p}]",
-                p = in(reg) p,
-                x0 = out(vreg) x0,
-                x1 = out(vreg) x1,
-                options(pure, readonly, nostack, preserves_flags),
-            );
-        }
-        (x0, x1)
-    }
-
-    #[inline(always)]
-    unsafe fn load_pair_post(p: &mut *const F128) -> (uint64x2_t, uint64x2_t) {
-        let x0: uint64x2_t;
-        let x1: uint64x2_t;
-        unsafe {
-            core::arch::asm!(
-                "ldp {x0:q}, {x1:q}, [{p}], #32",
-                p = inout(reg) *p,
-                x0 = out(vreg) x0,
-                x1 = out(vreg) x1,
-                options(readonly, nostack, preserves_flags),
-            );
-        }
-        (x0, x1)
-    }
-
-    #[inline(always)]
-    unsafe fn load_triple_post(p: &mut *const F128) -> (uint64x2_t, uint64x2_t, uint64x2_t) {
-        let a: uint64x2_t;
-        let b: uint64x2_t;
-        let c: uint64x2_t;
-        unsafe {
-            core::arch::asm!(
-                "ldp {a:q}, {b:q}, [{p}], #48",
-                "ldr {c:q}, [{p}, #-16]",
-                p = inout(reg) *p,
-                a = out(vreg) a,
-                b = out(vreg) b,
-                c = out(vreg) c,
-                options(readonly, nostack, preserves_flags),
-            );
-        }
-        (a, b, c)
-    }
-
-    #[inline(always)]
-    unsafe fn kara_acc_two(
-        acc: &mut Kara,
-        x0: uint64x2_t,
-        x1: uint64x2_t,
-        w_lo: uint64x2_t,
-        w_hi: uint64x2_t,
-        w_mid: uint64x2_t,
-    ) {
-        unsafe {
-            let x_lo = vuzp1q_u64(x0, x1);
-            let x_hi = vuzp2q_u64(x0, x1);
-            let x_mid = veorq_u64(x_lo, x_hi);
-            acc.ll = fused_cross_acc(acc.ll, x_lo, w_lo);
-            acc.hh = fused_cross_acc(acc.hh, x_hi, w_hi);
-            acc.mm = fused_cross_acc(acc.mm, x_mid, w_mid);
-        }
-    }
-
-    #[inline(always)]
-    pub(super) unsafe fn kara_acc_pair(
-        acc0: &mut Kara,
-        acc1: &mut Kara,
-        a0: uint64x2_t,
-        b0: uint64x2_t,
-        a1: uint64x2_t,
-        b1: uint64x2_t,
-    ) {
-        unsafe {
-            let ma = veorq_u64(vuzp1q_u64(a0, a1), vuzp2q_u64(a0, a1));
-            let mb = veorq_u64(vuzp1q_u64(b0, b1), vuzp2q_u64(b0, b1));
-            acc0.ll = fused_pmull_lo_acc(acc0.ll, a0, b0);
-            acc0.hh = fused_pmull_hi_acc(acc0.hh, a0, b0);
-            acc0.mm = fused_pmull_lo_acc(acc0.mm, ma, mb);
-            acc1.ll = fused_pmull_lo_acc(acc1.ll, a1, b1);
-            acc1.hh = fused_pmull_hi_acc(acc1.hh, a1, b1);
-            acc1.mm = fused_pmull_hi_acc(acc1.mm, ma, mb);
-        }
-    }
-
-    #[inline(always)]
-    pub(super) unsafe fn reduce_kara_pair(first: Kara, second: Kara) -> [uint64x2_t; 2] {
-        unsafe {
-            let zero = vdupq_n_u64(0);
-            let c0 = xor3(first.mm, first.ll, first.hh);
-            let c1 = xor3(second.mm, second.ll, second.hh);
-            let fl = veorq_u64(first.ll, vextq_u64::<1>(zero, c0));
-            let fh = veorq_u64(first.hh, vextq_u64::<1>(c0, zero));
-            let sl = veorq_u64(second.ll, vextq_u64::<1>(zero, c1));
-            let sh = veorq_u64(second.hh, vextq_u64::<1>(c1, zero));
-
-            let r0 = vzip1q_u64(fl, sl);
-            let r1 = vzip2q_u64(fl, sl);
-            let r2 = vzip1q_u64(fh, sh);
-            let r3 = vzip2q_u64(fh, sh);
-
-            let ov = xor3(
-                vshrq_n_u64::<63>(r3),
-                vshrq_n_u64::<62>(r3),
-                vshrq_n_u64::<57>(r3),
-            );
-            let r2 = veorq_u64(r2, ov);
-            let s1_lo = vshlq_n_u64::<1>(r2);
-            let s1_hi = veorq_u64(vshlq_n_u64::<1>(r3), vshrq_n_u64::<63>(r2));
-            let s2_lo = vshlq_n_u64::<2>(r2);
-            let s2_hi = veorq_u64(vshlq_n_u64::<2>(r3), vshrq_n_u64::<62>(r2));
-            let s7_lo = vshlq_n_u64::<7>(r2);
-            let s7_hi = veorq_u64(vshlq_n_u64::<7>(r3), vshrq_n_u64::<57>(r2));
-            let t_lo = xor3(r2, s1_lo, veorq_u64(s2_lo, s7_lo));
-            let t_hi = xor3(r3, s1_hi, veorq_u64(s2_hi, s7_hi));
-            let out_lo = veorq_u64(r0, t_lo);
-            let out_hi = veorq_u64(r1, t_hi);
-            [vzip1q_u64(out_lo, out_hi), vzip2q_u64(out_lo, out_hi)]
-        }
-    }
-
-    #[inline(always)]
-    pub(super) unsafe fn mul_binius_q(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-        unsafe {
-            let c87 = vdupq_n_u64(0x87);
-            let a_sw = vextq_u64::<1>(a, a);
-            let t0: uint64x2_t;
-            let t2: uint64x2_t;
-            let t1a: uint64x2_t;
-            let t1b: uint64x2_t;
-            core::arch::asm!(
-                "pmull {t0:v}.1q, {a:v}.1d, {b:v}.1d",
-                "pmull2 {t2:v}.1q, {a:v}.2d, {b:v}.2d",
-                "pmull {t1a:v}.1q, {asw:v}.1d, {b:v}.1d",
-                "pmull2 {t1b:v}.1q, {asw:v}.2d, {b:v}.2d",
-                a = in(vreg) a,
-                asw = in(vreg) a_sw,
-                b = in(vreg) b,
-                t0 = out(vreg) t0,
-                t2 = out(vreg) t2,
-                t1a = out(vreg) t1a,
-                t1b = out(vreg) t1b,
-                options(pure, nomem, nostack, preserves_flags),
-            );
-            let s2 = xor3(t1a, t1b, vextq_u64::<1>(t0, t2));
-            let t1: uint64x2_t;
-            core::arch::asm!(
-                "pmull2 {o:v}.1q, {m:v}.2d, {c:v}.2d",
-                "eor {o:v}.16b, {o:v}.16b, {s:v}.16b",
-                m = in(vreg) t2,
-                c = in(vreg) c87,
-                s = in(vreg) s2,
-                o = out(vreg) t1,
-                options(pure, nomem, nostack, preserves_flags),
-            );
-            let s1 = vzip1q_u64(t0, t1);
-            let out: uint64x2_t;
-            core::arch::asm!(
-                "pmull2 {o:v}.1q, {m:v}.2d, {c:v}.2d",
-                "eor {o:v}.16b, {o:v}.16b, {s:v}.16b",
-                m = in(vreg) t1,
-                c = in(vreg) c87,
-                s = in(vreg) s1,
-                o = out(vreg) out,
-                options(pure, nomem, nostack, preserves_flags),
-            );
-            out
-        }
-    }
-
-    #[repr(C, align(16))]
-    pub(super) struct PrepTriples<const PAIRS: usize> {
-        triples: [[F128; 3]; PAIRS],
-    }
-
-    #[target_feature(enable = "aes")]
-    pub(super) unsafe fn prepare_triples<const PAIRS: usize>(weights: &[F128]) -> PrepTriples<PAIRS> {
-        debug_assert!(weights.len() >= 2 * PAIRS);
-        let mut triples = [[F128::ZERO; 3]; PAIRS];
-        unsafe {
-            let wp = weights.as_ptr();
-            for p in 0..PAIRS {
-                let (w0, w1) = load_pair(wp.add(2 * p));
-                let w_lo = vuzp1q_u64(w0, w1);
-                let w_hi = vuzp2q_u64(w0, w1);
-                let w_mid = veorq_u64(w_lo, w_hi);
-                triples[p][0] = transmute::<uint64x2_t, F128>(w_lo);
-                triples[p][1] = transmute::<uint64x2_t, F128>(w_hi);
-                triples[p][2] = transmute::<uint64x2_t, F128>(w_mid);
-            }
-        }
-        PrepTriples { triples }
-    }
-
-    #[inline]
-    #[target_feature(enable = "aes")]
-    pub(super) unsafe fn fold_quad64(
-        prep: &PrepTriples<32>,
-        r0: &[F128],
-        r1: &[F128],
-        r2: &[F128],
-        r3: &[F128],
-        shared_tail: bool,
-    ) -> [F128; 4] {
-        debug_assert!(r0.len() >= 64 && r1.len() >= 64 && r2.len() >= 64 && r3.len() >= 64);
-        let s01 = shared_tail && r0[ROW_HEAD..] == r1[ROW_HEAD..];
-        let s23 = shared_tail && r2[ROW_HEAD..] == r3[ROW_HEAD..];
-        let both_shared = s01 && s23;
-        if super::super::pcs_slice4_enabled() {
-            return unsafe { fold_quad64_post(prep, r0, r1, r2, r3, both_shared) };
-        }
-        unsafe {
-            let mut acc = [Kara::zero(); 4];
-            let mut wp = prep.triples.as_ptr().cast::<F128>();
-            let mut p0 = r0.as_ptr();
-            let mut p1 = r1.as_ptr();
-            let mut p2 = r2.as_ptr();
-            let mut p3 = r3.as_ptr();
-            let end = if both_shared { 58usize } else { 64usize };
-            let mut bank = 0usize;
-            while bank < end {
-                let (w_lo, w_hi) = load_pair(wp);
-                let w_mid = vld1q_u64(wp.add(2).cast::<u64>());
-                let (a0, a1) = load_pair(p0);
-                kara_acc_two(&mut acc[0], a0, a1, w_lo, w_hi, w_mid);
-                let (b0, b1) = load_pair(p1);
-                kara_acc_two(&mut acc[1], b0, b1, w_lo, w_hi, w_mid);
-                let (c0, c1) = load_pair(p2);
-                kara_acc_two(&mut acc[2], c0, c1, w_lo, w_hi, w_mid);
-                let (d0, d1) = load_pair(p3);
-                kara_acc_two(&mut acc[3], d0, d1, w_lo, w_hi, w_mid);
-                wp = wp.add(3);
-                p0 = p0.add(2);
-                p1 = p1.add(2);
-                p2 = p2.add(2);
-                p3 = p3.add(2);
-                bank += 2;
-            }
-            if both_shared {
-                let mut t01 = Kara::zero();
-                let mut t23 = Kara::zero();
-                for _ in 0..3 {
-                    let (w_lo, w_hi) = load_pair(wp);
-                    let w_mid = vld1q_u64(wp.add(2).cast::<u64>());
-                    let (a0, a1) = load_pair(p0);
-                    kara_acc_two(&mut t01, a0, a1, w_lo, w_hi, w_mid);
-                    let (c0, c1) = load_pair(p2);
-                    kara_acc_two(&mut t23, c0, c1, w_lo, w_hi, w_mid);
-                    wp = wp.add(3);
-                    p0 = p0.add(2);
-                    p2 = p2.add(2);
-                }
-                acc[0].ll = veorq_u64(acc[0].ll, t01.ll);
-                acc[0].hh = veorq_u64(acc[0].hh, t01.hh);
-                acc[0].mm = veorq_u64(acc[0].mm, t01.mm);
-                acc[1].ll = veorq_u64(acc[1].ll, t01.ll);
-                acc[1].hh = veorq_u64(acc[1].hh, t01.hh);
-                acc[1].mm = veorq_u64(acc[1].mm, t01.mm);
-                acc[2].ll = veorq_u64(acc[2].ll, t23.ll);
-                acc[2].hh = veorq_u64(acc[2].hh, t23.hh);
-                acc[2].mm = veorq_u64(acc[2].mm, t23.mm);
-                acc[3].ll = veorq_u64(acc[3].ll, t23.ll);
-                acc[3].hh = veorq_u64(acc[3].hh, t23.hh);
-                acc[3].mm = veorq_u64(acc[3].mm, t23.mm);
-            }
-            let lo = reduce_kara_pair(acc[0], acc[1]);
-            let hi = reduce_kara_pair(acc[2], acc[3]);
-            [
-                transmute::<uint64x2_t, F128>(lo[0]),
-                transmute::<uint64x2_t, F128>(lo[1]),
-                transmute::<uint64x2_t, F128>(hi[0]),
-                transmute::<uint64x2_t, F128>(hi[1]),
-            ]
-        }
-    }
-
-    #[inline]
-    #[target_feature(enable = "aes")]
-    pub(super) unsafe fn fold_quad8(
-        prep: &PrepTriples<4>,
-        r0: &[F128],
-        r1: &[F128],
-        r2: &[F128],
-        r3: &[F128],
-    ) -> [F128; 4] {
-        debug_assert!(r0.len() >= 8 && r1.len() >= 8 && r2.len() >= 8 && r3.len() >= 8);
-        unsafe {
-            let mut acc = [Kara::zero(); 4];
-            let mut wp = prep.triples.as_ptr().cast::<F128>();
-            let mut p0 = r0.as_ptr();
-            let mut p1 = r1.as_ptr();
-            let mut p2 = r2.as_ptr();
-            let mut p3 = r3.as_ptr();
-            for _ in 0..4 {
-                let (w_lo, w_hi) = load_pair(wp);
-                let w_mid = vld1q_u64(wp.add(2).cast::<u64>());
-                let (a0, a1) = load_pair(p0);
-                kara_acc_two(&mut acc[0], a0, a1, w_lo, w_hi, w_mid);
-                let (b0, b1) = load_pair(p1);
-                kara_acc_two(&mut acc[1], b0, b1, w_lo, w_hi, w_mid);
-                let (c0, c1) = load_pair(p2);
-                kara_acc_two(&mut acc[2], c0, c1, w_lo, w_hi, w_mid);
-                let (d0, d1) = load_pair(p3);
-                kara_acc_two(&mut acc[3], d0, d1, w_lo, w_hi, w_mid);
-                wp = wp.add(3);
-                p0 = p0.add(2);
-                p1 = p1.add(2);
-                p2 = p2.add(2);
-                p3 = p3.add(2);
-            }
-            let lo = reduce_kara_pair(acc[0], acc[1]);
-            let hi = reduce_kara_pair(acc[2], acc[3]);
-            [
-                transmute::<uint64x2_t, F128>(lo[0]),
-                transmute::<uint64x2_t, F128>(lo[1]),
-                transmute::<uint64x2_t, F128>(hi[0]),
-                transmute::<uint64x2_t, F128>(hi[1]),
-            ]
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn dot2_prep_q(local: &[F128], triples: &[[uint64x2_t; 3]], half: usize) -> [uint64x2_t; 2] {
-        debug_assert_eq!(local.len(), 2 * half);
-        debug_assert_eq!(triples.len() * 2, half);
-        unsafe {
-            let mut a0 = Kara::zero();
-            let mut a1 = Kara::zero();
-            let mut p0 = local.as_ptr();
-            let mut p1 = local.as_ptr().add(half);
-            for &[w_lo, w_hi, w_mid] in triples {
-                let (x0, x1) = load_pair(p0);
-                kara_acc_two(&mut a0, x0, x1, w_lo, w_hi, w_mid);
-                let (y0, y1) = load_pair(p1);
-                kara_acc_two(&mut a1, y0, y1, w_lo, w_hi, w_mid);
-                p0 = p0.add(2);
-                p1 = p1.add(2);
-            }
-            reduce_kara_pair(a0, a1)
-        }
-    }
-
-    #[target_feature(enable = "aes")]
-    pub(super) unsafe fn message_depth0(
-        stages: &[[F128; 30]],
-        w0_pows: &[F128],
-        w2_pows: &[F128],
-    ) -> (F128, F128) {
-        unsafe {
-            let mut u0 = Kara::zero();
-            let mut u2 = Kara::zero();
-            for ((stage, &c0), &c2) in stages.iter().zip(w0_pows).zip(w2_pows) {
-                let f0 = transmute::<F128, uint64x2_t>(stage[0]);
-                let f1 = transmute::<F128, uint64x2_t>(stage[1]);
-                let c0q = transmute::<F128, uint64x2_t>(c0);
-                let c2q = transmute::<F128, uint64x2_t>(c2);
-                kara_acc_pair(&mut u0, &mut u2, c0q, f0, c2q, veorq_u64(f0, f1));
-            }
-            let r = reduce_kara_pair(u0, u2);
-            (transmute::<uint64x2_t, F128>(r[0]), transmute::<uint64x2_t, F128>(r[1]))
-        }
-    }
-
-    #[target_feature(enable = "aes")]
-    pub(super) unsafe fn message_step(
-        stages: &[[F128; 30]],
-        scales: &[[F128; 4]],
-        w0_pows: &mut [F128],
-        w2_pows: &mut [F128],
-        eq_weights: &[F128],
-        r_prev: F128,
-        k: usize,
-    ) -> (F128, F128) {
-        let size = 1usize << k;
-        let half = size / 2;
-        debug_assert!(matches!(half, 2 | 4 | 8));
-        let n_pairs = half / 2;
-        unsafe {
-            let z = vdupq_n_u64(0);
-            let mut triples = [[z; 3]; 4];
-            for p in 0..n_pairs {
-                let (w0, w1) = load_pair(eq_weights.as_ptr().add(2 * p));
-                let w_lo = vuzp1q_u64(w0, w1);
-                let w_hi = vuzp2q_u64(w0, w1);
-                triples[p] = [w_lo, w_hi, veorq_u64(w_lo, w_hi)];
-            }
-            let p_r = const_prep(transmute::<F128, uint64x2_t>(r_prev));
-            let mut u0 = Kara::zero();
-            let mut u2 = Kara::zero();
-            let off = size - 2;
-            for (((stage, qscales), w0), w2) in stages
-                .iter()
-                .zip(scales)
-                .zip(w0_pows.iter_mut())
-                .zip(w2_pows.iter_mut())
-            {
-                let [f0, f1] = dot2_prep_q(&stage[off..off + size], &triples[..n_pairs], half);
-                let c0 = mul_const_prep_xor(
-                    p_r,
-                    transmute::<F128, uint64x2_t>(*w2),
-                    transmute::<F128, uint64x2_t>(*w0),
-                );
-                let c2 = mul_binius_q(c0, transmute::<F128, uint64x2_t>(qscales[k - 1]));
-                *w0 = transmute::<uint64x2_t, F128>(c0);
-                *w2 = transmute::<uint64x2_t, F128>(c2);
-                kara_acc_pair(&mut u0, &mut u2, c0, f0, c2, veorq_u64(f0, f1));
-            }
-            let r = reduce_kara_pair(u0, u2);
-            (transmute::<uint64x2_t, F128>(r[0]), transmute::<uint64x2_t, F128>(r[1]))
-        }
-    }
-
-    #[inline(never)]
-    #[target_feature(enable = "aes")]
-    unsafe fn fold_quad64_post(
-        prep: &PrepTriples<32>,
-        r0: &[F128],
-        r1: &[F128],
-        r2: &[F128],
-        r3: &[F128],
-        both_shared: bool,
-    ) -> [F128; 4] {
-        unsafe {
-            let mut acc = [Kara::zero(); 4];
-            let mut wp = prep.triples.as_ptr().cast::<F128>();
-            let mut p0 = r0.as_ptr();
-            let mut p1 = r1.as_ptr();
-            let mut p2 = r2.as_ptr();
-            let mut p3 = r3.as_ptr();
-            let mut rem = if both_shared { 29usize } else { 32usize };
-            while rem != 0 {
-                let (w_lo, w_hi, w_mid) = load_triple_post(&mut wp);
-                let (a0, a1) = load_pair_post(&mut p0);
-                kara_acc_two(&mut acc[0], a0, a1, w_lo, w_hi, w_mid);
-                let (b0, b1) = load_pair_post(&mut p1);
-                kara_acc_two(&mut acc[1], b0, b1, w_lo, w_hi, w_mid);
-                let (c0, c1) = load_pair_post(&mut p2);
-                kara_acc_two(&mut acc[2], c0, c1, w_lo, w_hi, w_mid);
-                let (d0, d1) = load_pair_post(&mut p3);
-                kara_acc_two(&mut acc[3], d0, d1, w_lo, w_hi, w_mid);
-                rem -= 1;
-            }
-            if both_shared {
-                let mut t01 = Kara::zero();
-                let mut t23 = Kara::zero();
-                let mut tail = 3usize;
-                core::arch::asm!(
-                    "/* {0} */",
-                    inout(reg) tail,
-                    options(pure, nomem, nostack, preserves_flags),
-                );
-                while tail != 0 {
-                    let (w_lo, w_hi, w_mid) = load_triple_post(&mut wp);
-                    let (a0, a1) = load_pair_post(&mut p0);
-                    kara_acc_two(&mut t01, a0, a1, w_lo, w_hi, w_mid);
-                    let (c0, c1) = load_pair_post(&mut p2);
-                    kara_acc_two(&mut t23, c0, c1, w_lo, w_hi, w_mid);
-                    tail -= 1;
-                }
-                acc[0].ll = veorq_u64(acc[0].ll, t01.ll);
-                acc[0].hh = veorq_u64(acc[0].hh, t01.hh);
-                acc[0].mm = veorq_u64(acc[0].mm, t01.mm);
-                acc[1].ll = veorq_u64(acc[1].ll, t01.ll);
-                acc[1].hh = veorq_u64(acc[1].hh, t01.hh);
-                acc[1].mm = veorq_u64(acc[1].mm, t01.mm);
-                acc[2].ll = veorq_u64(acc[2].ll, t23.ll);
-                acc[2].hh = veorq_u64(acc[2].hh, t23.hh);
-                acc[2].mm = veorq_u64(acc[2].mm, t23.mm);
-                acc[3].ll = veorq_u64(acc[3].ll, t23.ll);
-                acc[3].hh = veorq_u64(acc[3].hh, t23.hh);
-                acc[3].mm = veorq_u64(acc[3].mm, t23.mm);
-            }
-            let lo = reduce_kara_pair(acc[0], acc[1]);
-            let hi = reduce_kara_pair(acc[2], acc[3]);
-            [
-                transmute::<uint64x2_t, F128>(lo[0]),
-                transmute::<uint64x2_t, F128>(lo[1]),
-                transmute::<uint64x2_t, F128>(hi[0]),
-                transmute::<uint64x2_t, F128>(hi[1]),
-            ]
-        }
-    }
-
-    /// Pure-NEON in-register inverse local NTT + stage capture for `cache_len == 16`
-    /// (`inv_layers == 4`, depth 3) or `cache_len == 8` (`inv_layers == 3`, depth 2).
-    /// Eliminates scalar `mul` at `half == 1` and intermediate `cache` stack reloads.
-    #[target_feature(enable = "aes")]
-    pub(super) unsafe fn invert_local_staged_neon(
-        ntt: &super::AdditiveNttF128,
-        log_d: usize,
-        inv_layers: usize,
-        cache_len: usize,
-        base: usize,
-        qoff: usize,
-        cache: &[F128; 16],
-    ) -> [F128; 30] {
-        debug_assert!(cache_len == 16 || cache_len == 8);
-        debug_assert_eq!(cache_len, 1usize << inv_layers);
-        let mut stages = [F128::ZERO; 30];
-        unsafe {
-            let mut v = [vdupq_n_u64(0); 16];
-            let cp = cache.as_ptr();
-            for i in 0..cache_len {
-                v[i] = vld1q_u64(cp.add(i).cast::<u64>());
-            }
-            // Stage 0: size = 2, half = 1, layer = log_d - 1
-            let layer0 = log_d - 1;
-            let mut off = 0usize;
-            while off < cache_len {
-                let tw = transmute::<F128, uint64x2_t>(ntt.twiddle(layer0, (base + off) >> 1));
-                let y0 = v[off];
-                let d = veorq_u64(y0, v[off + 1]);
-                v[off] = veorq_u64(y0, mul_binius_q(d, tw));
-                v[off + 1] = d;
-                off += 2;
-            }
-            let s0 = qoff & !1;
-            stages[0] = transmute::<uint64x2_t, F128>(v[s0]);
-            stages[1] = transmute::<uint64x2_t, F128>(v[s0 + 1]);
-
-            // Stage 1: size = 4, half = 2, layer = log_d - 2
-            let layer1 = log_d - 2;
-            let mut off = 0usize;
-            while off < cache_len {
-                let p = const_prep(transmute::<F128, uint64x2_t>(
-                    ntt.twiddle(layer1, (base + off) >> 2),
-                ));
-                let d0 = veorq_u64(v[off], v[off + 2]);
-                let d1 = veorq_u64(v[off + 1], v[off + 3]);
-                v[off] = mul_const_prep_xor(p, d0, v[off]);
-                v[off + 1] = mul_const_prep_xor(p, d1, v[off + 1]);
-                v[off + 2] = d0;
-                v[off + 3] = d1;
-                off += 4;
-            }
-            let s1 = qoff & !3;
-            for j in 0..4 {
-                stages[2 + j] = transmute::<uint64x2_t, F128>(v[s1 + j]);
-            }
-
-            // Stage 2: size = 8, half = 4, layer = log_d - 3
-            let layer2 = log_d - 3;
-            let mut off = 0usize;
-            while off < cache_len {
-                let p = const_prep(transmute::<F128, uint64x2_t>(
-                    ntt.twiddle(layer2, (base + off) >> 3),
-                ));
-                for j in 0..4 {
-                    let y0 = v[off + j];
-                    let d = veorq_u64(y0, v[off + 4 + j]);
-                    v[off + j] = mul_const_prep_xor(p, d, y0);
-                    v[off + 4 + j] = d;
-                }
-                off += 8;
-            }
-            let s2 = qoff & !7;
-            for j in 0..8 {
-                stages[6 + j] = transmute::<uint64x2_t, F128>(v[s2 + j]);
-            }
-
-            if inv_layers == 4 {
-                // Stage 3: size = 16, half = 8, layer = log_d - 4
-                let layer3 = log_d - 4;
-                let p = const_prep(transmute::<F128, uint64x2_t>(
-                    ntt.twiddle(layer3, base >> 4),
-                ));
-                for j in 0..8 {
-                    let y0 = v[j];
-                    let d = veorq_u64(y0, v[8 + j]);
-                    v[j] = mul_const_prep_xor(p, d, y0);
-                    v[8 + j] = d;
-                }
-                for j in 0..16 {
-                    stages[14 + j] = transmute::<uint64x2_t, F128>(v[j]);
-                }
-            }
-        }
-        stages
-    }
-
-    #[target_feature(enable = "aes")]
-    pub(super) unsafe fn scale_dual(
-        weights: &mut [F128],
-        w0_pows: &mut [F128],
-        w2_pows: &mut [F128],
-        scales: &[[F128; 4]],
-        beta: F128,
-    ) {
-        unsafe {
-            let p_beta = const_prep(transmute::<F128, uint64x2_t>(beta));
-            for (((w, w0), w2), qscales) in weights
-                .iter_mut()
-                .zip(w0_pows.iter_mut())
-                .zip(w2_pows.iter_mut())
-                .zip(scales)
-            {
-                let nw = mul_const_prep(p_beta, transmute::<F128, uint64x2_t>(*w));
-                let nw2 = mul_binius_q(nw, transmute::<F128, uint64x2_t>(qscales[0]));
-                let nw_f = transmute::<uint64x2_t, F128>(nw);
-                *w = nw_f;
-                *w0 = nw_f;
-                *w2 = transmute::<uint64x2_t, F128>(nw2);
-            }
-        }
-    }
-}
-
 #[inline]
 fn invert_local_staged(
     ntt: &AdditiveNttF128,
@@ -792,48 +92,12 @@ fn invert_local_staged(
     qoff: usize,
     cache: &mut [F128; 16],
 ) -> [F128; 30] {
-    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-    if super::pcs_slice4_enabled()
-        && super::pcs_c2_neon_enabled()
-        && ((inv_layers == 4 && cache_len == 16) || (inv_layers == 3 && cache_len == 8))
-    {
-        return unsafe {
-            neon_c2::invert_local_staged_neon(ntt, log_d, inv_layers, cache_len, base, qoff, cache)
-        };
-    }
-    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-    let use_neon = super::pcs_c2_neon_enabled();
     let mut stages = [F128::ZERO; 30];
     for (stage, layer) in ((log_d - inv_layers)..log_d).rev().enumerate() {
         let size = 1usize << (log_d - layer);
         let half = size / 2;
         for off in (0..cache_len).step_by(size) {
             let twiddle = ntt.twiddle(layer, (base + off) / size);
-            #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-            if use_neon && half >= 2 {
-                use core::arch::aarch64::{uint64x2_t, veorq_u64, vld1q_u64, vst1q_u64};
-                use crate::field::gf2_128::aarch64::{const_prep, mul_const_prep_xor};
-                // SAFETY: `off + 2 * half <= cache_len <= 16` and `half` is a multiple of 2.
-                unsafe {
-                    let p = const_prep(core::mem::transmute::<F128, uint64x2_t>(twiddle));
-                    let cp = cache.as_mut_ptr().add(off);
-                    let mut j = 0usize;
-                    while j < half {
-                        let y0a = vld1q_u64(cp.add(j).cast::<u64>());
-                        let y0b = vld1q_u64(cp.add(j + 1).cast::<u64>());
-                        let y1a = vld1q_u64(cp.add(half + j).cast::<u64>());
-                        let y1b = vld1q_u64(cp.add(half + j + 1).cast::<u64>());
-                        let va = veorq_u64(y0a, y1a);
-                        let vb = veorq_u64(y0b, y1b);
-                        vst1q_u64(cp.add(j).cast::<u64>(), mul_const_prep_xor(p, va, y0a));
-                        vst1q_u64(cp.add(j + 1).cast::<u64>(), mul_const_prep_xor(p, vb, y0b));
-                        vst1q_u64(cp.add(half + j).cast::<u64>(), va);
-                        vst1q_u64(cp.add(half + j + 1).cast::<u64>(), vb);
-                        j += 2;
-                    }
-                }
-                continue;
-            }
             for j in 0..half {
                 let y0 = cache[off + j];
                 let v = y0 + cache[off + half + j];
@@ -965,97 +229,25 @@ impl Dual {
         let mask = cache_len - 1;
         let inv_layers = depth + 1;
         let lane_weights = build_eq_table(lane_challenges);
-        #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-        let use_c2_neon = super::pcs_c2_neon_enabled();
-        #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-        let quad_prep64 = if use_c2_neon
-            && lane_weights.len() == 64
-            && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_C2_PREP64").is_none())
-        {
-            Some(unsafe { neon_c2::prepare_triples::<32>(&lane_weights) })
-        } else {
-            None
-        };
-        #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-        let quad_prep8 = if use_c2_neon && lane_weights.len() == 8 {
-            Some(unsafe { neon_c2::prepare_triples::<4>(&lane_weights) })
-        } else {
-            None
-        };
         #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
         let prep64 = if lane_weights.len() == 64
             && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_C2_PREP64").is_none())
         {
-            #[cfg(target_endian = "little")]
-            let need_legacy = quad_prep64.is_none();
-            #[cfg(not(target_endian = "little"))]
-            let need_legacy = true;
-            if need_legacy {
-                Some(crate::field::f128_slice::prepare_fold_weight_64(
-                    lane_weights.as_slice().try_into().unwrap(),
-                ))
-            } else {
-                None
-            }
+            Some(crate::field::f128_slice::prepare_fold_weight_64(
+                lane_weights.as_slice().try_into().unwrap(),
+            ))
         } else {
             None
         };
-        let shared_tail_on = c2_shared_tail_enabled();
         let dot_pair = |a: &[F128], b: &[F128]| -> [F128; 2] {
             #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
             if let Some(ref prep) = prep64 {
                 if a.len() == 64 && b.len() == 64 {
-                    let shared = shared_tail_on && a[ROW_HEAD..] == b[ROW_HEAD..];
+                    let shared = c2_shared_tail_enabled() && a[ROW_HEAD..] == b[ROW_HEAD..];
                     return crate::field::f128_slice::fold_pair64_prep64(prep, a, b, shared);
                 }
             }
             row_dot_pair(a, b, &lane_weights)
-        };
-        let fill_cache = |base: usize, cache: &mut [F128; 16]| {
-            #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-            if let Some(ref prep) = quad_prep64 {
-                for j in (0..cache_len).step_by(4) {
-                    let r0 = row(base + j);
-                    let r1 = row(base + j + 1);
-                    let r2 = row(base + j + 2);
-                    let r3 = row(base + j + 3);
-                    if r0.len() == 64 && r1.len() == 64 && r2.len() == 64 && r3.len() == 64 {
-                        let [c0, c1, c2, c3] =
-                            unsafe { neon_c2::fold_quad64(prep, r0, r1, r2, r3, shared_tail_on) };
-                        cache[j] = c0;
-                        cache[j + 1] = c1;
-                        cache[j + 2] = c2;
-                        cache[j + 3] = c3;
-                    } else {
-                        [cache[j], cache[j + 1]] = dot_pair(r0, r1);
-                        [cache[j + 2], cache[j + 3]] = dot_pair(r2, r3);
-                    }
-                }
-                return;
-            }
-            #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-            if let Some(ref prep) = quad_prep8 {
-                for j in (0..cache_len).step_by(4) {
-                    let r0 = row(base + j);
-                    let r1 = row(base + j + 1);
-                    let r2 = row(base + j + 2);
-                    let r3 = row(base + j + 3);
-                    if r0.len() == 8 && r1.len() == 8 && r2.len() == 8 && r3.len() == 8 {
-                        let [c0, c1, c2, c3] = unsafe { neon_c2::fold_quad8(prep, r0, r1, r2, r3) };
-                        cache[j] = c0;
-                        cache[j + 1] = c1;
-                        cache[j + 2] = c2;
-                        cache[j + 3] = c3;
-                    } else {
-                        [cache[j], cache[j + 1]] = dot_pair(r0, r1);
-                        [cache[j + 2], cache[j + 3]] = dot_pair(r2, r3);
-                    }
-                }
-                return;
-            }
-            for j in (0..cache_len).step_by(2) {
-                [cache[j], cache[j + 1]] = dot_pair(row(base + j), row(base + j + 1));
-            }
         };
         let weights: Vec<F128> = if queries.is_empty() {
             Vec::new()
@@ -1077,15 +269,8 @@ impl Dual {
         } else {
             1024
         };
-        let slice4_on = super::pcs_slice4_enabled();
-        let use_par = if slice4_on && lane_weights.len() <= 8 && n_queries <= 64 {
-            false
-        } else {
-            n_queries * lane_weights.len() >= par_floor
-        };
-        let enforced = if use_par {
+        let enforced = if n_queries * lane_weights.len() >= par_floor {
             use rayon::prelude::*;
-            let min_len = if slice4_on { 16 } else { 1 };
             queries
                 .par_iter()
                 .zip(&weights)
@@ -1093,12 +278,13 @@ impl Dual {
                 .zip(scales.par_iter_mut())
                 .zip(positions.par_iter_mut())
                 .zip(w2_pows.par_iter_mut())
-                .with_min_len(min_len)
                 .map(|(((((&q, &w), stage_out), scale_out), pos_out), w2_out)| {
                     let base = q & !mask;
                     let qoff = q - base;
                     let mut cache = [F128::ZERO; 16];
-                    fill_cache(base, &mut cache);
+                    for j in (0..cache_len).step_by(2) {
+                        [cache[j], cache[j + 1]] = dot_pair(row(base + j), row(base + j + 1));
+                    }
                     let enf = w.mul_unreduced(cache[qoff]);
                     *stage_out = invert_local_staged(
                         &ntt,
@@ -1137,7 +323,9 @@ impl Dual {
                 let base = q & !mask;
                 let qoff = q - base;
                 let mut cache = [F128::ZERO; 16];
-                fill_cache(base, &mut cache);
+                for j in (0..cache_len).step_by(2) {
+                    [cache[j], cache[j + 1]] = dot_pair(row(base + j), row(base + j + 1));
+                }
                 enf_sum ^= w.mul_unreduced(cache[qoff]);
                 *stage_out = invert_local_staged(
                     &ntt,
@@ -1178,13 +366,6 @@ impl Dual {
     pub(super) fn message(&mut self, rs: &[F128]) -> SumcheckMessage {
         assert!(rs.len() <= self.depth);
         if rs.is_empty() && self.step_depth == 0 {
-            #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-            if super::pcs_c2_neon_enabled() {
-                let (u_0, u_2) = unsafe {
-                    neon_c2::message_depth0(&self.stages, &self.w0_pows, &self.w2_pows)
-                };
-                return SumcheckMessage { u_0, u_2 };
-            }
             let mut u0 = crate::field::F256Unreduced::ZERO;
             let mut u2 = crate::field::F256Unreduced::ZERO;
             for ((stage, &c0), &c2) in self.stages.iter().zip(&self.w0_pows).zip(&self.w2_pows) {
@@ -1202,26 +383,6 @@ impl Dual {
         let size = 1usize << k;
         let half = size / 2;
         let eq_weights = build_eq_table(rs);
-        #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-        if rs.len() == self.step_depth + 1
-            && matches!(half, 2 | 4 | 8)
-            && super::pcs_c2_neon_enabled()
-        {
-            let r_prev = rs[self.step_depth];
-            let (u_0, u_2) = unsafe {
-                neon_c2::message_step(
-                    &self.stages,
-                    &self.scales,
-                    &mut self.w0_pows,
-                    &mut self.w2_pows,
-                    &eq_weights,
-                    r_prev,
-                    k,
-                )
-            };
-            self.step_depth = rs.len();
-            return SumcheckMessage { u_0, u_2 };
-        }
         let mut u0 = crate::field::F256Unreduced::ZERO;
         let mut u2 = crate::field::F256Unreduced::ZERO;
         if rs.len() == self.step_depth + 1 {
@@ -1265,20 +426,6 @@ impl Dual {
     }
 
     pub(super) fn scale(&mut self, beta: F128) {
-        #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-        if super::pcs_c2_neon_enabled() {
-            unsafe {
-                neon_c2::scale_dual(
-                    &mut self.weights,
-                    &mut self.w0_pows,
-                    &mut self.w2_pows,
-                    &self.scales,
-                    beta,
-                );
-            }
-            self.step_depth = 0;
-            return;
-        }
         for (((w, w0), w2), qscales) in self
             .weights
             .iter_mut()
@@ -1335,46 +482,6 @@ impl Dual {
         );
         basis.truncate(1usize << (reduced_log_d - self.log_inv_rate));
         basis
-    }
-}
-
-#[inline]
-fn xor_slice_add_assign(dst: &mut [F128], src: &[F128]) {
-    assert_eq!(dst.len(), src.len());
-    #[cfg(target_arch = "aarch64")]
-    if super::pcs_c2_neon_enabled() {
-        use core::arch::aarch64::{veorq_u64, vld1q_u64, vst1q_u64};
-        let n = dst.len();
-        let dp = dst.as_mut_ptr();
-        let sp = src.as_ptr();
-        let main = n & !3;
-        let mut i = 0usize;
-        // SAFETY: `dst.len() == src.len() == n`, `F128` matches `uint64x2_t`.
-        unsafe {
-            while i < main {
-                let d0 = vld1q_u64(dp.add(i).cast::<u64>());
-                let d1 = vld1q_u64(dp.add(i + 1).cast::<u64>());
-                let d2 = vld1q_u64(dp.add(i + 2).cast::<u64>());
-                let d3 = vld1q_u64(dp.add(i + 3).cast::<u64>());
-                let s0 = vld1q_u64(sp.add(i).cast::<u64>());
-                let s1 = vld1q_u64(sp.add(i + 1).cast::<u64>());
-                let s2 = vld1q_u64(sp.add(i + 2).cast::<u64>());
-                let s3 = vld1q_u64(sp.add(i + 3).cast::<u64>());
-                vst1q_u64(dp.add(i).cast::<u64>(), veorq_u64(d0, s0));
-                vst1q_u64(dp.add(i + 1).cast::<u64>(), veorq_u64(d1, s1));
-                vst1q_u64(dp.add(i + 2).cast::<u64>(), veorq_u64(d2, s2));
-                vst1q_u64(dp.add(i + 3).cast::<u64>(), veorq_u64(d3, s3));
-                i += 4;
-            }
-            while i < n {
-                *dp.add(i) += *sp.add(i);
-                i += 1;
-            }
-        }
-        return;
-    }
-    for (d, &s) in dst.iter_mut().zip(src) {
-        *d += s;
     }
 }
 
@@ -1451,7 +558,9 @@ impl Pending {
             );
             let basis = self.dual.materialize(&self.challenges);
             assert_eq!(basis.len(), sc.combined_basis.len());
-            xor_slice_add_assign(&mut sc.combined_basis, &basis);
+            for (dst, &src) in sc.combined_basis.iter_mut().zip(&basis) {
+                *dst += src;
+            }
             crate::scratch::give_sparse_ntt_data(basis);
             return (message, true);
         }
@@ -1481,10 +590,14 @@ impl Pending {
                     .par_chunks_mut(4096)
                     .zip(basis.par_chunks(4096))
                     .for_each(|(dst_chunk, src_chunk)| {
-                        xor_slice_add_assign(dst_chunk, src_chunk);
+                        for (dst, &src) in dst_chunk.iter_mut().zip(src_chunk) {
+                            *dst += src;
+                        }
                     });
             } else {
-                xor_slice_add_assign(&mut sc.combined_basis, &basis);
+                for (dst, &src) in sc.combined_basis.iter_mut().zip(&basis) {
+                    *dst += src;
+                }
             }
             crate::scratch::give_sparse_ntt_data(basis);
             (message, true)

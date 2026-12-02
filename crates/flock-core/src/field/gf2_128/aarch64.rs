@@ -400,7 +400,7 @@ pub(crate) unsafe fn const_prep(t: uint64x2_t) -> ConstPrep {
 
 /// `(x.lo * y.lo) ^ (x.hi * y.hi)`.
 #[inline(always)]
-pub(crate) unsafe fn pmull_pair_sum(x: uint64x2_t, y: uint64x2_t) -> uint64x2_t {
+unsafe fn pmull_pair_sum(x: uint64x2_t, y: uint64x2_t) -> uint64x2_t {
     let out: uint64x2_t;
     unsafe {
         core::arch::asm!(
@@ -419,7 +419,7 @@ pub(crate) unsafe fn pmull_pair_sum(x: uint64x2_t, y: uint64x2_t) -> uint64x2_t 
 
 /// `acc ^ (x.lo * y.lo) ^ (x.hi * y.hi)`, each PMULL adjacent to its EOR.
 #[inline(always)]
-pub(crate) unsafe fn pmull_pair_acc(acc: uint64x2_t, x: uint64x2_t, y: uint64x2_t) -> uint64x2_t {
+unsafe fn pmull_pair_acc(acc: uint64x2_t, x: uint64x2_t, y: uint64x2_t) -> uint64x2_t {
     let out: uint64x2_t;
     unsafe {
         core::arch::asm!(
@@ -441,7 +441,7 @@ pub(crate) unsafe fn pmull_pair_acc(acc: uint64x2_t, x: uint64x2_t, y: uint64x2_
 /// Reduce `L + x^64 * M`: `M.lo` moves to the high limb and
 /// `M.hi * x^128 = M.hi * 0x87` (at most 71 bits) lands in the low limbs.
 #[inline(always)]
-pub(crate) unsafe fn fold_lm(l: uint64x2_t, m: uint64x2_t) -> uint64x2_t {
+unsafe fn fold_lm(l: uint64x2_t, m: uint64x2_t) -> uint64x2_t {
     unsafe {
         let s = veorq_u64(l, vextq_u64::<1>(vdupq_n_u64(0), m));
         let out: uint64x2_t;

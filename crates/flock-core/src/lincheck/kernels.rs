@@ -3,7 +3,7 @@ mod aarch64;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use aarch64::{
     oblock_claim_count, oblock_claim_stripe_base, partial_fold_packed_z_neon_oblock_padded_range,
-    partial_fold_packed_z_neon_oblock_padded_suffix, partial_fold_packed_z_neon_oblock_padded_suffix_fine,
+    partial_fold_packed_z_neon_oblock_padded_suffix,
 };
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::{

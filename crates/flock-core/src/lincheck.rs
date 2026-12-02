@@ -214,7 +214,7 @@ pub use kernels::partial_fold_packed_z_x86_tiled_padded;
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub(crate) use kernels::{
     oblock_claim_count, oblock_claim_stripe_base, partial_fold_packed_z_neon_oblock_padded_range,
-    partial_fold_packed_z_neon_oblock_padded_suffix, partial_fold_packed_z_neon_oblock_padded_suffix_fine,
+    partial_fold_packed_z_neon_oblock_padded_suffix,
 };
 #[cfg(target_arch = "aarch64")]
 pub use kernels::{
@@ -1051,7 +1051,7 @@ fn partial_fold_packed_z_best_gpu_split(
     if let Some(job) = gpu {
         let claim_lo = job.claim_lo();
         let t_suffix = std::time::Instant::now();
-        let mut out = partial_fold_packed_z_neon_oblock_padded_suffix_fine(
+        let mut out = partial_fold_packed_z_neon_oblock_padded_suffix(
             z_packed,
             m,
             k_log,
@@ -1063,7 +1063,7 @@ fn partial_fold_packed_z_best_gpu_split(
         if crate::gpu_commit::lincheck_fold_tune_take_replays() {
             for _ in 0..2 {
                 let t = std::time::Instant::now();
-                let again = partial_fold_packed_z_neon_oblock_padded_suffix_fine(z_packed, m, k_log, useful_bits, eq_outer, claim_lo);
+                let again = partial_fold_packed_z_neon_oblock_padded_suffix(z_packed, m, k_log, useful_bits, eq_outer, claim_lo);
                 suffix_ms = suffix_ms.min(t.elapsed().as_secs_f64() * 1e3);
                 std::hint::black_box(again);
             }
