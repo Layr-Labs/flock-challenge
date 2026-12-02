@@ -446,6 +446,138 @@ unsafe fn reduce_wide_pair(first: WideNeon, second: WideNeon) -> [uint64x2_t; 2]
 /// # Safety
 /// Requires the `aes` target feature (PMULL). `witness` and `basis` must have
 /// equal lengths divisible by four.
+#[inline(never)]
+#[target_feature(enable = "aes")]
+unsafe fn lookahead_chunk_accum_kara_8(
+    accs: &mut [KaraNeon; 8],
+    wf: *const F128,
+    wb: *const F128,
+    len: usize,
+) {
+    debug_assert!(len.is_multiple_of(4));
+    unsafe {
+        let (mut a0, mut a1, mut a2, mut a3) = (accs[0], accs[1], accs[2], accs[3]);
+        let mut fp = wf;
+        let mut bp = wb;
+        let mut rem = len / 8;
+        while rem != 0 {
+            let (f0, f1) = load_pair_post(&mut fp);
+            let (f2, f3) = load_pair_post(&mut fp);
+            let (f4, f5) = load_pair_post(&mut fp);
+            let (f6, f7) = load_pair_post(&mut fp);
+            let (b0, b1) = load_pair_post(&mut bp);
+            let (b2, b3) = load_pair_post(&mut bp);
+            let (b4, b5) = load_pair_post(&mut bp);
+            let (b6, b7) = load_pair_post(&mut bp);
+            let b04_lo = vuzp1q_u64(b0, b4);
+            let b04_hi = vuzp2q_u64(b0, b4);
+            kara_acc_two_banks(&mut a0, f0, f4, b04_lo, b04_hi, veorq_u64(b04_lo, b04_hi));
+            let b15_lo = vuzp1q_u64(b1, b5);
+            let b15_hi = vuzp2q_u64(b1, b5);
+            kara_acc_two_banks(&mut a1, f1, f5, b15_lo, b15_hi, veorq_u64(b15_lo, b15_hi));
+            let sb0 = veorq_u64(b0, b1);
+            let sb2 = veorq_u64(b4, b5);
+            let s0_lo = vuzp1q_u64(sb0, sb2);
+            let s0_hi = vuzp2q_u64(sb0, sb2);
+            kara_acc_two_banks(
+                &mut a2,
+                veorq_u64(f0, f1),
+                veorq_u64(f4, f5),
+                s0_lo,
+                s0_hi,
+                veorq_u64(s0_lo, s0_hi),
+            );
+            let sb1 = veorq_u64(b2, b3);
+            let sb3 = veorq_u64(b6, b7);
+            let s1_lo = vuzp1q_u64(sb1, sb3);
+            let s1_hi = vuzp2q_u64(sb1, sb3);
+            kara_acc_two_banks(
+                &mut a3,
+                veorq_u64(f2, f3),
+                veorq_u64(f6, f7),
+                s1_lo,
+                s1_hi,
+                veorq_u64(s1_lo, s1_hi),
+            );
+            rem -= 1;
+        }
+        if (len & 4) != 0 {
+            let (f0, f1) = load_pair_whole(fp);
+            let (f2, f3) = load_pair_whole(fp.add(2));
+            let (b0, b1) = load_pair_whole(bp);
+            let (b2, b3) = load_pair_whole(bp.add(2));
+            kara_acc_pair(&mut a0, &mut a1, f0, b0, f1, b1);
+            kara_acc_pair(
+                &mut a2,
+                &mut a3,
+                veorq_u64(f0, f1),
+                veorq_u64(b0, b1),
+                veorq_u64(f2, f3),
+                veorq_u64(b2, b3),
+            );
+        }
+        (accs[0], accs[1], accs[2], accs[3]) = (a0, a1, a2, a3);
+
+        let (mut a4, mut a5, mut a6, mut a7) = (accs[4], accs[5], accs[6], accs[7]);
+        let mut fp = wf;
+        let mut bp = wb;
+        let mut rem = len / 8;
+        while rem != 0 {
+            let (f0, f1) = load_pair_post(&mut fp);
+            let (f2, f3) = load_pair_post(&mut fp);
+            let (f4, f5) = load_pair_post(&mut fp);
+            let (f6, f7) = load_pair_post(&mut fp);
+            let (b0, b1) = load_pair_post(&mut bp);
+            let (b2, b3) = load_pair_post(&mut bp);
+            let (b4, b5) = load_pair_post(&mut bp);
+            let (b6, b7) = load_pair_post(&mut bp);
+            let b26_lo = vuzp1q_u64(b2, b6);
+            let b26_hi = vuzp2q_u64(b2, b6);
+            kara_acc_two_banks(&mut a4, f2, f6, b26_lo, b26_hi, veorq_u64(b26_lo, b26_hi));
+            let e0f = veorq_u64(f0, f2);
+            let e1f = veorq_u64(f4, f6);
+            let e0b = veorq_u64(b0, b2);
+            let e1b = veorq_u64(b4, b6);
+            let e_lo = vuzp1q_u64(e0b, e1b);
+            let e_hi = vuzp2q_u64(e0b, e1b);
+            kara_acc_two_banks(&mut a5, e0f, e1f, e_lo, e_hi, veorq_u64(e_lo, e_hi));
+            let o0f = veorq_u64(f1, f3);
+            let o1f = veorq_u64(f5, f7);
+            let o0b = veorq_u64(b1, b3);
+            let o1b = veorq_u64(b5, b7);
+            let o_lo = vuzp1q_u64(o0b, o1b);
+            let o_hi = vuzp2q_u64(o0b, o1b);
+            kara_acc_two_banks(&mut a6, o0f, o1f, o_lo, o_hi, veorq_u64(o_lo, o_hi));
+            let s0b = veorq_u64(e0b, o0b);
+            let s1b = veorq_u64(e1b, o1b);
+            let s_lo = vuzp1q_u64(s0b, s1b);
+            let s_hi = vuzp2q_u64(s0b, s1b);
+            kara_acc_two_banks(
+                &mut a7,
+                veorq_u64(e0f, o0f),
+                veorq_u64(e1f, o1f),
+                s_lo,
+                s_hi,
+                veorq_u64(s_lo, s_hi),
+            );
+            rem -= 1;
+        }
+        if (len & 4) != 0 {
+            let (f0, f1) = load_pair_whole(fp);
+            let (f2, f3) = load_pair_whole(fp.add(2));
+            let (b0, b1) = load_pair_whole(bp);
+            let (b2, b3) = load_pair_whole(bp.add(2));
+            let ef = veorq_u64(f0, f2);
+            let eb = veorq_u64(b0, b2);
+            let of = veorq_u64(f1, f3);
+            let ob = veorq_u64(b1, b3);
+            kara_acc_pair(&mut a4, &mut a5, f2, b2, ef, eb);
+            kara_acc_pair(&mut a6, &mut a7, of, ob, veorq_u64(ef, of), veorq_u64(eb, ob));
+        }
+        (accs[4], accs[5], accs[6], accs[7]) = (a4, a5, a6, a7);
+    }
+}
+
 #[target_feature(enable = "aes")]
 pub(super) unsafe fn round0_and_round1_lookahead(
     witness: &[F128],
@@ -455,48 +587,34 @@ pub(super) unsafe fn round0_and_round1_lookahead(
         debug_assert_eq!(witness.len(), basis.len());
         debug_assert!(witness.len().is_multiple_of(4));
 
-        let mut a_c0 = KaraNeon::zero();
-        let mut a_c1_endpoint = KaraNeon::zero();
-        let mut a_c2 = KaraNeon::zero();
-        let mut a_u0_second = KaraNeon::zero();
-        let mut a_u2_second = KaraNeon::zero();
-        let mut a_c3 = KaraNeon::zero();
-        let mut a_c4_endpoint = KaraNeon::zero();
-        let mut a_c5 = KaraNeon::zero();
-
+        let mut accs = [KaraNeon::zero(); 8];
+        const TILE: usize = 64;
+        let n = witness.len();
+        let wp = witness.as_ptr();
+        let bp = basis.as_ptr();
         let mut i = 0usize;
-        while i < witness.len() {
-            let a0 = vld1q_u64(witness.as_ptr().add(i).cast::<u64>());
-            let a1 = vld1q_u64(witness.as_ptr().add(i + 1).cast::<u64>());
-            let a2 = vld1q_u64(witness.as_ptr().add(i + 2).cast::<u64>());
-            let a3 = vld1q_u64(witness.as_ptr().add(i + 3).cast::<u64>());
-            let b0 = vld1q_u64(basis.as_ptr().add(i).cast::<u64>());
-            let b1 = vld1q_u64(basis.as_ptr().add(i + 1).cast::<u64>());
-            let b2 = vld1q_u64(basis.as_ptr().add(i + 2).cast::<u64>());
-            let b3 = vld1q_u64(basis.as_ptr().add(i + 3).cast::<u64>());
-
-            let sa0 = veorq_u64(a0, a1);
-            let sb0 = veorq_u64(b0, b1);
-            let sa1 = veorq_u64(a2, a3);
-            let sb1 = veorq_u64(b2, b3);
-            kara_acc_pair(&mut a_c0, &mut a_c1_endpoint, a0, b0, a1, b1);
-            kara_acc_pair(&mut a_c2, &mut a_u2_second, sa0, sb0, sa1, sb1);
-            kara_acc_pair(&mut a_u0_second, &mut a_c3, a2, b2, veorq_u64(a0, a2), veorq_u64(b0, b2));
-            let odd_a = veorq_u64(a1, a3);
-            let odd_b = veorq_u64(b1, b3);
-            kara_acc_pair(&mut a_c4_endpoint, &mut a_c5, odd_a, odd_b, veorq_u64(veorq_u64(a0, a2), odd_a), veorq_u64(veorq_u64(b0, b2), odd_b));
-            i += 4;
+        while i < n {
+            let chunk = (n - i).min(TILE);
+            lookahead_chunk_accum_kara_8(&mut accs, wp.add(i), bp.add(i), chunk);
+            i += chunk;
         }
 
-        let red = |value: WideNeon| transmute::<uint64x2_t, F128>(reduce_wide(value));
-        let c0 = red(kara_to_wide(a_c0));
-        let c2 = red(kara_to_wide(a_c2));
-        let c3 = red(kara_to_wide(a_c3));
-        let c5 = red(kara_to_wide(a_c5));
-        let c1 = red(kara_to_wide(a_c1_endpoint)) + c0 + c2;
-        let c4 = red(kara_to_wide(a_c4_endpoint)) + c3 + c5;
-        let u0 = c0 + red(kara_to_wide(a_u0_second));
-        let u2 = c2 + red(kara_to_wide(a_u2_second));
+        let r01 = reduce_wide_pair(kara_to_wide(accs[0]), kara_to_wide(accs[1]));
+        let r23 = reduce_wide_pair(kara_to_wide(accs[2]), kara_to_wide(accs[3]));
+        let r45 = reduce_wide_pair(kara_to_wide(accs[4]), kara_to_wide(accs[5]));
+        let r67 = reduce_wide_pair(kara_to_wide(accs[6]), kara_to_wide(accs[7]));
+        let c0 = transmute::<uint64x2_t, F128>(r01[0]);
+        let c1_end = transmute::<uint64x2_t, F128>(r01[1]);
+        let c2 = transmute::<uint64x2_t, F128>(r23[0]);
+        let u2_sec = transmute::<uint64x2_t, F128>(r23[1]);
+        let u0_sec = transmute::<uint64x2_t, F128>(r45[0]);
+        let c3 = transmute::<uint64x2_t, F128>(r45[1]);
+        let c4_end = transmute::<uint64x2_t, F128>(r67[0]);
+        let c5 = transmute::<uint64x2_t, F128>(r67[1]);
+        let c1 = c1_end + c0 + c2;
+        let c4 = c4_end + c3 + c5;
+        let u0 = c0 + u0_sec;
+        let u2 = c2 + u2_sec;
         ((u0, u2), [c0, c1, c2, c3, c4, c5])
     }
 }
@@ -521,8 +639,7 @@ pub(super) unsafe fn fold_banked_slot<const BANKS: usize>(
 ) -> F128 {
     unsafe {
         debug_assert!(input.len() >= BANKS);
-        let mut acc0 = KaraNeon::zero();
-        let mut acc1 = KaraNeon::zero();
+        let mut acc = KaraNeon::zero();
 
         let w = weight.as_ptr();
         let x = input.as_ptr();
@@ -534,27 +651,16 @@ pub(super) unsafe fn fold_banked_slot<const BANKS: usize>(
             let w_hi = vuzp2q_u64(w0, w1);
             let w_mid = veorq_u64(w_lo, w_hi);
             let (x0, x1) = load_pair_whole(x.add(bank));
-            let e_lo = vuzp1q_u64(x0, x1);
-            let e_hi = vuzp2q_u64(x0, x1);
-            let e_mid = veorq_u64(e_lo, e_hi);
-            acc0.ll = fused_pmull_lo_acc(acc0.ll, e_lo, w_lo);
-            acc1.ll = fused_pmull_hi_acc(acc1.ll, e_lo, w_lo);
-            acc0.hh = fused_pmull_lo_acc(acc0.hh, e_hi, w_hi);
-            acc1.hh = fused_pmull_hi_acc(acc1.hh, e_hi, w_hi);
-            acc0.mm = fused_pmull_lo_acc(acc0.mm, e_mid, w_mid);
-            acc1.mm = fused_pmull_hi_acc(acc1.mm, e_mid, w_mid);
+            kara_acc_two_banks(&mut acc, x0, x1, w_lo, w_hi, w_mid);
             bank += 2;
         }
         if bank < BANKS {
             let wk = load_whole(w.add(bank));
             let wk_mid = veorq_u64(wk, vextq_u64::<1>(wk, wk));
-            kara_acc_single(&mut acc0, load_whole(x.add(bank)), wk, wk_mid);
+            kara_acc_single(&mut acc, load_whole(x.add(bank)), wk, wk_mid);
         }
 
-        acc0.ll = veorq_u64(acc0.ll, acc1.ll);
-        acc0.hh = veorq_u64(acc0.hh, acc1.hh);
-        acc0.mm = veorq_u64(acc0.mm, acc1.mm);
-        transmute::<uint64x2_t, F128>(reduce_wide(kara_to_wide(acc0)))
+        transmute::<uint64x2_t, F128>(reduce_wide(kara_to_wide(acc)))
     }
 }
 
@@ -575,10 +681,8 @@ pub(super) unsafe fn fold_banked_slots2<const BANKS: usize>(
 ) -> [F128; 2] {
     unsafe {
         debug_assert!(input.len() >= 2 * BANKS);
-        let mut first0 = KaraNeon::zero();
-        let mut first1 = KaraNeon::zero();
-        let mut second0 = KaraNeon::zero();
-        let mut second1 = KaraNeon::zero();
+        let mut first = KaraNeon::zero();
+        let mut second = KaraNeon::zero();
 
         let w = weight.as_ptr();
         let x0 = input.as_ptr();
@@ -591,41 +695,19 @@ pub(super) unsafe fn fold_banked_slots2<const BANKS: usize>(
             let w_hi = vuzp2q_u64(w0, w1);
             let w_mid = veorq_u64(w_lo, w_hi);
             let (x00, x01) = load_pair_whole(x0.add(bank));
-            let e_lo = vuzp1q_u64(x00, x01);
-            let e_hi = vuzp2q_u64(x00, x01);
-            let e_mid = veorq_u64(e_lo, e_hi);
-            first0.ll = fused_pmull_lo_acc(first0.ll, e_lo, w_lo);
-            first1.ll = fused_pmull_hi_acc(first1.ll, e_lo, w_lo);
-            first0.hh = fused_pmull_lo_acc(first0.hh, e_hi, w_hi);
-            first1.hh = fused_pmull_hi_acc(first1.hh, e_hi, w_hi);
-            first0.mm = fused_pmull_lo_acc(first0.mm, e_mid, w_mid);
-            first1.mm = fused_pmull_hi_acc(first1.mm, e_mid, w_mid);
+            kara_acc_two_banks(&mut first, x00, x01, w_lo, w_hi, w_mid);
             let (x10, x11) = load_pair_whole(x1.add(bank));
-            let o_lo = vuzp1q_u64(x10, x11);
-            let o_hi = vuzp2q_u64(x10, x11);
-            let o_mid = veorq_u64(o_lo, o_hi);
-            second0.ll = fused_pmull_lo_acc(second0.ll, o_lo, w_lo);
-            second1.ll = fused_pmull_hi_acc(second1.ll, o_lo, w_lo);
-            second0.hh = fused_pmull_lo_acc(second0.hh, o_hi, w_hi);
-            second1.hh = fused_pmull_hi_acc(second1.hh, o_hi, w_hi);
-            second0.mm = fused_pmull_lo_acc(second0.mm, o_mid, w_mid);
-            second1.mm = fused_pmull_hi_acc(second1.mm, o_mid, w_mid);
+            kara_acc_two_banks(&mut second, x10, x11, w_lo, w_hi, w_mid);
             bank += 2;
         }
         if bank < BANKS {
             let wk = load_whole(w.add(bank));
             let wk_mid = veorq_u64(wk, vextq_u64::<1>(wk, wk));
-            kara_acc_single(&mut first0, load_whole(x0.add(bank)), wk, wk_mid);
-            kara_acc_single(&mut second0, load_whole(x1.add(bank)), wk, wk_mid);
+            kara_acc_single(&mut first, load_whole(x0.add(bank)), wk, wk_mid);
+            kara_acc_single(&mut second, load_whole(x1.add(bank)), wk, wk_mid);
         }
 
-        first0.ll = veorq_u64(first0.ll, first1.ll);
-        first0.hh = veorq_u64(first0.hh, first1.hh);
-        first0.mm = veorq_u64(first0.mm, first1.mm);
-        second0.ll = veorq_u64(second0.ll, second1.ll);
-        second0.hh = veorq_u64(second0.hh, second1.hh);
-        second0.mm = veorq_u64(second0.mm, second1.mm);
-        let reduced = reduce_wide_pair(kara_to_wide(first0), kara_to_wide(second0));
+        let reduced = reduce_wide_pair(kara_to_wide(first), kara_to_wide(second));
         [
             transmute::<uint64x2_t, F128>(reduced[0]),
             transmute::<uint64x2_t, F128>(reduced[1]),
@@ -1467,57 +1549,32 @@ pub(super) unsafe fn round0_factorized_eq(f: &[F128], eq_tail: &[F128]) -> (F128
     unsafe {
         debug_assert_eq!(f.len(), 2 * eq_tail.len());
 
-        let mut a0 = KaraNeon::zero();
-        let mut a1 = KaraNeon::zero();
-        let mut o0 = KaraNeon::zero();
-        let mut o1 = KaraNeon::zero();
+        let mut a = KaraNeon::zero();
+        let mut o = KaraNeon::zero();
 
-        let fp = f.as_ptr();
-        let wp = eq_tail.as_ptr();
-        let main = eq_tail.len() & !1;
-        let mut j = 0usize;
-        while j < main {
-            let (f_00, f_01) = load_pair_whole(fp.add(2 * j));
-            let (f_10, f_11) = load_pair_whole(fp.add(2 * j + 2));
-            let (w_0, w_1) = load_pair_whole(wp.add(j));
+        let mut fp = f.as_ptr();
+        let mut wp = eq_tail.as_ptr();
+        let mut pairs = eq_tail.len() / 2;
+        while pairs != 0 {
+            let (f_00, f_01) = load_pair_post(&mut fp);
+            let (f_10, f_11) = load_pair_post(&mut fp);
+            let (w_0, w_1) = load_pair_post(&mut wp);
             let w_lo = vuzp1q_u64(w_0, w_1);
             let w_hi = vuzp2q_u64(w_0, w_1);
             let w_mid = veorq_u64(w_lo, w_hi);
-            let e_lo = vuzp1q_u64(f_00, f_10);
-            let e_hi = vuzp2q_u64(f_00, f_10);
-            let e_mid = veorq_u64(e_lo, e_hi);
-            a0.ll = fused_pmull_lo_acc(a0.ll, e_lo, w_lo);
-            a1.ll = fused_pmull_hi_acc(a1.ll, e_lo, w_lo);
-            a0.hh = fused_pmull_lo_acc(a0.hh, e_hi, w_hi);
-            a1.hh = fused_pmull_hi_acc(a1.hh, e_hi, w_hi);
-            a0.mm = fused_pmull_lo_acc(a0.mm, e_mid, w_mid);
-            a1.mm = fused_pmull_hi_acc(a1.mm, e_mid, w_mid);
-            let o_lo = vuzp1q_u64(f_01, f_11);
-            let o_hi = vuzp2q_u64(f_01, f_11);
-            let o_mid = veorq_u64(o_lo, o_hi);
-            o0.ll = fused_pmull_lo_acc(o0.ll, o_lo, w_lo);
-            o1.ll = fused_pmull_hi_acc(o1.ll, o_lo, w_lo);
-            o0.hh = fused_pmull_lo_acc(o0.hh, o_hi, w_hi);
-            o1.hh = fused_pmull_hi_acc(o1.hh, o_hi, w_hi);
-            o0.mm = fused_pmull_lo_acc(o0.mm, o_mid, w_mid);
-            o1.mm = fused_pmull_hi_acc(o1.mm, o_mid, w_mid);
-            j += 2;
+            kara_acc_two_banks(&mut a, f_00, f_10, w_lo, w_hi, w_mid);
+            kara_acc_two_banks(&mut o, f_01, f_11, w_lo, w_hi, w_mid);
+            pairs -= 1;
         }
-        if j < eq_tail.len() {
-            let (f_0, f_1) = load_pair_whole(fp.add(2 * j));
-            let w = load_whole(wp.add(j));
+        if (eq_tail.len() & 1) != 0 {
+            let (f_0, f_1) = load_pair_whole(fp);
+            let w = load_whole(wp);
             let w_mid = veorq_u64(w, vextq_u64::<1>(w, w));
-            kara_acc_single(&mut a0, f_0, w, w_mid);
-            kara_acc_single(&mut o0, f_1, w, w_mid);
+            kara_acc_single(&mut a, f_0, w, w_mid);
+            kara_acc_single(&mut o, f_1, w, w_mid);
         }
 
-        a0.ll = veorq_u64(a0.ll, a1.ll);
-        a0.hh = veorq_u64(a0.hh, a1.hh);
-        a0.mm = veorq_u64(a0.mm, a1.mm);
-        o0.ll = veorq_u64(o0.ll, o1.ll);
-        o0.hh = veorq_u64(o0.hh, o1.hh);
-        o0.mm = veorq_u64(o0.mm, o1.mm);
-        let reduced = reduce_wide_pair(kara_to_wide(a0), kara_to_wide(o0));
+        let reduced = reduce_wide_pair(kara_to_wide(a), kara_to_wide(o));
         let s_reduced = veorq_u64(reduced[0], reduced[1]);
         (transmute(reduced[0]), transmute(s_reduced))
     }
@@ -2457,14 +2514,7 @@ unsafe fn fold2_two_and_msgs_impl<const NT: bool, const PREP: bool>(
         let ra_p = const_prep(ra_q);
         let rb_p = const_prep(rb_q);
         let rab_p = const_prep(rab_q);
-        let mut a_u0a = KaraNeon::zero();
-        let mut a_u0b = KaraNeon::zero();
-        let mut a_u2a = KaraNeon::zero();
-        let mut a_u2b = KaraNeon::zero();
-        let mut a_c1 = KaraNeon::zero();
-        let mut a_c3 = KaraNeon::zero();
-        let mut a_c4 = KaraNeon::zero();
-        let mut a_c5 = KaraNeon::zero();
+        let mut accs = [KaraNeon::zero(); 8];
 
         const BLK: usize = 32;
         let mut tmp_f = [zero; BLK];
@@ -2533,52 +2583,31 @@ unsafe fn fold2_two_and_msgs_impl<const NT: bool, const PREP: bool>(
                     k += 2;
                 }
             }
-            // Pass 2: 8x KaraNeon lookahead accumulation over L1-hot `chunk`.
-            let mut k = 0;
-            while k < chunk {
-                let (f0, f1, f2, f3, b0, b1, b2, b3) = if NT {
-                    (
-                        tmp_f[k],
-                        tmp_f[k + 1],
-                        tmp_f[k + 2],
-                        tmp_f[k + 3],
-                        tmp_b[k],
-                        tmp_b[k + 1],
-                        tmp_b[k + 2],
-                        tmp_b[k + 3],
-                    )
-                } else {
-                    let (f0, f1) = load_pair_whole(wf.as_ptr().add(t + k));
-                    let (f2, f3) = load_pair_whole(wf.as_ptr().add(t + k + 2));
-                    let (b0, b1) = load_pair_whole(wb.as_ptr().add(t + k));
-                    let (b2, b3) = load_pair_whole(wb.as_ptr().add(t + k + 2));
-                    (f0, f1, f2, f3, b0, b1, b2, b3)
-                };
-                let s0f = veorq_u64(f0, f1);
-                let s0b = veorq_u64(b0, b1);
-                let s1f = veorq_u64(f2, f3);
-                let s1b = veorq_u64(b2, b3);
-                kara_acc_pair(&mut a_u0a, &mut a_c1, f0, b0, f1, b1);
-                kara_acc_pair(&mut a_u2a, &mut a_u2b, s0f, s0b, s1f, s1b);
-                let e_f = veorq_u64(f0, f2);
-                let o_f = veorq_u64(f1, f3);
-                let e_b = veorq_u64(b0, b2);
-                let o_b = veorq_u64(b1, b3);
-                kara_acc_pair(&mut a_u0b, &mut a_c3, f2, b2, e_f, e_b);
-                kara_acc_pair(&mut a_c4, &mut a_c5, o_f, o_b, veorq_u64(e_f, o_f), veorq_u64(e_b, o_b));
-                k += 4;
-            }
+            // Pass 2: zero-spill, zero-mov_v 8x KaraNeon lookahead over L1-hot `chunk`.
+            let (pf, pb) = if NT {
+                (tmp_f.as_ptr().cast::<F128>(), tmp_b.as_ptr().cast::<F128>())
+            } else {
+                (wf.as_ptr().add(t), wb.as_ptr().add(t))
+            };
+            lookahead_chunk_accum_kara_8(&mut accs, pf, pb, chunk);
             t += chunk;
         }
-        let red = |w: KaraNeon| transmute::<uint64x2_t, F128>(reduce_wide(kara_to_wide(w)));
-        let c0 = red(a_u0a);
-        let c2v = red(a_u2a);
-        let c1 = red(a_c1) + c0 + c2v;
-        let c3 = red(a_c3);
-        let c5 = red(a_c5);
-        let c4 = red(a_c4) + c3 + c5;
-        let u_0 = c0 + red(a_u0b);
-        let u_2 = c2v + red(a_u2b);
+        let r01 = reduce_wide_pair(kara_to_wide(accs[0]), kara_to_wide(accs[1]));
+        let r23 = reduce_wide_pair(kara_to_wide(accs[2]), kara_to_wide(accs[3]));
+        let r45 = reduce_wide_pair(kara_to_wide(accs[4]), kara_to_wide(accs[5]));
+        let r67 = reduce_wide_pair(kara_to_wide(accs[6]), kara_to_wide(accs[7]));
+        let c0 = transmute::<uint64x2_t, F128>(r01[0]);
+        let c1_end = transmute::<uint64x2_t, F128>(r01[1]);
+        let c2v = transmute::<uint64x2_t, F128>(r23[0]);
+        let u2_sec = transmute::<uint64x2_t, F128>(r23[1]);
+        let u0_sec = transmute::<uint64x2_t, F128>(r45[0]);
+        let c3 = transmute::<uint64x2_t, F128>(r45[1]);
+        let c4_end = transmute::<uint64x2_t, F128>(r67[0]);
+        let c5 = transmute::<uint64x2_t, F128>(r67[1]);
+        let c1 = c1_end + c0 + c2v;
+        let c4 = c4_end + c3 + c5;
+        let u_0 = c0 + u0_sec;
+        let u_2 = c2v + u2_sec;
         (u_0, u_2, [c0, c1, c2v, c3, c4, c5])
     }
 }
