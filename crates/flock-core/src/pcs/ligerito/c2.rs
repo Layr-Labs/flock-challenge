@@ -52,6 +52,16 @@ pub(super) fn w6_c2_open_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W6_C2_OPEN").is_none())
 }
 
+/// Kill switch for Wave 9 PCS recursive sumcheck & C2 uncontended merge
+/// (`PreLowHalf` + Rayon `final_3layer_low_half_add_into`, L1..L4 fused
+/// `opened_rows`, stack `Pending::challenges`). `FLOCK_NO_W9_PCS_SCREC=1`
+/// restores the exact incumbent path. Read once per process.
+#[inline]
+pub(super) fn w9_pcs_screc_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W9_PCS_SCREC").is_none())
+}
+
 /// The lane dots `[a · w, b · w]` of two adjacent C2 rows. When both have
 /// 64 lanes and agree on lanes 57..64, that tail's seven products are formed
 /// once and added to each row's 57-lane head: the same field sums. At L0
@@ -1775,6 +1785,39 @@ impl Dual {
         basis
     }
 
+    /// Overlap-friendly first phase of `materialize_add_into` for the `drop_log == 1`
+    /// `low_half_final` case: runs all layers above the final 3-layer low-half fold
+    /// without touching `sc.combined_basis`, returning `(data, reduced_log_d)` so the
+    /// caller can overlap it with `sc.fold(r)` inside `rayon::join` and then XOR-add
+    /// the final 3 layers directly into `sc.combined_basis`.
+    pub(super) fn materialize_pre_final_low_half(&mut self, rs: &[F128]) -> Option<(Vec<F128>, usize)> {
+        let d = self.depth;
+        assert_eq!(rs.len(), d);
+        if !c2_retained_transpose_enabled() || self.log_inv_rate != 1 {
+            return None;
+        }
+        if self.step_depth != d {
+            for ((&alpha, qscales), w0) in
+                self.weights.iter().zip(&self.scales).zip(&mut self.w0_pows)
+            {
+                let mut v = alpha;
+                for (s, &r_s) in rs.iter().enumerate() {
+                    v = mul(v, F128::ONE + mul(r_s, qscales[s]));
+                }
+                *w0 = v;
+            }
+        }
+        let reduced_log_d = self.log_d - d;
+        super::transpose_forward_ntt_sparse_pre_final_low_half(
+            &self.ntt,
+            &self.positions,
+            &self.w0_pows,
+            reduced_log_d,
+            self.log_inv_rate,
+        )
+        .map(|data| (data, reduced_log_d))
+    }
+
     /// Materialize the dual's basis and XOR-add it directly into `dst`,
     /// avoiding the intermediate `retained` allocation and `xor_slice_add_assign` pass.
     pub(super) fn materialize_add_into(&mut self, rs: &[F128], dst: &mut [F128]) {
@@ -1858,7 +1901,8 @@ const C2_SEQ_MAX_STATE: usize = 1 << 15;
 pub(super) struct Pending {
     dual: Dual,
     enforced: F128,
-    challenges: Vec<F128>,
+    challenges: [F128; 4],
+    challenges_len: u8,
     glued: bool,
 }
 
@@ -1873,11 +1917,12 @@ impl Pending {
             sc.pending_ood_eq,
             Some(PendingOodEq::Introduced { .. })
         ));
-        let cap = dual.depth;
+        assert!(dual.depth <= 4);
         let mut state = Self {
             dual,
             enforced,
-            challenges: Vec::with_capacity(cap),
+            challenges: [F128::ZERO; 4],
+            challenges_len: 0,
             glued: false,
         };
         let message = state.dual.message(&[]);
@@ -1887,7 +1932,7 @@ impl Pending {
 
     pub(super) fn glue(&mut self, beta: F128, sc: &mut SumcheckProver) {
         assert!(
-            !self.glued && self.challenges.is_empty(),
+            !self.glued && self.challenges_len == 0,
             "C2 glue applied twice"
         );
         sc.t_r += beta * self.enforced;
@@ -1897,9 +1942,76 @@ impl Pending {
 
     pub(super) fn fold(&mut self, r: F128, sc: &mut SumcheckProver) -> (SumcheckMessage, bool) {
         let d = self.dual.depth;
-        assert!(self.glued && self.challenges.len() < d);
-        self.challenges.push(r);
-        let complete = self.challenges.len() == d;
+        let len = self.challenges_len as usize;
+        assert!(self.glued && len < d);
+        self.challenges[len] = r;
+        self.challenges_len = (len + 1) as u8;
+        let ch_len = len + 1;
+        let complete = ch_len == d;
+        // Wave 9 PCS Screc (`FLOCK_NO_W9_PCS_SCREC=1` kills):
+        // For `complete` on large states (`sc.f.len() > C2_SEQ_MAX_STATE`), keep
+        // the `rayon::join` overlap between `sc.fold(r)` and `dual.materialize`
+        // pre-final layers, then fuse the final 3-layer low-half fold + XOR-add
+        // directly into `sc.combined_basis` via Rayon `par_iter` (deleting the
+        // 1 MiB intermediate basis write/reload and separate XOR dispatch).
+        if complete
+            && w9_pcs_screc_enabled()
+            && super::pcs_slice7_enabled()
+            && (sc.f.len() > C2_SEQ_MAX_STATE || !crate::small_serial_enabled())
+        {
+            assert!(
+                sc.pending_glue.is_none()
+                    && sc.pending_fold_basis.is_none()
+                    && sc.pending_ood_eq.is_none()
+            );
+            let dual = &mut self.dual;
+            let challenges = &self.challenges[..ch_len];
+            enum MatOut {
+                PreLowHalf(Vec<F128>, usize),
+                Full(Vec<F128>),
+            }
+            let (mut message, (correction, mat_out)) = rayon::join(
+                || sc.fold(r),
+                || {
+                    let corr = dual.message(challenges);
+                    let out = match dual.materialize_pre_final_low_half(challenges) {
+                        Some((data, rlog)) => MatOut::PreLowHalf(data, rlog),
+                        None => MatOut::Full(dual.materialize(challenges)),
+                    };
+                    (corr, out)
+                },
+            );
+            message.u_0 += correction.u_0;
+            message.u_2 += correction.u_2;
+            *sc.transcript.last_mut().expect("fold records a message") = message;
+            match mat_out {
+                MatOut::PreLowHalf(data, reduced_log_d) => {
+                    super::transpose_forward_ntt_factored_final_3layer_low_half_add_into(
+                        &self.dual.ntt,
+                        &data,
+                        reduced_log_d,
+                        &mut sc.combined_basis,
+                    );
+                    crate::scratch::give_sparse_ntt_data(data);
+                }
+                MatOut::Full(basis) => {
+                    assert_eq!(basis.len(), sc.combined_basis.len());
+                    if sc.combined_basis.len() >= 16_384 {
+                        use rayon::prelude::*;
+                        sc.combined_basis
+                            .par_chunks_mut(4096)
+                            .zip(basis.par_chunks(4096))
+                            .for_each(|(dst_chunk, src_chunk)| {
+                                xor_slice_add_assign(dst_chunk, src_chunk);
+                            });
+                    } else {
+                        xor_slice_add_assign(&mut sc.combined_basis, &basis);
+                    }
+                    crate::scratch::give_sparse_ntt_data(basis);
+                }
+            }
+            return (message, true);
+        }
         // Small states (`FLOCK_NO_SMALL_SERIAL=1` kills): the fold and the
         // dual's message / materialize run one after the other on this
         // thread instead of as a Rayon join. On the ranked open these are
@@ -1910,7 +2022,7 @@ impl Pending {
         // order, so the message, the basis and the transcript are unchanged.
         if sc.f.len() <= C2_SEQ_MAX_STATE && crate::small_serial_enabled() {
             let mut message = sc.fold(r);
-            let correction = self.dual.message(&self.challenges);
+            let correction = self.dual.message(&self.challenges[..ch_len]);
             message.u_0 += correction.u_0;
             message.u_2 += correction.u_2;
             *sc.transcript.last_mut().expect("fold records a message") = message;
@@ -1923,9 +2035,10 @@ impl Pending {
                     && sc.pending_ood_eq.is_none()
             );
             if super::pcs_slice7_enabled() {
-                self.dual.materialize_add_into(&self.challenges, &mut sc.combined_basis);
+                self.dual
+                    .materialize_add_into(&self.challenges[..ch_len], &mut sc.combined_basis);
             } else {
-                let basis = self.dual.materialize(&self.challenges);
+                let basis = self.dual.materialize(&self.challenges[..ch_len]);
                 assert_eq!(basis.len(), sc.combined_basis.len());
                 xor_slice_add_assign(&mut sc.combined_basis, &basis);
                 crate::scratch::give_sparse_ntt_data(basis);
@@ -1939,7 +2052,7 @@ impl Pending {
                     && sc.pending_ood_eq.is_none()
             );
             let dual = &mut self.dual;
-            let challenges = &self.challenges;
+            let challenges = &self.challenges[..ch_len];
             let (mut message, (correction, basis)) = rayon::join(
                 || sc.fold(r),
                 || {
@@ -1967,7 +2080,7 @@ impl Pending {
             (message, true)
         } else {
             let dual = &mut self.dual;
-            let challenges = &self.challenges;
+            let challenges = &self.challenges[..ch_len];
             let (mut message, correction) =
                 rayon::join(|| sc.fold(r), || dual.message(challenges));
             message.u_0 += correction.u_0;
@@ -1985,10 +2098,12 @@ impl Pending {
     /// basis is never read. Same fold, same dual correction, same message in
     /// the same transcript slot; only the materialize and the merge go.
     pub(super) fn fold_terminal(&mut self, r: F128, sc: &mut SumcheckProver) -> SumcheckMessage {
-        assert!(self.glued && self.challenges.len() + 1 == self.dual.depth);
-        self.challenges.push(r);
+        let len = self.challenges_len as usize;
+        assert!(self.glued && len + 1 == self.dual.depth);
+        self.challenges[len] = r;
+        self.challenges_len = (len + 1) as u8;
         let mut message = sc.fold(r);
-        let correction = self.dual.message(&self.challenges);
+        let correction = self.dual.message(&self.challenges[..len + 1]);
         message.u_0 += correction.u_0;
         message.u_2 += correction.u_2;
         *sc.transcript.last_mut().expect("fold records a message") = message;
