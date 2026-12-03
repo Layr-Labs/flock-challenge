@@ -1335,6 +1335,86 @@ fn publish_through_preopened(
     result
 }
 
+/// Publication from the opening's own pool job (`FLOCK_NO_OPEN_PUBLISH=1`,
+/// exact `1`, keeps the publication on the seed-pipe thread).
+///
+/// The opening runs as one job on a main-pool worker while the seed-pipe
+/// thread is parked on that job's latch. The proof is complete the moment
+/// the opening returns on the worker: the published bytes are the stashed
+/// prefix followed by the flat opening proof. Before, the worker set the
+/// latch, the seed-pipe thread was woken, left the helper scope, returned the
+/// opening's scratch buffers, dropped the prover data and the witness
+/// registrations on its way out of the prove, and only then gathered, wrote
+/// and renamed the file. With the parked target lent to this slot for the
+/// length of the prove, the worker that finishes the opening publishes it
+/// itself, before it sets the latch. Same bytes through the same parked
+/// descriptor, mapping, write and rename; only the thread and the position of
+/// the publication change. The seed-pipe thread takes the slot back when the
+/// prove returns, on every exit, and publishes exactly as before whenever the
+/// worker did not (kill switch, no parked target, no stashed prefix, any
+/// write or rename error).
+static OPEN_PUBLISH_ARMED: AtomicBool = AtomicBool::new(false);
+static OPEN_PUBLISH_DONE: AtomicBool = AtomicBool::new(false);
+static OPEN_PUBLISH_SLOT: Mutex<Option<PreopenedPublish>> = Mutex::new(None);
+
+fn open_publish_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FLOCK_NO_OPEN_PUBLISH").map_or(true, |v| v != "1"))
+}
+
+/// Lend the parked publication target to the opening's pool job. Returns the
+/// target unchanged when the worker-side publication is off.
+fn lend_open_publish(preopened: Option<PreopenedPublish>) -> Option<PreopenedPublish> {
+    if preopened.is_none() || !open_publish_enabled() {
+        return preopened;
+    }
+    OPEN_PUBLISH_DONE.store(false, Ordering::Release);
+    *OPEN_PUBLISH_SLOT.lock().unwrap_or_else(|e| e.into_inner()) = preopened;
+    OPEN_PUBLISH_ARMED.store(true, Ordering::Release);
+    None
+}
+
+/// Take the lent target back (if the worker did not consume it) and report
+/// whether the worker published.
+fn reclaim_open_publish() -> (Option<PreopenedPublish>, bool) {
+    if !OPEN_PUBLISH_ARMED.swap(false, Ordering::AcqRel) {
+        return (None, false);
+    }
+    let pre = OPEN_PUBLISH_SLOT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    (pre, OPEN_PUBLISH_DONE.swap(false, Ordering::AcqRel))
+}
+
+/// Called by the prover on the thread that just finished the PCS open, with
+/// the final commitment and opening proof. One relaxed load when nothing is
+/// lent (every prove outside the ranked worker's timed one).
+pub(crate) fn publish_open_from_worker(
+    commitment: &Commitment,
+    pcs_open: &flock_core::pcs::BatchOpeningProofLigerito,
+) {
+    if !OPEN_PUBLISH_ARMED.load(Ordering::Acquire) {
+        return;
+    }
+    let published = catch_speculative_publish(|| {
+        let Some(proof_path) = ranked_proof_path() else {
+            return Ok(false);
+        };
+        // The gather comes first: without the stashed prefix nothing is
+        // taken, and the seed-pipe thread finds the target where it left it.
+        let Some(gather) = crate::proof_io::r1cs_open_gather(commitment, pcs_open) else {
+            return Ok(false);
+        };
+        flock_core::tmark::mark("encoded");
+        let pre = OPEN_PUBLISH_SLOT.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(pre) = pre else {
+            return Ok(false);
+        };
+        publish_through_preopened(&proof_path, pre, PublishBytes::Gather(&gather)).map(|()| true)
+    });
+    if published {
+        OPEN_PUBLISH_DONE.store(true, Ordering::Release);
+    }
+}
+
 fn publish_speculative_result(out: &ProveOut, preopened: Option<PreopenedPublish>) -> io::Result<bool> {
     if !speculative_publish_enabled() {
         return Ok(false);
@@ -1647,6 +1727,9 @@ fn speculative_main(
     if defer_forward && defer_join {
         flock_core::cpu_keepalive::keepalive_join();
     }
+    // Lend the parked target to the opening's pool job for the prove
+    // (`publish_open_from_worker`); it comes back right after, on every exit.
+    let preopened = if defer_forward { lend_open_publish(preopened) } else { preopened };
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut buf = std::mem::take(&mut scratch);
         let n_total = 1usize << log2_size;
@@ -1692,9 +1775,13 @@ fn speculative_main(
         out
     }));
 
+    let (preopened, open_published) = match reclaim_open_publish() {
+        (None, false) => (preopened, false),
+        reclaimed => reclaimed,
+    };
     match outcome {
         Ok(out) => {
-            if defer_forward {
+            if defer_forward && !open_published {
                 // Success makes the final file visible before the wrapper is
                 // released. Error or panic is fail-closed: `out` is still made
                 // adoptable below and the wrapper can publish it through its
