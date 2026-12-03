@@ -2750,9 +2750,8 @@ unsafe fn fold2_two_and_msg_impl<const NT: bool, const PREP: bool>(
 /// `FLOCK_NO_FOLD2_ZERO_SPILL=1` restores the incumbent combined 8-accumulator loops.
 #[inline]
 fn fold2_zero_spill_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_FOLD2_ZERO_SPILL").as_deref()
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref()
             != Some(std::ffi::OsStr::new("1"))
     })
 }

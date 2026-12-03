@@ -439,8 +439,7 @@ pub(super) fn vector_resident_rows() -> bool {
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     {
         use std::sync::OnceLock;
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_NTT_NEON_ROWS").is_none())
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
     }
     #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
     {

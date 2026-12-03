@@ -179,9 +179,7 @@ fn cached_standard_evals(dim: usize) -> Arc<[Vec<F128>]> {
 pub const ENV_NO_NTT_EVALS_SHARED: &str = "FLOCK_NO_NTT_EVALS_SHARED";
 
 pub(crate) fn ntt_evals_shared_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_NTT_EVALS_SHARED).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Complete the last radix-8 group for the ranked Apple-silicon L0 commit.
@@ -253,17 +251,17 @@ fn use_ranked_deep_pair_fusion(
 /// (64 KiB, the last three pairs); at 8 lanes `2^8` positions (32 KiB, the
 /// last four pairs).
 fn deep_l1_group_layer(log_d: usize, num_ntts: usize, first_pair_layer: usize) -> usize {
-    static BUDGET_BYTES: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        if std::env::var("FLOCK_NO_MF_DEEP_L1_GROUPS").is_ok_and(|v| v == "1") {
+    #[allow(non_snake_case)] let BUDGET_BYTES: &usize = &((|| -> usize { {
+        if ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1") {
             return 0;
         }
-        std::env::var("FLOCK_MF_DEEP_GROUP_KIB")
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|kib| (1..=4096).contains(kib))
             .unwrap_or(64)
             << 10
-    });
+    } })());
     #[cfg(test)]
     if let Some(budget) = DEEP_GROUP_BUDGET_OVERRIDE.with(|b| b.get()) {
         return deep_l1_group_layer_for(log_d, num_ntts, first_pair_layer, budget);
@@ -330,7 +328,7 @@ fn deep_radix8_lead_enabled() -> bool {
         1 => true,
         2 => false,
         _ => {
-            let on = std::env::var_os("FLOCK_NO_DEEP_RADIX8_LEAD").as_deref() != Some(std::ffi::OsStr::new("1"));
+            let on = ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"));
             STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
             on
         }
@@ -480,20 +478,20 @@ fn l2_recursive_ntt_epool_killed_by(value: Option<&str>) -> bool {
 
 #[inline]
 fn use_recursive_ntt_epool(log_d: usize, num_ntts: usize, start_layer: usize) -> bool {
-    static L1_ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    #[allow(non_snake_case)] let L1_ENABLED: &bool = &(({
         !recursive_ntt_epool_killed_by(
-            std::env::var("FLOCK_NO_RECURSIVE_L1_NTT_EPOOL")
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
                 .ok()
                 .as_deref(),
         )
-    });
-    static L2_ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    }));
+    #[allow(non_snake_case)] let L2_ENABLED: &bool = &(({
         !l2_recursive_ntt_epool_killed_by(
-            std::env::var("FLOCK_NO_RECURSIVE_L2_NTT_EPOOL")
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
                 .ok()
                 .as_deref(),
         )
-    });
+    }));
     if is_recursive_l1_ntt_epool_shape(log_d, num_ntts, start_layer) {
         *L1_ENABLED && crate::epool::helper_pool_available()
     } else if is_recursive_l2_ntt_epool_shape(log_d, num_ntts, start_layer) {
@@ -508,18 +506,17 @@ fn use_recursive_ntt_epool(log_d: usize, num_ntts: usize, start_layer: usize) ->
 /// static-boolean branch at the exact recursive shapes.
 #[inline]
 fn trace_recursive_ntt_epool() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        let l1 = std::env::var("FLOCK_TRACE_RECURSIVE_L1_NTT_EPOOL")
+    ({
+        let l1 = ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
             .ok()
             .as_deref()
             == Some("1");
-        let l2 = std::env::var("FLOCK_TRACE_RECURSIVE_NTT_EPOOL")
+        let l2 = ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
             .ok()
             .as_deref()
             == Some("1");
         l1 || l2
-    });
-    *ENABLED
+    })
 }
 
 #[cfg(test)]
@@ -537,15 +534,15 @@ fn l1_tail_split_count(log_d: usize, start_layer: usize, num_subs: usize) -> usi
             return o.min(num_subs);
         }
     }
-    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        if std::env::var("FLOCK_NO_L1_TAIL_SPLIT").is_ok_and(|v| v == "1") {
+    #[allow(non_snake_case)] let N: &usize = &((|| -> usize { {
+        if ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1") {
             return 0;
         }
-        std::env::var("FLOCK_L1_TAIL_SPLIT_N")
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(4)
-    });
+    } })());
     if (log_d, start_layer, num_subs) == (18, 5, 32) {
         (*N).min(num_subs)
     } else {
@@ -1243,7 +1240,7 @@ impl AdditiveNttF128 {
             tw
         };
 
-        let pass_timing = crate::env_once_sweep!(std::env::var_os("FLOCK_NTT_PASS_TIMING").is_some());
+        let pass_timing = crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some());
         let t_l1 = std::time::Instant::now();
         // Layer-1 fused-3 pass from the message: 2 blocks, identical input.
         {
@@ -1455,8 +1452,7 @@ impl AdditiveNttF128 {
         odd_tail: usize,
     ) -> bool {
         use rayon::prelude::*;
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_HYBRID_TOP_TILE").is_none());
+        #[allow(non_snake_case)] let ON: &bool = &((::std::option::Option::<::std::ffi::OsString>::None.is_none()));
         const LOG_D: usize = 20;
         const NUM_NTTS: usize = 64;
         const BLOCK4_POS: usize = 1 << (LOG_D - 4);
@@ -3168,7 +3164,7 @@ fn ntt_fine_pair_live_enabled() -> bool {
         1 => true,
         2 => false,
         _ => {
-            let on = std::env::var_os("FLOCK_NO_NTT_FINE_PAIR_LIVE").as_deref() != Some(std::ffi::OsStr::new("1"));
+            let on = ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"));
             STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
             on
         }
