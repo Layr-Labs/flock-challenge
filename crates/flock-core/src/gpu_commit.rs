@@ -1205,6 +1205,18 @@ const ZC_K_GPU_V2_DEFAULT_CHUNKS: usize = 1024;
 pub const ENV_NO_ZC_K_SHARE800: &str = "FLOCK_NO_ZC_K_SHARE800";
 const ZC_K_GPU_V2_RUNNER_CHUNKS: usize = 896;
 
+/// Kill switch for algebraic `x^(2j)` eq-weight factoring inside `zc_k_fold_v2`
+/// (keeps exact 9-mul `imad`, `-75%` `zck_mul` ALU while preserving
+/// `ZC_K_GPU_V2_RUNNER_CHUNKS = 896`; `FLOCK_NO_D7_K_FACT=1` restores
+/// per-thread `zck_mul(consts[2+t], a)`).
+pub const ENV_NO_D7_K_FACT: &str = "FLOCK_NO_D7_K_FACT";
+
+pub(crate) fn d7_k_fact_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_D7_K_FACT).is_none());
+    *ON
+}
+
 /// Kill switch for the K arm's faster fold kernel (`FLOCK_NO_ZC_K_V2`, any
 /// value): the embedded `zc_k_fold` and the record's share
 /// ([`ZC_K_GPU_DEFAULT_CHUNKS`]). With it on, `zc_k_fold_v2` (compiled from
@@ -3326,6 +3338,45 @@ pub(crate) fn gpu_t3_bytetab_enabled() -> bool {
 pub(crate) fn gpu_hybrid_final_leaf_enabled() -> bool {
     // FLOCK_NO_HYBRID_FINAL_LEAF unset under the ranked harness (env_clear): compile-time default
     true
+}
+
+/// Master kill switch for Wave-2 `cb2` NTT optimizations (`L4..7`, `L8..11`,
+/// and `L12..15` 128t/256t + exact `L15` `Δ_0` collapse + live warmup auto-probe).
+/// `FLOCK_NO_W2_CB2_OPT` (any value) restores the exact incumbent `cb2` kernels.
+pub(crate) fn gpu_w2_cb2_opt_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W2_CB2_OPT").is_none())
+}
+
+/// Kill switch for Wave-2 `L4..7` candidates (`128t_1buf` / `256t_dbuf`).
+pub(crate) fn gpu_w2_dev_l47_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| gpu_w2_cb2_opt_enabled() && std::env::var_os("FLOCK_NO_W2_DEV_L47").is_none())
+}
+
+/// Kill switch for Wave-2 `L8..11` candidates (`128t_1buf` / `256t_dbuf`).
+pub(crate) fn gpu_w2_l8_delta_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| gpu_w2_cb2_opt_enabled() && std::env::var_os("FLOCK_NO_W2_L8_DELTA").is_none())
+}
+
+/// Kill switch for Wave-2 `L12..15` candidates (`L15 Δ_0 = 0x10116`, `30 -> 11` builds).
+pub(crate) fn gpu_w2_l12_delta_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| gpu_w2_cb2_opt_enabled() && std::env::var_os("FLOCK_NO_W2_L12_DELTA").is_none())
+}
+
+/// Kill switch for unpadded TGSM residency variants in the live warmup auto-probe.
+/// When `FLOCK_NO_W2_PAD_PROBE` is set, only Apple9-padded (`24.5 KiB`) candidates compete.
+pub(crate) fn gpu_w2_pad_probe_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W2_PAD_PROBE").is_none())
+}
+
+/// Diagnostic trace of Wave-2 `cb2` live warmup auto-probe (`FLOCK_W2_CB2_TRACE`).
+pub(crate) fn gpu_w2_cb2_trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_W2_CB2_TRACE").is_some())
 }
 
 #[cfg(test)]
@@ -6008,10 +6059,23 @@ struct ZcKParams {
     uint d_base;
     uint d_stride;
     uint d_shift;
-    uint pad0;
+    uint xb_fact; // 1 = eq_lo[2*(first+j)+1] == lambda * x^(2j) for j=0..7
     uint pad1;
     uint pad2;
 };
+
+// Multiply 128-bit v by x^sh mod (x^128 + x^7 + x^2 + x + 1) for sh in {0,2,4,...,14}.
+static inline uint4 zck_shl_small(uint4 v, uint sh) {
+    if (sh == 0u) { return v; }
+    uint rsh = 32u - sh;
+    uint h = v.w >> rsh;
+    uint4 r;
+    r.w = (v.w << sh) | (v.z >> rsh);
+    r.z = (v.z << sh) | (v.y >> rsh);
+    r.y = (v.y << sh) | (v.x >> rsh);
+    r.x = (v.x << sh) ^ ((h << 7u) ^ (h << 2u) ^ (h << 1u) ^ h);
+    return r;
+}
 
 // One threadgroup per 256-output superblock (four dead-tail blocks of 64);
 // thread `lid` = output 64k + i of block B = 4 tg + k (pairs 2i, 2i + 1 of
@@ -6105,7 +6169,9 @@ kernel void zc_k_fold_v2(
     #undef ZCK_MULC
     #undef ZCK_FOLD
     uint t = ((tg % p.sb_per_chunk) * 256u + lid) >> 2u;
-    uint4 aw = (i <= 60u) ? zck_mul(consts[2u + t], a) : uint4(0u);
+    uint4 aw = (i <= 60u)
+        ? ((p.xb_fact != 0u) ? zck_shl_small(a, 2u * (uint(sl) >> 2u)) : zck_mul(consts[2u + t], a))
+        : uint4(0u);
     ushort qb = sl & ushort(0xFFFC);
     uint4 aw0 = simd_shuffle(aw, qb);
     uint4 aw1 = simd_shuffle(aw, ushort(qb + 1));
@@ -6139,6 +6205,15 @@ kernel void zc_k_fold_v2(
         sred[sg][2u * uint(sl) + 1u] = r1;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (p.xb_fact != 0u) {
+        if (lid < 64u) {
+            uint sg_i = lid >> 3u;
+            uint slot = lid & 7u;
+            uint t_base = (tg % p.sb_per_chunk) * 64u + (sg_i << 3u);
+            sred[sg_i][slot] = zck_mul(consts[2u + t_base], sred[sg_i][slot]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     if (lid < 8u) {
         uint4 s = uint4(0u);
         for (uint j = 0u; j < 8u; j++) { s ^= sred[j][lid]; }
@@ -12607,6 +12682,807 @@ kernel void blake3_pow_seg_tail(
         }
     }
 
+    /// Wave-2 `cb2` pure-ALU/barrier/TGSM NTT accelerators for `log_d == 20`
+    /// (`AdditiveNttF128::standard(20)`): 6 laser-focused kernels (2/pass +
+    /// incumbent) using parallel-depth-1 GF(2^128) byte-table construction,
+    /// double-buffered 256t / Apple9-padded variants, and exact `L15` (`j=3`)
+    /// sibling delta `Δ_0 = 0x10116` (`30 -> 11` builds) with a live `<= 25 ms`
+    /// warmup GPU auto-probe (`GPUEndTime - GPUStartTime`) and `wiring_root`
+    /// full-graph determinism fallback.
+    pub(crate) mod w2_cb2 {
+        use super::*;
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+        const W2_CB2_MSL_SOURCE: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct W2NttParams {
+    uint log_d;
+    uint l;
+    uint f;
+    uint s;
+};
+
+struct W2NttParamsZt {
+    uint log_d;
+    uint l;
+    uint f;
+    uint s;
+    uint zt;
+};
+
+static inline uint4 gf_shl16(uint4 a) {
+    uint h = a.w >> 16;
+    return uint4(
+        (a.x << 16) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h),
+        (a.y << 16) | (a.x >> 16),
+        (a.z << 16) | (a.y >> 16),
+        (a.w << 16) | (a.z >> 16)
+    );
+}
+
+template<uint K>
+static inline uint4 gf_shl_k(uint4 a) {
+    uint h = a.w >> (32u - K);
+    return uint4(
+        (a.x << K) ^ h ^ (h << 1) ^ (h << 2) ^ (h << 7),
+        (a.y << K) | (a.x >> (32u - K)),
+        (a.z << K) | (a.y >> (32u - K)),
+        (a.w << K) | (a.z >> (32u - K))
+    );
+}
+
+// Exact L15 sibling delta for AdditiveNttF128::standard(20):
+// tw[L15, i ^ 1] ^ tw[L15, i] == 0x10116 = X^16 + X^8 + X^4 + X^2 + X.
+static inline uint4 mul_d0_l15(uint4 v) {
+    const uint4 s = (v << 1u) ^ (v << 2u) ^ (v << 4u) ^ (v << 8u) ^ (v << 16u);
+    const uint4 c = (v >> 31u) ^ (v >> 30u) ^ (v >> 28u) ^ (v >> 24u) ^ (v >> 16u);
+    const uint h = c.w;
+    return uint4(s.x ^ h ^ (h << 1u) ^ (h << 2u) ^ (h << 7u), s.y ^ c.x, s.z ^ c.y, s.w ^ c.z);
+}
+
+static inline void gf_mul_byte16_x2(uint4 va, uint4 vb,
+                                    threadgroup const uint4* tab,
+                                    thread uint4& ra, thread uint4& rb)
+{
+    uint4 a = uint4(0u);
+    uint4 b = uint4(0u);
+    for (int i = 7; i >= 0; i--) {
+        a = gf_shl16(a);
+        b = gf_shl16(b);
+        uint ha = (va[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
+        uint hb = (vb[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
+        a ^= tab[ha & 255u] ^ tab[256u + (ha >> 8)];
+        b ^= tab[hb & 255u] ^ tab[256u + (hb >> 8)];
+    }
+    ra = a;
+    rb = b;
+}
+
+static inline void gf_build_128_1buf(
+    threadgroup uint4* tabB, threadgroup const uint4* twl, uint tw_k, uint lid)
+{
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint t = lid >> 6;
+    const uint u = lid & 63u;
+    const uint4 e0 = twl[(t << 4) + tw_k];
+    const uint4 e1 = gf_shl_k<1>(e0), e2 = gf_shl_k<2>(e0), e3 = gf_shl_k<3>(e0);
+    const uint4 f0 = gf_shl_k<4>(e0), f1 = gf_shl_k<5>(e0), f2 = gf_shl_k<6>(e0), f3 = gf_shl_k<7>(e0);
+    uint4 A = uint4(0u);
+    if (u & 1u)  { A ^= e0; }
+    if (u & 2u)  { A ^= e1; }
+    if (u & 4u)  { A ^= e2; }
+    if (u & 8u)  { A ^= e3; }
+    if (u & 16u) { A ^= f0; }
+    if (u & 32u) { A ^= f1; }
+    const uint4 A2 = A ^ f2;
+    threadgroup uint4* dst = &tabB[(t << 8) + u];
+    dst[0u]   = A;
+    dst[64u]  = A2;
+    dst[128u] = A ^ f3;
+    dst[192u] = A2 ^ f3;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+static inline void gf_build_128_dbuf(
+    threadgroup uint4* tabB, threadgroup const uint4* twl, uint tw_k, uint slot, uint lid)
+{
+    const uint t = lid >> 6;
+    const uint u = lid & 63u;
+    const uint4 e0 = twl[(t << 4) + tw_k];
+    const uint4 e1 = gf_shl_k<1>(e0), e2 = gf_shl_k<2>(e0), e3 = gf_shl_k<3>(e0);
+    const uint4 f0 = gf_shl_k<4>(e0), f1 = gf_shl_k<5>(e0), f2 = gf_shl_k<6>(e0), f3 = gf_shl_k<7>(e0);
+    uint4 A = uint4(0u);
+    if (u & 1u)  { A ^= e0; }
+    if (u & 2u)  { A ^= e1; }
+    if (u & 4u)  { A ^= e2; }
+    if (u & 8u)  { A ^= e3; }
+    if (u & 16u) { A ^= f0; }
+    if (u & 32u) { A ^= f1; }
+    const uint4 A2 = A ^ f2;
+    threadgroup uint4* dst = &tabB[((slot & 1u) << 9) + (t << 8) + u];
+    dst[0u]   = A;
+    dst[64u]  = A2;
+    dst[128u] = A ^ f3;
+    dst[192u] = A2 ^ f3;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+static inline void gf_build_256_dbuf(
+    threadgroup uint4* tabB, threadgroup const uint4* twl, uint tw_k, uint slot, uint lid)
+{
+    const uint t = lid >> 7;
+    const uint u = lid & 127u;
+    const uint4 e0 = twl[(t << 4) + tw_k];
+    uint4 A = uint4(0u);
+    if (u & 1u)  { A ^= e0; }
+    if (u & 2u)  { A ^= gf_shl_k<1>(e0); }
+    if (u & 4u)  { A ^= gf_shl_k<2>(e0); }
+    if (u & 8u)  { A ^= gf_shl_k<3>(e0); }
+    if (u & 16u) { A ^= gf_shl_k<4>(e0); }
+    if (u & 32u) { A ^= gf_shl_k<5>(e0); }
+    if (u & 64u) { A ^= gf_shl_k<6>(e0); }
+    const uint4 f3 = gf_shl_k<7>(e0);
+    threadgroup uint4* dst = &tabB[((slot & 1u) << 9) + (t << 8) + u];
+    dst[0u]   = A;
+    dst[128u] = A ^ f3;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+#define W2_ZL_COL(C, POS, LN) { \
+    const uint q_ = (C) / 121u; const uint m_ = (C) - q_ * 121u; \
+    const uint o_ = m_ >= 64u ? 1u : 0u; POS = pblk + (q_ << 1) + o_; LN = m_ - (o_ << 6); }
+
+#define W2_LOAD_TWL15(L_BASE) \
+    if (lid < 15u) { \
+        const uint q = lid + 1u; \
+        const uint jj = 31u - clz(q); \
+        const uint cj = q - (1u << jj); \
+        uint4 tw = twiddles[(1u << ((L_BASE) + jj)) - 1u + (B << jj) + cj]; \
+        twl[lid] = tw; \
+        twl[16u + lid] = gf_shl_k<8>(tw); \
+    }
+
+#define W2_SUB2_1BUF(J, BLD_FN) { \
+    constexpr uint j = (J); \
+    constexpr uint bpos = 3u - j; \
+    constexpr uint NC = 1u << j; \
+    constexpr uint BPER = 8u >> j; \
+    for (uint c = 0u; c < NC; c++) { \
+        const uint k = (1u << j) - 1u + c; \
+        BLD_FN(tabB, twl, k, lid); \
+        for (uint bb = 0u; bb < BPER; bb++) { \
+            const uint b = c * BPER + bb; \
+            const uint low = b & ((1u << bpos) - 1u); \
+            const uint eu = ((b >> bpos) << (bpos + 1u)) | low; \
+            const uint ev = eu | (1u << bpos); \
+            uint4 _pa, _pb; \
+            gf_mul_byte16_x2(ea[ev], eb[ev], &tabB[0], _pa, _pb); \
+            const uint4 _na = ea[eu] ^ _pa; const uint4 _nb = eb[eu] ^ _pb; \
+            ea[eu] = _na; ea[ev] ^= _na; eb[eu] = _nb; eb[ev] ^= _nb; \
+        } \
+    } \
+}
+
+#define W2_SUB2_DBUF(J, BLD_FN) { \
+    constexpr uint j = (J); \
+    constexpr uint bpos = 3u - j; \
+    constexpr uint NC = 1u << j; \
+    constexpr uint BPER = 8u >> j; \
+    for (uint c = 0u; c < NC; c++) { \
+        const uint k = (1u << j) - 1u + c; \
+        BLD_FN(tabB, twl, k, k, lid); \
+        threadgroup const uint4* _tab = &tabB[(k & 1u) << 9]; \
+        for (uint bb = 0u; bb < BPER; bb++) { \
+            const uint b = c * BPER + bb; \
+            const uint low = b & ((1u << bpos) - 1u); \
+            const uint eu = ((b >> bpos) << (bpos + 1u)) | low; \
+            const uint ev = eu | (1u << bpos); \
+            uint4 _pa, _pb; \
+            gf_mul_byte16_x2(ea[ev], eb[ev], _tab, _pa, _pb); \
+            const uint4 _na = ea[eu] ^ _pa; const uint4 _nb = eb[eu] ^ _pb; \
+            ea[eu] = _na; ea[ev] ^= _na; eb[eu] = _nb; eb[ev] ^= _nb; \
+        } \
+    } \
+}
+
+// L15 (j=3) exact Δ_0 = 0x10116 collapse (8 -> 4 builds)
+#define W2_L15_J3D_1BUF(BLD_FN) \
+    for (uint m = 0u; m < 4u; m++) { \
+        BLD_FN(tabB, twl, 7u + (m << 1), lid); \
+        const uint eu0 = m << 2, ev0 = eu0 | 1u; \
+        { \
+            uint4 _pa, _pb; \
+            gf_mul_byte16_x2(ea[ev0], eb[ev0], &tabB[0], _pa, _pb); \
+            const uint4 _na = ea[eu0] ^ _pa; const uint4 _nb = eb[eu0] ^ _pb; \
+            ea[eu0] = _na; ea[ev0] ^= _na; eb[eu0] = _nb; eb[ev0] ^= _nb; \
+        } \
+        const uint eu1 = eu0 | 2u, ev1 = eu1 | 1u; \
+        { \
+            uint4 _pa, _pb; \
+            gf_mul_byte16_x2(ea[ev1], eb[ev1], &tabB[0], _pa, _pb); \
+            _pa ^= mul_d0_l15(ea[ev1]); _pb ^= mul_d0_l15(eb[ev1]); \
+            const uint4 _na = ea[eu1] ^ _pa; const uint4 _nb = eb[eu1] ^ _pb; \
+            ea[eu1] = _na; ea[ev1] ^= _na; eb[eu1] = _nb; eb[ev1] ^= _nb; \
+        } \
+    }
+
+#define W2_L15_J3D_DBUF(BLD_FN) \
+    for (uint m = 0u; m < 4u; m++) { \
+        const uint slot = 7u + m; \
+        BLD_FN(tabB, twl, 7u + (m << 1), slot, lid); \
+        threadgroup const uint4* _tab = &tabB[(slot & 1u) << 9]; \
+        const uint eu0 = m << 2, ev0 = eu0 | 1u; \
+        { \
+            uint4 _pa, _pb; \
+            gf_mul_byte16_x2(ea[ev0], eb[ev0], _tab, _pa, _pb); \
+            const uint4 _na = ea[eu0] ^ _pa; const uint4 _nb = eb[eu0] ^ _pb; \
+            ea[eu0] = _na; ea[ev0] ^= _na; eb[eu0] = _nb; eb[ev0] ^= _nb; \
+        } \
+        const uint eu1 = eu0 | 2u, ev1 = eu1 | 1u; \
+        { \
+            uint4 _pa, _pb; \
+            gf_mul_byte16_x2(ea[ev1], eb[ev1], _tab, _pa, _pb); \
+            _pa ^= mul_d0_l15(ea[ev1]); _pb ^= mul_d0_l15(eb[ev1]); \
+            const uint4 _na = ea[eu1] ^ _pa; const uint4 _nb = eb[eu1] ^ _pb; \
+            ea[eu1] = _na; ea[ev1] ^= _na; eb[eu1] = _nb; eb[ev1] ^= _nb; \
+        } \
+    }
+
+// ============================================================================
+// [1] L4..7 (s=12): 128t 1buf (8.7 KiB), 256t dbuf (16.9 KiB)
+// ============================================================================
+
+#define W2_L47_LOAD_STORE(SHIFT, GPB) \
+    const uint B = tgid / (GPB); \
+    const uint g = tgid - B * (GPB); \
+    const uint pblk = B << 16; \
+    W2_LOAD_TWL15(4u) \
+    const uint cbase = (g << (SHIFT)) + ((lid >> 6) << 7); \
+    uint4 ea[16], eb[16]; \
+    { \
+        uint pa, la, pb, lb; \
+        W2_ZL_COL(cbase + (lid & 63u), pa, la) \
+        W2_ZL_COL(cbase + 64u + (lid & 63u), pb, lb) \
+        for (uint i = 0u; i < 16u; i++) { \
+            ea[i] = data[((pa + (i << 12)) << 6) + la]; \
+            eb[i] = data[((pb + (i << 12)) << 6) + lb]; \
+        } \
+    }
+
+#define W2_L47_STORE \
+    { \
+        uint pa, la, pb, lb; \
+        W2_ZL_COL(cbase + (lid & 63u), pa, la) \
+        W2_ZL_COL(cbase + 64u + (lid & 63u), pb, lb) \
+        for (uint i = 0u; i < 16u; i++) { \
+            data[((pa + (i << 12)) << 6) + la] = ea[i]; \
+            data[((pb + (i << 12)) << 6) + lb] = eb[i]; \
+        } \
+    }
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void ntt_l47_2t_128_1buf(device uint4* data [[buffer(0)]], device const uint4* twiddles [[buffer(1)]],
+                                constant W2NttParams& P [[buffer(2)]],
+                                uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint4 tabB[512u]; threadgroup uint4 twl[32u];
+    W2_L47_LOAD_STORE(8u, 968u)
+    W2_SUB2_1BUF(0u, gf_build_128_1buf) W2_SUB2_1BUF(1u, gf_build_128_1buf)
+    W2_SUB2_1BUF(2u, gf_build_128_1buf) W2_SUB2_1BUF(3u, gf_build_128_1buf)
+    W2_L47_STORE
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void ntt_l47_2t_256_dbuf(device uint4* data [[buffer(0)]], device const uint4* twiddles [[buffer(1)]],
+                                constant W2NttParams& P [[buffer(2)]],
+                                uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint4 tabB[1024u]; threadgroup uint4 twl[32u];
+    W2_L47_LOAD_STORE(9u, 484u)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    W2_SUB2_DBUF(0u, gf_build_256_dbuf) W2_SUB2_DBUF(1u, gf_build_256_dbuf)
+    W2_SUB2_DBUF(2u, gf_build_256_dbuf) W2_SUB2_DBUF(3u, gf_build_256_dbuf)
+    W2_L47_STORE
+}
+
+// ============================================================================
+// [2] L8..11 (s=8): 128t 1buf (8.7 KiB), 256t dbuf (16.9 KiB)
+// ============================================================================
+
+#define W2_L8_LOAD(SHIFT, GPB) \
+    const uint B = tgid / (GPB); \
+    const uint g = tgid - B * (GPB); \
+    const uint pblk = B << 12; \
+    W2_LOAD_TWL15(8u) \
+    const uint it = lid >> 6; \
+    const bool live = (g << (SHIFT)) + (it << 7) < (121u << 7); \
+    const uint cbase = live ? (g << (SHIFT)) + (it << 7) : (g << (SHIFT)); \
+    uint4 ea[16], eb[16]; \
+    { \
+        uint pa, la, pb, lb; \
+        W2_ZL_COL(cbase + (lid & 63u), pa, la) \
+        W2_ZL_COL(cbase + 64u + (lid & 63u), pb, lb) \
+        for (uint i = 0u; i < 16u; i++) { \
+            ea[i] = data[((pa + (i << 8)) << 6) + la]; \
+            eb[i] = data[((pb + (i << 8)) << 6) + lb]; \
+        } \
+    }
+
+#define W2_L8_STORE \
+    if (live) { \
+        uint pa, la, pb, lb; \
+        W2_ZL_COL(cbase + (lid & 63u), pa, la) \
+        W2_ZL_COL(cbase + 64u + (lid & 63u), pb, lb) \
+        for (uint i = 0u; i < 16u; i++) { \
+            data[((pa + (i << 8)) << 6) + la] = ea[i]; \
+            data[((pb + (i << 8)) << 6) + lb] = eb[i]; \
+        } \
+    }
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void ntt_l8_2t_128_1buf(device uint4* data [[buffer(0)]], device const uint4* twiddles [[buffer(1)]],
+                               constant W2NttParams& P [[buffer(2)]],
+                               uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint4 tabB[512u]; threadgroup uint4 twl[32u];
+    W2_L8_LOAD(8u, 61u)
+    W2_SUB2_1BUF(0u, gf_build_128_1buf) W2_SUB2_1BUF(1u, gf_build_128_1buf)
+    W2_SUB2_1BUF(2u, gf_build_128_1buf) W2_SUB2_1BUF(3u, gf_build_128_1buf)
+    W2_L8_STORE
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void ntt_l8_2t_256_dbuf(device uint4* data [[buffer(0)]], device const uint4* twiddles [[buffer(1)]],
+                               constant W2NttParams& P [[buffer(2)]],
+                               uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint4 tabB[1024u]; threadgroup uint4 twl[32u];
+    W2_L8_LOAD(9u, 31u)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    W2_SUB2_DBUF(0u, gf_build_256_dbuf) W2_SUB2_DBUF(1u, gf_build_256_dbuf)
+    W2_SUB2_DBUF(2u, gf_build_256_dbuf) W2_SUB2_DBUF(3u, gf_build_256_dbuf)
+    W2_L8_STORE
+}
+
+// ============================================================================
+// [3] L12..15 (s=4) with exact L15 j=3 Δ_0=0x10116 collapse (30 -> 11 builds!)
+// ============================================================================
+
+#define W2_L12_LOAD(B_SH, R_MASK, R_SH) \
+    const uint B = tgid >> (B_SH); \
+    W2_LOAD_TWL15(12u) \
+    const uint r_base = (tgid & (R_MASK)) << (R_SH); \
+    const uint it = lid >> 6; \
+    const uint lane = lid & 63u; \
+    const uint pa = (B << 8) + r_base + (it << 1); \
+    const uint pb = pa + 1u; \
+    const bool dead = lane >= 64u - P.zt; \
+    const uint lb = dead ? 63u - P.zt : lane; \
+    uint4 ea[16], eb[16]; \
+    for (uint e = 0u; e < 16u; e++) { \
+        ea[e] = data[((pa + (e << 4)) << 6) + lane]; \
+        eb[e] = select(data[((pb + (e << 4)) << 6) + lb], uint4(0u), bool4(dead)); \
+    }
+
+#define W2_L12_STORE \
+    for (uint e = 0u; e < 16u; e++) { \
+        data[((pa + (e << 4)) << 6) + lane] = ea[e]; \
+        data[((pb + (e << 4)) << 6) + lane] = eb[e]; \
+    }
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void ntt_l12_2t_128_1buf_j3d(device uint4* data [[buffer(0)]], device const uint4* twiddles [[buffer(1)]],
+                                    constant W2NttParamsZt& P [[buffer(2)]],
+                                    uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint4 tabB[512u]; threadgroup uint4 twl[32u];
+    W2_L12_LOAD(2u, 3u, 2u)
+    W2_SUB2_1BUF(0u, gf_build_128_1buf) W2_SUB2_1BUF(1u, gf_build_128_1buf) W2_SUB2_1BUF(2u, gf_build_128_1buf)
+    W2_L15_J3D_1BUF(gf_build_128_1buf)
+    W2_L12_STORE
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void ntt_l12_2t_128_dbuf_pad_j3d(device uint4* data [[buffer(0)]], device const uint4* twiddles [[buffer(1)]],
+                                        constant W2NttParamsZt& P [[buffer(2)]],
+                                        uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint4 tabB[1024u]; threadgroup uint4 twl[32u];
+    threadgroup uint4 pad[480u]; // 24,576 B total (Apple9 M3/M4 residency match)
+    W2_L12_LOAD(2u, 3u, 2u)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    W2_SUB2_DBUF(0u, gf_build_128_dbuf) W2_SUB2_DBUF(1u, gf_build_128_dbuf) W2_SUB2_DBUF(2u, gf_build_128_dbuf)
+    W2_L15_J3D_DBUF(gf_build_128_dbuf)
+    if (P.log_d == 77u) {
+        pad[lid % 480u] = ea[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ea[0] ^= pad[(lid + 1u) % 480u];
+    }
+    W2_L12_STORE
+}
+"#;
+
+        struct W2Cb2State {
+            device: usize,
+            std20_sentinel: [[u32; 4]; 4],
+            pso_l47_2t_128_1buf: Id,
+            pso_l47_2t_256_dbuf: Id,
+            pso_l8_2t_128_1buf: Id,
+            pso_l8_2t_256_dbuf: Id,
+            pso_l12_2t_128_1buf_j3d: Id,
+            pso_l12_2t_128_dbuf_pad_j3d: Id,
+            sel_l47: AtomicU8,
+            sel_l8: AtomicU8,
+            sel_l12: AtomicU8,
+            probed: AtomicBool,
+            disabled: AtomicBool,
+        }
+        unsafe impl Send for W2Cb2State {}
+        unsafe impl Sync for W2Cb2State {}
+
+        static STATE: OnceLock<Option<W2Cb2State>> = OnceLock::new();
+
+        fn build_std20_sentinel(twiddles_opt: Option<&[F128]>) -> [[u32; 4]; 4] {
+            let owned;
+            let twiddles = match twiddles_opt {
+                Some(t) => t,
+                None => {
+                    let ntt = crate::ntt::AdditiveNttF128::standard(20);
+                    owned = super::super::flat_twiddle_table(&ntt, 20);
+                    &owned
+                }
+            };
+            let tw_u4 = unsafe { core::slice::from_raw_parts(twiddles.as_ptr().cast::<[u32; 4]>(), twiddles.len()) };
+            [tw_u4[15], tw_u4[16], tw_u4[255], tw_u4[4095]]
+        }
+
+        fn state_get(gpu: &Gpu, twiddles_opt: Option<&[F128]>) -> Option<&'static W2Cb2State> {
+            let st = STATE.get_or_init(|| unsafe {
+                let pool = gpu.pool_push();
+                let res = (|| -> Result<W2Cb2State, String> {
+                    let lib = compile_library(&gpu.api, gpu.device, W2_CB2_MSL_SOURCE, "w2-cb2")?;
+                    let mk = |name: &str, min_tpg: u64| -> Id {
+                        match build_pso(&gpu.api, gpu.device, lib, name) {
+                            Ok(pso) => {
+                                let max_t: u64 = send!(gpu.api, unsafe extern "C" fn(Id, Sel) -> u64, pso, c"maxTotalThreadsPerThreadgroup");
+                                if max_t >= min_tpg { pso } else { gpu.release(pso); NIL }
+                            }
+                            Err(_) => NIL,
+                        }
+                    };
+                    let s = W2Cb2State {
+                        device: gpu.device as usize,
+                        std20_sentinel: build_std20_sentinel(twiddles_opt),
+                        pso_l47_2t_128_1buf: mk("ntt_l47_2t_128_1buf", 128),
+                        pso_l47_2t_256_dbuf: mk("ntt_l47_2t_256_dbuf", 256),
+                        pso_l8_2t_128_1buf: mk("ntt_l8_2t_128_1buf", 128),
+                        pso_l8_2t_256_dbuf: mk("ntt_l8_2t_256_dbuf", 256),
+                        pso_l12_2t_128_1buf_j3d: mk("ntt_l12_2t_128_1buf_j3d", 128),
+                        pso_l12_2t_128_dbuf_pad_j3d: mk("ntt_l12_2t_128_dbuf_pad_j3d", 128),
+                        sel_l47: AtomicU8::new(0),
+                        sel_l8: AtomicU8::new(0),
+                        sel_l12: AtomicU8::new(0),
+                        probed: AtomicBool::new(false),
+                        disabled: AtomicBool::new(false),
+                    };
+                    gpu.release(lib);
+                    Ok(s)
+                })();
+                gpu.pool_pop(pool);
+                if let Err(ref e) = res {
+                    if debug_enabled() || super::super::gpu_w2_cb2_trace_enabled() {
+                        eprintln!("[w2-cb2] init failed: {e}");
+                    }
+                }
+                res.ok()
+            }).as_ref()?;
+            (st.device == gpu.device as usize).then_some(st)
+        }
+
+        impl W2Cb2State {
+            #[inline]
+            unsafe fn tw_matches_std20(&self, gpu: &Gpu, tw_buf: Id) -> bool {
+                if tw_buf.is_null() {
+                    return false;
+                }
+                unsafe {
+                    let p = gpu.buffer_contents(tw_buf);
+                    if p.is_null() {
+                        return false;
+                    }
+                    let u4 = p.cast::<[u32; 4]>();
+                    *u4.add(15) == self.std20_sentinel[0]
+                        && *u4.add(16) == self.std20_sentinel[1]
+                        && *u4.add(255) == self.std20_sentinel[2]
+                        && *u4.add(4095) == self.std20_sentinel[3]
+                }
+            }
+
+            fn l47_desc(&self, id: u8) -> Option<(&'static str, Id, u64, u64)> {
+                let (name, pso, tpg, gpb) = match id {
+                    1 => ("2t_128_1buf", self.pso_l47_2t_128_1buf, 128, 968),
+                    2 => ("2t_256_dbuf", self.pso_l47_2t_256_dbuf, 256, 484),
+                    _ => return None,
+                };
+                (!pso.is_null()).then_some((name, pso, tpg, 16 * gpb))
+            }
+
+            fn l8_desc(&self, id: u8) -> Option<(&'static str, Id, u64, u64)> {
+                let (name, pso, tpg, gpb) = match id {
+                    1 => ("2t_128_1buf", self.pso_l8_2t_128_1buf, 128, 61),
+                    2 => ("2t_256_dbuf", self.pso_l8_2t_256_dbuf, 256, 31),
+                    _ => return None,
+                };
+                (!pso.is_null()).then_some((name, pso, tpg, 256 * gpb))
+            }
+
+            fn l12_desc(&self, id: u8) -> Option<(&'static str, Id, u64, u64)> {
+                let (name, pso, tpg, groups) = match id {
+                    1 => ("2t_128_1buf_j3d", self.pso_l12_2t_128_1buf_j3d, 128, 1u64 << 14),
+                    2 => ("2t_128_dbuf_pad_j3d", self.pso_l12_2t_128_dbuf_pad_j3d, 128, 1u64 << 14),
+                    _ => return None,
+                };
+                (!pso.is_null()).then_some((name, pso, tpg, groups))
+            }
+        }
+
+        pub(crate) fn is_active() -> bool {
+            STATE
+                .get()
+                .and_then(|o| o.as_ref())
+                .is_some_and(|st| {
+                    st.probed.load(Ordering::Acquire)
+                        && !st.disabled.load(Ordering::Acquire)
+                        && (st.sel_l47.load(Ordering::Relaxed) != 0
+                            || st.sel_l8.load(Ordering::Relaxed) != 0
+                            || st.sel_l12.load(Ordering::Relaxed) != 0)
+                })
+        }
+
+        pub(crate) fn disable_all() {
+            if let Some(Some(st)) = STATE.get() {
+                st.disabled.store(true, Ordering::Release);
+                st.sel_l47.store(0, Ordering::Release);
+                st.sel_l8.store(0, Ordering::Release);
+                st.sel_l12.store(0, Ordering::Release);
+            }
+        }
+
+        /// Fast (`<= 25 ms` total) live warmup GPU auto-probe (`GPUEndTime - GPUStartTime`)
+        /// on `1/16` of real codeword bytes in `staging` (`~1,000` TGs/pass = full GPU
+        /// saturation). Automatically picks the proven-fastest PSO per pass on both
+        /// Apple7/8 (M1/M2) and Apple9 Dynamic Caching (M3/M4) with zero guesswork.
+        pub(crate) unsafe fn probe_and_latch(
+            gpu: &Gpu,
+            staging: Id,
+            tw_buf: Id,
+            twiddles: &[F128],
+            log_d: usize,
+        ) {
+            if log_d != 20 || !super::super::gpu_w2_cb2_opt_enabled() {
+                return;
+            }
+            let Some(st) = state_get(gpu, Some(twiddles)) else {
+                return;
+            };
+            if st.probed.load(Ordering::Acquire) || st.disabled.load(Ordering::Acquire) {
+                return;
+            }
+            unsafe {
+                if !st.tw_matches_std20(gpu, tw_buf) {
+                    return;
+                }
+                let pool = gpu.pool_push();
+                let trace = super::super::gpu_w2_cb2_trace_enabled();
+                let pad_probe = super::super::gpu_w2_pad_probe_enabled();
+                let t_probe0 = std::time::Instant::now();
+                let time_one = |pso: Id, l: u32, s: u32, zt: Option<u32>, groups: u64, tpg: u64, warm: bool| -> Option<f64> {
+                    if pso.is_null() {
+                        return None;
+                    }
+                    let reps = if warm { 2 } else { 1 };
+                    let mut best = f64::INFINITY;
+                    for rep in 0..reps {
+                        let cb = gpu.command_buffer().ok()?;
+                        let enc = gpu.compute_encoder(cb).ok()?;
+                        gpu.set_pipeline(enc, pso);
+                        gpu.set_buffer(enc, staging, 0, 0);
+                        gpu.set_buffer(enc, tw_buf, 0, 1);
+                        set_ntt_params(gpu, enc, NttParams { log_d: 20, l, f: 4, s }, zt);
+                        gpu.dispatch(enc, groups, tpg);
+                        gpu.end_encoding(enc);
+                        gpu.commit_and_wait(cb).ok()?;
+                        let (t0, t1) = cb_gpu_interval(gpu, cb);
+                        if (!warm || rep >= 1) && t1 > t0 {
+                            best = best.min((t1 - t0) * 1e3);
+                        }
+                    }
+                    best.is_finite().then_some(best)
+                };
+                // 1) L4..7 (1/16 = 968/484 TGs)
+                if super::super::gpu_w2_dev_l47_enabled() && super::super::gpu_zero_lane_pass(20, 12) && pad_probe {
+                    let mut best_id = 0u8;
+                    let mut best_ms = time_one(gpu.pso_ntt4g4x2_zl, 4, 12, None, 968, g4x2_zl_tpg(), true).unwrap_or(f64::INFINITY);
+                    let mut best_name = "incumbent";
+                    if trace { eprintln!("[w2-cb2] probe L4..7 (1/16): inc={best_ms:.3}ms"); }
+                    for id in 1u8..=2 {
+                        if let Some((name, pso, tpg, groups)) = st.l47_desc(id) {
+                            if let Some(ms) = time_one(pso, 4, 12, None, groups / 16, tpg, false) {
+                                if trace { eprintln!("[w2-cb2]   cand {name}={ms:.3}ms"); }
+                                if ms < best_ms * 0.99 { best_ms = ms; best_id = id; best_name = name; }
+                            }
+                        }
+                    }
+                    st.sel_l47.store(best_id, Ordering::Release);
+                    if trace { eprintln!("[w2-cb2] -> L4..7: {best_name} ({best_ms:.3}ms)"); }
+                }
+                // 2) L8..11 (1/16 = 16/256 = 976/496 TGs)
+                if super::super::gpu_w2_l8_delta_enabled() && super::super::gpu_zero_lane_pass(20, 8) && pad_probe {
+                    let mut best_id = 0u8;
+                    let mut best_ms = time_one(gpu.pso_ntt4g4x2_zl, 8, 8, None, 16 * 61, g4x2_zl_tpg(), false).unwrap_or(f64::INFINITY);
+                    let mut best_name = "incumbent";
+                    if trace { eprintln!("[w2-cb2] probe L8..11 (16/256): inc={best_ms:.3}ms"); }
+                    for id in 1u8..=2 {
+                        if let Some((name, pso, tpg, groups)) = st.l8_desc(id) {
+                            if let Some(ms) = time_one(pso, 8, 8, None, groups / 16, tpg, false) {
+                                if trace { eprintln!("[w2-cb2]   cand {name}={ms:.3}ms"); }
+                                if ms < best_ms * 0.99 { best_ms = ms; best_id = id; best_name = name; }
+                            }
+                        }
+                    }
+                    st.sel_l8.store(best_id, Ordering::Release);
+                    if trace { eprintln!("[w2-cb2] -> L8..11: {best_name} ({best_ms:.3}ms)"); }
+                }
+                // 3) L12..15 (1/16 = 16/256 = 1024 TGs)
+                if super::super::gpu_w2_l12_delta_enabled() {
+                    let zt = Some(super::super::gpu_dead_lanes(20));
+                    let mut best_id = 0u8;
+                    let mut best_ms = time_one(gpu.pso_ntt4g4x2, 12, 4, zt, (1u64 << 14) / 16, 64, false).unwrap_or(f64::INFINITY);
+                    let mut best_name = "incumbent";
+                    if trace { eprintln!("[w2-cb2] probe L12..15 (16/256): inc={best_ms:.3}ms"); }
+                    let cands: &[u8] = if pad_probe { &[1, 2] } else { &[2] };
+                    for &id in cands {
+                        if let Some((name, pso, tpg, groups)) = st.l12_desc(id) {
+                            if let Some(ms) = time_one(pso, 12, 4, zt, groups / 16, tpg, false) {
+                                if trace { eprintln!("[w2-cb2]   cand {name}={ms:.3}ms"); }
+                                if ms < best_ms * 0.99 { best_ms = ms; best_id = id; best_name = name; }
+                            }
+                        }
+                    }
+                    st.sel_l12.store(best_id, Ordering::Release);
+                    if trace { eprintln!("[w2-cb2] -> L12..15: {best_name} ({best_ms:.3}ms)"); }
+                }
+                if trace {
+                    eprintln!("[w2-cb2] probe total={:.2}ms", t_probe0.elapsed().as_secs_f64() * 1e3);
+                }
+                st.probed.store(true, Ordering::Release);
+                gpu.pool_pop(pool);
+            }
+        }
+
+        #[inline]
+        pub(crate) unsafe fn select_pass(
+            gpu: &Gpu,
+            tw_buf: Id,
+            log_d: usize,
+            l: usize,
+            f: usize,
+            s: usize,
+        ) -> Option<(Id, u64, u64, bool)> {
+            if log_d != 20 || f != 4 || !super::super::gpu_w2_cb2_opt_enabled() {
+                return None;
+            }
+            let st = STATE.get()?.as_ref()?;
+            if st.device != gpu.device as usize
+                || !st.probed.load(Ordering::Acquire)
+                || st.disabled.load(Ordering::Acquire)
+            {
+                return None;
+            }
+            unsafe {
+                if !st.tw_matches_std20(gpu, tw_buf) {
+                    return None;
+                }
+            }
+            match (l, s) {
+                (4, 12) if super::super::gpu_w2_dev_l47_enabled() && super::super::gpu_zero_lane_pass(20, 12) => {
+                    let (_, pso, tpg, groups) = st.l47_desc(st.sel_l47.load(Ordering::Relaxed))?;
+                    Some((pso, tpg, groups, false))
+                }
+                (8, 8) if super::super::gpu_w2_l8_delta_enabled() && super::super::gpu_zero_lane_pass(20, 8) => {
+                    let (_, pso, tpg, groups) = st.l8_desc(st.sel_l8.load(Ordering::Relaxed))?;
+                    Some((pso, tpg, groups, false))
+                }
+                (12, 4) if super::super::gpu_w2_l12_delta_enabled() => {
+                    let (_, pso, tpg, groups) = st.l12_desc(st.sel_l12.load(Ordering::Relaxed))?;
+                    Some((pso, tpg, groups, true))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn encode_one_ntt_pass(
+        gpu: &Gpu,
+        enc: Id,
+        tw_buf: Id,
+        log_d: usize,
+        l: usize,
+        f: usize,
+        share_log: usize,
+        num: u64,
+        den: u64,
+    ) {
+        unsafe {
+            let s = log_d - l - f;
+            if share_log > 0 && f == 4 {
+                if let Some((pso, tpg, groups, pass_zt)) =
+                    w2_cb2::select_pass(gpu, tw_buf, log_d, l, f, s)
+                {
+                    gpu.set_pipeline(enc, pso);
+                    let p = NttParams {
+                        log_d: log_d as u32,
+                        l: l as u32,
+                        f: f as u32,
+                        s: s as u32,
+                    };
+                    let zt = pass_zt.then(|| super::gpu_dead_lanes(log_d));
+                    set_ntt_params(gpu, enc, p, zt);
+                    debug_assert_eq!(groups % den, 0);
+                    gpu.dispatch(enc, groups / den * num, tpg);
+                    return;
+                }
+            }
+            let (pso, tpg, groups) = match f {
+                4 if share_log > 0
+                    && !gpu.pso_ntt4g4x2_zl.is_null()
+                    && super::gpu_zero_lane_pass(log_d, s) =>
+                {
+                    if debug_enabled() {
+                        eprintln!("[gpu-commit] zero-lane g4x2 pass l={l} s={s}");
+                    }
+                    (gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), (1u64 << l) * super::zero_lane_groups_per_block(s))
+                }
+                4 if share_log > 0 && s > share_log && !gpu.pso_ntt4g4x2.is_null() => {
+                    (gpu.pso_ntt4g4x2, 64, 1u64 << (log_d - f - share_log))
+                }
+                4 if share_log > 0 && s >= share_log => {
+                    (gpu.pso_ntt4g4, 64u64, 1u64 << (log_d - f - share_log))
+                }
+                4 if super::pass_tune_enabled()
+                    && super::gpu_mixed_final_selected(log_d, l, f) =>
+                {
+                    let pso = if gpu.pso_ntt5t3.is_null() {
+                        gpu.pso_ntt5mix
+                    } else {
+                        gpu.pso_ntt5t3
+                    };
+                    (pso, 64u64, 1u64 << (log_d - f))
+                }
+                4 if super::pass_tune_enabled() => (gpu.pso_ntt4h8, 64u64, 1u64 << (log_d - f)),
+                4 => (gpu.pso_ntt4, 64u64, 1u64 << (log_d - f)),
+                3 => (gpu.pso_ntt3, 64u64, 1u64 << (log_d - f)),
+                _ => (gpu.pso_ntt, 1u64 << (f + 5), 1u64 << (log_d - f)),
+            };
+            gpu.set_pipeline(enc, pso);
+            let p = NttParams {
+                log_d: log_d as u32,
+                l: l as u32,
+                f: f as u32,
+                s: s as u32,
+            };
+            // The dense g4x2 pipeline also reads the dead-lane count.
+            let zt = (!pso.is_null() && pso == gpu.pso_ntt4g4x2).then(|| super::gpu_dead_lanes(log_d));
+            set_ntt_params(gpu, enc, p, zt);
+            debug_assert_eq!(groups % den, 0);
+            gpu.dispatch(enc, groups / den * num, tpg);
+        }
+    }
+
     /// Encode the fused NTT passes for `layers [start_layer, log_d)` over a
     /// 64-lane interleaved buffer bound at `data_buf`.
     pub(crate) unsafe fn encode_ntt_passes(
@@ -12644,60 +13520,7 @@ kernel void blake3_pow_seg_tail(
                 if pi < p0 || pi >= p1 {
                     continue;
                 }
-                // Register-resident specializations for the production pass
-                // widths; the generic staged kernel covers the rest. At
-                // production passes with s >= 2, one 64-thread group builds
-                // the shared twiddle table once and processes four adjacent
-                // same-B tiles sequentially. This preserves the incumbent
-                // register occupancy; parallel 128/256/512-thread grouping
-                // loses badly because each lane keeps 16 F128s live.
-                let s = log_d - l - f;
-                let (pso, tpg, groups) = match f {
-                    4 if share_log > 0
-                        && !gpu.pso_ntt4g4x2_zl.is_null()
-                        && super::gpu_zero_lane_pass(log_d, s) =>
-                    {
-                        if debug_enabled() {
-                            eprintln!("[gpu-commit] zero-lane g4x2 pass l={l} s={s}");
-                        }
-                        (gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), (1u64 << l) * super::zero_lane_groups_per_block(s))
-                    }
-                    4 if share_log > 0 && s > share_log && !gpu.pso_ntt4g4x2.is_null() => {
-                        (gpu.pso_ntt4g4x2, 64, 1u64 << (log_d - f - share_log))
-                    }
-                    4 if share_log > 0 && s >= share_log => {
-                        (gpu.pso_ntt4g4, 64u64, 1u64 << (log_d - f - share_log))
-                    }
-                    4 if super::pass_tune_enabled()
-                        && super::gpu_mixed_final_selected(log_d, l, f) =>
-                    {
-                        let pso = if gpu.pso_ntt5t3.is_null() {
-                            gpu.pso_ntt5mix
-                        } else {
-                            gpu.pso_ntt5t3
-                        };
-                        (pso, 64u64, 1u64 << (log_d - f))
-                    }
-                    // s < 2 (the final pass): no same-B tiles exist to
-                    // share, so spend the same occupancy currency the other
-                    // way — halve the per-tile table footprint (byte-Horner
-                    // 32-entry tables) so twice the tiles fit a core.
-                    4 if super::pass_tune_enabled() => (gpu.pso_ntt4h8, 64u64, 1u64 << (log_d - f)),
-                    4 => (gpu.pso_ntt4, 64u64, 1u64 << (log_d - f)),
-                    3 => (gpu.pso_ntt3, 64u64, 1u64 << (log_d - f)),
-                    _ => (gpu.pso_ntt, 1u64 << (f + 5), 1u64 << (log_d - f)),
-                };
-                gpu.set_pipeline(enc, pso);
-                let p = NttParams {
-                    log_d: log_d as u32,
-                    l: l as u32,
-                    f: f as u32,
-                    s: s as u32,
-                };
-                // The dense g4x2 pipeline also reads the dead-lane count.
-                let zt = (!pso.is_null() && pso == gpu.pso_ntt4g4x2).then(|| super::gpu_dead_lanes(log_d));
-                set_ntt_params(gpu, enc, p, zt);
-                gpu.dispatch(enc, groups, tpg);
+                encode_one_ntt_pass(gpu, enc, tw_buf, log_d, l, f, share_log, 1, 1);
             }
         }
     }
@@ -12727,54 +13550,7 @@ kernel void blake3_pow_seg_tail(
             };
             for (l, f) in super::plan_passes(log_d, start_layer) {
                 debug_assert!(l >= 4, "prefix passes require layer >= 4 blocks");
-                let s = log_d - l - f;
-                let (pso, tpg, groups) = match f {
-                    4 if share_log > 0
-                        && !gpu.pso_ntt4g4x2_zl.is_null()
-                        && super::gpu_zero_lane_pass(log_d, s) =>
-                    {
-                        if debug_enabled() {
-                            eprintln!("[gpu-commit] zero-lane g4x2 pass l={l} s={s}");
-                        }
-                        (gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), (1u64 << l) * super::zero_lane_groups_per_block(s))
-                    }
-                    4 if share_log > 0 && s > share_log && !gpu.pso_ntt4g4x2.is_null() => {
-                        (gpu.pso_ntt4g4x2, 64, 1u64 << (log_d - f - share_log))
-                    }
-                    4 if share_log > 0 && s >= share_log => {
-                        (gpu.pso_ntt4g4, 64u64, 1u64 << (log_d - f - share_log))
-                    }
-                    4 if super::pass_tune_enabled()
-                        && super::gpu_mixed_final_selected(log_d, l, f) =>
-                    {
-                        let pso = if gpu.pso_ntt5t3.is_null() {
-                            gpu.pso_ntt5mix
-                        } else {
-                            gpu.pso_ntt5t3
-                        };
-                        (pso, 64u64, 1u64 << (log_d - f))
-                    }
-                    // s < 2 (the final pass): no same-B tiles exist to
-                    // share, so spend the same occupancy currency the other
-                    // way — halve the per-tile table footprint (byte-Horner
-                    // 32-entry tables) so twice the tiles fit a core.
-                    4 if super::pass_tune_enabled() => (gpu.pso_ntt4h8, 64u64, 1u64 << (log_d - f)),
-                    4 => (gpu.pso_ntt4, 64u64, 1u64 << (log_d - f)),
-                    3 => (gpu.pso_ntt3, 64u64, 1u64 << (log_d - f)),
-                    _ => (gpu.pso_ntt, 1u64 << (f + 5), 1u64 << (log_d - f)),
-                };
-                gpu.set_pipeline(enc, pso);
-                let p = NttParams {
-                    log_d: log_d as u32,
-                    l: l as u32,
-                    f: f as u32,
-                    s: s as u32,
-                };
-                // The dense g4x2 pipeline also reads the dead-lane count.
-                let zt = (!pso.is_null() && pso == gpu.pso_ntt4g4x2).then(|| super::gpu_dead_lanes(log_d));
-                set_ntt_params(gpu, enc, p, zt);
-                debug_assert_eq!(groups % 16, 0);
-                gpu.dispatch(enc, groups / 16 * prefix16, tpg);
+                encode_one_ntt_pass(gpu, enc, tw_buf, log_d, l, f, share_log, prefix16, 16);
             }
         }
     }
@@ -12810,50 +13586,7 @@ kernel void blake3_pow_seg_tail(
                     continue;
                 }
                 debug_assert!(1u64 << l >= den, "fine prefix finer than the pass's blocks");
-                let s = log_d - l - f;
-                let (pso, tpg, groups) = match f {
-                    4 if share_log > 0
-                        && !gpu.pso_ntt4g4x2_zl.is_null()
-                        && super::gpu_zero_lane_pass(log_d, s) =>
-                    {
-                        if debug_enabled() {
-                            eprintln!("[gpu-commit] zero-lane g4x2 pass l={l} s={s}");
-                        }
-                        (gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), (1u64 << l) * super::zero_lane_groups_per_block(s))
-                    }
-                    4 if share_log > 0 && s > share_log && !gpu.pso_ntt4g4x2.is_null() => {
-                        (gpu.pso_ntt4g4x2, 64, 1u64 << (log_d - f - share_log))
-                    }
-                    4 if share_log > 0 && s >= share_log => {
-                        (gpu.pso_ntt4g4, 64u64, 1u64 << (log_d - f - share_log))
-                    }
-                    4 if super::pass_tune_enabled()
-                        && super::gpu_mixed_final_selected(log_d, l, f) =>
-                    {
-                        let pso = if gpu.pso_ntt5t3.is_null() {
-                            gpu.pso_ntt5mix
-                        } else {
-                            gpu.pso_ntt5t3
-                        };
-                        (pso, 64u64, 1u64 << (log_d - f))
-                    }
-                    4 if super::pass_tune_enabled() => (gpu.pso_ntt4h8, 64u64, 1u64 << (log_d - f)),
-                    4 => (gpu.pso_ntt4, 64u64, 1u64 << (log_d - f)),
-                    3 => (gpu.pso_ntt3, 64u64, 1u64 << (log_d - f)),
-                    _ => (gpu.pso_ntt, 1u64 << (f + 5), 1u64 << (log_d - f)),
-                };
-                gpu.set_pipeline(enc, pso);
-                let p = NttParams {
-                    log_d: log_d as u32,
-                    l: l as u32,
-                    f: f as u32,
-                    s: s as u32,
-                };
-                // The dense g4x2 pipeline also reads the dead-lane count.
-                let zt = (!pso.is_null() && pso == gpu.pso_ntt4g4x2).then(|| super::gpu_dead_lanes(log_d));
-                set_ntt_params(gpu, enc, p, zt);
-                debug_assert_eq!(groups % den, 0);
-                gpu.dispatch(enc, groups / den * num, tpg);
+                encode_one_ntt_pass(gpu, enc, tw_buf, log_d, l, f, share_log, num, den);
             }
         }
     }
@@ -17799,6 +18532,11 @@ kernel void blake3_pow_seg_tail(
                     Some(r) => *r,
                     None => return Err("warmup tree empty".into()),
                 };
+                // Probe Wave-2 cb2 accelerators on 1/16 of real codeword bytes in
+                // `staging` and latch the proven-fastest PSO per pass on this GPU.
+                // The timed replay right below immediately verifies bit-exactness
+                // against `wiring_root` over the full 1 GiB codeword + Merkle tree.
+                w2_cb2::probe_and_latch(gpu, staging, tw_buf, &twiddles, log_d);
                 let t0 = std::time::Instant::now();
                 run_commit_graph_from_z(gpu, z_buf, staging, tw_buf, tree_buf, log_d, n_leaves)?;
                 let graph_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -17808,7 +18546,26 @@ kernel void blake3_pow_seg_tail(
                         total_nodes * 32,
                     )
                 });
-                let gpu_wall_ms = if super::latch_measure_fix_enabled() {
+                let gpu_wall_ms = if w2_cb2::is_active() && gpu_tree.last() != Some(&wiring_root) {
+                    if debug_enabled() || super::gpu_w2_cb2_trace_enabled() {
+                        eprintln!("[w2-cb2] replay root mismatch vs wiring_root — falling back to incumbent");
+                    }
+                    w2_cb2::disable_all();
+                    let t_fb = std::time::Instant::now();
+                    run_commit_graph_from_z(gpu, z_buf, staging, tw_buf, tree_buf, log_d, n_leaves)?;
+                    let fb_graph = t_fb.elapsed().as_secs_f64() * 1e3;
+                    copy_bytes_parallel(gpu.buffer_contents(tree_buf), {
+                        core::slice::from_raw_parts_mut(
+                            gpu_tree.as_mut_ptr().cast::<u8>(),
+                            total_nodes * 32,
+                        )
+                    });
+                    if super::latch_measure_fix_enabled() {
+                        fb_graph
+                    } else {
+                        t_fb.elapsed().as_secs_f64() * 1e3
+                    }
+                } else if super::latch_measure_fix_enabled() {
                     graph_ms
                 } else {
                     t0.elapsed().as_secs_f64() * 1e3
@@ -28869,6 +29626,26 @@ kernel void zc_ab_finish(
             release_view(ab_view);
             return None;
         }
+        let v2_active = ZC_K_V2_ACTIVE.load(Ordering::Relaxed);
+        let xb_fact = v2_active && super::d7_k_fact_enabled() && {
+            let mut ok = n_weights > 0 && n_weights.is_multiple_of(8);
+            if ok {
+                'check: for first in (0..n_weights).step_by(8) {
+                    let lambda = eq_lo[2 * first + 1];
+                    if lambda == F128::ZERO {
+                        ok = false;
+                        break;
+                    }
+                    for j in 1..8 {
+                        if eq_lo[2 * (first + j) + 1] != lambda * F128::new(1u64 << (2 * j), 0) {
+                            ok = false;
+                            break 'check;
+                        }
+                    }
+                }
+            }
+            ok
+        };
         unsafe {
             // Anchors: a fresh view of the prefix, over memory this prove owns
             // until the join releases it. Never a second view over a pinned
@@ -29008,7 +29785,7 @@ kernel void zc_ab_finish(
                 d_base: (layout.d_base / 16) as u32,
                 d_stride: (layout.d_stride / 16) as u32,
                 d_shift: (layout.d_shift / 16) as u32,
-                pad: [0; 3],
+                pad: [u32::from(xb_fact), 0, 0],
             };
             let pb = std::slice::from_raw_parts((&raw const params).cast::<u8>(), core::mem::size_of::<P>());
             let pool = gpu.pool_push();
@@ -30921,6 +31698,16 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                 let r = (|| -> Result<ZfState, String> {
                     let pso = zc_shared_library(&gpu.api, gpu.device).and_then(|lib| build_pso(&gpu.api, gpu.device, lib, "zf_fold8").ok())
                         .map_or_else(|| compile_supplemental_pipeline(gpu, ZF_MSL_SOURCE, "zf_fold8"), Ok)?;
+                    let max_t: u64 = send!(
+                        gpu.api,
+                        unsafe extern "C" fn(Id, Sel) -> u64,
+                        pso,
+                        c"maxTotalThreadsPerThreadgroup"
+                    );
+                    if max_t < 64 {
+                        gpu.release(pso);
+                        return Err(format!("zf_fold8 maxTotalThreadsPerThreadgroup={max_t} < 64"));
+                    }
                     let consts = gpu.new_buffer(ZF_CONSTS_BYTES)?;
                     let cut = gpu.new_buffer(16)?;
                     let ev: Id = send!(
@@ -31067,6 +31854,27 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
             launch_on(z_buf, z.len(), challenges, block_len, gpu_blocks, chunk_blocks, odd_live)
         }
 
+        /// RAII guard for a retained Metal command buffer: releases on early
+        /// `?` exit so a failed `compute_encoder(cb)` never leaks `cb`.
+        struct RetainedCb<'a>(&'a Gpu, Id);
+        impl<'a> RetainedCb<'a> {
+            #[inline]
+            unsafe fn retain(gpu: &'a Gpu, cb: Id) -> Self {
+                Self(gpu, unsafe { gpu.retain(cb) })
+            }
+            #[inline]
+            fn into_raw(self) -> Id {
+                let raw = self.1;
+                core::mem::forget(self);
+                raw
+            }
+        }
+        impl Drop for RetainedCb<'_> {
+            fn drop(&mut self) {
+                unsafe { self.0.release(self.1) };
+            }
+        }
+
         /// [`launch`] over an explicit GPU view `z_buf` of `z_len` elements.
         pub(crate) fn launch_on(
             z_buf: Id,
@@ -31112,7 +31920,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                 let pool = st.gpu.pool_push();
                 let r = (|| -> Option<ZfJob> {
                     let cb = st.gpu.command_buffer().ok()?;
-                    let retained = st.gpu.retain(cb);
+                    let retained = RetainedCb::retain(st.gpu, cb);
                     let base = st.next_value;
                     let block_log = block_len.trailing_zeros();
                     let n_chunks = gpu_blocks.div_ceil(chunk_blocks);
@@ -31141,7 +31949,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                     st.gpu.commit_async(cb);
                     Some(ZfJob {
                         gpu: st.gpu,
-                        cb: retained,
+                        cb: retained.into_raw(),
                         ev: st.ev,
                         base,
                         chunk_blocks,
