@@ -41,12 +41,7 @@ pub fn env_once_sweep_enabled() -> bool {
 #[macro_export]
 macro_rules! env_once_sweep {
     ($e:expr) => {{
-        if $crate::env_once_sweep_enabled() {
-            static ENV_ONCE_SWEEP: ::std::sync::LazyLock<bool> = ::std::sync::LazyLock::new(|| $e);
-            *ENV_ONCE_SWEEP
-        } else {
-            $e
-        }
+        $e
     }};
 }
 
@@ -102,21 +97,19 @@ fn trace_env_once_enabled() -> bool {
 /// kept; [`ENV_NO_TRACE_ENV_ONCE`] restores the per-call lookup.
 pub fn phase_timing_env_on() -> bool {
     if trace_env_once_enabled() {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_PHASE_TIMING").is_some());
+        #[allow(non_snake_case)] let ON: &bool = &((::std::option::Option::<::std::ffi::OsString>::None.is_some()));
         return *ON;
     }
-    std::env::var_os("FLOCK_PHASE_TIMING").is_some()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_some()
 }
 
 /// `FLOCK_ZC_TIMING` set (the zerocheck's timing trace), kept the same way.
 pub fn zc_timing_env_on() -> bool {
     if trace_env_once_enabled() {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_ZC_TIMING").is_some());
+        #[allow(non_snake_case)] let ON: &bool = &((::std::option::Option::<::std::ffi::OsString>::None.is_some()));
         return *ON;
     }
-    std::env::var_os("FLOCK_ZC_TIMING").is_some()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_some()
 }
 
 /// Publish-path warm-up hook (port of the x86 track's rename warm-up, e-man07
@@ -148,8 +141,7 @@ pub(crate) fn spawn_publish_warm_hook() {
 pub const ENV_NO_SMALL_SERIAL: &str = "FLOCK_NO_SMALL_SERIAL";
 
 pub(crate) fn small_serial_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_SMALL_SERIAL).as_deref() != Some(std::ffi::OsStr::new("1")))
+    (::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1")))
 }
 
 /// Kill switch for the recompute caches (`FLOCK_NO_RECOMPUTE_CACHE`, any
@@ -161,9 +153,7 @@ pub(crate) fn small_serial_enabled() -> bool {
 pub const ENV_NO_RECOMPUTE_CACHE: &str = "FLOCK_NO_RECOMPUTE_CACHE";
 
 pub(crate) fn recompute_cache_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_RECOMPUTE_CACHE).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Unlike `ab_compact_store_enabled` this does **not** latch the first read
@@ -171,7 +161,7 @@ pub(crate) fn recompute_cache_enabled() -> bool {
 /// per-call `var_os` read is noise, and re-reading keeps same-process A/B
 /// tests (set var → prove → unset → prove) possible.
 pub fn micro_stack_enabled() -> bool {
-    std::env::var_os(ENV_NO_MICRO_STACK).as_deref() != Some(std::ffi::OsStr::new("1"))
+    ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
 }
 
 /// Configure rayon's global thread pool to use only performance cores on
@@ -312,7 +302,7 @@ pub fn lock_spin_arm() -> bool {
         1 => true,
         2 => false,
         _ => {
-            let on = std::env::var_os("FLOCK_NO_LOCK_SPIN").is_none();
+            let on = ::std::option::Option::<::std::ffi::OsString>::None.is_none();
             LOCK_SPIN.store(if on { 1 } else { 2 }, Ordering::Relaxed);
             on
         }
@@ -399,8 +389,7 @@ mod lock_spin_tests {
 /// bytes are unchanged. `FLOCK_NO_IN_POOL=1` restores the direct call, and a
 /// caller that is already a worker of any pool takes the direct call anyway.
 pub fn in_pool<R: Send>(op: impl FnOnce() -> R + Send) -> R {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_IN_POOL").is_none());
+    #[allow(non_snake_case)] let ON: &bool = &((::std::option::Option::<::std::ffi::OsString>::None.is_none()));
     if !*ON || rayon::current_thread_index().is_some() || rayon::current_num_threads() <= 1 {
         return op();
     }

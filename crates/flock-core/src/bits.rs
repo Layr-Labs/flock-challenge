@@ -144,8 +144,7 @@ unsafe fn lane_pair(lo: *const u64, hi: *const u64) -> core::arch::aarch64::uint
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn zip_transpose_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+    ({
         ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }

@@ -426,10 +426,9 @@ fn blake3_hash_many_leaves(data: &[u8], leaf_size: usize, out: &mut [Hash]) -> b
 /// recursive-commit leaves on upstream `hash_many`.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 fn leaf128_twelve_way_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_NO_LEAF128_TWELVE").map_or(true, |v| v != "1")
-    });
-    *ON
+    ({
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map_or(true, |v| v != "1")
+    })
 }
 
 /// Whether [`blake3_hash_many_leaves`] can batch this leaf size. Must list
@@ -1108,9 +1107,7 @@ pub fn verify_merkle_proof(
 pub const ENV_NO_MP_PROOF_RESERVE: &str = "FLOCK_NO_MP_PROOF_RESERVE";
 
 fn mp_proof_reserve_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_MP_PROOF_RESERVE).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Build a Merkle multi-proof for `positions`. Returns the sibling hashes
@@ -1162,9 +1159,7 @@ pub fn merkle_multi_proof_sorted(
 pub const ENV_NO_MP_FRONTIER_CAP: &str = "FLOCK_NO_MP_FRONTIER_CAP";
 
 fn mp_frontier_cap_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_MP_FRONTIER_CAP).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Upper bound on the number of sibling hashes a multi-proof of `q`

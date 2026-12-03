@@ -468,45 +468,42 @@ static SPEC_INIT: AtomicU64 = AtomicU64::new(0);
 /// restores the per-call lookup.
 pub(crate) fn stream_taper_env_off() -> bool {
     if flock_core::gpu_commit::witness_env_once_enabled() {
-        static OFF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_STREAM_TAPER").is_some());
+        #[allow(non_snake_case)] let OFF: &bool = &((::std::option::Option::<::std::ffi::OsString>::None.is_some()));
         return *OFF;
     }
-    std::env::var_os("FLOCK_NO_STREAM_TAPER").is_some()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_some()
 }
 
 /// `FLOCK_NO_BAND_ANY_ORDER` set (the in-order band sequencer), kept the
 /// same way.
 pub(crate) fn band_any_order_env_off() -> bool {
     if flock_core::gpu_commit::witness_env_once_enabled() {
-        static OFF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_BAND_ANY_ORDER").is_some());
+        #[allow(non_snake_case)] let OFF: &bool = &((::std::option::Option::<::std::ffi::OsString>::None.is_some()));
         return *OFF;
     }
-    std::env::var_os("FLOCK_NO_BAND_ANY_ORDER").is_some()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_some()
 }
 
 /// `FLOCK_NO_HOT_CODEWORD` set (the opt-out of the hot codeword path), kept
 /// the same way.
 pub(crate) fn hot_codeword_env_off() -> bool {
     if flock_core::gpu_commit::witness_env_once_enabled() {
-        static OFF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_HOT_CODEWORD").is_some());
+        #[allow(non_snake_case)] let OFF: &bool = &((::std::option::Option::<::std::ffi::OsString>::None.is_some()));
         return *OFF;
     }
-    std::env::var_os("FLOCK_NO_HOT_CODEWORD").is_some()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_some()
 }
 
 
 /// Exact-`1` kill for lazy mode; anything else leaves the new path on.
 fn lazy_blocks_killed() -> bool {
     if flock_core::gpu_commit::witness_env_once_enabled() {
-        static KILLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var("FLOCK_NO_SPEC_LAZY_BLOCKS").is_ok_and(|v| v == "1")
-        });
+        #[allow(non_snake_case)] let KILLED: &bool = &(({
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1")
+        }));
         return *KILLED;
     }
-    std::env::var("FLOCK_NO_SPEC_LAZY_BLOCKS").is_ok_and(|v| v == "1")
+    ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1")
 }
 
 /// If `blocks` is the live lazy speculative buffer, return the generator
@@ -672,7 +669,7 @@ const HOT_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 /// subsequent `read` then returns immediately. Purely a change in how the
 /// untimed wait before the seed is spent: nothing is read here.
 fn hot_wait_readable(fd: i32) {
-    if std::env::var_os("FLOCK_NO_HOT_SEED_WAIT").is_some() {
+    if ::std::option::Option::<::std::ffi::OsString>::None.is_some() {
         return;
     }
     let deadline = std::time::Instant::now() + HOT_WAIT_BUDGET;
@@ -823,17 +820,17 @@ fn speculative_publish_enabled_for(ranked: bool, kill: Option<&OsStr>) -> bool {
 fn speculative_publish_enabled() -> bool {
     if flock_core::gpu_commit::witness_env_once_enabled() {
         // The worker test and the switch are both fixed for the process.
-        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        #[allow(non_snake_case)] let ON: &bool = &(({
             speculative_publish_enabled_for(
                 is_ranked_worker(),
-                std::env::var_os("FLOCK_NO_SPEC_PUBLISH").as_deref(),
+                ::std::option::Option::<::std::ffi::OsString>::None.as_deref(),
             )
-        });
+        }));
         return *ON;
     }
     speculative_publish_enabled_for(
         is_ranked_worker(),
-        std::env::var_os("FLOCK_NO_SPEC_PUBLISH").as_deref(),
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref(),
     )
 }
 
@@ -859,9 +856,8 @@ fn ranked_proof_path() -> Option<PathBuf> {
 /// Kill switch for the hot parked-arm wait: `FLOCK_NO_PARK_KEEPALIVE=1` (exact
 /// '1') restores the blocking wait with the keep-alive started after `arm`.
 pub(crate) fn park_keepalive_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_PARK_KEEPALIVE").as_deref() != Some(OsStr::new("1"))
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(OsStr::new("1"))
     })
 }
 
@@ -871,9 +867,8 @@ pub(crate) fn park_keepalive_enabled() -> bool {
 /// `FLOCK_NO_PUBLISH_RN_WARM=1` to keep the incumbent publish with no dummy
 /// file and no hook. Read once per process.
 fn publish_rename_warm_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_PUBLISH_RN_WARM").as_deref() != Some(OsStr::new("1"))
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(OsStr::new("1"))
     })
 }
 
@@ -984,7 +979,7 @@ fn publish_bytes_atomically(proof_path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Kill switch: `FLOCK_NO_PREOPEN_PUBLISH=1` (exactly `"1"`) restores the
 /// incumbent create-at-publish ordering unchanged.
 fn preopen_publish_enabled() -> bool {
-    preopen_publish_enabled_for(std::env::var_os("FLOCK_NO_PREOPEN_PUBLISH").as_deref())
+    preopen_publish_enabled_for(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
 }
 
 /// Kill rule for [`preopen_publish_enabled`]: the value must be exactly `"1"`,
@@ -1009,8 +1004,7 @@ fn late_close_enabled() -> bool {
 /// process; exact-`1` kill: `FLOCK_NO_PUB_QUIET` restores close + unmap +
 /// unlink after the rename.
 fn pub_quiet_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PUB_QUIET").as_deref() != Some(OsStr::new("1")))
+    (::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(OsStr::new("1")))
 }
 
 /// Descriptor and mapping of the last file published through the pre-opened
@@ -1048,7 +1042,7 @@ const MAX_PROOF_BYTES: usize = 500_000;
 /// file. Kill switch: `FLOCK_NO_MMAP_PUBLISH=1` (exactly `"1"`) restores the
 /// empty-file write unchanged.
 fn mapped_publish_enabled() -> bool {
-    mapped_publish_enabled_for(std::env::var_os("FLOCK_NO_MMAP_PUBLISH").as_deref())
+    mapped_publish_enabled_for(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
 }
 
 fn mapped_publish_enabled_for(kill: Option<&OsStr>) -> bool {
@@ -1404,7 +1398,7 @@ where
 /// clear, and the timed path keeps performing the full per-trial comparison
 /// exactly as it does today.
 pub(crate) fn verify_generator_at_warmup(log2_size: u32, warmup_blocks: &[Compression]) {
-    if std::env::var_os("FLOCK_NO_WARMUP_GENCHECK").is_some() || !is_ranked_worker() {
+    if ::std::option::Option::<::std::ffi::OsString>::None.is_some() || !is_ranked_worker() {
         return;
     }
     if warmup_blocks.len() != 1usize << log2_size {
@@ -1428,7 +1422,7 @@ pub(crate) fn verify_generator_at_warmup(log2_size: u32, warmup_blocks: &[Compre
 /// `Blake3Setup` reference; keeping that unsafety at the call site lets this
 /// module stay free of prover types.
 pub(crate) fn arm(log2_size: u32, setup_addr: usize, run: fn(usize, &[Compression]) -> ProveOut) {
-    if std::env::var_os("FLOCK_NO_SEED_PIPE").is_some() || !is_ranked_worker() {
+    if ::std::option::Option::<::std::ffi::OsString>::None.is_some() || !is_ranked_worker() {
         return;
     }
     if ARMED.swap(true, Ordering::SeqCst) {
@@ -1504,7 +1498,7 @@ pub(crate) fn arm(log2_size: u32, setup_addr: usize, run: fn(usize, &[Compressio
     // Untimed: this is still the warm-up. A thread that dies before
     // reporting drops the sender and `recv` returns at once; the timeout only
     // bounds a pathological stall. `FLOCK_NO_PARKED_ARM=1` returns at once.
-    if std::env::var_os("FLOCK_NO_PARKED_ARM").is_none() {
+    if ::std::option::Option::<::std::ffi::OsString>::None.is_none() {
         let t_park = std::time::Instant::now();
         if park_keepalive_enabled() {
             // Hot wait: the caller lit the P-core keep-alive before `arm`
@@ -1526,7 +1520,7 @@ pub(crate) fn arm(log2_size: u32, setup_addr: usize, run: fn(usize, &[Compressio
         } else {
             let _ = parked_rx.recv_timeout(std::time::Duration::from_millis(500));
         }
-        if std::env::var_os("FLOCK_PARK_TRACE").is_some() {
+        if ::std::option::Option::<::std::ffi::OsString>::None.is_some() {
             eprintln!("[park] arm waited {:.3} ms", t_park.elapsed().as_secs_f64() * 1e3);
         }
     }
@@ -1548,7 +1542,7 @@ pub(crate) fn arm(log2_size: u32, setup_addr: usize, run: fn(usize, &[Compressio
     // warm-up generator check and the pre-faulted block buffer — remove that
     // work outright rather than relocating it, and need no such trade. Set
     // `FLOCK_SHADOW_QOS=1` to re-arm the demotion for an A/B.
-    if std::env::var_os("FLOCK_SHADOW_QOS").is_some() {
+    if ::std::option::Option::<::std::ffi::OsString>::None.is_some() {
         SHADOW_QOS.store(true, Ordering::SeqCst);
         flock_core::set_calling_thread_shadow_qos();
     }

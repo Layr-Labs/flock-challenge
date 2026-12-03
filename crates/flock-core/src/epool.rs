@@ -243,8 +243,7 @@ static LINGER_EPOCH: AtomicU64 = AtomicU64::new(0);
 static LINGER_PHASE: AtomicBool = AtomicBool::new(false);
 
 fn linger_window_ns() -> u64 {
-    static NS: OnceLock<u64> = OnceLock::new();
-    *NS.get_or_init(|| {
+    (|| -> u64 { {
         if ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1") {
             return 0;
         }
@@ -253,7 +252,7 @@ fn linger_window_ns() -> u64 {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(200)
             * 1000
-    })
+    } })()
 }
 
 /// Arm (`true`) or disarm the post-drain linger. The prover arms it for the
@@ -610,8 +609,7 @@ pub fn helper_late_arrivals() -> u64 {
 /// `std::thread::scope` + `broadcast`, which joins every helper thread. Read
 /// once per process.
 pub(crate) fn detached_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !detached_killed_by(::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok().as_deref()))
+    (!detached_killed_by(::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok().as_deref()))
 }
 
 /// Kill rule for [`detached_enabled`]: the value must be exactly `"1"`. Anything
@@ -846,8 +844,7 @@ struct TailGuard {
 }
 
 fn tail_guard_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    ({
         ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }

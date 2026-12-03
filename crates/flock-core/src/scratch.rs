@@ -71,8 +71,7 @@ static SPARSE_NTT_SMALL_SCRATCH: Mutex<Option<Vec<F128>>> = Mutex::new(None);
 /// value) restores the 65,536 floor and the drop-on-lose give. Read once.
 #[inline]
 fn sparse_ntt_pool_floor() -> usize {
-    static FLOOR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *FLOOR.get_or_init(|| {
+    ({
         if ::std::option::Option::<::std::ffi::OsString>::None.is_some() {
             65_536
         } else {
@@ -887,8 +886,7 @@ fn tree_pool_full_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 pub(crate) fn tree_pool_full_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+    ({
         tree_pool_full_value_enabled(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
     })
 }
