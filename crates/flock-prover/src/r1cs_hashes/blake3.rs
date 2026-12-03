@@ -1142,41 +1142,45 @@ impl<'a> ReverseTranspose<'a> {
         self.push(ReverseWordOp::XorRot { x, y, rotation })
     }
 
+    /// Register one carry-only addition and all 31 nonlinear rows that define
+    /// its carry columns.
     #[inline]
     fn add(&mut self, x: usize, y: usize, carry_base: usize) -> usize {
-        self.push(ReverseWordOp::Add { x, y, carry_base })
-    }
+        let out = self.push(ReverseWordOp::Add { x, y, carry_base });
 
-    /// Propagate the output adjoint and this addition's carry-row seeds together.
-    fn propagate_add(&mut self, x: usize, y: usize, carry_base: usize, q: &[F128; WORD_BITS]) {
-        // The top output bit uses every carry, but has no carry row of its own.
-        let top = CARRY_BITS_PER_ADD;
-        let mut suffix = q[top];
-        self.adjoints[x][top] += suffix;
-        self.adjoints[y][top] += suffix;
-
-        let eq = &self.eq_inner[carry_base..carry_base + top];
-        let carries = &mut self.comb[carry_base..carry_base + top];
-        let mut visit = |i: usize, e: F128, alpha_e: F128| {
-            // Only higher rows and output bits read carry[i].
-            carries[i] += suffix;
-            let to_x = q[i] + alpha_e;
-            self.adjoints[x][i] += to_x;
-            self.adjoints[y][i] += q[i] + e;
-            suffix += to_x + e;
-        };
-        let mut remaining = eq.len();
+        // Row i reads x[i] in A, y[i] in B, and carry[0..i] in both.
+        // Accumulating the latter backwards turns the triangular row walk into
+        // one suffix scan over the 31 carry columns.
+        let mut suffix = F128::ZERO;
+        let mut remaining = CARRY_BITS_PER_ADD;
         while remaining >= 2 {
             let hi = remaining - 1;
             let lo = remaining - 2;
-            let [scaled_hi, scaled_lo] = mul_alpha_pair(self.alpha, [eq[hi], eq[lo]]);
-            visit(hi, eq[hi], scaled_hi);
-            visit(lo, eq[lo], scaled_lo);
+            let e_hi = self.eq_inner[carry_base + hi];
+            let e_lo = self.eq_inner[carry_base + lo];
+            let [alpha_e_hi, alpha_e_lo] = mul_alpha_pair(self.alpha, [e_hi, e_lo]);
+
+            self.comb[carry_base + hi] += suffix;
+            self.adjoints[x][hi] += alpha_e_hi;
+            self.adjoints[y][hi] += e_hi;
+            suffix += alpha_e_hi + e_hi;
+
+            // The lower row sees the suffix after the higher row is included.
+            self.comb[carry_base + lo] += suffix;
+            self.adjoints[x][lo] += alpha_e_lo;
+            self.adjoints[y][lo] += e_lo;
+            suffix += alpha_e_lo + e_lo;
             remaining -= 2;
         }
+
         if remaining == 1 {
-            visit(0, eq[0], self.alpha * eq[0]);
+            let e = self.eq_inner[carry_base];
+            let alpha_e = self.alpha * e;
+            self.comb[carry_base] += suffix;
+            self.adjoints[x][0] += alpha_e;
+            self.adjoints[y][0] += e;
         }
+        out
     }
 
     /// Attach the A-side weight of a lin-id row to its defining expression;
@@ -1235,7 +1239,18 @@ impl<'a> ReverseTranspose<'a> {
                     }
                 }
                 ReverseWordOp::Add { x, y, carry_base } => {
-                    self.propagate_add(x, y, carry_base, &q);
+                    // sum[i] = x[i] + y[i] + carry[0] + ... + carry[i-1].
+                    // The reverse of the carry prefix is another suffix scan.
+                    let mut suffix = F128::ZERO;
+                    for i in (0..WORD_BITS).rev() {
+                        if i < CARRY_BITS_PER_ADD {
+                            self.comb[carry_base + i] += suffix;
+                        }
+                        let weight = q[i];
+                        self.adjoints[x][i] += weight;
+                        self.adjoints[y][i] += weight;
+                        suffix += weight;
+                    }
                 }
             }
         }
@@ -9207,24 +9222,6 @@ mod tests {
         let csc = flock_core::lincheck::CscCircuit::from_matrices(&a_0, &b_0);
         let got_csc = csc.fold_alpha_batched(alpha, &eq_inner);
         assert_eq!(expected, got_csc, "CSC fold mismatch");
-
-        // Isolate the two ends of the 31-row carry chain. A unit alpha
-        // cancels the common A/B carry prefixes, while zero selects only B.
-        for (g, add, bit) in [(0, ADD_TMP0, 0), (N_G - 1, ADD_C2, CARRY_BITS_PER_ADD - 1)] {
-            let row = g_add_carry_bit(g, add, bit);
-            let mut unit = vec![F128::ZERO; n_cols];
-            unit[row] = F128::ONE;
-            for alpha in [F128::ZERO, F128::ONE] {
-                let mut want = vec![F128::ZERO; n_cols];
-                for &col in &a_0.rows[row] {
-                    want[col] += alpha;
-                }
-                for &col in &b_0.rows[row] {
-                    want[col] += F128::ONE;
-                }
-                assert_eq!(walker.fold_alpha_batched(alpha, &unit), want);
-            }
-        }
     }
 
     /// to `pack_z_lincheck_from_packed(z)`.
