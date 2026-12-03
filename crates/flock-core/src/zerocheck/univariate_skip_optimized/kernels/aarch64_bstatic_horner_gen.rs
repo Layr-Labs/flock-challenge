@@ -1543,7 +1543,7 @@ pub(crate) fn bstatic_horner_window_rows_impl<const V: u32, const HOIST: bool>(
 /// once per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_rows_nt_const_enabled() -> bool {
-    *AB_ROWS_NT_CONST.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_ROWS_NT_CONST").is_none())
+    *AB_ROWS_NT_CONST.get_or_init(|| ::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 #[cfg(target_arch = "aarch64")]

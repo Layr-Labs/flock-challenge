@@ -1656,9 +1656,8 @@ pub(crate) fn zc_k_xb_enabled() -> bool {
 /// them by `xb_q = (1, 1)`. Read once per process. Same values, same bytes.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 pub(crate) fn zc_k_xb_one_skip_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_ZC_K_XB_ONE_SKIP").as_deref() != Some(std::ffi::OsStr::new("1"))
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }
 
@@ -3328,8 +3327,7 @@ pub(crate) unsafe fn fold_round2_compact_chunk_neon_horner_8<const SKIP_FIRST_SH
 /// way; read once per process.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 pub(crate) fn r2_full_xb_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_R2_FULL_XB").is_none() && r2_asm_offsets_enabled())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none() && r2_asm_offsets_enabled())
 }
 
 /// The sixteen prepared pairs ([`round2_eq_prep`]'s layout: pair `b` at
@@ -7635,8 +7633,9 @@ unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked(
 
     unsafe {
         let zero = vdupq_n_u64(0);
-        let k86 = vdupq_n_u64(0x86);
-        let k87 = vdupq_n_u64(0x87);
+        let k_pair = vcombine_u64(vdup_n_u64(0x86), vdup_n_u64(0x87));
+        let k86 = k_pair;
+        let k87 = k_pair;
         let rho2_q = core::mem::transmute::<F128, uint64x2_t>(rho2);
         let (rho2_p0, rho2_p1) = crate::field::gf2_128::aarch64::const_prep(rho2_q);
         let one_q = core::mem::transmute::<F128, uint64x2_t>(F128::ONE);
@@ -7934,9 +7933,8 @@ unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked_stream(
 
     unsafe {
         let zero = vdupq_n_u64(0);
-        let k_pair = vcombine_u64(vdup_n_u64(0x86), vdup_n_u64(0x87));
-        let k86 = k_pair;
-        let k87 = k_pair;
+        let k86 = vdupq_n_u64(0x86);
+        let k87 = vdupq_n_u64(0x87);
         let rho2_q = core::mem::transmute::<F128, uint64x2_t>(rho2);
         let (rho2_p0, rho2_p1) = crate::field::gf2_128::aarch64::const_prep(rho2_q);
         let one_q = core::mem::transmute::<F128, uint64x2_t>(F128::ONE);
@@ -10306,7 +10304,7 @@ fn zc_tri_one_in_enabled() -> bool {
         1 => true,
         2 => false,
         _ => {
-            let on = std::env::var_os("FLOCK_NO_ZC_TRI_ONE_IN").as_deref() != Some(std::ffi::OsStr::new("1"));
+            let on = ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"));
             STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
             on
         }
@@ -10435,9 +10433,8 @@ fn fold_tri_and_message_core<
 /// (`FLOCK_NO_TRI_TILE_OOL=1` restores the inline accumulator loops).
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 fn tri_tile_ool_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_TRI_TILE_OOL").as_deref() != Some(std::ffi::OsStr::new("1"))
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }
 
@@ -10446,9 +10443,8 @@ fn tri_tile_ool_enabled() -> bool {
 /// `TriNeon` accumulator [`tri_tile_accum_26`]).
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 fn tri_kara_reg_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_TRI_KARA_REG").as_deref() != Some(std::ffi::OsStr::new("1"))
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }
 

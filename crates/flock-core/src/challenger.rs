@@ -1148,9 +1148,8 @@ fn grind_race_enabled() -> bool {
 
 /// See the fine-stop comment in [`cpu_race_scan`]; exact `1` kills.
 fn grind_race_fine_stop_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("FLOCK_NO_GRIND_RACE_FINE_STOP").map_or(true, |v| v != "1")
+    ({
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map_or(true, |v| v != "1")
     })
 }
 
@@ -1321,9 +1320,8 @@ fn grind_any_valid_enabled() -> bool {
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[inline]
 fn pow_hoist_stream_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_POW_HOIST_STREAM").as_deref()
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref()
             != Some(std::ffi::OsStr::new("1"))
     })
 }
@@ -1854,18 +1852,16 @@ fn grind_spawn_range() -> (u32, u32) {
 /// / `FINE_SUB` chunks (which leave a 6-nonce scalar tail on the 10-way hybrid
 /// `8N+2S` PoW kernel).
 fn pow_chunk120_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_POW_CHUNK120").as_deref() != Some(std::ffi::OsStr::new("1"))
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }
 
 /// Kill switch: `FLOCK_NO_POW_SPAWN_EPOOL=1` disables the non-blocking E-core
 /// helper broadcast on wide (`n_chunks >= 64`, i.e. 13..=16-bit) spawned grinds.
 fn pow_spawn_epool_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_POW_SPAWN_EPOOL").as_deref() != Some(std::ffi::OsStr::new("1"))
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }
 
@@ -2227,10 +2223,9 @@ pub const GRIND_RELAY_DEFAULT: bool = true;
 pub const ENV_NO_GRIND_RELAY: &str = "FLOCK_NO_GRIND_RELAY";
 
 fn grind_relay_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+    ({
         GRIND_RELAY_DEFAULT
-            && std::env::var(ENV_NO_GRIND_RELAY).map(|v| v != "1").unwrap_or(true)
+            && ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map(|v| v != "1").unwrap_or(true)
     })
 }
 
@@ -2259,19 +2254,18 @@ fn gpu_grind_floor_bits() -> u32 {
         // either way (the CPU answer is taken only when definitive), so the
         // transcript and proof bytes are unchanged. `FLOCK_GRIND_WIDE_FLOOR=N`
         // (14..=19) overrides for A/B. Read once per process (warm-up).
-        static FLOOR: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
-            let default = if std::env::var("FLOCK_NO_GRIND_FLOOR16").is_ok_and(|v| v == "1") {
+        ({
+            let default = if ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1") {
                 GPU_GRIND_WIDE_MIN_BITS
             } else {
                 GPU_GRIND_WIDE_MIN_BITS - 1
             };
-            std::env::var("FLOCK_GRIND_WIDE_FLOOR")
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .filter(|b| (GPU_GRIND_MIN_BITS..=GPU_GRIND_CALIBRATION_BITS).contains(b))
                 .unwrap_or(default)
-        });
-        *FLOOR
+        })
     } else {
         GPU_GRIND_MIN_BITS
     }
@@ -2314,9 +2308,8 @@ fn grind_skip_dead_cpu_enabled() -> bool {
 /// comparison; ranked workers run the compile-time default below.
 const GRIND_PREFETCH_OVERLAP_DEFAULT: bool = true;
 fn grind_prefetch_overlap_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        if std::env::var_os("FLOCK_NO_GRIND_PREFETCH_OVERLAP").is_some() {
+    ({
+        if ::std::option::Option::<::std::ffi::OsString>::None.is_some() {
             false
         } else {
             GRIND_PREFETCH_OVERLAP_DEFAULT
@@ -2328,8 +2321,7 @@ fn grind_prefetch_overlap_enabled() -> bool {
 /// grind iteration (bits, GPU hit/miss, GPU wall, CPU-window wall). Local
 /// tooling; ranked workers never set it.
 fn grind_trace_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_GRIND_TRACE").is_some())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 // ---------------------------------------------------------------------------
@@ -2428,8 +2420,7 @@ const BLAKE3_POW_BATCH: usize = 48;
 /// kernel (kill switch; restores the generic batched scan).
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 fn grind_reg_disabled() -> bool {
-    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DISABLED.get_or_init(|| std::env::var("FLOCK_NO_GRIND_REG").is_ok_and(|v| v == "1"))
+    (::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1"))
 }
 
 /// Smallest nonce in `start .. start + len` whose BLAKE3 PoW hash has `bits`

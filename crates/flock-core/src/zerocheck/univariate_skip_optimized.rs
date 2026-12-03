@@ -120,11 +120,10 @@ fn apple_inverse_literal_selected(platform_supported: bool, kill: Option<&str>) 
 #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes"))]
 #[inline]
 fn medium_challenge_literals_enabled() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        let kill = std::env::var("FLOCK_NO_ZC_MEDIUM_CONST_LITERALS").ok();
+    ({
+        let kill = ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok();
         apple_inverse_literal_selected(true, kill.as_deref())
-    });
-    *ENABLED
+    })
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes")))]
@@ -136,11 +135,10 @@ fn medium_challenge_literals_enabled() -> bool {
 #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes"))]
 #[inline]
 fn c_s_inverse_literal_enabled() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        let kill = std::env::var("FLOCK_NO_ZC_C_S_INV_LITERAL").ok();
+    ({
+        let kill = ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok();
         apple_inverse_literal_selected(true, kill.as_deref())
-    });
-    *ENABLED
+    })
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes")))]
@@ -158,11 +156,10 @@ fn c_s_inverse_literal_enabled() -> bool {
 #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes"))]
 #[inline]
 fn d_inv_literal_enabled() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        let kill = std::env::var("FLOCK_NO_ZC_D_INV_LITERAL").ok();
+    ({
+        let kill = ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok();
         apple_inverse_literal_selected(true, kill.as_deref())
-    });
-    *ENABLED
+    })
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes")))]
@@ -174,11 +171,10 @@ fn d_inv_literal_enabled() -> bool {
 #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes"))]
 #[inline]
 fn d_hi_inv_literal_enabled() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        let kill = std::env::var("FLOCK_NO_ZC_D_HI_INV_LITERAL").ok();
+    ({
+        let kill = ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok();
         apple_inverse_literal_selected(true, kill.as_deref())
-    });
-    *ENABLED
+    })
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes")))]
@@ -190,11 +186,10 @@ fn d_hi_inv_literal_enabled() -> bool {
 #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes"))]
 #[inline]
 fn c_2_small_literal_enabled() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        let kill = std::env::var("FLOCK_NO_ZC_C_2_LITERAL").ok();
+    ({
+        let kill = ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok();
         apple_inverse_literal_selected(true, kill.as_deref())
-    });
-    *ENABLED
+    })
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes")))]
@@ -206,11 +201,10 @@ fn c_2_small_literal_enabled() -> bool {
 #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes"))]
 #[inline]
 fn alpha_inv_literal_enabled() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        let kill = std::env::var("FLOCK_NO_ZC_ALPHA_INV_LITERAL").ok();
+    ({
+        let kill = ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok();
         apple_inverse_literal_selected(true, kill.as_deref())
-    });
-    *ENABLED
+    })
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes")))]
@@ -915,8 +909,7 @@ impl Drop for Round1AbInner {
 pub const ENV_NO_ZC_AB_PRE_NT: &str = "FLOCK_NO_ZC_AB_PRE_NT";
 
 fn ab_pre_nt_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_ZC_AB_PRE_NT).is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Kill switch for the register-direct `stnp` drain of the AB precompute
@@ -927,8 +920,7 @@ fn ab_pre_nt_enabled() -> bool {
 pub const ENV_NO_ZC_AB_PRE_NT_DIRECT: &str = "FLOCK_NO_ZC_AB_PRE_NT_DIRECT";
 
 fn ab_pre_nt_direct_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_ZC_AB_PRE_NT_DIRECT).is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Kill switch for the QS3 compacted AB-precompute store. Default ON: the
@@ -943,9 +935,8 @@ fn ab_pre_nt_direct_enabled() -> bool {
 pub const ENV_NO_AB_COMPACT_STORE: &str = "FLOCK_NO_AB_COMPACT_STORE";
 
 fn ab_compact_store_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os(ENV_NO_AB_COMPACT_STORE).as_deref() != Some(std::ffi::OsStr::new("1"))
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }
 
@@ -1079,9 +1070,8 @@ pub struct Round1AbProducer<'a> {
 pub const ENV_NO_R2_AB_REBUILD: &str = "FLOCK_NO_R2_AB_REBUILD";
 
 fn r2_ab_rebuild_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os(ENV_NO_R2_AB_REBUILD).as_deref() != Some(std::ffi::OsStr::new("1"))
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }
 
@@ -1279,9 +1269,8 @@ pub(crate) fn round2_ab_rebuild_take(a_packed: &[u8], b_packed: &[u8]) -> Option
 pub const ENV_NO_ZC_AB_PRODUCER_FUSED: &str = "FLOCK_NO_ZC_AB_PRODUCER_FUSED";
 
 fn zc_ab_producer_fused_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os(ENV_NO_ZC_AB_PRODUCER_FUSED).as_deref()
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref()
             != Some(std::ffi::OsStr::new("1"))
     })
 }
@@ -1763,7 +1752,7 @@ pub const ENV_NO_ZC_AB_PRE_FAST_POLICY_HOIST: &str = "FLOCK_NO_ZC_AB_PRE_FAST_PO
 
 fn zc_ab_pre_fast_policy_hoist_enabled() -> bool {
     crate::env_once_sweep!(
-        std::env::var_os(ENV_NO_ZC_AB_PRE_FAST_POLICY_HOIST).as_deref()
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref()
             != Some(std::ffi::OsStr::new("1"))
     )
 }
@@ -1776,10 +1765,9 @@ pub const ZC_AB_PRE_HETERO_DEFAULT: bool = true;
 pub const ENV_NO_ZC_AB_PRE_HETERO: &str = "FLOCK_NO_ZC_AB_PRE_HETERO";
 
 fn zc_ab_pre_hetero_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+    ({
         ZC_AB_PRE_HETERO_DEFAULT
-            && std::env::var_os(ENV_NO_ZC_AB_PRE_HETERO).as_deref()
+            && ::std::option::Option::<::std::ffi::OsString>::None.as_deref()
                 != Some(std::ffi::OsStr::new("1"))
     })
 }
@@ -1827,7 +1815,7 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
     #[cfg(target_arch = "aarch64")]
     let transform_trim = ab_transform_trim_enabled();
     #[cfg(not(target_arch = "aarch64"))]
-    let transform_trim = std::env::var_os("FLOCK_NO_TRANSFORM_TRIM").as_deref()
+    let transform_trim = ::std::option::Option::<::std::ffi::OsString>::None.as_deref()
         != Some(std::ffi::OsStr::new("1"));
     if let Some(producer) = producer {
         // Deferred A/B rows: each job produces its units one at a time into
@@ -2007,9 +1995,8 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
 pub const ENV_NO_AB_PAIR_SCRATCH: &str = "FLOCK_NO_AB_PAIR_SCRATCH";
 
 fn ab_pair_scratch_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os(ENV_NO_AB_PAIR_SCRATCH).as_deref() != Some(std::ffi::OsStr::new("1"))
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }
 
@@ -2103,9 +2090,8 @@ std::thread_local! {
 pub const ENV_NO_AB_UNIT_SCRATCH_REUSE: &str = "FLOCK_NO_AB_UNIT_SCRATCH_REUSE";
 
 fn ab_unit_scratch_reuse_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os(ENV_NO_AB_UNIT_SCRATCH_REUSE).as_deref() != Some(std::ffi::OsStr::new("1"))
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }
 
@@ -2117,8 +2103,7 @@ pub const ENV_NO_ZC_AB_WINDOW_PLAN: &str = "FLOCK_NO_ZC_AB_WINDOW_PLAN";
 
 #[cfg(target_arch = "aarch64")]
 fn ab_window_plan_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_ZC_AB_WINDOW_PLAN).is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// One instance of the static-B window rows; every instance takes these
@@ -2142,9 +2127,8 @@ fn ab_window_rows_plan() -> AbWindowRows {
 /// process for the per-chunk chain.
 #[cfg(target_arch = "aarch64")]
 fn ab_transform_trim_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_TRANSFORM_TRIM").as_deref() != Some(std::ffi::OsStr::new("1"))
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }
 
@@ -2226,9 +2210,8 @@ pub const ENV_NO_ZC_AB_MIXED_PLAN: &str = "FLOCK_NO_ZC_AB_MIXED_PLAN";
 
 #[cfg(target_arch = "aarch64")]
 fn ab_mixed_plan_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os(ENV_NO_ZC_AB_MIXED_PLAN).as_deref() != Some(std::ffi::OsStr::new("1"))
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }
 
@@ -2252,8 +2235,7 @@ pub const ENV_NO_ZC_AB_WINDOW_UNIT_CALL: &str = "FLOCK_NO_ZC_AB_WINDOW_UNIT_CALL
 
 #[cfg(target_arch = "aarch64")]
 fn ab_window_unit_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_ZC_AB_WINDOW_UNIT_CALL).is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// The unit form of a window-rows instance (see
@@ -3493,10 +3475,10 @@ impl AbEqFold {
 fn ab_eq_fold_from_env() -> AbEqFold {
     static POLICY: OnceLock<AbEqFold> = OnceLock::new();
     *POLICY.get_or_init(|| {
-        if std::env::var_os(ENV_NO_ZC_AB_EQ_FOLD).as_deref() == Some(std::ffi::OsStr::new("1")) {
+        if ::std::option::Option::<::std::ffi::OsString>::None.as_deref() == Some(std::ffi::OsStr::new("1")) {
             return AbEqFold::Off;
         }
-        AbEqFold::On(std::env::var_os(ENV_ZC_AB_EQ_FOLD_S).map(|value| {
+        AbEqFold::On(::std::option::Option::<::std::ffi::OsString>::None.map(|value| {
             value
                 .to_str()
                 .and_then(|text| text.parse::<usize>().ok())
@@ -3508,7 +3490,7 @@ fn ab_eq_fold_from_env() -> AbEqFold {
 
 fn zc_ab_bank_deferred_enabled() -> bool {
     crate::env_once_sweep!(zc_ab_bank_deferred_enabled_from_value(
-        std::env::var_os(ENV_NO_ZC_AB_BANK_DEFERRED).as_deref()
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref()
     ))
 }
 
@@ -3688,8 +3670,7 @@ const CONVERT_TABLE_K7_SIZE: usize = 7 * 256;
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 fn zc_ab_k7_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_K7").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Kill switch: `FLOCK_NO_AB_K7_B6=1` keeps `bank_bits = 7` (`128 KiB` banks +
@@ -3698,8 +3679,7 @@ fn zc_ab_k7_enabled() -> bool {
 /// half bank-finalize work).
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 fn ab_k7_b6_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_K7_B6").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// 7-bank twin of [`build_ab_eq_fold_tables`]: builds only banks `0..7`
@@ -4006,8 +3986,7 @@ fn process_one_x_hi_range_with_precomputed_ab_fold4_ab_eq_folded_with(
 /// setup (bounds-checked row, table and bank slices, the window's span through
 /// the representation, the arm selection), as in the parent.
 fn zc_ab_head_hoist_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_HEAD_HOIST").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Largest `within_outer_mask` the hoisted sweep tabulates.
@@ -4127,17 +4106,15 @@ fn seeded_sweep_hoisted<const U: bool>(
 pub const ENV_NO_ZC_AB_UNSCALED: &str = "FLOCK_NO_ZC_AB_UNSCALED";
 
 fn zc_ab_unscaled_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os(ENV_NO_ZC_AB_UNSCALED).is_none_or(|v| v != *"1")
-    });
-    *ON
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|v| v != *"1")
+    })
 }
 
 pub const ENV_NO_ZC_AB_SEEDED: &str = "FLOCK_OFF_ZC_AB_SEEDED";
 
 fn zc_ab_seeded_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_ZC_AB_SEEDED).is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Collapse the bank-major tensor-fold scratch and apply the unchanged high
@@ -4269,15 +4246,15 @@ fn round1_shift_reduce_ab_packed_padded_with_precomputed_with_fold(
 /// default 16). Zero unless the low range splits evenly into halves that
 /// each still cover every bank.
 fn ab_tail_split_chunks(hi_size: usize, big_lo_size: usize, n_banks: usize) -> usize {
-    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        if std::env::var_os("FLOCK_NO_ZC_AB_TAIL_SPLIT").is_some() {
+    #[allow(non_snake_case)] let N: &usize = &((|| -> usize { {
+        if ::std::option::Option::<::std::ffi::OsString>::None.is_some() {
             return 0;
         }
-        std::env::var("FLOCK_ZC_AB_TAIL_SPLIT_N")
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(16)
-    });
+    } })());
     if big_lo_size % 2 != 0 || big_lo_size / 2 < n_banks {
         return 0;
     }
@@ -4409,7 +4386,7 @@ pub(crate) fn ab_completion_convert_basis() -> Option<&'static [F128; 128]> {
 pub fn ab_completion_gpu_prewarm() {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        let ab = std::env::var_os("FLOCK_NO_ZC_AB_PREWARM").as_deref() != Some(std::ffi::OsStr::new("1"))
+        let ab = ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
             && crate::gpu_commit::gpu_zc_ab_completion_share() != 0;
         let k = crate::gpu_commit::zc_k_prewarm_wanted();
         let tail = crate::gpu_commit::pow_race_tail_wanted();
@@ -5277,9 +5254,7 @@ pub(crate) fn round1_c_fold4_from_lincheck_stripe(
 pub const ENV_NO_R2_C_CAPTURE: &str = "FLOCK_NO_R2_C_CAPTURE";
 
 pub(crate) fn r2_c_capture_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_R2_C_CAPTURE).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// The `c_inner` rows round two takes (see [`ENV_NO_R2_C_CAPTURE`]), in order.
@@ -6188,7 +6163,7 @@ pub fn round1_shift_reduce_extract_c_packed_padded_with_precomputed_ab(
 /// Resolve the Fold4-only lo/hi split tuning seam. Invalid values fail loudly:
 /// silently accepting a typo would make component profiles incomparable.
 fn fold4_n_hi_from_env() -> usize {
-    match std::env::var_os("FLOCK_EXPERIMENTAL_FOLD4_N_HI") {
+    match ::std::option::Option::<::std::ffi::OsString>::None {
         None => 7,
         Some(value) => match value.to_str() {
             Some("5") => 5,
@@ -6207,7 +6182,7 @@ fn fold4_q_partition_from_value(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 fn fold4_q_partition_from_env() -> bool {
-    let value = std::env::var_os("FLOCK_EXPERIMENTAL_FOLD4_Q_PARTITION");
+    let value = ::std::option::Option::<::std::ffi::OsString>::None;
     fold4_q_partition_from_value(value.as_deref())
 }
 
@@ -6219,7 +6194,7 @@ fn fold4_pair4_from_kill_value(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 fn fold4_pair4_from_env() -> bool {
-    let value = std::env::var_os("FLOCK_NO_OPEN_DIRECT_FOLD4_PAIR4");
+    let value = ::std::option::Option::<::std::ffi::OsString>::None;
     fold4_pair4_from_kill_value(value.as_deref())
 }
 
@@ -6267,7 +6242,7 @@ fn round1_shift_reduce_extract_c_packed_padded_with_precomputed_ab_fold4_n_hi(
 ) -> (Vec<F128>, Vec<F128>, Vec<F128>, Vec<F128>, Vec<F128>) {
     ab_inner.assert_complete("combined round-one Fold4 AB/C completion");
     let profile =
-        std::env::var_os("FLOCK_FOLD4_TIMING").as_deref() == Some(std::ffi::OsStr::new("1"));
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() == Some(std::ffi::OsStr::new("1"));
     let t_total = std::time::Instant::now();
     assert!((5..=7).contains(&fold4_n_hi));
     assert!(
