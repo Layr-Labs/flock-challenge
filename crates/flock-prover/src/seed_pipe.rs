@@ -390,6 +390,67 @@ pub(crate) fn gen_quad_soa_into(
     }
 }
 
+/// Generator for the NEXT quad's seeded input, run in seven steps (one after
+/// each G round of the current quad): same rows and values as
+/// [`gen_quad_soa_into`], written to `slot`.
+#[derive(Clone, Copy)]
+pub(crate) struct AheadGen {
+    slot: *mut CompressionQuadSoa,
+    base: [u64; 4],
+}
+
+impl AheadGen {
+    #[inline(always)]
+    pub(crate) fn new(init: u64, first_block: usize, slot: *mut CompressionQuadSoa) -> Self {
+        let first_state =
+            init.wrapping_add(((DRAWS_PER_BLOCK * first_block) as u64).wrapping_mul(GOLDEN));
+        let stride = (DRAWS_PER_BLOCK as u64).wrapping_mul(GOLDEN);
+        Self {
+            slot,
+            base: [
+                first_state,
+                first_state.wrapping_add(stride),
+                first_state.wrapping_add(stride.wrapping_mul(2)),
+                first_state.wrapping_add(stride.wrapping_mul(3)),
+            ],
+        }
+    }
+
+    /// Step `K` (0..7): draw rows `4K..4K+4` (rows 0..8 cv, 8..24 message,
+    /// 24 counter_lo); step 6 also stores the constant rows.
+    #[inline(always)]
+    pub(crate) fn step<const K: usize>(&self) {
+        let p = self.slot;
+        for r in 4 * K..(4 * K + 4).min(25) {
+            let d = ((r + 1) as u64).wrapping_mul(GOLDEN);
+            let row = [
+                mix(self.base[0].wrapping_add(d)),
+                mix(self.base[1].wrapping_add(d)),
+                mix(self.base[2].wrapping_add(d)),
+                mix(self.base[3].wrapping_add(d)),
+            ];
+            // SAFETY: `slot` is valid for a whole-struct write; each row is
+            // written exactly once over the seven steps.
+            unsafe {
+                if r < 8 {
+                    std::ptr::addr_of_mut!((*p).cv[r]).write(row);
+                } else if r < 24 {
+                    std::ptr::addr_of_mut!((*p).message[r - 8]).write(row);
+                } else {
+                    std::ptr::addr_of_mut!((*p).counter_lo).write(row);
+                }
+            }
+        }
+        if K == 6 {
+            unsafe {
+                std::ptr::addr_of_mut!((*p).counter_hi).write([0, 0, 0, 0]);
+                std::ptr::addr_of_mut!((*p).block_len).write([64, 64, 64, 64]);
+                std::ptr::addr_of_mut!((*p).flags).write([11, 11, 11, 11]);
+            }
+        }
+    }
+}
+
 /// `FLOCK_NO_AB_SEED_INPUT_REUSE` (any value) keeps both witness passes on
 /// [`gen_quad_soa`]; otherwise they use [`gen_quad_soa_into`]. Read once.
 pub(crate) fn seed_input_reuse_enabled() -> bool {

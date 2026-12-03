@@ -361,6 +361,28 @@ impl DeferredAb<'_> {
                 && self.copy_drain
                 && self.input_mem;
             match self.spec_init {
+                Some(init)
+                    if self.gen_ilp
+                        && self.seed_in_place
+                        && scratch_primed
+                        && self.primed_scratch
+                        && self.copy_drain
+                        && self.input_mem
+                        && !a_scratch.is_null()
+                        && publish
+                        && witgen_simd::ab_gen_ahead_enabled() =>
+                {
+                    // SAFETY: as `emit`'s primed memory form.
+                    unsafe {
+                        let (a, b) = (self.a.add(q * words), self.b.add(q * words));
+                        let (sa, sb) = (a_scratch.cast::<u32>(), b_scratch.cast::<u32>());
+                        if self.ab_lin_fold {
+                            witgen_simd::build_quad_ab_primed_seeded_ahead::<true>(init, q, self.n_quads, a, b, sa, sb);
+                        } else {
+                            witgen_simd::build_quad_ab_primed_seeded_ahead::<false>(init, q, self.n_quads, a, b, sa, sb);
+                        }
+                    }
+                }
                 Some(init) if self.gen_ilp && self.seed_in_place => {
                     let mut slot = std::mem::MaybeUninit::uninit();
                     let seeded = crate::seed_pipe::gen_quad_soa_into(init, first, &mut slot);
@@ -3060,9 +3082,8 @@ pub(crate) mod witgen_simd {
     fn add_carry_parts_v(x: V4, y: V4) -> (V4, V4, V4, V4) {
         unsafe {
             let sum = vaddq_u32(x, y);
-            let cin = veorq_u32(veorq_u32(sum, x), y);
-            let left = veorq_u32(x, cin);
-            let right = veorq_u32(y, cin);
+            let left = veorq_u32(sum, y);
+            let right = veorq_u32(sum, x);
             let carry = vandq_u32(left, right);
             (sum, left, right, carry)
         }
@@ -3868,6 +3889,7 @@ pub(crate) mod witgen_simd {
         nt0: usize,
         nt1: usize,
         sparse_tail: bool,
+        prog: bool,
     ) {
         debug_assert!(s0 <= nt0 && nt1 + usize::from(sparse_tail) <= s1);
         unsafe {
@@ -3895,7 +3917,17 @@ pub(crate) mod witgen_simd {
             // A null `dst`: the scratch only (the rows stay unpublished; see
             // `DeferredAb::fill_quad_to`).
             if !dst.is_null() {
-                copy_out_imm(scratch, dst, nt0, end);
+                if prog {
+                    // Chunks `2..58` were published progressively during the
+                    // G stream (`prog_copy!`); the head (out_lo, chunk 1) and
+                    // the tail (stream end) remain.
+                    if nt0 < 2 {
+                        copy_out_imm(scratch, dst, nt0, 2);
+                    }
+                    copy_out_imm(scratch, dst, PROG_AB_TAIL_CHUNK.max(nt0), end);
+                } else {
+                    copy_out_imm(scratch, dst, nt0, end);
+                }
             }
         }
     }
@@ -4339,6 +4371,30 @@ pub(crate) mod witgen_simd {
         }
     }
 
+    /// Kill switch for the progressive z drain of the ranked z-only quad
+    /// builder: any value of `FLOCK_NO_WIT_PROG_DRAIN` drains the whole L1
+    /// stage after the G stream (incumbent). Default drains each 16-word line
+    /// group of the stage as soon as the G rounds have finished writing it, so
+    /// the NT stores overlap the following rounds. Same z bytes either way.
+    fn prog_drain_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_WIT_PROG_DRAIN").is_none())
+    }
+
+    /// Kill switch for the progressive a/b scratch copy-out of the primed
+    /// direct-scratch form: any value of `FLOCK_NO_AB_PROG_DRAIN` copies the
+    /// published chunks out of the scratch after the whole G stream
+    /// (incumbent). Default copies each finished 16-word line group after the
+    /// round that completed it, so the NT stores overlap the later rounds.
+    /// Same published bytes either way.
+    fn ab_prog_drain_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_PROG_DRAIN").is_none())
+    }
+
+    /// First chunk the progressive a/b copy-out leaves to the kernel tail.
+    const PROG_AB_TAIL_CHUNK: usize = 58;
+
     /// Kill switch for the rebuilt a/b stage stores of the split quad
     /// builder (paired stage stores, the unread B-stage tail words elided
     /// and, in the memory form, the complete scratch chunks written straight
@@ -4763,6 +4819,224 @@ pub(crate) mod witgen_simd {
         sa: *mut u32,
         sb: *mut u32,
     ) {
+        unsafe {
+            build_quad_split_neon_core_ahead::<WZ, SCRATCH, PRIMED, COPY, MEM, ELIDE_B_STAGE_TAIL, PAIR_STAGE_STORES, DIRECT_SCRATCH, ZPLAIN, WIDE_STORES, Z_SOA, Z_SOA_IL, LIN_FOLD>(
+                inputs, z, a, b, sa, sb, None,
+            )
+        }
+    }
+
+    /// Kill switch for generating the NEXT quad's seeded input inside the G
+    /// stream of the current quad (`FLOCK_NO_WIT_GEN_AHEAD`, any value).
+    pub(crate) fn gen_ahead_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_WIT_GEN_AHEAD").is_none())
+            && ab_rebuild_enabled()
+    }
+
+    /// z-only ranked quad with the next quad's input generated in-stream.
+    /// # Safety
+    /// As `build_quad_split_neon`; `ahead.slot` valid for a quad write.
+    pub(crate) unsafe fn build_quad_z_ahead(
+        input: &crate::seed_pipe::CompressionQuadSoa,
+        z: *mut u32,
+        ahead: Option<crate::seed_pipe::AheadGen>,
+    ) {
+        let none = core::ptr::null_mut::<u32>();
+        unsafe {
+            build_quad_split_neon_core_ahead::<true, false, false, false, true, true, true, false, false, false, false, false, false>(
+                QuadInput::Seeded(input), z, none, none, none, none, ahead,
+            )
+        }
+    }
+
+    /// Kill switch for the deferred a/b fill generating the NEXT quad's seeded
+    /// input inside this quad's G stream (`FLOCK_NO_AB_GEN_AHEAD`, any value;
+    /// also off with `FLOCK_NO_WIT_GEN_AHEAD`, the wide-stores or the
+    /// a/b-rebuild kill switches).
+    pub(crate) fn ab_gen_ahead_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_GEN_AHEAD").is_none())
+            && gen_ahead_enabled()
+            && wide_stores_enabled()
+    }
+
+    /// Primed direct-scratch wide-stores a/b quad (the form behind
+    /// `build_quad_split_neon_mem::<true>`) with the next quad's input
+    /// generated in-stream.
+    #[inline(never)]
+    unsafe fn build_quad_ab_primed_wide_ahead<const LIN_FOLD: bool>(
+        input: &crate::seed_pipe::CompressionQuadSoa,
+        a: *mut u32,
+        b: *mut u32,
+        sa: *mut u32,
+        sb: *mut u32,
+        ahead: Option<crate::seed_pipe::AheadGen>,
+    ) {
+        unsafe {
+            build_quad_split_neon_core_ahead::<false, true, true, true, true, true, true, true, false, true, false, false, LIN_FOLD>(
+                QuadInput::Seeded(input),
+                core::ptr::null_mut(),
+                a,
+                b,
+                sa,
+                sb,
+                ahead,
+            )
+        }
+    }
+
+    struct AbAheadCache {
+        slots: [core::mem::MaybeUninit<crate::seed_pipe::CompressionQuadSoa>; 2],
+        /// `(init, quad)` whose input `slots[cur]` holds, if any.
+        tag: Option<(u64, usize)>,
+        cur: usize,
+    }
+
+    thread_local! {
+        static AB_AHEAD: core::cell::UnsafeCell<AbAheadCache> = const {
+            core::cell::UnsafeCell::new(AbAheadCache {
+                slots: [core::mem::MaybeUninit::uninit(), core::mem::MaybeUninit::uninit()],
+                tag: None,
+                cur: 0,
+            })
+        };
+    }
+
+    /// Kill switch for carrying the in-stream generator across z groups
+    /// (`FLOCK_NO_WIT_GEN_AHEAD_XGROUP`, any value): the second quad of a
+    /// fused group then generates nothing and the next group's first quad is
+    /// generated serially, as before.
+    pub(crate) fn gen_ahead_xgroup_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_WIT_GEN_AHEAD_XGROUP").is_none())
+            && gen_ahead_enabled()
+    }
+
+    struct ZAheadCache {
+        slots: [core::mem::MaybeUninit<crate::seed_pipe::CompressionQuadSoa>; 3],
+        /// `(init, first block)` whose input `slots[cur]` holds, if any.
+        tag: Option<(u64, usize)>,
+        cur: usize,
+    }
+
+    thread_local! {
+        static Z_AHEAD: core::cell::UnsafeCell<ZAheadCache> = const {
+            core::cell::UnsafeCell::new(ZAheadCache {
+                slots: [
+                    core::mem::MaybeUninit::uninit(),
+                    core::mem::MaybeUninit::uninit(),
+                    core::mem::MaybeUninit::uninit(),
+                ],
+                tag: None,
+                cur: 0,
+            })
+        };
+    }
+
+    /// One fused ranked z-only group (quads at blocks `first` and `first + 4`):
+    /// quad 0's G stream generates quad 1's input and, when
+    /// `first + 16 <= n_blocks` (the next group is fused too), quad 1's
+    /// generates the next group's first quad, which the next call on this
+    /// thread picks up from the thread-local cache (the cached input is a
+    /// pure function of `(init, first)`, so a foreign tag can only miss).
+    ///
+    /// # Safety
+    /// `z0`, `z1` valid for a quad of z writes each.
+    pub(crate) unsafe fn build_z_group_fused(
+        init: u64,
+        first: usize,
+        n_blocks: usize,
+        z0: *mut u32,
+        z1: *mut u32,
+    ) {
+        use crate::seed_pipe::{gen_quad_soa_into, AheadGen};
+        Z_AHEAD.with(|c| unsafe {
+            let c = &mut *c.get();
+            if c.tag != Some((init, first)) {
+                c.cur = 0;
+                gen_quad_soa_into(init, first, &mut c.slots[0]);
+            }
+            c.tag = None;
+            let (a, b, n) = (c.cur, (c.cur + 1) % 3, (c.cur + 2) % 3);
+            let pa = c.slots[a].as_ptr();
+            let pb = c.slots[b].as_mut_ptr();
+            let ah1 = AheadGen::new(init, first + 4, pb);
+            build_quad_z_ahead(&*pa, z0, Some(ah1));
+            let next = first + 8;
+            let ah2 = (gen_ahead_xgroup_enabled() && next + 8 <= n_blocks)
+                .then(|| AheadGen::new(init, next, c.slots[n].as_mut_ptr()));
+            build_quad_z_ahead(&*pb, z1, ah2);
+            if ah2.is_some() {
+                c.cur = n;
+                c.tag = Some((init, next));
+            }
+        })
+    }
+
+    /// Seeded primed a/b quad `q` whose input is generated in-stream by the
+    /// previous call on this thread when that call was for `q - 1` (the
+    /// cached input is a pure function of `(init, q)`, so a stale or foreign
+    /// tag can only miss, never mismatch). Generates `q + 1` in-stream when
+    /// `q + 1 < n_quads`.
+    ///
+    /// # Safety
+    /// As `build_quad_split_neon_mem::<true>` with a seeded input.
+    pub(crate) unsafe fn build_quad_ab_primed_seeded_ahead<const LIN_FOLD: bool>(
+        init: u64,
+        q: usize,
+        n_quads: usize,
+        a: *mut u32,
+        b: *mut u32,
+        sa: *mut u32,
+        sb: *mut u32,
+    ) {
+        AB_AHEAD.with(|c| unsafe {
+            let c = &mut *c.get();
+            let hit = c.tag == Some((init, q));
+            if !hit {
+                c.cur = 0;
+                crate::seed_pipe::gen_quad_soa_into(init, 4 * q, &mut c.slots[0]);
+            }
+            let cur = c.cur;
+            let nxt = cur ^ 1;
+            c.tag = None;
+            let ahead = (q + 1 < n_quads).then(|| {
+                crate::seed_pipe::AheadGen::new(init, 4 * (q + 1), c.slots[nxt].as_mut_ptr())
+            });
+            build_quad_ab_primed_wide_ahead::<LIN_FOLD>(&*c.slots[cur].as_ptr(), a, b, sa, sb, ahead);
+            if ahead.is_some() {
+                c.cur = nxt;
+                c.tag = Some((init, q + 1));
+            }
+        })
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn build_quad_split_neon_core_ahead<
+        const WZ: bool,
+        const SCRATCH: bool,
+        const PRIMED: bool,
+        const COPY: bool,
+        const MEM: bool,
+        const ELIDE_B_STAGE_TAIL: bool,
+        const PAIR_STAGE_STORES: bool,
+        const DIRECT_SCRATCH: bool,
+        const ZPLAIN: bool,
+        const WIDE_STORES: bool,
+        const Z_SOA: bool,
+        const Z_SOA_IL: bool,
+        const LIN_FOLD: bool,
+    >(
+        inputs: QuadInput<'_>,
+        z: *mut u32,
+        a: *mut u32,
+        b: *mut u32,
+        sa: *mut u32,
+        sb: *mut u32,
+        ahead: Option<crate::seed_pipe::AheadGen>,
+    ) {
         const {
             assert!(!ZPLAIN || WZ);
             assert!(!Z_SOA_IL || Z_SOA);
@@ -5140,13 +5414,89 @@ pub(crate) mod witgen_simd {
                     g!($gb + 7, 3, 4, 9, 14, $m14, $m15);
                 }};
             }
+            // Progressive z drain (`FLOCK_NO_WIT_PROG_DRAIN` restores the
+            // end-of-kernel drain): after round k, stage words
+            // `0..done(k)` are stored (word pairs go out together once the
+            // odd word is complete), so every 16-word line group wholly
+            // below that is final except group 0 (words 8..16 are the
+            // out_lo slot, written after the stream). Chunk pairs
+            // `2 g, 2 g + 1` of group g drain with the same line-grouped NT
+            // stores as the end drain.
+            let prog = WZ && !ZPLAIN && !Z_SOA && prog_drain_enabled();
+            macro_rules! prog_drain {
+                ($g0:literal, $g1:literal) => {{
+                    if prog {
+                        dump_range_lines_nt(za, z, 2 * $g0, 2 * $g1);
+                    }
+                }};
+            }
+            const {
+                const fn done(k: usize) -> usize {
+                    ((GS_BASE + G_STRIDE * 8 * (k + 1)) / 32) & !1
+                }
+                assert!(done(0) / 16 >= 6 && done(1) / 16 >= 10 && done(2) / 16 >= 13);
+                assert!(done(3) / 16 >= 17 && done(4) / 16 >= 21 && done(5) / 16 >= 25);
+                assert!(done(6) / 16 >= 29);
+            }
+            // Progressive a/b scratch copy-out (primed direct form, published
+            // rows only; `FLOCK_NO_AB_PROG_DRAIN` restores the tail copy).
+            // After round k the direct stores have completed 4-word groups
+            // `0..done4(k)` (position `GS_BASE + G_STRIDE * 8 (k + 1)`), so
+            // even chunk ranges below `done4 / 8` are final, except chunk 1
+            // (out_lo, written after the stream) and, for b, chunks < 4.
+            let prog_ab = !WZ
+                && SCRATCH
+                && COPY
+                && DIRECT_SCRATCH
+                && PRIMED
+                && !a.is_null()
+                && !b.is_null()
+                && ab_prog_drain_enabled();
+            macro_rules! prog_copy {
+                ($lo:literal, $hi:literal) => {{
+                    if prog_ab {
+                        copy_out_imm(sa, a, if $lo < 2 { 2 } else { $lo }, $hi);
+                        copy_out_imm(sb, b, if $lo < 4 { 4 } else { $lo }, $hi);
+                    }
+                }};
+            }
+            const {
+                const fn done_chunks(k: usize) -> usize {
+                    ((((GS_BASE + G_STRIDE * 8 * (k + 1)) / 32) & !3) / 8) & !1
+                }
+                assert!(done_chunks(0) >= 12 && done_chunks(1) >= 20 && done_chunks(2) >= 26);
+                assert!(done_chunks(3) >= 34 && done_chunks(4) >= 42 && done_chunks(5) >= 50);
+                assert!(done_chunks(6) >= PROG_AB_TAIL_CHUNK);
+                assert!(PROG_AB_TAIL_CHUNK <= ELIDE_B_TAIL_CHUNK - 1);
+            }
             round!(0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+            if let Some(ah) = &ahead { ah.step::<0>(); }
+            prog_copy!(0, 12);
+            prog_drain!(1, 5);
             round!(8, 2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8);
+            if let Some(ah) = &ahead { ah.step::<1>(); }
+            prog_drain!(5, 9);
+            prog_copy!(12, 20);
             round!(16, 3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1);
+            if let Some(ah) = &ahead { ah.step::<2>(); }
+            prog_drain!(9, 12);
+            prog_copy!(20, 26);
             round!(24, 10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6);
+            if let Some(ah) = &ahead { ah.step::<3>(); }
+            prog_drain!(12, 16);
+            prog_copy!(26, 34);
             round!(32, 12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4);
+            if let Some(ah) = &ahead { ah.step::<4>(); }
+            prog_drain!(16, 20);
+            prog_copy!(34, 42);
             round!(40, 9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7);
+            if let Some(ah) = &ahead { ah.step::<5>(); }
+            prog_drain!(20, 24);
+            prog_copy!(42, 50);
             round!(48, 11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13);
+            if let Some(ah) = &ahead { ah.step::<6>(); }
+            prog_drain!(24, 28);
+            prog_copy!(50, 58);
 
             // ---- out_hi, stream-sequential (z = a, b = MAX) ----
             const {
@@ -5258,7 +5608,14 @@ pub(crate) mod witgen_simd {
                 }
                 dump_range::<false>(za, z, 0, ELIDE_ZERO_CHUNK);
             } else if WZ {
-                dump_range_lines_nt(za, z, 0, RANKED_SPARSE_TAIL_CHUNK);
+                if prog {
+                    // Groups 1..29 are out; group 0 (out_lo) and group 29
+                    // (words 464..480, the stream's last) remain.
+                    dump_range_lines_nt(za, z, 0, 2);
+                    dump_range_lines_nt(za, z, 56, RANKED_SPARSE_TAIL_CHUNK);
+                } else {
+                    dump_range_lines_nt(za, z, 0, RANKED_SPARSE_TAIL_CHUNK);
+                }
                 dump_ranked_sparse_tail_nt(za, z);
             } else if SCRATCH && COPY {
                 // Copy drain.  The scratch receives every chunk when it is
@@ -5270,7 +5627,7 @@ pub(crate) mod witgen_simd {
                 } else {
                     (DUMP_CHUNKS, 0, DUMP_CHUNKS)
                 };
-                dump_dual_copy::<DIRECT_SCRATCH, PRIMED, WIDE_STORES>(za, sa, a, 0, a1, 0, RANKED_SPARSE_TAIL_CHUNK, true);
+                dump_dual_copy::<DIRECT_SCRATCH, PRIMED, WIDE_STORES>(za, sa, a, 0, a1, 0, RANKED_SPARSE_TAIL_CHUNK, true, prog_ab);
                 dump_dual_copy::<DIRECT_SCRATCH, PRIMED, WIDE_STORES>(
                     bs,
                     sb,
@@ -5280,6 +5637,7 @@ pub(crate) mod witgen_simd {
                     ELIDE_B_PREFIX_CHUNKS,
                     ELIDE_B_TAIL_CHUNK,
                     false,
+                    prog_ab,
                 );
             } else if full_scratch {
                 dump_dual(za, sa, a, 0, RANKED_SPARSE_TAIL_CHUNK, true);
@@ -5495,7 +5853,27 @@ pub(crate) mod witgen_simd {
             // untouched).
             #[cfg(debug_assertions)]
             debug_verify_elided_group(z_grp, a_grp, b_grp, elide);
-            for half in 0..2 {
+            // Fused ranked z-only group: quad 0's G stream generates quad
+            // 1's seeded input (`FLOCK_NO_WIT_GEN_AHEAD` restores the
+            // separate generation pass). Same inputs, same z bytes.
+            let mut fused = false;
+            if defer_ab && seed_in_place && gen_ilp && 8 * g + 8 <= n_blocks && gen_ahead_enabled() {
+                if let Some(init) = spec_init {
+                    fused = true;
+                    // SAFETY: each quad owns its z slots; see
+                    // `build_z_group_fused`.
+                    unsafe {
+                        build_z_group_fused(
+                            init,
+                            8 * g,
+                            n_blocks,
+                            z_grp.as_mut_ptr() as *mut u32,
+                            z_grp[4 * F128_PER_BLOCK..].as_mut_ptr() as *mut u32,
+                        );
+                    }
+                }
+            }
+            for half in 0..(if fused { 0 } else { 2 }) {
                 let first = 8 * g + 4 * half;
                 let base = half * 4 * F128_PER_BLOCK;
                 // Ranked lazy input: generate the four protected-generator

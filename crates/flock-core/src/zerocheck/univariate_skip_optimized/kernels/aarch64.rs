@@ -760,6 +760,49 @@ unsafe fn mul_xb_xor2_u8(
     }
 }
 
+/// `((v * x^7) mod (x^128 + 0x87)) ^ row6` (for `STORE=true`) or
+/// `^ row6 ^ prev` (for `STORE=false`), using 1 `pmull2` instead of 3 PMULLs
+/// (-66.7% PMULLs) and macro-fusing `pmull2 + eor` on Apple Silicon when `STORE=true`.
+#[inline(always)]
+unsafe fn mul_x7_bridge_u8<const STORE: bool>(
+    v: core::arch::aarch64::uint8x16_t,
+    row6: core::arch::aarch64::uint8x16_t,
+    prev: core::arch::aarch64::uint8x16_t,
+    k87: core::arch::aarch64::uint64x2_t,
+) -> core::arch::aarch64::uint8x16_t {
+    use core::arch::aarch64::*;
+    unsafe {
+        let v64 = vreinterpretq_u64_u8(v);
+        let shl = vreinterpretq_u8_u64(vshlq_n_u64::<7>(v64));
+        let shr = vshrq_n_u64::<57>(v64);
+        let car = vreinterpretq_u8_u64(vextq_u64::<1>(vdupq_n_u64(0), shr));
+        let base = xor3_u8(shl, car, row6);
+        if STORE {
+            let out: uint8x16_t;
+            core::arch::asm!(
+                "pmull2 {o:v}.1q, {s:v}.2d, {k:v}.2d",
+                "eor    {o:v}.16b, {o:v}.16b, {b:v}.16b",
+                s = in(vreg) shr,
+                k = in(vreg) k87,
+                b = in(vreg) base,
+                o = out(vreg) out,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+            out
+        } else {
+            let red: uint8x16_t;
+            core::arch::asm!(
+                "pmull2 {o:v}.1q, {s:v}.2d, {k:v}.2d",
+                s = in(vreg) shr,
+                k = in(vreg) k87,
+                o = lateout(vreg) red,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+            xor3_u8(base, prev, red)
+        }
+    }
+}
+
 #[inline(always)]
 unsafe fn load_bank_pair_u8<const OFF: usize>(
     slot: *const u8,
@@ -794,94 +837,6 @@ fn ab_k7_ldp_enabled() -> bool {
 fn ab_k7_x7_bridge_enabled() -> bool {
     // FLOCK_NO_AB_K7_X7_BRIDGE unset under the ranked harness (env_clear): compile-time default
     true
-}
-
-/// 1-PMULL `((v * x^7) mod (x^128 + x^7 + x^2 + x + 1)) ^ row6` (`STORE=true`):
-/// replaces 3-PMULL `mul_xb_xor1_u8` with `ushr #57` + `shl #7` + 1 `pmull2` +
-/// `zip1` + `eor3` (`-66.7%` PMULLs).
-#[inline(always)]
-unsafe fn mul_x7_xor1_u8(
-    v: core::arch::aarch64::uint8x16_t,
-    k87: core::arch::aarch64::uint64x2_t,
-    row6: core::arch::aarch64::uint8x16_t,
-) -> core::arch::aarch64::uint8x16_t {
-    #[cfg(target_feature = "sha3")]
-    {
-        let out: core::arch::aarch64::uint8x16_t;
-        unsafe {
-            core::arch::asm!(
-                "ushr   {c:v}.2d, {v:v}.2d, #57",
-                "shl    {s:v}.2d, {v:v}.2d, #7",
-                "pmull2 {r:v}.1q, {c:v}.2d, {k:v}.2d",
-                "zip1   {r:v}.2d, {r:v}.2d, {c:v}.2d",
-                "eor3   {o:v}.16b, {s:v}.16b, {r:v}.16b, {w:v}.16b",
-                v = in(vreg) v,
-                k = in(vreg) k87,
-                w = in(vreg) row6,
-                c = out(vreg) _,
-                s = out(vreg) _,
-                r = out(vreg) _,
-                o = lateout(vreg) out,
-                options(pure, nomem, nostack, preserves_flags),
-            );
-        }
-        out
-    }
-    #[cfg(not(target_feature = "sha3"))]
-    unsafe {
-        use core::arch::aarch64::*;
-        let v64 = vreinterpretq_u64_u8(v);
-        let c = vshrq_n_u64::<57>(v64);
-        let s = vshlq_n_u64::<7>(v64);
-        let mut r: uint64x2_t;
-        core::arch::asm!(
-            "pmull2 {r:v}.1q, {c:v}.2d, {k:v}.2d",
-            c = in(vreg) c,
-            k = in(vreg) k87,
-            r = lateout(vreg) r,
-            options(pure, nomem, nostack, preserves_flags),
-        );
-        r = vzip1q_u64(r, c);
-        veorq_u8(vreinterpretq_u8_u64(veorq_u64(s, r)), row6)
-    }
-}
-
-/// 1-PMULL `((v * x^7) mod (x^128 + x^7 + x^2 + x + 1)) ^ bank ^ row6` (`STORE=false`).
-#[inline(always)]
-unsafe fn mul_x7_xor2_u8(
-    v: core::arch::aarch64::uint8x16_t,
-    k87: core::arch::aarch64::uint64x2_t,
-    bank: core::arch::aarch64::uint8x16_t,
-    row6: core::arch::aarch64::uint8x16_t,
-) -> core::arch::aarch64::uint8x16_t {
-    #[cfg(target_feature = "sha3")]
-    {
-        let out: core::arch::aarch64::uint8x16_t;
-        unsafe {
-            core::arch::asm!(
-                "ushr   {c:v}.2d, {v:v}.2d, #57",
-                "shl    {s:v}.2d, {v:v}.2d, #7",
-                "pmull2 {r:v}.1q, {c:v}.2d, {k:v}.2d",
-                "eor3   {s:v}.16b, {s:v}.16b, {b:v}.16b, {w:v}.16b",
-                "zip1   {r:v}.2d, {r:v}.2d, {c:v}.2d",
-                "eor    {o:v}.16b, {s:v}.16b, {r:v}.16b",
-                v = in(vreg) v,
-                k = in(vreg) k87,
-                b = in(vreg) bank,
-                w = in(vreg) row6,
-                c = out(vreg) _,
-                s = out(vreg) _,
-                r = out(vreg) _,
-                o = lateout(vreg) out,
-                options(pure, nomem, nostack, preserves_flags),
-            );
-        }
-        out
-    }
-    #[cfg(not(target_feature = "sha3"))]
-    unsafe {
-        core::arch::aarch64::veorq_u8(mul_x7_xor1_u8(v, k87, row6), bank)
-    }
 }
 
 /// 7-bank (`28 KiB`) folded round-one AB sweep over `w_start..w_end` (each `w`
@@ -969,11 +924,8 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
                 ($acc:ident, $slot:expr, $off:literal, $w6:expr, $shift:literal) => {{
                     let row6 = ab_ld::<true, $shift>(t6, $w6);
                     if X7 {
-                        $acc = if STORE {
-                            mul_x7_xor1_u8($acc, k87, row6)
-                        } else {
-                            mul_x7_xor2_u8($acc, k87, vld1q_u8($slot.add($off)), row6)
-                        };
+                        let prev = if STORE { row6 } else { vld1q_u8($slot.add($off)) };
+                        $acc = mul_x7_bridge_u8::<STORE>($acc, row6, prev, k87);
                     } else {
                         let scaled = mul_xb_u8($acc, xb7, k87);
                         $acc = if STORE {
@@ -990,8 +942,8 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
                     let r1 = ab_ld::<true, $s1>(t6, $w6);
                     if STORE {
                         if X7 {
-                            $acc0 = mul_x7_xor1_u8($acc0, k87, r0);
-                            $acc1 = mul_x7_xor1_u8($acc1, k87, r1);
+                            $acc0 = mul_x7_bridge_u8::<true>($acc0, r0, r0, k87);
+                            $acc1 = mul_x7_bridge_u8::<true>($acc1, r1, r1, k87);
                         } else {
                             $acc0 = mul_xb_xor1_u8($acc0, xb7, k87, r0);
                             $acc1 = mul_xb_xor1_u8($acc1, xb7, k87, r1);
@@ -999,8 +951,8 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
                     } else {
                         let (b0, b1) = load_bank_pair_u8::<$off>($slot);
                         if X7 {
-                            $acc0 = mul_x7_xor2_u8($acc0, k87, b0, r0);
-                            $acc1 = mul_x7_xor2_u8($acc1, k87, b1, r1);
+                            $acc0 = mul_x7_bridge_u8::<false>($acc0, r0, b0, k87);
+                            $acc1 = mul_x7_bridge_u8::<false>($acc1, r1, b1, k87);
                         } else {
                             $acc0 = mul_xb_xor2_u8($acc0, xb7, k87, b0, r0);
                             $acc1 = mul_xb_xor2_u8($acc1, xb7, k87, b1, r1);
