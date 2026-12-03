@@ -1149,6 +1149,7 @@ fn block16_tile_rows_match_per_block_kernel() {
         }
         let mut per_block = initial.clone();
         let mut tile = initial.clone();
+        let mut tile_rev = initial.clone();
         unsafe {
             for b in 0..n_blocks {
                 process_block16_neon_single_sha3_unscaled(
@@ -1165,10 +1166,20 @@ fn block16_tile_rows_match_per_block_kernel() {
                 tables.as_ptr().cast(),
                 tile.as_mut_ptr(),
                 n_blocks,
+                false,
+            );
+            process_tile_block16_neon_sha3_unscaled(
+                rows.as_ptr(),
+                stride,
+                tables.as_ptr().cast(),
+                tile_rev.as_mut_ptr(),
+                n_blocks,
+                true,
             );
         }
         assert_eq!(per_block, expected, "per-block kernel, n_blocks {n_blocks}");
         assert_eq!(tile, expected, "tile-rows kernel, n_blocks {n_blocks}");
+        assert_eq!(tile_rev, expected, "reverse tile-rows kernel, n_blocks {n_blocks}");
         assert_eq!(tile[16 * n_blocks..], initial[16 * n_blocks..], "past the tile");
     }
 }
