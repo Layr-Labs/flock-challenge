@@ -73,7 +73,7 @@ static SPARSE_NTT_SMALL_SCRATCH: Mutex<Option<Vec<F128>>> = Mutex::new(None);
 fn sparse_ntt_pool_floor() -> usize {
     static FLOOR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *FLOOR.get_or_init(|| {
-        if std::env::var_os("FLOCK_NO_SPARSE_NTT_SMALL_POOL").is_some() {
+        if ::std::option::Option::<::std::ffi::OsString>::None.is_some() {
             65_536
         } else {
             8_192
@@ -889,7 +889,7 @@ fn tree_pool_full_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 pub(crate) fn tree_pool_full_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        tree_pool_full_value_enabled(std::env::var_os(ENV_NO_TREE_POOL_FULL).as_deref())
+        tree_pool_full_value_enabled(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
     })
 }
 

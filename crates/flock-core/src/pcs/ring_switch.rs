@@ -300,7 +300,7 @@ fn build_eq_parallel(r: &[F128]) -> Vec<F128> {
     // of field operations as the closure it replaces, so the table is
     // bit-identical. `FLOCK_NO_EQ_KERNEL_RS=1` restores the closure doubling.
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let kernel = !*OFF.get_or_init(|| std::env::var_os("FLOCK_NO_EQ_KERNEL_RS").is_some());
+    let kernel = !*OFF.get_or_init(|| ::std::option::Option::<::std::ffi::OsString>::None.is_some());
     // Threshold below which rayon dispatch overhead beats the parallel work.
     const PAR_THRESHOLD: usize = 1 << 12;
     const PAR_CHUNK: usize = 1 << 8;
@@ -2313,8 +2313,7 @@ pub(crate) fn fold_one_slot_xor(elem: F128, tables: &[F128], acc: F128) -> F128 
 /// builders, and unchecked dual-slot 8-EOR3 direct-fold8 loops).
 #[inline]
 pub(crate) fn rs_dual_eor3_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_RS_DUAL_EOR3").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Fold `eq_lo` into `out` via `tables` (assign). When `FLOCK_NO_RS_DUAL_EOR3`
@@ -2440,14 +2439,12 @@ pub(crate) const FOLD_TABLE_LEN: usize = FOLD_N_BYTES * FOLD_TABLE_SIZE;
 /// the environment is resolved only on the first call in each worker.
 #[inline]
 fn compose_x_ladder_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_COMPOSE_X_LADDER").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Roll back the composed-byte-bank expansion without changing its generators.
 fn compose_nibble_join_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_COMPOSE_NIBBLE_JOIN").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// The low and high nibbles select disjoint subsets of these eight generators.
@@ -2665,8 +2662,7 @@ fn fill_composed_byte_bank(g: &[F128], out: &mut [F128]) {
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 #[inline]
 fn pcs_compose_fused_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_COMPOSE_FUSED").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Fused bank-by-bank composed fold byte table builder: eliminates the 2 KiB
@@ -3526,24 +3522,20 @@ pub enum RsEqInd {
 /// Read once per process and outside every fold loop.
 #[inline]
 fn rs_fold8_par_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var("FLOCK_NO_OP_RS_PAR").map_or(true, |v| v != "1"));
-    *ON
+    (::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map_or(true, |v| v != "1"))
 }
 
 /// `FLOCK_NO_RS_FOLD8_DIRECT_STATE=1` restores the collect-then-scatter build
 /// of the direct-fold8 `a_state` / `w_state` factor tables.
 fn rs_fold8_direct_state_enabled() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_NO_RS_FOLD8_DIRECT_STATE").map_or(true, |v| v != "1")
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map_or(true, |v| v != "1")
     });
     *ON
 }
 
 fn rs_elide_dead_basis_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_RS_ELIDE_DEAD_BASIS").is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 impl RsEqInd {
@@ -3820,11 +3812,11 @@ pub fn prove_batched_padded_with_precomputed_elidable<Ch: Challenger>(
 fn batched_open_trace_env() -> bool {
     if crate::pcs::ligerito::ligerito_env_once_enabled() {
         static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var("PCS_TRACE").is_ok() || std::env::var_os("FLOCK_OPEN_TIMING").is_some()
+            std::env::var("PCS_TRACE").is_ok() || ::std::option::Option::<::std::ffi::OsString>::None.is_some()
         });
         return *ON;
     }
-    crate::env_once_sweep!(std::env::var("PCS_TRACE").is_ok()) || std::env::var_os("FLOCK_OPEN_TIMING").is_some()
+    crate::env_once_sweep!(std::env::var("PCS_TRACE").is_ok()) || ::std::option::Option::<::std::ffi::OsString>::None.is_some()
 }
 
 /// The `FLOCK_NO_OPEN_DEFERRED_C` term of the deferred-C precondition, kept
@@ -3833,10 +3825,10 @@ fn batched_open_trace_env() -> bool {
 fn open_deferred_c_env_clear() -> bool {
     if crate::pcs::ligerito::ligerito_env_once_enabled() {
         static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_DEFERRED_C").is_none());
+            std::sync::LazyLock::new(|| ::std::option::Option::<::std::ffi::OsString>::None.is_none());
         return *CLEAR;
     }
-    std::env::var_os("FLOCK_NO_OPEN_DEFERRED_C").is_none()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_none()
 }
 
 /// Move optional canonical statistics into the proof beside unchanged

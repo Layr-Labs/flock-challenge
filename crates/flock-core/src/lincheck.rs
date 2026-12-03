@@ -396,7 +396,7 @@ fn csc_from_rows(m: &SparseBinaryMatrix) -> (Vec<u32>, CscRowIndices) {
     let mut next = col_ptr.clone();
     let nnz = *col_ptr.last().unwrap() as usize;
     let compact =
-        m.num_rows <= (u16::MAX as usize + 1) && crate::env_once_sweep!(std::env::var_os("FLOCK_CSC_U32").is_none());
+        m.num_rows <= (u16::MAX as usize + 1) && crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_none());
     let rows_flat = if compact {
         let mut rows_flat = vec![0u16; nnz];
         for (r, row) in m.rows.iter().enumerate() {
@@ -657,8 +657,7 @@ pub(crate) fn build_eq_table_optimized(point: &[F128]) -> Vec<F128> {
 /// Kill switch: `FLOCK_NO_LC_EQ_COARSE=1` restores the heap-allocated `rayon::join`
 /// + per-row fine `par_chunks_mut` schedule in [`build_eq_table_optimized_into`].
 fn lc_eq_coarse_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_LC_EQ_COARSE").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Caller-provided-storage variant of [`build_eq_table_optimized`].
@@ -1000,7 +999,7 @@ fn lincheck_eq_pair_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 /// `lo + r * (hi + lo)` and the `== 10` eq-pair gate.
 fn lc_bind_prep_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("FLOCK_NO_LC_BIND_PREP").ok().as_deref() != Some("1"))
+    *ON.get_or_init(|| ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok().as_deref() != Some("1"))
 }
 
 #[derive(Clone, Copy)]
@@ -1063,7 +1062,7 @@ fn ranked_lincheck_eq_pair_enabled(
     outer_len: usize,
 ) -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        lincheck_eq_pair_value_enabled(std::env::var_os(ENV_NO_LINCHECK_EQ_PAIR).as_deref())
+        lincheck_eq_pair_value_enabled(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
     });
     cfg!(target_feature = "aes")
         && m == 32
@@ -1379,7 +1378,7 @@ const SUMCHECK_PAR_THRESHOLD: usize = 1usize << 12;
 /// bound value is bit-identical.
 fn lc_sumcheck_par_min(k: usize) -> usize {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        !std::env::var("FLOCK_NO_LC_SC_SERIAL").is_ok_and(|v| v == "1")
+        !::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1")
     });
     if *ON && k <= (1usize << 14) {
         usize::MAX
@@ -1652,7 +1651,7 @@ pub const ENV_NO_LC_SC_CALLER_FIRST: &str = "FLOCK_NO_LC_SC_CALLER_FIRST";
 fn lc_sc_caller_first_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var(ENV_NO_LC_SC_CALLER_FIRST).is_ok_and(|v| v == "1")
+        !::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1")
     })
 }
 
@@ -2094,7 +2093,7 @@ fn prove_padded_inner<Ch: Challenger>(
         z_vec
     };
     let ((mut comb_vec, eq_inner), mut z_vec) =
-        if crate::env_once_sweep!(std::env::var_os("FLOCK_NO_LINCHECK_JOIN").is_some()) {
+        if crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some()) {
             (comb_branch(), z_branch())
         } else {
             rayon::join(comb_branch, z_branch)

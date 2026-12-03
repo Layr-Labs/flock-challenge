@@ -1424,8 +1424,7 @@ pub(crate) const BSTATIC_HORNER_WINDOW_ROWS: [(usize, usize); 2] = [(3, 16), (0,
 /// byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_row_setup_hoist_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_ROW_SETUP_HOIST").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Kill switch for the hoisted bounds check of the helper threads' static-B
@@ -1435,8 +1434,7 @@ pub(crate) fn ab_row_setup_hoist_enabled() -> bool {
 /// written are byte-identical: only the bounds checks move.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_hz_hoist_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_HZ_HOIST").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// All static-B Horner rows of window `w` (see [`BSTATIC_HORNER_WINDOW_ROWS`])
@@ -1543,7 +1541,7 @@ pub(crate) fn bstatic_horner_window_rows_impl<const V: u32, const HOIST: bool>(
 /// once per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_rows_nt_const_enabled() -> bool {
-    *AB_ROWS_NT_CONST.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_ROWS_NT_CONST").is_none())
+    *AB_ROWS_NT_CONST.get_or_init(|| ::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 #[cfg(target_arch = "aarch64")]

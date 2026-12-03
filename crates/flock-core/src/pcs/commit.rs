@@ -331,13 +331,13 @@ pub fn commit_into(
 fn ntt_top_epool_env_clear() -> bool {
     if crate::pcs::pcs_env_once_enabled() {
         static CLEAR: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("FLOCK_NO_NTT_TOP_EPOOL").is_none()
-                && std::env::var_os("FLOCK_NTT_BLOCK_REGIONS").is_none()
+            ::std::option::Option::<::std::ffi::OsString>::None.is_none()
+                && ::std::option::Option::<::std::ffi::OsString>::None.is_none()
         });
         return *CLEAR;
     }
-    crate::env_once_sweep!(std::env::var_os("FLOCK_NO_NTT_TOP_EPOOL").is_none())
-        && crate::env_once_sweep!(std::env::var_os("FLOCK_NTT_BLOCK_REGIONS").is_none())
+    crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_none())
+        && crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// The `FLOCK_NO_NTT_FROM_MSG` term of [`use_ranked_from_message_commit`],
@@ -346,10 +346,10 @@ fn ntt_top_epool_env_clear() -> bool {
 fn ntt_from_msg_env_clear() -> bool {
     if crate::pcs::pcs_env_once_enabled() {
         static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_FROM_MSG").is_none());
+            std::sync::LazyLock::new(|| ::std::option::Option::<::std::ffi::OsString>::None.is_none());
         return *CLEAR;
     }
-    std::env::var_os("FLOCK_NO_NTT_FROM_MSG").is_none()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_none()
 }
 
 /// The environment term of [`use_ranked_ntt_merkle_leaf_pipeline`], kept the
@@ -358,10 +358,10 @@ fn ntt_from_msg_env_clear() -> bool {
 fn ntt_merkle_pipeline_env_clear() -> bool {
     if crate::pcs::pcs_env_once_enabled() {
         static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_MERKLE_PIPELINE").is_none());
+            std::sync::LazyLock::new(|| ::std::option::Option::<::std::ffi::OsString>::None.is_none());
         return *CLEAR;
     }
-    std::env::var_os("FLOCK_NO_NTT_MERKLE_PIPELINE").is_none()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_none()
 }
 
 /// The `FLOCK_NO_MERKLE_SUBTREE_PARENTS` opt-out of the pipelined leaf jobs,
@@ -370,11 +370,11 @@ fn ntt_merkle_pipeline_env_clear() -> bool {
 fn merkle_subtree_parents_env_off() -> bool {
     if crate::pcs::pcs_env_once_enabled() {
         static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("FLOCK_NO_MERKLE_SUBTREE_PARENTS").is_some()
+            ::std::option::Option::<::std::ffi::OsString>::None.is_some()
         });
         return *OFF;
     }
-    crate::env_once_sweep!(std::env::var_os("FLOCK_NO_MERKLE_SUBTREE_PARENTS").is_some())
+    crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 /// The `FLOCK_NO_PREFAULT` opt-out of [`prefault_codeword_during`], kept the
@@ -383,10 +383,10 @@ fn merkle_subtree_parents_env_off() -> bool {
 fn prefault_env_off() -> bool {
     if crate::pcs::pcs_env_once_enabled() {
         static OFF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_PREFAULT").is_some());
+            std::sync::LazyLock::new(|| ::std::option::Option::<::std::ffi::OsString>::None.is_some());
         return *OFF;
     }
-    std::env::var_os("FLOCK_NO_PREFAULT").is_some()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_some()
 }
 
 /// Whether the ranked rate-1/2 commit will fuse the replicate-fill into the
@@ -810,7 +810,7 @@ pub(crate) fn cpu_transform_and_tree(
         let total_nodes = 2 * params.n_leaves() - 1;
         crate::gpu_commit::take_tree(total_nodes)
     });
-    let timing = crate::env_once_sweep!(std::env::var_os("FLOCK_COMMIT_TIMING").is_some());
+    let timing = crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some());
     let cpu_ntt0 = timing.then(commit_cpu_ms);
     let t_ntt = std::time::Instant::now();
     let mut prehashed_parent_levels = 0usize;

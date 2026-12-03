@@ -24,16 +24,14 @@ unsafe extern "C" {
 /// (`blake3_neon8_macos.S` for 1 KiB leaves, 16-way `round4` for 128 B leaves & 64 B parents).
 #[inline]
 fn blake3_hybrid_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_BLAKE3_HYBRID").as_deref() != Some(std::ffi::OsStr::new("1")))
+    (::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1")))
 }
 
 /// Kill switch: `FLOCK_NO_BLAKE3_HYBRID_OPT=1` restores the original inlined
 /// hybrid 8N+2S BLAKE3 kernels.
 #[inline]
 fn blake3_hybrid_opt_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_BLAKE3_HYBRID_OPT").as_deref() != Some(std::ffi::OsStr::new("1")))
+    (::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1")))
 }
 
 /// Hash as many complete groups of 1 KiB leaves as fit in `out`.
@@ -307,6 +305,7 @@ pub(crate) fn hash_complete_pow_groups(data: &[u8], out: &mut [[u8; 32]]) -> usi
 const POW_FLAGS: u32 = 11; // CHUNK_START | CHUNK_END | ROOT
 
 /// Fixed, nonce-independent part of the PoW compression for one grind.
+#[derive(Clone, Copy)]
 struct PowFixed {
     /// Digest message words `m[0..8]`.
     dw: [u32; 8],
@@ -527,8 +526,7 @@ unsafe fn g3s_c_only(
 /// (`pow_scan_reg_inner`).
 #[inline]
 fn pow_hybrid_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_POW_HYBRID").as_deref() != Some(std::ffi::OsStr::new("1")))
+    (::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1")))
 }
 
 #[inline(always)]
@@ -961,6 +959,36 @@ unsafe fn pow_scan_reg_8n2s_u32(
 /// leading zero bits, or `None` — the register-resident specialization of
 /// `blake3_pow_scan` for `1 <= bits <= 32`. Byte-exact against `blake3::hash`
 /// of the 64-byte pre-image for every nonce.
+/// Precomputed nonce-independent BLAKE3 PoW state for repeated sub-block scans
+/// across one grind without re-running round 1's fixed G functions per call.
+#[derive(Clone, Copy)]
+pub(crate) struct PowScanPrep {
+    fx: PowFixed,
+    mask: u32,
+}
+
+impl PowScanPrep {
+    #[inline]
+    pub(crate) fn new(state_digest: &[u8; 32], bits: u32) -> Self {
+        debug_assert!((1..=32).contains(&bits));
+        Self {
+            fx: pow_fixed(state_digest),
+            mask: word0_mask(bits),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn scan(&self, start: u64, len: u64) -> Option<u64> {
+        if len == 0 {
+            return None;
+        }
+        if pow_hybrid_enabled() && start.checked_add(len).is_some_and(|e| e <= u32::MAX as u64) {
+            return unsafe { pow_scan_reg_8n2s_u32(&self.fx, start, len, self.mask) };
+        }
+        unsafe { pow_scan_reg_inner(&self.fx, start, len, self.mask) }
+    }
+}
+
 pub(crate) fn pow_scan_reg(
     state_digest: &[u8; 32],
     start: u64,
@@ -970,13 +998,7 @@ pub(crate) fn pow_scan_reg(
     if len == 0 {
         return None;
     }
-    debug_assert!((1..=32).contains(&bits));
-    let fx = pow_fixed(state_digest);
-    let mask = word0_mask(bits);
-    if pow_hybrid_enabled() && start.checked_add(len).is_some_and(|e| e <= u32::MAX as u64) {
-        return unsafe { pow_scan_reg_8n2s_u32(&fx, start, len, mask) };
-    }
-    unsafe { pow_scan_reg_inner(&fx, start, len, mask) }
+    PowScanPrep::new(state_digest, bits).scan(start, len)
 }
 
 #[inline(never)]

@@ -365,27 +365,21 @@ where
 /// pass. Bit-identical output either way — the drain only changes *which*
 /// core processes a group, never what the group writes.
 fn witgen_hetero_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_WITGEN_HETERO").is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Engagement tracer: `FLOCK_WITGEN_HETERO_TRACE=1` prints the helper-pool
 /// chunk-claim delta around each witness drain (epool::helper_chunks_claimed
 /// pattern — engagement evidence for hetero claims).
 pub(crate) fn witgen_hetero_trace() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_WITGEN_HETERO_TRACE").is_some());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 /// Oracle/debug arm: `FLOCK_WITGEN_HETERO_MAIN_ONLY=1` drains the groups
 /// through the shared atomic queue but WITHOUT the efficiency-core pool —
 /// isolates queue-vs-slab scheduling from the E-core addition.
 fn witgen_hetero_main_only() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_WITGEN_HETERO_MAIN_ONLY").is_some());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 /// Slab size for the hetero drain: one claim covers WITGEN_HETERO_SLAB
@@ -400,9 +394,7 @@ pub(crate) const WITGEN_HETERO_SLAB: usize = 64;
 /// Oracle arm: `FLOCK_WITGEN_HETERO_SINGLE=1` drains single groups per claim
 /// (the naive `run_hetero_chunks` shape) instead of 64-group slabs.
 fn witgen_hetero_single() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_WITGEN_HETERO_SINGLE").is_some());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 /// W-H1 scheduling shim: drain `n_jobs` group jobs either on the incumbent

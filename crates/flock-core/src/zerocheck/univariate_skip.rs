@@ -41,7 +41,7 @@ pub fn build_eq(r: &[F128]) -> Vec<F128> {
     {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if r.len() >= 3
-            && !*OFF.get_or_init(|| std::env::var_os("FLOCK_NO_X1_EQ_OPT").is_some())
+            && !*OFF.get_or_init(|| ::std::option::Option::<::std::ffi::OsString>::None.is_some())
         {
             return crate::lincheck::build_eq_table_optimized(r);
         }
@@ -74,7 +74,7 @@ pub fn build_eq_scaled(r: &[F128], root: F128) -> Vec<F128> {
     // is bit-identical. `FLOCK_NO_EQ_KERNEL_SKIP=1` restores the closure
     // doubling.
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let kernel = !*OFF.get_or_init(|| std::env::var_os("FLOCK_NO_EQ_KERNEL_SKIP").is_some());
+    let kernel = !*OFF.get_or_init(|| ::std::option::Option::<::std::ffi::OsString>::None.is_some());
     const PAR_THRESHOLD: usize = 1 << 12;
     const PAR_CHUNK: usize = 1 << 8;
     for i in 0..n {
@@ -301,8 +301,7 @@ const NTT_EXT_ELL: usize = 64;
 /// (`FLOCK_NO_ZC_NTT_EXT_MATRIX`, any value): every extension takes the
 /// 128 bit planes, as before. Read once per process.
 fn ntt_ext_matrix_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_NTT_EXT_MATRIX").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// The standard `k = 6` extension as its matrix `Φ` (row-major, `Φ[λ][s]` at

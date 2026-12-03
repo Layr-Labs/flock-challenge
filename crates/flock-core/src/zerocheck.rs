@@ -42,7 +42,7 @@ use univariate_skip_optimized::{
 
 fn zc_tail_fused_fold_enabled() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_ZC_TAIL_FUSED_FOLD").is_none()
+        ::std::option::Option::<::std::ffi::OsString>::None.is_none()
     });
     *ON
 }
@@ -64,9 +64,7 @@ pub(crate) static ZC_LOOKAHEAD_FORCED_OFF: std::sync::atomic::AtomicBool =
 pub const ENV_NO_ZC_TRI_REUSE_FOLD2: &str = "FLOCK_NO_ZC_TRI_REUSE_FOLD2";
 
 fn zc_tri_reuse_fold2_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_ZC_TRI_REUSE_FOLD2).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 #[inline]
@@ -75,7 +73,7 @@ fn lookahead_off() -> bool {
     if ZC_LOOKAHEAD_FORCED_OFF.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_LOOKAHEAD").is_some())
+    crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 /// Test-only forced-off latch for the second-level cascade (rounds 5+6),
@@ -96,7 +94,7 @@ fn cascade2_off() -> bool {
     if ZC_CASCADE2_FORCED_OFF.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_CASCADE2").is_some_and(|v| v == *"1"))
+    crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some_and(|v| v == *"1"))
 }
 
 /// Test-only forced-off latch for the third-level cascade (rounds 7+8),
@@ -119,8 +117,7 @@ fn cascade3_off() -> bool {
     if ZC_CASCADE3_FORCED_OFF.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_CASCADE3").is_some_and(|v| v == *"1"))
+    (::std::option::Option::<::std::ffi::OsString>::None.is_some_and(|v| v == *"1"))
 }
 
 /// Test-only forced-off latch for the fourth-level cascade (rounds 9+10),
@@ -143,8 +140,7 @@ fn cascade4_off() -> bool {
     if ZC_CASCADE4_FORCED_OFF.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_CASCADE4").is_some_and(|v| v == *"1"))
+    (::std::option::Option::<::std::ffi::OsString>::None.is_some_and(|v| v == *"1"))
 }
 
 /// Test-only forced-off latch for the fifth-level cascade (rounds 11+12),
@@ -159,8 +155,7 @@ pub(crate) static ZC_CASCADE5_FORCED_OFF: std::sync::atomic::AtomicBool =
 /// rounds rebuild them by binding and scanning the arrays. Read once per
 /// process. Same messages, same transcript, same bytes.
 fn tri_lookahead_reuse_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_TRI_LOOKAHEAD_REUSE").is_none_or(|v| v != *"1"))
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|v| v != *"1"))
 }
 
 /// `FLOCK_NO_ZC_CASCADE5=1` restores the cascade4 i=8/i=9 tail route for an
@@ -171,8 +166,7 @@ fn cascade5_off() -> bool {
     if ZC_CASCADE5_FORCED_OFF.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_CASCADE5").is_some_and(|v| v == *"1"))
+    (::std::option::Option::<::std::ffi::OsString>::None.is_some_and(|v| v == *"1"))
 }
 
 /// Number of variables folded in round 1 via the additive-NTT univariate skip.
@@ -418,9 +412,7 @@ pub fn prove_packed_padded_capture_s_hat_v_c_with_precomputed_ab<C: Challenger>(
 /// ZC entry overlap gate (`FLOCK_NO_ZC_ENTRY_OVERLAP=1` kills; scheduling
 /// only, proofs byte-identical either way).
 fn zc_entry_overlap_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_ENTRY_OVERLAP").is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 pub fn prove_packed_padded_capture_s_hat_v_c_with_precomputed_ab_and_lincheck_c<C: Challenger>(
@@ -970,7 +962,7 @@ fn prove_packed_padded_inner<C: Challenger>(
     // table removes the two field multiplications per output that the generic
     // pair fold would require, while materializing exactly the ordinary
     // post-fold tables expected by all subsequent rounds.
-    let tail_round_timing = crate::env_once_sweep!(std::env::var_os("FLOCK_ZC_TAIL_ROUND_TIMING").is_some());
+    let tail_round_timing = crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some());
 
     // Cascade the lookahead one level deeper (rounds 5+6, see
     // `fold2_compact_and_round45_into`): the K pass materializes each round-4
@@ -1583,7 +1575,7 @@ fn prove_packed_padded_inner<C: Challenger>(
 
     // H2 engagement evidence: E-core chunks claimed across the loop rounds
     // (T3's hetero drain is already behind us, so the delta is loop-only).
-    let hetero_trace = crate::env_once_sweep!(std::env::var_os("FLOCK_ZC_TAIL_HETERO_TRACE").is_some());
+    let hetero_trace = crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some());
     let hetero_claimed_before = crate::epool::helper_chunks_claimed();
     // The serial rounds' equality tables: each round's suffix is the previous
     // round's minus its first challenge, so after the first serial round the
@@ -1888,8 +1880,7 @@ pub fn verify<C: Challenger>(
 /// (any value) builds every serial round's equality table afresh. Read once
 /// per process.
 fn zc_tail_eq_reuse_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_TAIL_EQ_REUSE").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 #[cfg(test)]

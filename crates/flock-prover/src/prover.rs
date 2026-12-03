@@ -57,9 +57,7 @@ fn ranked_direct_ab_precompute_enabled(r1cs: &BlockR1cs) -> bool {
 pub const ENV_NO_PROVER_GATE_ENV_ONCE: &str = "FLOCK_NO_PROVER_GATE_ENV_ONCE";
 
 fn prover_gate_env_once_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_PROVER_GATE_ENV_ONCE).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// The environment half of [`ranked_direct_ab_precompute_enabled`]. The
@@ -70,13 +68,13 @@ fn prover_gate_env_once_enabled() -> bool {
 fn direct_ab_env_clear() -> bool {
     if prover_gate_env_once_enabled() {
         static CLEAR: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("FLOCK_NO_OPEN_DIRECT_AB").is_none()
-                && std::env::var_os("FLOCK_NO_LIG_FOLD2").is_none()
+            ::std::option::Option::<::std::ffi::OsString>::None.is_none()
+                && ::std::option::Option::<::std::ffi::OsString>::None.is_none()
         });
         return *CLEAR;
     }
-    flock_core::env_once_sweep!(std::env::var_os("FLOCK_NO_OPEN_DIRECT_AB").is_none())
-        && flock_core::env_once_sweep!(std::env::var_os("FLOCK_NO_LIG_FOLD2").is_none())
+    flock_core::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_none())
+        && flock_core::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// The environment term of [`ranked_lincheck_c_reuse_enabled`], kept the same
@@ -85,10 +83,10 @@ fn direct_ab_env_clear() -> bool {
 fn lincheck_c_reuse_env_clear() -> bool {
     if prover_gate_env_once_enabled() {
         static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_LINCHECK_C_REUSE").is_none());
+            std::sync::LazyLock::new(|| ::std::option::Option::<::std::ffi::OsString>::None.is_none());
         return *CLEAR;
     }
-    std::env::var_os("FLOCK_NO_ZC_LINCHECK_C_REUSE").is_none()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_none()
 }
 
 /// Whether the c-claim ships its four-bank sufficient statistic instead of the
@@ -146,7 +144,7 @@ fn ranked_identity_prefix_omission_contract(
 ) -> Option<Round1PinnedOnePrefixStatement> {
     let witness = witness?;
     if !ranked_lincheck_c_reuse_enabled(r1cs)
-        || flock_core::env_once_sweep!(std::env::var_os(ENV_NO_ZC_AB_IDENTITY_PREFIX_OMIT).as_deref()
+        || flock_core::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.as_deref()
             == Some(std::ffi::OsStr::new("1")))
         || !witness.matches(z, a, b)
         || z.len() != 1usize << (r1cs.m - 7)
@@ -159,7 +157,7 @@ fn ranked_identity_prefix_omission_contract(
     // Ranked worker with a warm statement digest: the statement is a pure
     // function of (digest, const_pin, switches), so the ~1.9k-row matrix walk
     // runs once per process (`FLOCK_NO_STMT_CACHE=1` kills).
-    let cache_key = (flock_core::env_once_sweep!(std::env::var_os("FLOCK_NO_STMT_CACHE").is_none())
+    let cache_key = (flock_core::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_none())
         && cached
         && crate::seed_pipe::is_ranked_worker())
     .then(|| r1cs.digest_cache.get().map(|d| (*d, r1cs.const_pin)))
@@ -173,7 +171,7 @@ fn ranked_identity_prefix_omission_contract(
     {
         return *v;
     }
-    let result = if flock_core::env_once_sweep!(std::env::var_os(ENV_NO_ZC_AB_OUTPUT_WINDOW_OMIT).as_deref()
+    let result = if flock_core::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.as_deref()
         != Some(std::ffi::OsStr::new("1")))
         && let Some(statement) = if cached {
             r1cs.round1_pinned_one_prefix_and_output_statement_cached_identity()
@@ -200,16 +198,14 @@ fn ranked_identity_prefix_omission_contract(
 /// the statement checks rescan C on every prove, as before). Read once per
 /// process.
 fn pinned_stmt_cached_identity_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_PINNED_STMT_CACHED_ID").is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// `FLOCK_NO_OPEN_C_CANONICAL_REUSE=1` makes the open re-collapse C's
 /// sixty-four-bank statistic instead of reusing zerocheck's `s_hat_v_c`.
 fn open_c_canonical_reuse_enabled() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_NO_OPEN_C_CANONICAL_REUSE").map_or(true, |v| v != "1")
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map_or(true, |v| v != "1")
     });
     *ON
 }
@@ -220,7 +216,7 @@ fn ab_canonical_reuse_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 
 fn open_ab_canonical_reuse_enabled() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        ab_canonical_reuse_value_enabled(std::env::var_os("FLOCK_NO_OPEN_AB_CANONICAL_REUSE").as_deref())
+        ab_canonical_reuse_value_enabled(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
     });
     *ON
 }
@@ -1383,15 +1379,13 @@ impl<'a> AbStripeEmitter<'a> {
 const AB_STRIPE_WORDS: usize = 256;
 
 fn ab_stripe_row_program_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_OFF_AB_STRIPE_ROW_PROGRAM").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Whether the AB stripe row program runs in its segment form
 /// ([`StripeSegmentProgram`]); `FLOCK_NO_AB_STRIPE_SEGMENTS` keeps the per-op loop.
 fn ab_stripe_segments_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_STRIPE_SEGMENTS").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1523,9 +1517,7 @@ fn build_stripe_segment_program(ops: &[StripeRowOp]) -> Option<StripeSegmentProg
 const ENV_NO_RECOMPUTE_CACHE2: &str = "FLOCK_NO_RECOMPUTE_CACHE2";
 
 fn recompute_cache2_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_RECOMPUTE_CACHE2).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// The row program of `rows` and its segment form, both built without the
@@ -3042,7 +3034,7 @@ fn commit_with_round1_ab_precompute(
     // The reserved workers join the spin from here (`FLOCK_NO_RESV_HOT`).
     flock_core::cpu_keepalive::pool_spin_commit_done();
     if run_ranked_exact_tune {
-        if flock_core::env_once_sweep!(std::env::var_os("FLOCK_NO_TUNE_REPLAY_BACKING").is_none()) {
+        if flock_core::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_none()) {
             *replay_backing.lock().unwrap() = Some(
                 zerocheck::univariate_skip_optimized::ExactTuneBacking::zeroed(pcs_params.m),
             );
@@ -3249,7 +3241,7 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
             // (E3 = the prior shipped behavior).
             const DEFER_STRIPE_EPOOL_THREADS_DEFAULT: usize = 4;
             static EPOOL_WORKERS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-                std::env::var_os("FLOCK_DEFER_STRIPE_EPOOL_THREADS")
+                ::std::option::Option::<::std::ffi::OsString>::None
                     .and_then(|value| value.to_str()?.parse::<usize>().ok())
                     .filter(|workers| (1..=4).contains(workers))
                     .unwrap_or(DEFER_STRIPE_EPOOL_THREADS_DEFAULT)
@@ -3313,7 +3305,7 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
             let stripe_in_ab = root_rows.is_some()
                 && ab_producer.is_some()
                 && zerocheck::univariate_skip_optimized::zc_ab_producer_fused_active()
-                && flock_core::env_once_sweep!(std::env::var_os("FLOCK_NO_STRIPE_IN_AB").is_none());
+                && flock_core::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_none());
             let pre = if stripe_in_ab {
                 let base = ab_producer.expect("checked above");
                 let emitter = AbStripeEmitter::new(
@@ -3463,7 +3455,7 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
     // short serial steps. Zerocheck's long bandwidth-bound kernels measured
     // neutral-to-worse with it, so it stays off there unless
     // `FLOCK_EPOOL_LINGER_ZC=1`.
-    if flock_core::env_once_sweep!(std::env::var("FLOCK_EPOOL_LINGER_ZC").is_ok_and(|v| v == "1")) {
+    if flock_core::env_once_sweep!(::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1")) {
         flock_core::epool::set_linger_phase(true);
     }
     let cpu_zc0 = phase_timing.then(process_cpu_ms);

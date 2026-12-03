@@ -245,10 +245,10 @@ static LINGER_PHASE: AtomicBool = AtomicBool::new(false);
 fn linger_window_ns() -> u64 {
     static NS: OnceLock<u64> = OnceLock::new();
     *NS.get_or_init(|| {
-        if std::env::var("FLOCK_NO_EPOOL_LINGER").is_ok_and(|v| v == "1") {
+        if ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1") {
             return 0;
         }
-        std::env::var("FLOCK_EPOOL_LINGER_US")
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(200)
@@ -415,7 +415,7 @@ fn ecore_count() -> usize {
 /// 0 exactly as before.
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 fn ecore_count() -> usize {
-    std::env::var("FLOCK_EPOOL_FORCE_THREADS")
+    ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0)
@@ -441,7 +441,7 @@ fn build_epool() -> Option<rayon::ThreadPool> {
     // Diagnostic: `FLOCK_EPOOL_MAX_THREADS=<n>` caps the helper pool, e.g. at
     // the official M3 Max's 4 E-cores on a host with more (an M5 Pro reports
     // 12 `perflevel1` cores). Scheduling only; unset = the detected count.
-    let n = match std::env::var("FLOCK_EPOOL_MAX_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) {
+    let n = match ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok().and_then(|v| v.parse::<usize>().ok()) {
         Some(cap) => ecore_count().min(cap),
         None => ecore_count(),
     };
@@ -511,7 +511,7 @@ const HOT_SPIN_MAX: std::time::Duration = std::time::Duration::from_secs(2);
 /// and make sure the helper pool exists. Called where the main pool's hot
 /// spin is armed, outside any timed interval.
 pub(crate) fn hot_spin_arm() {
-    HOT_SPIN_OFF.store(std::env::var_os("FLOCK_NO_EPOOL_HOT").is_some(), Ordering::Relaxed);
+    HOT_SPIN_OFF.store(::std::option::Option::<::std::ffi::OsString>::None.is_some(), Ordering::Relaxed);
     let _ = epool();
 }
 
@@ -611,7 +611,7 @@ pub fn helper_late_arrivals() -> u64 {
 /// once per process.
 pub(crate) fn detached_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !detached_killed_by(std::env::var("FLOCK_NO_EPOOL_RELAY").ok().as_deref()))
+    *ON.get_or_init(|| !detached_killed_by(::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok().as_deref()))
 }
 
 /// Kill rule for [`detached_enabled`]: the value must be exactly `"1"`. Anything
@@ -848,7 +848,7 @@ struct TailGuard {
 fn tail_guard_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_EPOOL_TAIL_GUARD").as_deref() != Some(std::ffi::OsStr::new("1"))
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }
 

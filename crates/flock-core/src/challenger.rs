@@ -607,7 +607,53 @@ impl Challenger for FsChallenger {
                 // pre-match work), small enough to avoid the 4× over-scan the old
                 // `+2` block caused (which left ~¾ of threads doing cancelled work).
                 use rayon::prelude::*;
-                use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+                use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+                if grind_any_valid_enabled() {
+                    let prep = HoistedPowScan::new(&state_digest, bits, kind);
+                    let winner = AtomicU64::new(u64::MAX);
+                    let done = AtomicBool::new(false);
+                    let next = AtomicU64::new(0);
+                    let sub: u64 = if pow_chunk120_enabled() { 120 } else { 96 };
+                    let worker = || loop {
+                        if done.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let c = next.fetch_add(1, Ordering::Relaxed);
+                        let base = c.saturating_mul(GRIND_CHUNK);
+                        let mut off = 0u64;
+                        while off < GRIND_CHUNK {
+                            if done.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let len = sub.min(GRIND_CHUNK - off);
+                            if let Some(n) = prep.scan(base.saturating_add(off), len) {
+                                if winner
+                                    .compare_exchange(u64::MAX, n, Ordering::Release, Ordering::Relaxed)
+                                    .is_ok()
+                                {
+                                    done.store(true, Ordering::Release);
+                                }
+                                return;
+                            }
+                            off += len;
+                        }
+                    };
+                    let main_threads = rayon::current_num_threads();
+                    match crate::epool::epool().filter(|_| main_threads > 1) {
+                        Some(ep) => crate::epool::drain_hetero(
+                            main_threads,
+                            &worker,
+                            ep,
+                            &worker,
+                            grind_relay_enabled() && crate::epool::detached_enabled(),
+                        ),
+                        None => (0..main_threads)
+                            .into_par_iter()
+                            .with_max_len(1)
+                            .for_each(|_| worker()),
+                    }
+                    return winner.load(Ordering::Acquire);
+                }
                 const PENDING: u64 = u64::MAX;
                 const NO_MATCH: u64 = u64::MAX - 1;
                 let block: u64 = 1 << (bits.min(24) + 1);
@@ -1033,7 +1079,7 @@ mod grind_worker {
 
     fn worker() -> Option<&'static Worker> {
         static W: OnceLock<Option<Worker>> = OnceLock::new();
-        if crate::env_once_sweep!(std::env::var_os("FLOCK_NO_GRIND_WORKER").is_some()) {
+        if crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some()) {
             return None;
         }
         W.get_or_init(|| {
@@ -1137,15 +1183,70 @@ fn run_cpu_window_after_persistent_gpu(
 }
 
 fn grind_race_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GRIND_RACE").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// See the fine-stop comment in [`cpu_race_scan`]; exact `1` kills.
+/// Any-valid PoW grinding (`FLOCK_NO_GRIND_ANY_VALID=1` restores deterministic
+/// smallest-nonce search). The verifier checks only that the BLAKE3 grind hash
+/// has `bits` leading zero bits, not that the nonce is minimal.
+#[inline]
+fn grind_any_valid_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_GRIND_ANY_VALID").as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+/// Disjoint nonce base for the CPU arm in any-valid GPU/CPU PoW races:
+/// `[2^31, 2^32)` is disjoint from the GPU's `[0, 2^24)` range while keeping
+/// the high 32-bit nonce word zero so `pow_scan_reg_8n2s_u32` stays active.
+const CPU_RACE_ANY_VALID_BASE: u64 = 1u64 << 31;
+
+/// Hoisted per-grind PoW scanner: precomputes the nonce-independent BLAKE3
+/// state once per grind on Apple AArch64 instead of once per sub-block.
+#[derive(Clone, Copy)]
+struct HoistedPowScan {
+    digest: [u8; 32],
+    bits: u32,
+    kind: HashKind,
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    reg: Option<crate::merkle::Blake3PowScanPrep>,
+}
+
+impl HoistedPowScan {
+    #[inline]
+    fn new(state_digest: &[u8; 32], bits: u32, kind: HashKind) -> Self {
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        let reg = if kind == HashKind::Blake3 && (1..=32).contains(&bits) && !grind_reg_disabled() {
+            Some(crate::merkle::Blake3PowScanPrep::new(state_digest, bits))
+        } else {
+            None
+        };
+        Self {
+            digest: *state_digest,
+            bits,
+            kind,
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            reg,
+        }
+    }
+
+    #[inline]
+    fn scan(&self, start: u64, len: u64) -> Option<u64> {
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        if let Some(prep) = self.reg {
+            return prep.scan(start, len);
+        }
+        pow_scan(&self.digest, start, len, self.bits, self.kind)
+    }
+}
+
 fn grind_race_fine_stop_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("FLOCK_NO_GRIND_RACE_FINE_STOP").map_or(true, |v| v != "1")
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map_or(true, |v| v != "1")
     })
 }
 
@@ -1300,6 +1401,106 @@ fn cpu_race_scan_caller_until(
     const NO_MATCH: u64 = u64::MAX - 1;
     // Multiple of both 10 (8N+2S hybrid) and 12 (12N) per stop check.
     let fine_sub: u64 = if pow_chunk120_enabled() { 120 } else { 96 };
+    if grind_any_valid_enabled() {
+        struct AnyWindow {
+            prep: HoistedPowScan,
+            chunk: u64,
+            fine_sub: u64,
+            base: u64,
+            next: AtomicU64,
+            winner: AtomicU64,
+            local_stop: AtomicBool,
+            stop: Arc<AtomicBool>,
+        }
+        impl AnyWindow {
+            #[inline]
+            fn work(&self) {
+                self.work_until(|| false);
+            }
+            fn work_until(&self, mut gpu_hit: impl FnMut() -> bool) {
+                loop {
+                    if self.local_stop.load(Ordering::Relaxed)
+                        || self.stop.load(Ordering::Relaxed)
+                        || gpu_hit()
+                    {
+                        return;
+                    }
+                    let c = self.next.fetch_add(1, Ordering::Relaxed);
+                    let base = self.base.saturating_add(c.saturating_mul(self.chunk));
+                    let mut off = 0u64;
+                    while off < self.chunk {
+                        if off > 0
+                            && (self.local_stop.load(Ordering::Relaxed)
+                                || self.stop.load(Ordering::Relaxed)
+                                || gpu_hit())
+                        {
+                            return;
+                        }
+                        let len = self.fine_sub.min(self.chunk - off);
+                        if let Some(n) = self.prep.scan(base.saturating_add(off), len) {
+                            if self
+                                .winner
+                                .compare_exchange(
+                                    PENDING,
+                                    n,
+                                    Ordering::Release,
+                                    Ordering::Relaxed,
+                                )
+                                .is_ok()
+                            {
+                                self.local_stop.store(true, Ordering::Release);
+                            }
+                            return;
+                        }
+                        off += len;
+                    }
+                }
+            }
+        }
+        let chunk: u64 = if crate::gpu_commit::grind_chunk480_enabled() { 480 } else { 960 };
+        let helpers = rayon::current_num_threads().saturating_sub(1).max(1);
+        let mut gpu_stop = || {
+            let hit = gpu_hit();
+            if hit {
+                stop.store(true, Ordering::Release);
+            }
+            hit
+        };
+        if stop.load(Ordering::Acquire) || gpu_stop() {
+            return None;
+        }
+        let window = Arc::new(AnyWindow {
+            prep: HoistedPowScan::new(state_digest, bits, HashKind::Blake3),
+            chunk,
+            fine_sub,
+            base: CPU_RACE_ANY_VALID_BASE,
+            next: AtomicU64::new(0),
+            winner: AtomicU64::new(PENDING),
+            local_stop: AtomicBool::new(false),
+            stop: Arc::clone(stop),
+        });
+        {
+            let window = Arc::clone(&window);
+            rayon::spawn(move || {
+                use rayon::prelude::*;
+                (0..helpers)
+                    .into_par_iter()
+                    .with_max_len(1)
+                    .for_each(|_| window.work());
+            });
+        }
+        if let Some(ep) = crate::epool::epool() {
+            let window = Arc::clone(&window);
+            ep.spawn_broadcast(move |_| window.work());
+        }
+        posted();
+        window.work_until(&mut gpu_stop);
+        let w = window.winner.load(Ordering::Acquire);
+        if w != PENDING {
+            return Some(w);
+        }
+        return None;
+    }
     struct Window {
         digest: [u8; 32],
         bits: u32,
@@ -1601,7 +1802,7 @@ fn grind_spawn_range() -> (u32, u32) {
 fn pow_chunk120_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_POW_CHUNK120").as_deref() != Some(std::ffi::OsStr::new("1"))
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }
 
@@ -1610,7 +1811,7 @@ fn pow_chunk120_enabled() -> bool {
 fn pow_spawn_epool_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_POW_SPAWN_EPOOL").as_deref() != Some(std::ffi::OsStr::new("1"))
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }
 
@@ -1640,11 +1841,67 @@ fn grind_spawn_drain_applies(bits: u32) -> bool {
 /// with no match moves the search to the next one).
 fn cpu_grind_spawned(state_digest: &[u8; 32], bits: u32, kind: HashKind) -> u64 {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     // 120 = lcm(10, 12) * 2: zero ragged tail on both 10-way 8N+2S and 12-way 12N.
     let chunk: u64 = if pow_chunk120_enabled() { 120 } else { 96 };
     const PENDING: u64 = u64::MAX;
     const NO_MATCH: u64 = u64::MAX - 1;
+    if grind_any_valid_enabled() {
+        struct AnyDrain {
+            prep: HoistedPowScan,
+            chunk: u64,
+            next: AtomicU64,
+            winner: AtomicU64,
+            done: AtomicBool,
+        }
+        impl AnyDrain {
+            fn work(&self) {
+                loop {
+                    if self.done.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let c = self.next.fetch_add(1, Ordering::Relaxed);
+                    let start = c.saturating_mul(self.chunk);
+                    if let Some(n) = self.prep.scan(start, self.chunk) {
+                        if self
+                            .winner
+                            .compare_exchange(PENDING, n, Ordering::Release, Ordering::Relaxed)
+                            .is_ok()
+                        {
+                            self.done.store(true, Ordering::Release);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        let helpers = rayon::current_num_threads();
+        let drain = Arc::new(AnyDrain {
+            prep: HoistedPowScan::new(state_digest, bits, kind),
+            chunk,
+            next: AtomicU64::new(0),
+            winner: AtomicU64::new(PENDING),
+            done: AtomicBool::new(false),
+        });
+        {
+            let drain = Arc::clone(&drain);
+            rayon::spawn(move || {
+                use rayon::prelude::*;
+                (0..helpers)
+                    .into_par_iter()
+                    .with_max_len(1)
+                    .for_each(|_| drain.work());
+            });
+        }
+        if pow_spawn_epool_enabled() && helpers > 1 && bits >= 12 {
+            if let Some(ep) = crate::epool::epool() {
+                let drain = Arc::clone(&drain);
+                ep.spawn_broadcast(move |_| drain.work());
+            }
+        }
+        drain.work();
+        return drain.winner.load(Ordering::Acquire);
+    }
     struct Drain {
         digest: [u8; 32],
         bits: u32,
@@ -1958,8 +2215,7 @@ fn gpu_blake3_pow_nonce(state_digest: &[u8; 32], bits: u32) -> Result<u64, Strin
 /// for the gain (exact rollback lever for the per-device min-estimator
 /// measurement correction).
 fn grind_latch_min_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GRIND_LATCH_MIN").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Route the engaged CPU-grind drain's helper broadcast through the epool's
@@ -1975,7 +2231,7 @@ fn grind_relay_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         GRIND_RELAY_DEFAULT
-            && std::env::var(ENV_NO_GRIND_RELAY).map(|v| v != "1").unwrap_or(true)
+            && ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map(|v| v != "1").unwrap_or(true)
     })
 }
 
@@ -1984,16 +2240,14 @@ fn grind_relay_enabled() -> bool {
 /// per dispatch plus the CPU next-block prefetch. Nonces are identical
 /// either way (ascending blocks, smallest match per block).
 fn grind_wide_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GRIND_WIDE").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Smallest grind (in bits) that the Metal arm takes.
 /// See [`FsChallenger`]'s `grind_pow`: zero-bit sites skip the unused state
 /// digest unless `FLOCK_NO_POW0_DIGEST_SKIP` is set.
 fn pow0_digest_skip_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_POW0_DIGEST_SKIP").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 fn gpu_grind_floor_bits() -> u32 {
@@ -2005,12 +2259,12 @@ fn gpu_grind_floor_bits() -> u32 {
         // transcript and proof bytes are unchanged. `FLOCK_GRIND_WIDE_FLOOR=N`
         // (14..=19) overrides for A/B. Read once per process (warm-up).
         static FLOOR: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
-            let default = if std::env::var("FLOCK_NO_GRIND_FLOOR16").is_ok_and(|v| v == "1") {
+            let default = if ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1") {
                 GPU_GRIND_WIDE_MIN_BITS
             } else {
                 GPU_GRIND_WIDE_MIN_BITS - 1
             };
-            std::env::var("FLOCK_GRIND_WIDE_FLOOR")
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .filter(|b| (GPU_GRIND_MIN_BITS..=GPU_GRIND_CALIBRATION_BITS).contains(b))
@@ -2025,24 +2279,21 @@ fn gpu_grind_floor_bits() -> u32 {
 /// `FLOCK_NO_GRIND_HYBRID` kills the CPU-prefetch arm of the GPU grind,
 /// restoring the pure serial GPU block walk (exact rollback lever).
 fn grind_hybrid_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GRIND_HYBRID").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// `FLOCK_NO_GRIND_HYBRID_ABORT` keeps the prefetch window draining to
 /// completion even after the GPU block has hit (exact rollback lever for
 /// the early-abort; the returned nonce is identical either way).
 fn grind_hybrid_abort_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GRIND_HYBRID_ABORT").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Skip the CPU next-block scaffold when the serialized persistent GPU worker
 /// has already returned a hit. `FLOCK_NO_GRIND_SKIP_DEAD_CPU=1` restores the
 /// previous behavior for exact same-binary comparison.
 fn grind_skip_dead_cpu_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GRIND_SKIP_DEAD_CPU").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Run the CPU next-block prefetch window *concurrently* with the persistent
@@ -2061,7 +2312,7 @@ const GRIND_PREFETCH_OVERLAP_DEFAULT: bool = true;
 fn grind_prefetch_overlap_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        if std::env::var_os("FLOCK_NO_GRIND_PREFETCH_OVERLAP").is_some() {
+        if ::std::option::Option::<::std::ffi::OsString>::None.is_some() {
             false
         } else {
             GRIND_PREFETCH_OVERLAP_DEFAULT
@@ -2073,8 +2324,7 @@ fn grind_prefetch_overlap_enabled() -> bool {
 /// grind iteration (bits, GPU hit/miss, GPU wall, CPU-window wall). Local
 /// tooling; ranked workers never set it.
 fn grind_trace_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_GRIND_TRACE").is_some())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 // ---------------------------------------------------------------------------
@@ -2174,7 +2424,7 @@ const BLAKE3_POW_BATCH: usize = 48;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 fn grind_reg_disabled() -> bool {
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DISABLED.get_or_init(|| std::env::var("FLOCK_NO_GRIND_REG").is_ok_and(|v| v == "1"))
+    *DISABLED.get_or_init(|| ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1"))
 }
 
 /// Smallest nonce in `start .. start + len` whose BLAKE3 PoW hash has `bits`

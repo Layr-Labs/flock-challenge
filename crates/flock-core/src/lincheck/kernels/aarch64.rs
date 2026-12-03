@@ -270,7 +270,7 @@ unsafe fn process_block16_neon_single_sha3(
     out_ptr: *mut F128,
 ) {
     static UNSCALED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_LC_UNSCALED").is_none_or(|v| v != *"1")
+        ::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|v| v != *"1")
     });
     if *UNSCALED {
         process_block16_neon_single_sha3_unscaled(row_ptr, row_stride, bs, tables_ptr, out_ptr);
@@ -728,16 +728,14 @@ unsafe fn process_tile_block16_neon_sha3_unscaled(
 /// loop in [`process_tile_block16_neon_sha3_unscaled`].
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn lc_pf1_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_LC_PF1").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Kill switch: `FLOCK_NO_LC_REDUCE_EOR3=1` restores the multi-pass scalar
 /// XOR reduction over worker partials.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn lc_reduce_eor3_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_LC_REDUCE_EOR3").is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Whole-tile Block16 drain with 1 `prfm` per 128-byte cache line (8 blocks),
@@ -973,8 +971,8 @@ unsafe fn reduce_band_eor3(parts: &[&[F128]], lo: usize, dst: &mut [F128]) {
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn lc_tile_rows_enabled() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_NO_LC_TILE_ROWS").ok().as_deref() != Some("1")
-            && std::env::var_os("FLOCK_NO_LC_UNSCALED").is_none_or(|v| v != *"1")
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok().as_deref() != Some("1")
+            && ::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|v| v != *"1")
     });
     *ON
 }
@@ -992,7 +990,7 @@ fn lc_table_regs_enabled() -> bool {
         1 => true,
         2 => false,
         _ => {
-            let on = std::env::var_os("FLOCK_NO_LC_TABLE_REGS").as_deref() != Some(std::ffi::OsStr::new("1"));
+            let on = ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"));
             STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
             on
         }
@@ -1541,7 +1539,7 @@ fn oblock_padded_tiled_sub<const TILE_T: usize>(
         // (`lincheck::RootStripe`; 11_249 also drops the fixed block_len/flags
         // input columns).
         && (useful_bits == 15_409 || useful_bits == 11_313 || useful_bits == 11_249)
-        && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_LINCHECK_BLOCK16").is_none());
+        && crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_none());
     oblock_padded_tiled_impl::<TILE_T>(
         z_packed,
         m,
@@ -1853,7 +1851,7 @@ fn oblock_padded_tiled_impl<const TILE_T: usize>(
 /// `FLOCK_NO_LC_FINE_SUB=1`, exact `"1"`, restores sixteen). Read once.
 fn lincheck_fine_sub_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("FLOCK_NO_LC_FINE_SUB").ok().as_deref() != Some("1"))
+    *ON.get_or_init(|| ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok().as_deref() != Some("1"))
 }
 
 /// Worker-owned partials over quarter-claims in the oblock fold (default on;
@@ -1862,6 +1860,6 @@ fn lincheck_fine_sub_enabled() -> bool {
 fn lincheck_worker_partials_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("FLOCK_NO_LINCHECK_WORKER_PARTIALS").ok().as_deref() != Some("1")
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok().as_deref() != Some("1")
     })
 }

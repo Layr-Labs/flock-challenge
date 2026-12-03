@@ -1470,7 +1470,7 @@ pub(crate) static FIXED_INPUT_CHECKS: std::sync::LazyLock<Box<[(usize, u64, u64)
 /// and full-width folds). Forced once in the untimed warm-up.
 pub(crate) fn root_stripe_rows() -> Option<&'static [RootRow]> {
     static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ROOT_STRIPE").is_none());
+        std::sync::LazyLock::new(|| ::std::option::Option::<::std::ffi::OsString>::None.is_none());
     (*ON).then(|| &*ROOT_PLAN.rows)
 }
 
@@ -1478,7 +1478,7 @@ pub(crate) fn root_stripe_rows() -> Option<&'static [RootRow]> {
 /// is off or under `FLOCK_NO_FIXED_INPUT_ROOTS=1` (then the 177-row stripe).
 pub(crate) fn fixed_input_root_stripe_rows() -> Option<&'static [RootRow]> {
     static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_FIXED_INPUT_ROOTS").is_none());
+        std::sync::LazyLock::new(|| ::std::option::Option::<::std::ffi::OsString>::None.is_none());
     root_stripe_rows()?;
     (*ON).then(|| &*FIXED_INPUT_ROOT_PLAN.rows)
 }
@@ -2375,7 +2375,7 @@ pub(crate) mod witgen_simd {
     /// Read per witgen call (uncached) so same-process A/B tests can
     /// toggle it.
     fn const_elide_killed() -> bool {
-        std::env::var("FLOCK_NO_SCRATCH_CONST_ELIDE").is_ok_and(|v| v == "1")
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1")
     }
 
     /// Bitmask of token hits (bit0 z, bit1 a, bit2 b) of the most recent
@@ -2486,22 +2486,16 @@ pub(crate) mod witgen_simd {
     }
 
     pub(crate) fn enabled() -> bool {
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_WITGEN_SIMD").is_none());
-        *ON
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
     }
 
     fn nt_enabled() -> bool {
         // Global same-binary kill switch for all SIMD NT drain stores.
-        static NT: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_WITGEN_SIMD_PLAIN_STORES").is_none());
-        *NT
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
     }
 
     fn z_nt_enabled() -> bool {
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_WITGEN_Z_NT").is_none());
-        *ON
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
     }
 
     #[inline(always)]
@@ -2900,9 +2894,8 @@ pub(crate) mod witgen_simd {
     fn add_carry_parts_v(x: V4, y: V4) -> (V4, V4, V4, V4) {
         unsafe {
             let sum = vaddq_u32(x, y);
-            let cin = veorq_u32(veorq_u32(sum, x), y);
-            let left = veorq_u32(x, cin);
-            let right = veorq_u32(y, cin);
+            let left = veorq_u32(sum, y);
+            let right = veorq_u32(sum, x);
             let carry = vandq_u32(left, right);
             (sum, left, right, carry)
         }
@@ -3788,6 +3781,27 @@ pub(crate) mod witgen_simd {
     /// selected form writes; the skipped constant chunks of those buffers
     /// must already hold the per-block constants (token-certified).
     /// `sa` / `sb` must each be valid for `4 * U32_PER_BLOCK` words when
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn build_quad_split_neon_legacy<
+        const WZ: bool,
+        const SCRATCH: bool,
+        const PRIMED: bool,
+        const COPY: bool,
+    >(
+        inputs: QuadInput<'_>,
+        z: *mut u32,
+        a: *mut u32,
+        b: *mut u32,
+        sa: *mut u32,
+        sb: *mut u32,
+    ) {
+        unsafe {
+            build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, false, false, false, false, false, false, false>(inputs, z, a, b, sa, sb)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn build_quad_split_neon<
         const WZ: bool,
@@ -3806,7 +3820,7 @@ pub(crate) mod witgen_simd {
             if ab_rebuild_enabled() {
                 build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, WZ, true, true, false, false, false, false>(inputs, z, a, b, sa, sb)
             } else {
-                build_quad_split_neon_impl::<WZ, SCRATCH, PRIMED, COPY, false, false, false, false, false, false, false>(inputs, z, a, b, sa, sb)
+                build_quad_split_neon_legacy::<WZ, SCRATCH, PRIMED, COPY>(inputs, z, a, b, sa, sb)
             }
         }
     }
@@ -3818,8 +3832,7 @@ pub(crate) mod witgen_simd {
     /// the incumbent per-word stage stores and the full scratch copy. Read
     /// once per process. Same z, a, b and scratch bytes either way.
     fn ab_rebuild_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_WITGEN_AB_REBUILD").is_none())
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
     }
 
     /// Kill switch for the paired-row form of the primed memory form's
@@ -3830,8 +3843,8 @@ pub(crate) mod witgen_simd {
     fn wide_stores_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
-            std::env::var_os("FLOCK_NO_WITGEN_WIDE_STORES").is_none()
-                && std::env::var_os("FLOCK_NO_WITGEN_DIRECT_IO").is_none()
+            ::std::option::Option::<::std::ffi::OsString>::None.is_none()
+                && ::std::option::Option::<::std::ffi::OsString>::None.is_none()
         })
     }
 
@@ -3971,8 +3984,7 @@ pub(crate) mod witgen_simd {
     /// # Safety
     /// `zs` is valid for `4 * U32_PER_BLOCK` u32 writes.
     fn zplain_direct_io_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZPLAIN_DIRECT_IO").is_none())
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
     }
 
     #[inline(never)]
@@ -4748,7 +4760,7 @@ pub(crate) mod witgen_simd {
             n_total >= 8 && n_total.is_multiple_of(8),
             "lincheck stripe layout requires n_total ≥ 8 and divisible by 8"
         );
-        let stripe_useful_bits = if flock_core::env_once_sweep!(std::env::var_os("FLOCK_FULL_STRIPE").is_some()) {
+        let stripe_useful_bits = if flock_core::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some()) {
             K
         } else {
             USEFUL_BITS
@@ -5040,7 +5052,7 @@ pub(crate) mod witgen_simd {
             // worker-thread submission needs no extra pool handling.
             // `FLOCK_NO_WITGEN_CONT_QUEUE=1` restores the incumbent band
             // loop exactly.
-            let cont_queue = !std::env::var("FLOCK_NO_WITGEN_CONT_QUEUE").is_ok_and(|v| v == "1");
+            let cont_queue = !::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1");
             if cont_queue {
                 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
                 const SLAB: usize = super::super::common::WITGEN_HETERO_SLAB;
@@ -5074,7 +5086,7 @@ pub(crate) mod witgen_simd {
                     .map(|&gps| AtomicUsize::new(SEGMENTS * gps / SLAB))
                     .collect();
                 let done: Vec<AtomicBool> = (0..n_bands).map(|_| AtomicBool::new(false)).collect();
-                let timing = flock_core::env_once_sweep!(std::env::var_os("FLOCK_PHASE_TIMING").is_some());
+                let timing = flock_core::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some());
                 let t0 = std::time::Instant::now();
                 let done_ns: Vec<AtomicU64> = (0..n_bands).map(|_| AtomicU64::new(0)).collect();
                 let submit_ns: Vec<AtomicU64> = (0..n_bands).map(|_| AtomicU64::new(0)).collect();
@@ -5191,7 +5203,7 @@ pub(crate) mod witgen_simd {
                 // join − last_claim is the per-band join-barrier bubble (the
                 // stretch where at most one worker is still finishing its final
                 // slab while every other core waits at the band join).
-                let band_timing = flock_core::env_once_sweep!(std::env::var_os("FLOCK_PHASE_TIMING").is_some());
+                let band_timing = flock_core::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some());
                 let t_bands = std::time::Instant::now();
                 let mut offset = 0usize;
                 for (band_i, &band_gps) in schedule.iter().enumerate() {
@@ -5305,32 +5317,26 @@ pub(crate) mod witgen_simd {
     /// the message and chaining-value words in registers.  Read once.
     fn ab_input_mem_enabled() -> bool {
         static ON: LazyLock<bool> = LazyLock::new(|| {
-            std::env::var_os("FLOCK_NO_WITGEN_AB_INPUT_MEM").as_deref()
+            ::std::option::Option::<::std::ffi::OsString>::None.as_deref()
                 != Some(std::ffi::OsStr::new("1"))
         });
         *ON
     }
 
     fn ab_copy_drain_enabled() -> bool {
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_WITGEN_AB_COPY_DRAIN").is_none());
-        *ON
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
     }
 
     /// `FLOCK_NO_WITGEN_AB_PRIMED_SCRATCH` (any value) makes every fill
     /// write the whole scratch.  Resolved once per process.
     fn ab_primed_scratch_enabled() -> bool {
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_WITGEN_AB_PRIMED_SCRATCH").is_none());
-        *ON
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
     }
 
     /// `FLOCK_NO_WITGEN_DEFER_AB` (any value) keeps a and b in the witness
     /// window: the exact same-binary control for deferred A/B.
     fn defer_ab_enabled() -> bool {
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_WITGEN_DEFER_AB").is_none());
-        *ON
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
     }
 
     /// Non-streamed entry (matches `drive_witness_packed_and_lincheck_full_write`).
@@ -5504,7 +5510,7 @@ fn generate_witness_with_ab_packed_and_lincheck_impl(
     // every block. (The chain forbids padding, so this only affects the
     // standalone batch setup.)
     let padding: Compression = ([0u32; 8], [0u32; 16], 0u64, 0u32, 0u32);
-    let stripe_useful_bits = if flock_core::env_once_sweep!(std::env::var_os("FLOCK_FULL_STRIPE").is_some()) {
+    let stripe_useful_bits = if flock_core::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some()) {
         K
     } else {
         USEFUL_BITS
@@ -5587,8 +5593,8 @@ fn use_deferred_ranked_lincheck_stripe(n_blocks_log: usize, pcs_params: &PcsPara
         pcs_params,
         cfg!(all(target_os = "macos", target_arch = "aarch64")),
         flock_core::epool::helper_pool_available(),
-        flock_core::env_once_sweep!(std::env::var_os("FLOCK_NO_DEFER_LINCHECK_STRIPE").is_some()),
-        flock_core::env_once_sweep!(std::env::var_os("FLOCK_FULL_STRIPE").is_some()),
+        flock_core::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some()),
+        flock_core::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some()),
     )
 }
 
@@ -5638,7 +5644,7 @@ fn generate_witness_with_ab_packed_and_lincheck_streamed(
     Option<flock_core::gpu_commit::FromZFirstPassStream>,
 ) {
     let padding: Compression = ([0u32; 8], [0u32; 16], 0u64, 0u32, 0u32);
-    let stripe_useful_bits = if flock_core::env_once_sweep!(std::env::var_os("FLOCK_FULL_STRIPE").is_some()) {
+    let stripe_useful_bits = if flock_core::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some()) {
         K
     } else {
         USEFUL_BITS
@@ -5762,7 +5768,7 @@ impl Blake3Setup {
             && self.pcs_params.log_inv_rate == 1
             && self.pcs_params.log_batch_size == 6
             && self.pcs_params.profile == flock_core::pcs::ligerito::LigeritoProfile::Fast
-            && flock_core::env_once_sweep!(std::env::var_os("FLOCK_NO_BLAKE3_REVERSE_LINCHECK").is_none())
+            && flock_core::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_none())
     }
 
     #[inline]
@@ -6091,7 +6097,7 @@ impl Blake3Setup {
         challenger: &mut Ch,
     ) -> (flock_core::proof::R1csProofLigerito, Commitment, R1csClaim) {
         assert_eq!(blocks.len(), self.n_blocks);
-        let phase_timing = flock_core::env_once_sweep!(std::env::var_os("FLOCK_PHASE_TIMING").is_some());
+        let phase_timing = flock_core::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some());
         // The padding rows force the same zero columns the CPU suffix skips
         // (`ZeroOddTailLanes`); the GPU commit graph is encoded during
         // witness generation, so publish them for the whole proof.
@@ -6263,8 +6269,7 @@ impl Blake3Setup {
                     }
                 };
                 let soa_il = {
-                    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W6_SOA_IL").is_none())
+                    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
                 };
                 let open_z_produce_soa = |q: usize, zs: *mut u32| {
                     if let Some(handle) = z_handle {
@@ -6523,7 +6528,7 @@ fn warm_publish_path(
     proof: flock_core::proof::R1csProofLigerito,
     commitment: Commitment,
 ) -> (flock_core::proof::R1csProofLigerito, Commitment) {
-    if flock_core::env_once_sweep!(std::env::var_os("FLOCK_NO_SER_WARM").is_some()) {
+    if flock_core::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some()) {
         return (proof, commitment);
     }
     let bundle = crate::proof_io::R1csProofBundleLigerito { commitment, proof };
