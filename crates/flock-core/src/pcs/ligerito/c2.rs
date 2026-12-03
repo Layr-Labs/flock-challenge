@@ -1225,10 +1225,11 @@ mod neon_c2 {
             let mut u2 = Kara::zero();
             let wp = eq_weights.as_ptr();
             if HALF == 2 {
-                let (w0, w1) = load_pair(wp);
-                let w_lo0 = vuzp1q_u64(w0, w1);
-                let w_hi0 = vuzp2q_u64(w0, w1);
-                let w_mid0 = veorq_u64(w_lo0, w_hi0);
+                // The first bind has weights [1 + r_prev, r_prev] for every
+                // query. Sum the weighted endpoints, then interpolate once.
+                debug_assert_eq!(eq_weights, &[F128::ONE + r_prev, r_prev]);
+                let mut end0 = Kara::zero();
+                let mut end2 = Kara::zero();
                 for (((stage, qscales), w0_p), w2_p) in stages
                     .iter()
                     .zip(scales)
@@ -1237,10 +1238,7 @@ mod neon_c2 {
                 {
                     let sp = stage.as_ptr().add(off);
                     let (x0, x1) = load_pair(sp);
-                    let a0 = kara_init_two(x0, x1, w_lo0, w_hi0, w_mid0);
                     let (y0, y1) = load_pair(sp.add(2));
-                    let a1 = kara_init_two(y0, y1, w_lo0, w_hi0, w_mid0);
-                    let [f0, f1] = reduce_kara_pair(a0, a1);
                     let c0 = mul_const_prep_xor(
                         p_r,
                         transmute::<F128, uint64x2_t>(*w2_p),
@@ -1254,8 +1252,17 @@ mod neon_c2 {
                     };
                     *w0_p = transmute::<uint64x2_t, F128>(c0);
                     *w2_p = transmute::<uint64x2_t, F128>(c2);
-                    kara_acc_pair(&mut u0, &mut u2, c0, f0, c2, veorq_u64(f0, f1));
+                    kara_acc_pair(&mut u0, &mut u2, c0, x0, c2, veorq_u64(x0, y0));
+                    kara_acc_pair(&mut end0, &mut end2, c0, x1, c2, veorq_u64(x1, y1));
                 }
+                let left = reduce_kara_pair(u0, u2);
+                let right = reduce_kara_pair(end0, end2);
+                let value0 = mul_const_prep_xor(p_r, veorq_u64(left[0], right[0]), left[0]);
+                let value2 = mul_const_prep_xor(p_r, veorq_u64(left[1], right[1]), left[1]);
+                return (
+                    transmute::<uint64x2_t, F128>(value0),
+                    transmute::<uint64x2_t, F128>(value2),
+                );
             } else if HALF == 4 {
                 let (w0, w1) = load_pair(wp);
                 let w_lo0 = vuzp1q_u64(w0, w1);
@@ -2481,6 +2488,56 @@ pub(super) fn enabled(lazy_l1_selected: bool, disabled: Option<&std::ffi::OsStr>
 mod terminal_tests {
     use super::*;
     use crate::challenger::Challenger;
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    #[test]
+    fn first_bind_matches_query_order_evaluation() {
+        let mut ch = crate::challenger::RandomChallenger::new(0xC2_0201);
+        for n in [0, 1, 2, 53, 218] {
+            let stages: Vec<[F128; 30]> = (0..n)
+                .map(|_| std::array::from_fn(|_| ch.sample_f128()))
+                .collect();
+            let mut scales: Vec<[F128; 4]> = (0..n)
+                .map(|_| std::array::from_fn(|_| ch.sample_f128()))
+                .collect();
+            let initial0 = ch.sample_f128_vec(n);
+            let initial2 = ch.sample_f128_vec(n);
+            for low in [false, true] {
+                if low {
+                    for scale in &mut scales {
+                        scale[1].hi = 0;
+                    }
+                }
+                for r in [F128::ZERO, F128::ONE, ch.sample_f128()] {
+                    let weights = [F128::ONE + r, r];
+                    let (mut w0, mut w2) = (initial0.clone(), initial2.clone());
+                    let got = unsafe {
+                        if low {
+                            neon_c2::message_step_const::<2, true>(
+                                &stages, &scales, &mut w0, &mut w2, &weights, r,
+                            )
+                        } else {
+                            neon_c2::message_step_const::<2, false>(
+                                &stages, &scales, &mut w0, &mut w2, &weights, r,
+                            )
+                        }
+                    };
+                    let (mut u0, mut u2) = (F128::ZERO, F128::ZERO);
+                    for i in 0..n {
+                        let s = &stages[i];
+                        let f0 = weights[0] * s[2] + weights[1] * s[3];
+                        let f1 = weights[0] * s[4] + weights[1] * s[5];
+                        let c0 = initial0[i] + r * initial2[i];
+                        let c2 = c0 * scales[i][1];
+                        assert_eq!((w0[i], w2[i]), (c0, c2));
+                        u0 += c0 * f0;
+                        u2 += c2 * (f0 + f1);
+                    }
+                    assert_eq!(got, (u0, u2), "n={n} low={low} r={r:?}");
+                }
+            }
+        }
+    }
 
     /// The terminal fold returns the same messages, transcript, folded `f` and
     /// target as the merging fold; it only leaves `combined_basis` unmerged.
