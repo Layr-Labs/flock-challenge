@@ -592,7 +592,7 @@ fn prove_packed_padded_inner<C: Challenger>(
     // must be in "naive" convention so the verifier doesn't need to know
     // about this internal optimization; we restore the C_s factor here.
     let zc_timing = crate::zc_timing_env_on();
-    let cpu_r1 = crate::pcs::commit::commit_cpu_ms();
+    let cpu_r1 = zc_timing.then(crate::pcs::commit::commit_cpu_ms);
     let t_round1 = std::time::Instant::now();
     debug_assert_eq!(k_skip, 6, "ranked protocol fixes k_skip=6");
     let inv_table = InvNttTableByteSingleGf8::cached_standard_k6();
@@ -656,7 +656,7 @@ fn prove_packed_padded_inner<C: Challenger>(
             // It must run on THIS thread: the adopted prelude holds the fold
             // state's MutexGuard.
             let c_fold = move || {
-                let cpu_c = crate::pcs::commit::commit_cpu_ms();
+                let cpu_c = zc_timing.then(crate::pcs::commit::commit_cpu_ms);
                 let t_c = std::time::Instant::now();
                 if crate::pcs::ranked_direct_fold8_enabled() {
                     let (c, s_hat_v_c, quad, fold8, recovered_ab) =
@@ -677,7 +677,7 @@ fn prove_packed_padded_inner<C: Challenger>(
                         eprintln!(
                             "[zc-timing] round1 lincheck-stripe C (fold8): {:.2} ms cpu={:.1}",
                             t_c.elapsed().as_secs_f64() * 1e3,
-                            crate::pcs::commit::commit_cpu_ms() - cpu_c,
+                            crate::pcs::commit::commit_cpu_ms() - cpu_c.unwrap_or(0.0),
                         );
                     }
                     (
@@ -709,7 +709,7 @@ fn prove_packed_padded_inner<C: Challenger>(
                         eprintln!(
                             "[zc-timing] round1 lincheck-stripe C: {:.2} ms cpu={:.1}",
                             t_c.elapsed().as_secs_f64() * 1e3,
-                            crate::pcs::commit::commit_cpu_ms() - cpu_c,
+                            crate::pcs::commit::commit_cpu_ms() - cpu_c.unwrap_or(0.0),
                         );
                     }
                     (
@@ -724,7 +724,7 @@ fn prove_packed_padded_inner<C: Challenger>(
                     )
                 }
             };
-            let cpu_ab = crate::pcs::commit::commit_cpu_ms();
+            let cpu_ab = zc_timing.then(crate::pcs::commit::commit_cpu_ms);
             let t_ab = std::time::Instant::now();
             // C fold tune fix (`gpu_commit::ENV_NO_ZC_FOLD_TUNE_FIX`): the
             // warm-up window times its head from here.
@@ -760,7 +760,7 @@ fn prove_packed_padded_inner<C: Challenger>(
                 eprintln!(
                     "[zc-timing] round1 AB completion + C: {:.2} ms cpu={:.1}",
                     t_ab.elapsed().as_secs_f64() * 1e3,
-                    crate::pcs::commit::commit_cpu_ms() - cpu_ab,
+                    crate::pcs::commit::commit_cpu_ms() - cpu_ab.unwrap_or(0.0),
                 );
             }
             let mut ab = ab;
@@ -853,7 +853,7 @@ fn prove_packed_padded_inner<C: Challenger>(
         eprintln!(
             "[zc-timing] round1 URM: {:.2} ms cpu={:.1}",
             t_round1.elapsed().as_secs_f64() * 1e3,
-            crate::pcs::commit::commit_cpu_ms() - cpu_r1
+            crate::pcs::commit::commit_cpu_ms() - cpu_r1.unwrap_or(0.0)
         );
     }
 
@@ -876,7 +876,7 @@ fn prove_packed_padded_inner<C: Challenger>(
     // Convention A wrapping: pass `mlv_arg[0] = ONE` so the function's output
     // `mlv_arg[0] · G(1)` becomes the bare `G(1)` we send on the wire. The
     // verifier samples ρ_1 after observing this message.
-    let cpu_r2 = crate::pcs::commit::commit_cpu_ms();
+    let cpu_r2 = zc_timing.then(crate::pcs::commit::commit_cpu_ms);
     let t_round2 = std::time::Instant::now();
     let fold_table = UniSkipFoldTable::new(k_skip, z);
     let mut mlv_arg = vec![F128::ONE; n_mlv];
@@ -944,10 +944,10 @@ fn prove_packed_padded_inner<C: Challenger>(
         eprintln!(
             "[zc-timing] round2 fused fold: {:.2} ms cpu={:.1}",
             t_round2.elapsed().as_secs_f64() * 1e3,
-            crate::pcs::commit::commit_cpu_ms() - cpu_r2
+            crate::pcs::commit::commit_cpu_ms() - cpu_r2.unwrap_or(0.0)
         );
     }
-    let cpu_tail = crate::pcs::commit::commit_cpu_ms();
+    let cpu_tail = zc_timing.then(crate::pcs::commit::commit_cpu_ms);
     let t_tail = std::time::Instant::now();
     let mut multilinear_msgs = Vec::with_capacity(n_mlv);
     multilinear_msgs.push((msg_1, msg_inf));
@@ -1716,7 +1716,7 @@ fn prove_packed_padded_inner<C: Challenger>(
         eprintln!(
             "[zc-timing] rounds 3+ tail: {:.2} ms cpu={:.1}",
             t_tail.elapsed().as_secs_f64() * 1e3,
-            crate::pcs::commit::commit_cpu_ms() - cpu_tail
+            crate::pcs::commit::commit_cpu_ms() - cpu_tail.unwrap_or(0.0)
         );
     }
 

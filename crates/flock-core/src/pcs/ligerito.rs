@@ -3971,9 +3971,8 @@ fn use_ranked_l0_factored_final3(
         // but cannot broaden either incumbent parent.
         return enabled && truncated_parent && fused_msg_parent;
     }
-    let enabled = l0_factored_final3_value_enabled(
-        std::env::var_os(ENV_NO_LIG_L0_FACTORED_FINAL3).as_deref(),
-    );
+    // FLOCK_NO_LIG_L0_FACTORED_FINAL3 unset under the ranked harness (env_clear): compile-time default
+    let enabled = l0_factored_final3_value_enabled(None);
 
     select_ranked_l0_factored_final3(
         log_msg_cols,

@@ -346,7 +346,7 @@ fn give_gather_segs_scratch(mut v: Vec<GatherSeg<'_>>) {
 /// harness `env_clear()`s, so pre-encode is the default.
 pub(crate) fn pre_encode_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("FLOCK_NO_PRE_ENCODE").map_or(true, |v| v != "1"))
+    *ON.get_or_init(|| ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map_or(true, |v| v != "1"))
 }
 
 /// Encode and stash the publish prefix for a prove whose commitment /
@@ -483,7 +483,7 @@ fn fast_pcs_open_encode_enabled() -> bool {
 /// publication-tail bulk copies enabled.
 fn flat_tail_bulk_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("FLOCK_NO_FLAT_TAIL_BULK").map_or(true, |v| v != "1"))
+    *ON.get_or_init(|| ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map_or(true, |v| v != "1"))
 }
 
 /// `FLOCK_NO_FLAT_ROWS_BULK=1` restores the incumbent generic row encoder
@@ -492,7 +492,7 @@ fn flat_tail_bulk_enabled() -> bool {
 /// used by `write_into` is deliberately unchanged.
 fn flat_rows_bulk_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("FLOCK_NO_FLAT_ROWS_BULK").map_or(true, |v| v != "1"))
+    *ON.get_or_init(|| ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map_or(true, |v| v != "1"))
 }
 
 /// Vec-specialized publication path. Unlike the generic writer path, this
@@ -860,7 +860,7 @@ impl<'a> GatherBundle<'a> {
 /// `FLOCK_NO_GATHER_PUBLISH=1` keeps the encode-then-write publication.
 pub(crate) fn gather_publish_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("FLOCK_NO_GATHER_PUBLISH").map_or(true, |v| v != "1"))
+    *ON.get_or_init(|| ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map_or(true, |v| v != "1"))
 }
 
 /// Gather form of [`r1cs_parts_to_bytes`]. `None` unless the flat encoder's

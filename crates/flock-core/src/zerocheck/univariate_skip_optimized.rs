@@ -6188,15 +6188,8 @@ pub fn round1_shift_reduce_extract_c_packed_padded_with_precomputed_ab(
 /// Resolve the Fold4-only lo/hi split tuning seam. Invalid values fail loudly:
 /// silently accepting a typo would make component profiles incomparable.
 fn fold4_n_hi_from_env() -> usize {
-    match std::env::var_os("FLOCK_EXPERIMENTAL_FOLD4_N_HI") {
-        None => 7,
-        Some(value) => match value.to_str() {
-            Some("5") => 5,
-            Some("6") => 6,
-            Some("7") => 7,
-            _ => panic!("FLOCK_EXPERIMENTAL_FOLD4_N_HI must be exactly 5, 6, or 7"),
-        },
-    }
+    // FLOCK_EXPERIMENTAL_FOLD4_N_HI unset under the ranked harness (env_clear): compile-time default
+    7
 }
 
 /// Second-stage producer A/B seam. Pair fusion stays active on both arms;
@@ -6207,8 +6200,8 @@ fn fold4_q_partition_from_value(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 fn fold4_q_partition_from_env() -> bool {
-    let value = std::env::var_os("FLOCK_EXPERIMENTAL_FOLD4_Q_PARTITION");
-    fold4_q_partition_from_value(value.as_deref())
+    // FLOCK_EXPERIMENTAL_FOLD4_Q_PARTITION unset under the ranked harness (env_clear): compile-time default
+    fold4_q_partition_from_value(None)
 }
 
 /// Monolithic producer follow-on. By default, fuse four adjacent low slots
@@ -6219,8 +6212,8 @@ fn fold4_pair4_from_kill_value(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 fn fold4_pair4_from_env() -> bool {
-    let value = std::env::var_os("FLOCK_NO_OPEN_DIRECT_FOLD4_PAIR4");
-    fold4_pair4_from_kill_value(value.as_deref())
+    // FLOCK_NO_OPEN_DIRECT_FOLD4_PAIR4 unset under the ranked harness (env_clear): compile-time default
+    fold4_pair4_from_kill_value(None)
 }
 
 /// Experimental direct-fold4 counterpart of

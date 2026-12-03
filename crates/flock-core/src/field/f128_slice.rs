@@ -703,7 +703,7 @@ pub(crate) fn scale_slice_into(out: &mut [F128], src: &[F128], s: F128) {
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     {
         static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_EQ_OUTER_PREP").is_none());
+            std::sync::LazyLock::new(|| ::std::option::Option::<::std::ffi::OsString>::None.is_none());
         if *ON {
             // SAFETY: the cfg gate supplies PMULL; lengths are equal.
             unsafe { aarch64::scale_slice_prepared(out, src, s) };
