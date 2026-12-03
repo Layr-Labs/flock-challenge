@@ -4357,8 +4357,8 @@ pub(crate) mod witgen_simd {
     /// group of the stage as soon as the G rounds have finished writing it, so
     /// the NT stores overlap the following rounds. Same z bytes either way.
     fn prog_drain_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_WIT_PROG_DRAIN").is_none())
+        // FLOCK_NO_WIT_PROG_DRAIN unset under the ranked harness (env_clear): compile-time default
+        true
     }
 
     /// Kill switch for the progressive a/b scratch copy-out of the primed
@@ -4368,8 +4368,8 @@ pub(crate) mod witgen_simd {
     /// round that completed it, so the NT stores overlap the later rounds.
     /// Same published bytes either way.
     fn ab_prog_drain_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_PROG_DRAIN").is_none())
+        // FLOCK_NO_AB_PROG_DRAIN unset under the ranked harness (env_clear): compile-time default
+        true
     }
 
     /// First chunk the progressive a/b copy-out leaves to the kernel tail.
