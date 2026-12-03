@@ -2989,7 +2989,11 @@ fn commit_with_round1_ab_precompute(
     // The CPU tail hash of the hybrid commit waits for this arm (see
     // `gpu_commit::ENV_NO_HYBRID_CPU_TAIL_HASH`).
     flock_core::gpu_commit::note_ab_arm_running(true);
-    let result = rayon::join(
+    // Run the commit/AB join on a pool worker, not the caller: `rayon::join`
+    // executes one arm on the calling thread, so running it here would add a
+    // `P+1`th compute thread on `P` P-cores. `in_pool` blocks the caller and
+    // runs the join inside a worker, keeping the live threads at `P`.
+    let result = flock_core::in_pool(|| rayon::join(
         || {
             flock_core::tmark::mark("commit arm start");
             let pre = match commit_codeword {
@@ -3035,8 +3039,7 @@ fn commit_with_round1_ab_precompute(
             }
             r
         },
-    );
-
+    ));
     flock_core::tmark::mark("commit join end");
     // The reserved workers join the spin from here (`FLOCK_NO_RESV_HOT`).
     flock_core::cpu_keepalive::pool_spin_commit_done();
