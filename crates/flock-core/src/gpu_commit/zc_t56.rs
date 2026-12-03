@@ -32,6 +32,10 @@ pub(crate) const GROUPS: usize = OUT / 8;
 /// F128 entries of the per-launch constants: the `rho_a` and `rho_b`
 /// nibble tables (512 each), then `eq_odd` ([`GROUPS`]).
 pub(crate) const CONSTS: usize = 1024 + GROUPS;
+/// F128 entries of the word-32 constant-cache table layout: four 256-entry
+/// byte tables for `rho_a` (`0..1024`), four for `rho_b` (`1024..2048`),
+/// then `eq_odd` (`2048..2048 + GROUPS`).
+pub(crate) const CONSTS_B32: usize = 2048 + GROUPS;
 /// Raw slot-bank entries per chunk (four threadgroups of 32), each an
 /// unreduced 256-bit sum `[r0, r1, r2, r3]`.
 pub(crate) const BANKS: usize = 128;
@@ -78,6 +82,38 @@ pub(crate) fn consts_into(out: &mut [F128], rho_a: F128, rho_b: F128, eq_lo: &[F
     }
     for y in 0..GROUPS {
         out[1024 + y] = eq_lo[4 * y + 3];
+    }
+}
+
+/// Fill four 256-entry byte tables (`4 * 256 = 1024` F128s) for `rho`
+/// (`out[256 * bp + v] = rho * (v << (8 * bp))`) using O(1) XOR recurrence.
+pub(crate) fn byte32_into(out: &mut [F128], rho: F128) {
+    debug_assert_eq!(out.len(), 1024);
+    let mut cur = rho;
+    for bp in 0..4 {
+        let tab = &mut out[bp * 256..(bp + 1) * 256];
+        tab[0] = F128::ZERO;
+        for bit in 0..8 {
+            let stride = 1usize << bit;
+            let val = cur;
+            for j in 0..stride {
+                tab[stride + j] = tab[j] + val;
+            }
+            cur = crate::field::mul_by_x(cur);
+        }
+    }
+}
+
+/// Per-launch constants in the word-32 constant-cache layout: `rho_a`
+/// (`0..1024`), `rho_b` (`1024..2048`), then `eq_odd[y] = eq_lo[4 y + 3]`
+/// (`2048..2048 + GROUPS`).
+pub(crate) fn consts_b32_into(out: &mut [F128], rho_a: F128, rho_b: F128, eq_lo: &[F128]) {
+    assert_eq!(out.len(), CONSTS_B32);
+    assert_eq!(eq_lo.len(), LO);
+    byte32_into(&mut out[..1024], rho_a);
+    byte32_into(&mut out[1024..2048], rho_b);
+    for y in 0..GROUPS {
+        out[2048 + y] = eq_lo[4 * y + 3];
     }
 }
 
