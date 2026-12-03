@@ -2865,6 +2865,31 @@ where
     }))
 }
 
+/// Early GPU AB-completion challenge derivation hook (`ENV_NO_D7_AB_EARLY`):
+/// runs at `commit arm root` ONLY while the AB arm is still running, deriving
+/// `r` on a forked challenger (~4 µs) so the idle GPU can immediately launch
+/// `zc_ab_gather_steal(0..offer)` over already-written prefix chunks.
+type EarlyAbDeriveHook<'a> = Box<dyn FnOnce(&Commitment) -> Option<Vec<F128>> + Send + 'a>;
+
+fn make_early_ab_derive_hook<'a, Ch: Challenger>(
+    challenger: &Ch,
+    r1cs: &'a BlockR1cs,
+) -> Option<EarlyAbDeriveHook<'a>>
+where
+    Ch: 'a,
+{
+    if !ranked_lincheck_c_reuse_enabled(r1cs)
+        || !flock_core::gpu_commit::d7_ab_early_enabled()
+    {
+        return None;
+    }
+    let forked = challenger.fork()?;
+    Some(Box::new(move |commitment: &Commitment| {
+        flock_core::zerocheck::derive_round1_r_from_commitment(forked, r1cs, commitment)
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn commit_with_round1_ab_precompute(
     z_packed: &[F128],
     a_packed_f128: &[F128],
@@ -2873,6 +2898,7 @@ fn commit_with_round1_ab_precompute(
     padding: &zerocheck::PaddingSpec,
     commit_codeword: CommitCodeword,
     tail_fill: Option<CommitTailFillHook<'_>>,
+    early_ab_derive: Option<EarlyAbDeriveHook<'_>>,
     identity_prefix_contract: Option<Round1PinnedOnePrefixStatement>,
     stripe_help: Option<&(dyn Fn() + Sync)>,
     ab_producer: Option<zerocheck::univariate_skip_optimized::Round1AbProducer<'_>>,
@@ -2890,12 +2916,33 @@ fn commit_with_round1_ab_precompute(
     debug_assert_eq!(k_skip, 6, "ranked protocol fixes k_skip=6");
     let inv_table = flock_core::ntt::InvNttTableByteSingleGf8::cached_standard_k6();
 
+    // `Blake3Setup::prove_fast` issues this ticket before call-zero witness
+    // generation. A valid cache hit may satisfy it inside the commit arm;
+    // otherwise the post-join callback claims it and replays this exact A/B
+    // closure beside the broad split sweep.
+    let run_ranked_exact_tune = flock_core::gpu_commit::ranked_exact_contention_tune_pending();
+
+    let (commit_early_ab, ab_early_handle) = match early_ab_derive {
+        Some(derive_r) => match zerocheck::univariate_skip_optimized::AbEarlyGpuHandle::try_new(
+            pcs_params.m,
+            k_skip,
+            padding,
+            identity_prefix_contract,
+            ab_producer.as_ref().map(|p| p.unit_bytes),
+            !run_ranked_exact_tune,
+        ) {
+            Some(handle) => (Some((handle.clone(), derive_r)), Some(handle)),
+            None => (None, None),
+        },
+        None => (None, None),
+    };
+
     // `stripe_help` (deferred-stripe proves only): each main-pool worker of
     // the AB queue drains leftover stripe chunks once the AB queue is empty.
     // The AB queue's helper broadcast is queued behind the stripe's on the
     // efficiency-core pool, so this arm cannot finish before the stripe does;
     // helping moves the stripe's remainder onto otherwise idle P-workers.
-    let precompute_ab = || {
+    let precompute_ab = move || {
         if let Some(producer) = ab_producer {
             // Deferred A/B rows: this arm is their only writer, and it has
             // produced every unit by the time it returns (the replay below
@@ -2903,7 +2950,7 @@ fn commit_with_round1_ab_precompute(
             // SAFETY: both buffers are live, `2^m / 8` bytes long, and
             // written only by the producer during this call.
             return unsafe {
-                zerocheck::univariate_skip_optimized::precompute_round1_ab_inner_packed_padded_produced(
+                zerocheck::univariate_skip_optimized::precompute_round1_ab_inner_packed_padded_produced_with_early(
                     a_packed.as_ptr(),
                     b_packed.as_ptr(),
                     pcs_params.m,
@@ -2913,10 +2960,11 @@ fn commit_with_round1_ab_precompute(
                     identity_prefix_contract,
                     stripe_help,
                     producer,
+                    ab_early_handle,
                 )
             };
         }
-        zerocheck::univariate_skip_optimized::precompute_round1_ab_inner_packed_padded_with_tail(
+        zerocheck::univariate_skip_optimized::precompute_round1_ab_inner_packed_padded_with_tail_and_early(
             a_packed,
             b_packed,
             pcs_params.m,
@@ -2925,6 +2973,7 @@ fn commit_with_round1_ab_precompute(
             padding,
             identity_prefix_contract,
             stripe_help,
+            ab_early_handle,
         )
     };
     // Replay output backing, zeroed once before the sweep and reused by
@@ -2960,11 +3009,6 @@ fn commit_with_round1_ab_precompute(
         );
         std::hint::black_box(&replayed);
     };
-    // `Blake3Setup::prove_fast` issues this ticket before call-zero witness
-    // generation. A valid cache hit may satisfy it inside the commit arm;
-    // otherwise the post-join callback claims it and replays this exact A/B
-    // closure beside the broad split sweep.
-    let run_ranked_exact_tune = flock_core::gpu_commit::ranked_exact_contention_tune_pending();
 
     // The BLAKE3 padding rows force every block's tail words to zero, which
     // in the SoA codeword is a static all-zero pattern on the top lanes of
@@ -3005,12 +3049,20 @@ fn commit_with_round1_ab_precompute(
                     pcs::commit_from_streamed_first_pass(z_packed, buf, pcs_params, stream)
                 }
             };
-            // Graph complete, root final — the AB arm is (typically) still
-            // running. Fire the tail-fill hook here so its staged GPU work
-            // executes in the arm-tail idle.
+            // Graph complete, root final — fire the fixed-cost C-fold tail-fill
+            // hook first (non-stealable GPU work), then if the AB arm is still
+            // running launch elastic `zc_ab_gather_steal(0..offer)` right
+            // behind it on the idle GPU. When AB already finished, skip early
+            // AB completely (0 ms critical-path overhead).
             flock_core::tmark::mark("commit arm root");
             if let Some(hook) = tail_fill {
                 hook(&pre.0);
+            }
+            if let Some((handle, derive_r)) = commit_early_ab
+                && !flock_core::gpu_commit::ab_arm_done()
+                && let Some(r) = derive_r(&pre.0)
+            {
+                handle.publish_root_challenge(&r);
             }
             flock_core::tmark::mark("commit arm end");
             pre
@@ -3147,6 +3199,7 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
     );
     let phase_timing = flock_core::phase_timing_env_on();
     let run_commit = |tail_fill: Option<CommitTailFillHook<'_>>,
+                      early_ab_derive: Option<EarlyAbDeriveHook<'_>>,
                       stripe_help: Option<&(dyn Fn() + Sync)>,
                       producer: Option<zerocheck::univariate_skip_optimized::Round1AbProducer<'_>>,
                       after_ab: Option<&(dyn Fn() + Sync)>| {
@@ -3161,6 +3214,7 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
             &padding,
             commit_codeword,
             tail_fill,
+            early_ab_derive,
             identity_prefix_contract,
             stripe_help,
             producer,
@@ -3205,7 +3259,8 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
                 stripe.as_ptr() as usize,
                 stripe.len(),
             );
-            (run_commit(hook, None, ab_producer, None), stripe)
+            let early_ab = make_early_ab_derive_hook(&*challenger, r1cs);
+            (run_commit(hook, early_ab, None, ab_producer, None), stripe)
         }
         LincheckStripeInput::DeferredRanked => {
             assert_eq!(r1cs.m, 32);
@@ -3270,6 +3325,7 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
                 stripe_ptr,
                 stripe_len,
             );
+            let early_ab_derive = make_early_ab_derive_hook(&*challenger, r1cs);
             // One shared chunk queue for the stripe. The E-workers own it
             // (helper-only broadcast, as before); main-pool workers that
             // finish the AB precompute queue help drain what is left, so a
@@ -3358,6 +3414,7 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
                 };
                 run_commit(
                     tail_fill_hook,
+                    early_ab_derive,
                     None,
                     Some(zerocheck::univariate_skip_optimized::Round1AbProducer {
                         unit_bytes: base.unit_bytes,
@@ -3412,7 +3469,13 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
                             );
                         }
                     });
-                    let pre = run_commit(tail_fill_hook, Some(&stripe_help), ab_producer, None);
+                    let pre = run_commit(
+                        tail_fill_hook,
+                        early_ab_derive,
+                        Some(&stripe_help),
+                        ab_producer,
+                        None,
+                    );
                     // The calling thread is idle until the join; help first (one
                     // relaxed load when the queue is already exhausted).
                     stripe_queue.help();
@@ -3756,6 +3819,7 @@ fn prove_fast_ligerito_timed_with_commit_codeword<Ch: Challenger>(
         pcs_params,
         &padding,
         commit_codeword,
+        None,
         None,
         None,
         None,

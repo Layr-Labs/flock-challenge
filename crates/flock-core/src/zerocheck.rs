@@ -451,6 +451,37 @@ pub fn prove_packed_padded_capture_s_hat_v_c_with_precomputed_ab_and_lincheck_c<
     )
 }
 
+/// Derive the exact zerocheck round-1 challenge vector `r` from a forked
+/// challenger as soon as the L0 PCS commitment Merkle root is final.
+///
+/// Mirrors `bind_statement` + `prove_packed_padded_inner` byte for byte.
+pub fn derive_round1_r_from_commitment<C: Challenger>(
+    mut forked: C,
+    r1cs: &crate::r1cs::BlockR1cs,
+    commitment: &crate::pcs::Commitment,
+) -> Option<Vec<F128>> {
+    let m = r1cs.m;
+    let k_skip = K_SKIP;
+    const N_INNER: usize = 7;
+    if m < k_skip + N_INNER {
+        return None;
+    }
+    crate::proof::bind_statement(&mut forked, r1cs, commitment);
+    forked.observe_label(b"flock-zerocheck-v0");
+    let r_skip = forked.sample_f128_vec(k_skip);
+    let r_outer = forked.sample_f128_vec(m - k_skip - N_INNER);
+    let mut r = vec![F128::ZERO; m];
+    r[..k_skip].copy_from_slice(&r_skip);
+    for (i, val) in small_challenges_ghash().iter().enumerate() {
+        r[k_skip + i] = *val;
+    }
+    for (i, val) in medium_challenges_ghash().iter().enumerate() {
+        r[k_skip + 3 + i] = *val;
+    }
+    r[k_skip + N_INNER..].copy_from_slice(&r_outer);
+    Some(r)
+}
+
 /// Commit-tail fill, staging half (`FLOCK_NO_COMMIT_TAIL_FILL=1` kills; see
 /// `gpu_commit::ENV_NO_COMMIT_TAIL_FILL`): derive the zerocheck challenges on
 /// a forked challenger the moment the commit graph completes — the Merkle
@@ -474,32 +505,13 @@ pub fn stage_commit_tail_fill<C: Challenger>(
 ) {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        let mut forked = forked;
-        let m = r1cs.m;
-        let k_skip = K_SKIP;
-        const N_INNER: usize = 7;
-        if m < k_skip + N_INNER {
-            return;
-        }
         let t_stage = std::time::Instant::now();
-        crate::proof::bind_statement(&mut forked, r1cs, commitment);
-        forked.observe_label(b"flock-zerocheck-v0");
-        // Mirror of the sampling block in `prove_packed_padded_inner`
-        // below — same order, same constants, byte-identical challenges.
-        let r_skip = forked.sample_f128_vec(k_skip);
-        let r_outer = forked.sample_f128_vec(m - k_skip - N_INNER);
-        let mut r = vec![F128::ZERO; m];
-        r[..k_skip].copy_from_slice(&r_skip);
-        for (i, val) in small_challenges_ghash().iter().enumerate() {
-            r[k_skip + i] = *val;
-        }
-        for (i, val) in medium_challenges_ghash().iter().enumerate() {
-            r[k_skip + 3 + i] = *val;
-        }
-        r[k_skip + N_INNER..].copy_from_slice(&r_outer);
+        let Some(r) = derive_round1_r_from_commitment(forked, r1cs, commitment) else {
+            return;
+        };
         let staged = univariate_skip_optimized::stage_c_prelude_for_tail_fill(
             c_lincheck,
-            m,
+            r1cs.m,
             padding.k_log,
             padding.useful_bits_per_block,
             &r,

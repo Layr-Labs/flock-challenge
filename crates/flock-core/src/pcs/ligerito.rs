@@ -14123,6 +14123,88 @@ pub(crate) fn recursive_prover_with_basis_direct_fold8<Ch: Challenger>(
         challenger,
     )
 }
+/// Kill switch: `FLOCK_NO_OPEN_L0_EPOOL=1` runs L0 and deep-C2 Merkle/row
+/// openings synchronously on the P-core pool instead of deferring to `epool`.
+#[inline]
+fn open_l0_epool_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_OPEN_L0_EPOOL").as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+struct PendingEpoolValue<'a, T: Send + 'static> {
+    slot: std::sync::Arc<(std::sync::Mutex<Option<T>>, std::sync::Condvar)>,
+    taken: bool,
+    _borrow: core::marker::PhantomData<&'a ()>,
+}
+
+impl<'a, T: Send + 'static> PendingEpoolValue<'a, T> {
+    fn spawn(ep: &'static rayon::ThreadPool, f: impl FnOnce() -> T + Send + 'static) -> Self {
+        let slot = std::sync::Arc::new((
+            std::sync::Mutex::new(None),
+            std::sync::Condvar::new(),
+        ));
+        let slot_bg = std::sync::Arc::clone(&slot);
+        ep.spawn(move || {
+            let val = f();
+            let (lock, cvar) = &*slot_bg;
+            *lock.lock().unwrap() = Some(val);
+            cvar.notify_one();
+        });
+        Self {
+            slot,
+            taken: false,
+            _borrow: core::marker::PhantomData,
+        }
+    }
+
+    fn take(mut self) -> T {
+        self.taken = true;
+        let (lock, cvar) = &*self.slot;
+        let mut guard = lock.lock().unwrap();
+        while guard.is_none() {
+            guard = cvar.wait(guard).unwrap();
+        }
+        guard.take().unwrap()
+    }
+}
+
+impl<T: Send + 'static> Drop for PendingEpoolValue<'_, T> {
+    fn drop(&mut self) {
+        if !self.taken {
+            let (lock, cvar) = &*self.slot;
+            let mut guard = lock.lock().unwrap();
+            while guard.is_none() {
+                guard = cvar.wait(guard).unwrap();
+            }
+        }
+    }
+}
+
+enum ReadyOrPendingProof<'a> {
+    Ready(RecursiveProof),
+    Pending(PendingEpoolValue<'a, RecursiveProof>),
+    PendingMerkle {
+        opened_rows: Vec<Vec<F128>>,
+        merkle: PendingEpoolValue<'a, Vec<Hash>>,
+    },
+}
+
+impl ReadyOrPendingProof<'_> {
+    fn into_proof(self) -> RecursiveProof {
+        match self {
+            Self::Ready(p) => p,
+            Self::Pending(p) => p.take(),
+            Self::PendingMerkle { opened_rows, merkle } => RecursiveProof {
+                opened_rows,
+                merkle_proof: merkle.take(),
+            },
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn recursive_prover_with_basis_impl<Ch: Challenger>(
     config: &ProverConfig,
@@ -14579,13 +14661,77 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         )
     };
     let _t = std::time::Instant::now();
-    let ((merkle_proof_0, opened_rows_0), sparse_l0, full_l0) = if use_c2 {
+    let defer_epool = open_l0_epool_enabled()
+        && rayon::current_num_threads() > 1
+        && crate::epool::epool().is_some();
+    let (initial_proof_slot, sparse_l0, full_l0) = if use_c2 {
         let l0_depth = if config.recursive_ks.first().copied() == Some(3) {
             3
         } else {
             2
         };
-        if c2::w6_c2_open_enabled() {
+        if defer_epool && c2::w6_c2_open_enabled() {
+            let ep = crate::epool::epool().unwrap();
+            let tree_ptr = l0_tree.as_ptr() as usize;
+            let tree_len = l0_tree.len();
+            let q_bg = queries_0.clone();
+            let pending_merkle = PendingEpoolValue::spawn(ep, move || {
+                // SAFETY: `PendingEpoolValue` borrows `l0_tree` and joins before return.
+                let tree = unsafe { core::slice::from_raw_parts(tree_ptr as *const Hash, tree_len) };
+                merkle_multi_proof_for(tree, l0_block_len, &q_bg)
+            });
+            let (dual, enforced, opened_rows) = c2::Dual::new_sync_with_opened_rows(
+                l0_depth,
+                n1 + log_inv_rate_0,
+                log_inv_rate_0,
+                &r_lane_fold,
+                &queries_0,
+                &alpha_0,
+                l0_row,
+            );
+            (
+                ReadyOrPendingProof::PendingMerkle {
+                    opened_rows,
+                    merkle: pending_merkle,
+                },
+                Some((dual, enforced)),
+                None,
+            )
+        } else if defer_epool {
+            let ep = crate::epool::epool().unwrap();
+            let tree_ptr = l0_tree.as_ptr() as usize;
+            let tree_len = l0_tree.len();
+            let cw_ptr = l0_codeword.as_ptr() as usize;
+            let cw_len = l0_codeword.len();
+            let q_bg = queries_0.clone();
+            let pending = PendingEpoolValue::spawn(ep, move || {
+                // SAFETY: `PendingEpoolValue` borrows `l0_tree`/`l0_codeword` and joins before return.
+                let tree = unsafe { core::slice::from_raw_parts(tree_ptr as *const Hash, tree_len) };
+                let cw = unsafe { core::slice::from_raw_parts(cw_ptr as *const F128, cw_len) };
+                let merkle_proof = merkle_multi_proof_for(tree, l0_block_len, &q_bg);
+                let opened_rows = q_bg
+                    .iter()
+                    .map(|&q| {
+                        let start = q * l0_num_interleaved;
+                        cw[start..start + l0_num_interleaved].to_vec()
+                    })
+                    .collect();
+                RecursiveProof {
+                    opened_rows,
+                    merkle_proof,
+                }
+            });
+            let dual = c2::Dual::new_sync(
+                l0_depth,
+                n1 + log_inv_rate_0,
+                log_inv_rate_0,
+                &r_lane_fold,
+                &queries_0,
+                &alpha_0,
+                l0_row,
+            );
+            (ReadyOrPendingProof::Pending(pending), Some(dual), None)
+        } else if c2::w6_c2_open_enabled() {
             let ((dual, enforced, opened_rows), merkle_proof) = rayon::join(
                 || {
                     c2::Dual::new_sync_with_opened_rows(
@@ -14600,9 +14746,16 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                 },
                 || merkle_multi_proof_for(l0_tree, l0_block_len, &queries_0),
             );
-            ((merkle_proof, opened_rows), Some((dual, enforced)), None)
+            (
+                ReadyOrPendingProof::Ready(RecursiveProof {
+                    opened_rows,
+                    merkle_proof,
+                }),
+                Some((dual, enforced)),
+                None,
+            )
         } else {
-            let (dual, opened) = rayon::join(
+            let (dual, (merkle_proof, opened_rows)) = rayon::join(
                 || {
                     c2::Dual::new_sync(
                         l0_depth,
@@ -14616,10 +14769,17 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                 },
                 open_l0,
             );
-            (opened, Some(dual), None)
+            (
+                ReadyOrPendingProof::Ready(RecursiveProof {
+                    opened_rows,
+                    merkle_proof,
+                }),
+                Some(dual),
+                None,
+            )
         }
     } else {
-        let opened = open_l0();
+        let (merkle_proof_0, opened_rows_0) = open_l0();
         if trace {
             t_opens += _t.elapsed();
         }
@@ -14628,13 +14788,20 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             n1,
             log_inv_rate_0,
             &sks_vks_n1,
-            &opened.1,
+            &opened_rows_0,
             &r_lane_fold,
             &queries_0,
             &alpha_0,
             sc_prover.f(),
         );
-        (opened, None, Some(full))
+        (
+            ReadyOrPendingProof::Ready(RecursiveProof {
+                opened_rows: opened_rows_0,
+                merkle_proof: merkle_proof_0,
+            }),
+            None,
+            Some(full),
+        )
     };
     if trace {
         eprintln!("  C2 selected={use_c2}");
@@ -14642,14 +14809,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     if trace {
         t_induce += _t.elapsed();
     }
-
-    // Built after the induce so the opened rows move into the proof instead
-    // of being cloned (218 row Vecs at the ranked shape); the rows are dead
-    // to the prover past `induce_sumcheck_poly_auto`.
-    let initial_proof = RecursiveProof {
-        opened_rows: opened_rows_0,
-        merkle_proof: merkle_proof_0,
-    };
 
     // Introduce + glue basis_0.
     let _t = std::time::Instant::now();
@@ -14682,7 +14841,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     // Recursive levels — same as recursive_prover_inner from here.
     let mut wtns_prev = wtns_1;
     let mut recursive_roots: Vec<Hash> = vec![wtns_prev.root()];
-    let mut recursive_proofs: Vec<RecursiveProof> = Vec::new();
+    let mut recursive_proofs: Vec<ReadyOrPendingProof<'static>> = Vec::with_capacity(r);
     // The L0 induction consumed the lane-fold challenges. Recursive levels
     // borrow their own challenges only until the end of the same iteration.
     let mut level_rs = r_lane_fold;
@@ -14814,6 +14973,11 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                     );
                 }
             }
+            let initial_proof = initial_proof_slot.into_proof();
+            let recursive_proofs: Vec<RecursiveProof> = recursive_proofs
+                .into_iter()
+                .map(ReadyOrPendingProof::into_proof)
+                .collect();
             return LigeritoProof {
                 initial_root,
                 initial_proof,
@@ -14974,136 +15138,178 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             )
         };
         let _t = std::time::Instant::now();
-        let ((merkle_proof_i, opened_rows_i), sparse_deep_i) = if use_deep_c2 {
-            let dual_i = || {
-                c2::Dual::new_sync(
-                    3,
-                    n_next + config.log_inv_rates[i + 1],
-                    config.log_inv_rates[i + 1],
-                    &level_rs,
-                    &queries_i,
-                    &alpha_i,
-                    |q| wtns_prev.row(q),
-                )
-            };
-            // Small levels (`FLOCK_NO_SMALL_SERIAL=1` kills): the dual and the
-            // opening are a few microseconds each from the 2^15-state level
-            // down, so they run one after the other on this thread instead
-            // of as a Rayon join. Same two computations, same results.
-            let (dual, opened) = if n_next <= SMALL_SERIAL_MAX_LOG_STATE && crate::small_serial_enabled() {
-                (dual_i(), open_i())
-            } else {
-                rayon::join(dual_i, open_i)
-            };
-            (opened, Some(dual))
-        } else {
-            (open_i(), None)
-        };
-        if trace {
-            t_opens += _t.elapsed();
-        }
-        // Rows + multi-proof are owned copies now. Prior-level codeword mat and
-        // Merkle tree are dead through induce/intro-glue; recycle before induce
-        // so they do not stack under wtns_next (already committed) + induce temps.
-        // Bit-identical: no further reads of wtns_prev.mat/tree this iteration.
-        crate::scratch::give_f128(std::mem::take(&mut wtns_prev.mat));
-        // Recycle the intermediate level's flat tree through the same pool the
-        // final level uses (see the `give_hash_tree` above the trace block):
-        // dropping it here returned multi-MiB of resident pages to the OS that
-        // the next prove's `take_hash_tree` then re-faulted in. Allocation-only
-        // and transcript-invariant by construction — the tree is dead per the
-        // note above, so no read of it can observe the pool.
-        // A/B-CONTROL: FLOCK_NO_TREE_POOL_FULL=1 (exact '1') restores the
-        // incumbent drop.
-        if crate::scratch::tree_pool_full_enabled() {
-            crate::scratch::give_hash_tree(std::mem::take(&mut wtns_prev.tree));
-        } else {
-            wtns_prev.tree = Vec::new();
-        }
-        let full_deep_i = if sparse_deep_i.is_none() {
-            let use_l2_pruned_sparse_ntt = ranked_l2_pruned_sparse_ntt_enabled(
-                config,
-                log_n,
-                i,
-                n_next,
-                sc_prover.f().len(),
-                level_rs.len(),
-                queries_i.len(),
+        let (proof_slot_i, sparse_deep_i, full_deep_i) = if use_deep_c2 && defer_epool {
+            let dual = c2::Dual::new_sync(
+                3,
+                n_next + config.log_inv_rates[i + 1],
                 config.log_inv_rates[i + 1],
-                alpha_i.len(),
-                direct_fold8_mode,
+                &level_rs,
+                &queries_i,
+                &alpha_i,
+                |q| wtns_prev.row(q),
             );
-            let _t = std::time::Instant::now();
-            let induced =
-                if n_next == 16 && config.log_inv_rates[i + 1] == 2 && queries_i.len() == 106 {
-                    induce_sumcheck_poly_via_ntt(
-                        n_next,
+            let mut old_wtns = std::mem::replace(&mut wtns_prev, wtns_next);
+            let ep = crate::epool::epool().unwrap();
+            let pool_full = crate::scratch::tree_pool_full_enabled();
+            let pending = PendingEpoolValue::spawn(ep, move || {
+                let merkle_proof =
+                    merkle_multi_proof_for(old_wtns.nodes(), old_wtns.block_len, &queries_i);
+                let opened_rows = queries_i
+                    .iter()
+                    .map(|&q| old_wtns.row(q).to_vec())
+                    .collect::<Vec<Vec<F128>>>();
+                crate::scratch::give_f128(std::mem::take(&mut old_wtns.mat));
+                if pool_full {
+                    crate::scratch::give_hash_tree(std::mem::take(&mut old_wtns.tree));
+                }
+                RecursiveProof {
+                    opened_rows,
+                    merkle_proof,
+                }
+            });
+            if trace {
+                t_opens += _t.elapsed();
+                t_induce += _t.elapsed();
+            }
+            (ReadyOrPendingProof::Pending(pending), Some(dual), None)
+        } else {
+            let ((merkle_proof_i, opened_rows_i), sparse_deep_i) = if use_deep_c2 {
+                let dual_i = || {
+                    c2::Dual::new_sync(
+                        3,
+                        n_next + config.log_inv_rates[i + 1],
                         config.log_inv_rates[i + 1],
-                        &opened_rows_i,
                         &level_rs,
                         &queries_i,
                         &alpha_i,
-                    )
-                } else if use_l2_pruned_sparse_ntt {
-                    let log_d = n_next + config.log_inv_rates[i + 1];
-                    let prefix_k = 8usize.min(log_d - 3);
-                    let use_l2_fused_densify = ranked_l2_fused_densify_enabled(
-                        use_l2_pruned_sparse_ntt,
-                        log_d,
-                        prefix_k,
-                        queries_i.len(),
-                    );
-                    let use_l2_fused_final5 = ranked_l2_fused_final5_enabled(
-                        use_l2_fused_densify,
-                        log_d,
-                        prefix_k,
-                        queries_i.len(),
-                    );
-                    let use_l2_factored_final5 = ranked_l2_factored_final5_enabled(
-                        use_l2_fused_final5,
-                        log_d,
-                        prefix_k,
-                        queries_i.len(),
-                    );
-                    induce_sumcheck_poly_via_pruned_rate8_ntt(
-                        n_next,
-                        config.log_inv_rates[i + 1],
-                        &opened_rows_i,
-                        &level_rs,
-                        &queries_i,
-                        &alpha_i,
-                        use_l2_fused_densify,
-                        use_l2_fused_final5,
-                        use_l2_factored_final5,
-                    )
-                } else {
-                    let sks_vks_i = eval_sk_at_vks(n_next);
-                    induce_sumcheck_poly(
-                        n_next,
-                        &sks_vks_i,
-                        &opened_rows_i,
-                        &level_rs,
-                        &queries_i,
-                        &alpha_i,
+                        |q| wtns_prev.row(q),
                     )
                 };
+                // Small levels (`FLOCK_NO_SMALL_SERIAL=1` kills): the dual and the
+                // opening are a few microseconds each from the 2^15-state level
+                // down, so they run one after the other on this thread instead
+                // of as a Rayon join. Same two computations, same results.
+                let (dual, opened) = if n_next <= SMALL_SERIAL_MAX_LOG_STATE && crate::small_serial_enabled() {
+                    (dual_i(), open_i())
+                } else {
+                    rayon::join(dual_i, open_i)
+                };
+                (opened, Some(dual))
+            } else {
+                (open_i(), None)
+            };
             if trace {
-                t_induce += _t.elapsed();
+                t_opens += _t.elapsed();
             }
-            Some(induced)
-        } else {
-            if trace {
-                t_induce += _t.elapsed();
+            // Rows + multi-proof are owned copies now. Prior-level codeword mat and
+            // Merkle tree are dead through induce/intro-glue; recycle before induce
+            // so they do not stack under wtns_next (already committed) + induce temps.
+            // Bit-identical: no further reads of wtns_prev.mat/tree this iteration.
+            crate::scratch::give_f128(std::mem::take(&mut wtns_prev.mat));
+            // Recycle the intermediate level's flat tree through the same pool the
+            // final level uses (see the `give_hash_tree` above the trace block):
+            // dropping it here returned multi-MiB of resident pages to the OS that
+            // the next prove's `take_hash_tree` then re-faulted in. Allocation-only
+            // and transcript-invariant by construction — the tree is dead per the
+            // note above, so no read of it can observe the pool.
+            // A/B-CONTROL: FLOCK_NO_TREE_POOL_FULL=1 (exact '1') restores the
+            // incumbent drop.
+            if crate::scratch::tree_pool_full_enabled() {
+                crate::scratch::give_hash_tree(std::mem::take(&mut wtns_prev.tree));
+            } else {
+                wtns_prev.tree = Vec::new();
             }
-            None
+            wtns_prev = wtns_next;
+            let full_deep_i = if sparse_deep_i.is_none() {
+                let use_l2_pruned_sparse_ntt = ranked_l2_pruned_sparse_ntt_enabled(
+                    config,
+                    log_n,
+                    i,
+                    n_next,
+                    sc_prover.f().len(),
+                    level_rs.len(),
+                    queries_i.len(),
+                    config.log_inv_rates[i + 1],
+                    alpha_i.len(),
+                    direct_fold8_mode,
+                );
+                let _t = std::time::Instant::now();
+                let induced =
+                    if n_next == 16 && config.log_inv_rates[i + 1] == 2 && queries_i.len() == 106 {
+                        induce_sumcheck_poly_via_ntt(
+                            n_next,
+                            config.log_inv_rates[i + 1],
+                            &opened_rows_i,
+                            &level_rs,
+                            &queries_i,
+                            &alpha_i,
+                        )
+                    } else if use_l2_pruned_sparse_ntt {
+                        let log_d = n_next + config.log_inv_rates[i + 1];
+                        let prefix_k = 8usize.min(log_d - 3);
+                        let use_l2_fused_densify = ranked_l2_fused_densify_enabled(
+                            use_l2_pruned_sparse_ntt,
+                            log_d,
+                            prefix_k,
+                            queries_i.len(),
+                        );
+                        let use_l2_fused_final5 = ranked_l2_fused_final5_enabled(
+                            use_l2_fused_densify,
+                            log_d,
+                            prefix_k,
+                            queries_i.len(),
+                        );
+                        let use_l2_factored_final5 = ranked_l2_factored_final5_enabled(
+                            use_l2_fused_final5,
+                            log_d,
+                            prefix_k,
+                            queries_i.len(),
+                        );
+                        induce_sumcheck_poly_via_pruned_rate8_ntt(
+                            n_next,
+                            config.log_inv_rates[i + 1],
+                            &opened_rows_i,
+                            &level_rs,
+                            &queries_i,
+                            &alpha_i,
+                            use_l2_fused_densify,
+                            use_l2_fused_final5,
+                            use_l2_factored_final5,
+                        )
+                    } else {
+                        let sks_vks_i = eval_sk_at_vks(n_next);
+                        induce_sumcheck_poly(
+                            n_next,
+                            &sks_vks_i,
+                            &opened_rows_i,
+                            &level_rs,
+                            &queries_i,
+                            &alpha_i,
+                        )
+                    };
+                if trace {
+                    t_induce += _t.elapsed();
+                }
+                Some(induced)
+            } else {
+                if trace {
+                    t_induce += _t.elapsed();
+                }
+                None
+            };
+            (
+                ReadyOrPendingProof::Ready(RecursiveProof {
+                    opened_rows: opened_rows_i,
+                    merkle_proof: merkle_proof_i,
+                }),
+                sparse_deep_i,
+                full_deep_i,
+            )
         };
 
         // Pushed after the induce so the opened rows move instead of being
         // cloned; they are dead to the prover past the induce call.
-        recursive_proofs.push(RecursiveProof {
-            opened_rows: opened_rows_i,
-            merkle_proof: merkle_proof_i,
-        });
+        recursive_proofs.push(proof_slot_i);
 
         let _t = std::time::Instant::now();
         let intro_msg_i = if let Some((dual, enforced_sum_i)) = sparse_deep_i {
@@ -15127,8 +15333,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         if trace {
             t_intro_glue += _t.elapsed();
         }
-
-        wtns_prev = wtns_next;
     }
 
     unreachable!()

@@ -804,6 +804,11 @@ pub struct Round1AbInner {
     /// of the allocation only on such a hit (allocation identity), and
     /// re-wraps otherwise. Never read by any CPU computation.
     provenance_hit: bool,
+    /// Optional early-launched round-one AB GPU prefix (`ENV_NO_D7_AB_EARLY`),
+    /// started at `commit arm root` while the AB arm finishes its trailing
+    /// chunks. Consumed by Phase 4; abandoned cleanly before `storage` drops
+    /// or is donated to round two.
+    early_gpu: std::sync::Mutex<Option<std::sync::Arc<AbEarlyGpuState>>>,
 }
 
 /// Representation carried with the large round-one AB transform backing.
@@ -887,9 +892,28 @@ impl Round1AbInner {
         self.representation.omits_mixed_ones()
     }
 
+    fn take_early_gpu(&self) -> Option<std::sync::Arc<AbEarlyGpuState>> {
+        self.early_gpu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    fn cleanup_early_gpu(&mut self) {
+        if let Some(state) = self
+            .early_gpu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            state.disarm_and_abandon();
+        }
+    }
+
     /// Donate the now-dead transform to a byte-oriented scratch consumer
     /// without changing the allocation's element type or deallocation layout.
     pub(crate) fn into_scratch_bytes(mut self) -> crate::scratch::ScratchBytes {
+        self.cleanup_early_gpu();
         // Round1's backing is fully initialized: a cold provenance miss was
         // raw-zeroed before any slice existed, while a hit names this exact
         // allocation after a prior full R2 overwrite. R2 may read slices on
@@ -904,6 +928,7 @@ impl Round1AbInner {
 
 impl Drop for Round1AbInner {
     fn drop(&mut self) {
+        self.cleanup_early_gpu();
         crate::scratch::give_f128(core::mem::take(&mut self.storage));
     }
 }
@@ -1037,7 +1062,382 @@ pub fn precompute_round1_ab_inner_packed_padded_with_tail(
         tail,
         None,
         None,
+        None,
     )
+}
+
+/// [`precompute_round1_ab_inner_packed_padded_with_tail`] with optional early
+/// GPU prefix launch handle ([`AbEarlyGpuHandle`]).
+#[allow(clippy::too_many_arguments)]
+pub fn precompute_round1_ab_inner_packed_padded_with_tail_and_early(
+    a_packed: &[u8],
+    b_packed: &[u8],
+    m: usize,
+    k_skip: usize,
+    inv_table: &InvNttTableByteSingleGf8,
+    padding: &PaddingSpec,
+    identity_prefix: Option<Round1PinnedOnePrefixStatement>,
+    tail: Option<&(dyn Fn() + Sync)>,
+    early_gpu: Option<AbEarlyGpuHandle>,
+) -> Round1AbInner {
+    precompute_round1_ab_inner_packed_padded_body(
+        a_packed,
+        b_packed,
+        m,
+        k_skip,
+        inv_table,
+        padding,
+        ab_pre_nt_enabled(),
+        ab_compact_store_enabled(),
+        true,
+        identity_prefix,
+        tail,
+        None,
+        None,
+        early_gpu.map(|h| h.state),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Early commit-root GPU `zc_ab_gather_steal` launch (`D7-AB-GPU-STEAL`)
+// ---------------------------------------------------------------------------
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn build_ab_gpu_bmask(
+    within_outer_mask: usize,
+    b_med_counts: &[u8],
+    representation: Round1AbRepresentation,
+) -> [u32; 16] {
+    let mut bmask = [0u32; 16];
+    for bot in 0..16usize {
+        let w = bot & within_outer_mask;
+        let n_b_med = b_med_counts[w] as usize;
+        if n_b_med == 0 {
+            continue;
+        }
+        let first = representation.first_materialized_b_med(w);
+        let end = representation.materialized_b_med_end(w, n_b_med);
+        for row in bmask.iter_mut().take(end.min(16)).skip(first) {
+            *row |= 1 << bot;
+        }
+    }
+    bmask
+}
+
+fn resolve_ab_representation(
+    m: usize,
+    padding: &PaddingSpec,
+    identity_prefix: Option<Round1PinnedOnePrefixStatement>,
+) -> Round1AbRepresentation {
+    if let Some(statement) = identity_prefix {
+        assert!(m >= padding.k_log, "C1 requires complete blocks");
+        assert_eq!(padding.k_log, 14, "C1 requires 16,384-bit blocks");
+        assert_eq!(padding.useful_bits_per_block, 15_409);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let mixed_residual_enabled = kernels::aarch64::ab_mixed_row_residual_enabled()
+            && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_AB_C_MIXED_RECOVERY").is_none());
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let mixed_residual_enabled = false;
+        if mixed_residual_enabled
+            && (m == 32 || cfg!(test))
+            && statement.includes_output_window()
+            && statement.includes_mixed_ones()
+        {
+            Round1AbRepresentation::Blake3MixedOnesOmitted
+        } else {
+            Round1AbRepresentation::Blake3IdentityPrefixOmitted {
+                output_window: statement.includes_output_window(),
+            }
+        }
+    } else {
+        Round1AbRepresentation::Complete
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+struct EarlyGpuChallenge {
+    r: Vec<F128>,
+    e_top: Vec<F128>,
+    eq_bot: Vec<F128>,
+    eq_hi: Vec<F128>,
+}
+
+struct EarlyGpuLaunchState {
+    ab_buf: Option<(usize, usize, bool)>,
+    prefix_done: bool,
+    launched: bool,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    challenge: Option<EarlyGpuChallenge>,
+    job: Option<AbGpuPrefix>,
+}
+
+struct AbEarlyGpuState {
+    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+    m: usize,
+    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+    k_skip: usize,
+    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+    n_lo: usize,
+    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+    n_hi: usize,
+    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+    chunks: usize,
+    prefix_jobs: usize,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    bmask: [u32; 16],
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    basis: &'static [F128; 128],
+    prefix_jobs_remaining: std::sync::atomic::AtomicUsize,
+    launch: std::sync::Mutex<EarlyGpuLaunchState>,
+}
+
+impl AbEarlyGpuState {
+    fn register_ab_buf(&self, ptr: usize, len: usize, provenance_hit: bool) {
+        let mut g = self.launch.lock().unwrap_or_else(|e| e.into_inner());
+        g.ab_buf = Some((ptr, len, provenance_hit));
+        self.try_launch_locked(&mut g);
+    }
+
+    fn note_prefix_job_done(&self) {
+        if self
+            .prefix_jobs_remaining
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            let mut g = self.launch.lock().unwrap_or_else(|e| e.into_inner());
+            g.prefix_done = true;
+            self.try_launch_locked(&mut g);
+        }
+    }
+
+    fn try_launch_locked(&self, g: &mut EarlyGpuLaunchState) {
+        if g.launched || !g.prefix_done {
+            return;
+        }
+        let Some((ab_ptr, ab_len, provenance_hit)) = g.ab_buf else {
+            return;
+        };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(ch) = g.challenge.as_ref() {
+            g.launched = true;
+            // SAFETY: `g` holds `launch`, keeping `ab_buf` live for submit;
+            // `g.prefix_done == true` establishes happens-before over every
+            // byte in `[0 .. self.chunks << 22)` and nothing writes those
+            // chunks again; any job stored in `g.job` is joined or abandoned
+            // before `storage` is freed or donated to round two.
+            if let Some(job) = unsafe {
+                crate::gpu_commit::launch_zc_ab_completion_ptr(
+                    ab_ptr as *const u8,
+                    ab_len,
+                    provenance_hit,
+                    self.chunks,
+                    &self.bmask,
+                    self.basis,
+                    &ch.e_top,
+                    &ch.eq_bot,
+                    &ch.eq_hi,
+                )
+            } {
+                g.job = Some(AbGpuPrefix { job });
+            }
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let _ = (ab_ptr, ab_len, provenance_hit);
+    }
+
+    fn take_if_r_matches(&self, r: &[F128], n_lo: usize, n_hi: usize) -> Option<AbGpuPrefix> {
+        let mut g = self.launch.lock().unwrap_or_else(|e| e.into_inner());
+        g.ab_buf = None;
+        g.launched = true;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let matched = self.n_lo == n_lo
+                && self.n_hi == n_hi
+                && g.challenge
+                    .as_ref()
+                    .is_some_and(|ch| ch.r.as_slice() == r);
+            if matched {
+                return g.job.take();
+            }
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let _ = (r, n_lo, n_hi);
+        let orphan = g.job.take();
+        drop(g);
+        if let Some(prefix) = orphan {
+            prefix.abandon();
+        }
+        None
+    }
+
+    fn disarm_and_abandon(&self) {
+        let orphan = {
+            let mut g = self.launch.lock().unwrap_or_else(|e| e.into_inner());
+            g.ab_buf = None;
+            g.launched = true;
+            g.job.take()
+        };
+        if let Some(prefix) = orphan {
+            prefix.abandon();
+        }
+    }
+}
+
+struct AbEarlyBufGuard<'a> {
+    state: &'a AbEarlyGpuState,
+    armed: bool,
+}
+
+impl Drop for AbEarlyBufGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state.disarm_and_abandon();
+        }
+    }
+}
+
+/// Shared handle linking `commit arm root` (only when the AB arm is still
+/// running) with `precompute_ab_hetero` to launch `zc_ab_gather_steal(0..offer)`
+/// on the idle GPU before Phase 4 begins.
+#[derive(Clone)]
+pub struct AbEarlyGpuHandle {
+    state: std::sync::Arc<AbEarlyGpuState>,
+}
+
+impl AbEarlyGpuHandle {
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new(
+        m: usize,
+        k_skip: usize,
+        padding: &PaddingSpec,
+        identity_prefix: Option<Round1PinnedOnePrefixStatement>,
+        producer_unit_bytes: Option<usize>,
+        allow_early_gpu: bool,
+    ) -> Option<Self> {
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = (m, k_skip, padding, identity_prefix, producer_unit_bytes, allow_early_gpu);
+            None
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            if !allow_early_gpu
+                || !crate::gpu_commit::d7_ab_early_enabled()
+                || !crate::gpu_commit::zc_ab_mode_is_admitted()
+                || crate::gpu_commit::zc_ab_mode_is_disabled()
+                || !zc_ab_pre_hetero_enabled()
+                || k_skip != K_SKIP
+                || m < k_skip + N_INNER
+            {
+                return None;
+            }
+            let r_outer_len = m - k_skip - N_INNER;
+            let n_hi = fold4_n_hi_from_env().min(r_outer_len);
+            let n_lo = r_outer_len - n_hi;
+            if n_lo != 12 || n_hi == 0 || n_hi > 7 {
+                return None;
+            }
+            let hi_size = 1usize << n_hi;
+            let share = crate::gpu_commit::d7_ab_early_offer();
+            let chunks = share.min(hi_size);
+            if chunks == 0 {
+                return None;
+            }
+            let (within_outer_mask, b_med_counts) = build_b_med_counts(padding);
+            if within_outer_mask >= 16 || b_med_counts.len() <= within_outer_mask {
+                return None;
+            }
+            let basis = ab_completion_convert_basis()?;
+            let representation = resolve_ab_representation(m, padding, identity_prefix);
+            const OUTER_BYTES: usize = (1 << N_MEDIUM) * 64;
+            let total_bytes = (1usize << m) / 8;
+            let n_chunks = total_bytes / OUTER_BYTES;
+            let chunks_per_job = ab_pre_chunks_per_job(n_chunks);
+            let big_lo_size = 1usize << n_lo;
+            let (job_chunks, n_jobs) = if let Some(unit_bytes) =
+                producer_unit_bytes.filter(|_| zc_ab_producer_fused_enabled())
+            {
+                if unit_bytes == 0 || !unit_bytes.is_multiple_of(OUTER_BYTES) {
+                    return None;
+                }
+                let unit_chunks = unit_bytes / OUTER_BYTES;
+                if !n_chunks.is_multiple_of(unit_chunks) {
+                    return None;
+                }
+                let n_units = n_chunks / unit_chunks;
+                let units_per_job = match chunks_per_job / unit_chunks {
+                    0 | 1 => 1,
+                    u => u & !1,
+                };
+                let jc = units_per_job * unit_chunks;
+                let nj = n_units.div_ceil(units_per_job);
+                if nj * units_per_job != n_units {
+                    return None;
+                }
+                (jc, nj)
+            } else {
+                let nj = n_chunks.div_ceil(chunks_per_job);
+                if nj * chunks_per_job != n_chunks {
+                    return None;
+                }
+                (chunks_per_job, nj)
+            };
+            if job_chunks == 0 || !big_lo_size.is_multiple_of(job_chunks) {
+                return None;
+            }
+            let jobs_per_x_hi = big_lo_size / job_chunks;
+            if n_jobs != hi_size * jobs_per_x_hi {
+                return None;
+            }
+            let prefix_jobs = chunks * jobs_per_x_hi;
+            let bmask = build_ab_gpu_bmask(within_outer_mask, &b_med_counts, representation);
+            Some(Self {
+                state: std::sync::Arc::new(AbEarlyGpuState {
+                    m,
+                    k_skip,
+                    n_lo,
+                    n_hi,
+                    chunks,
+                    prefix_jobs,
+                    bmask,
+                    basis,
+                    prefix_jobs_remaining: std::sync::atomic::AtomicUsize::new(prefix_jobs),
+                    launch: std::sync::Mutex::new(EarlyGpuLaunchState {
+                        ab_buf: None,
+                        prefix_done: prefix_jobs == 0,
+                        launched: false,
+                        challenge: None,
+                        job: None,
+                    }),
+                }),
+            })
+        }
+    }
+
+    /// Publish L0-root-derived `r` on the commit thread (~4 µs, zero CPU table
+    /// build) and launch `zc_ab_gather_steal(0..chunks)` immediately if the
+    /// leading prefix jobs have finished writing `ab_inner`.
+    pub fn publish_root_challenge(&self, r: &[F128]) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            if r.len() != self.state.m {
+                return;
+            }
+            let r_outer = &r[self.state.k_skip + N_INNER..];
+            let r_lo = &r_outer[..self.state.n_lo];
+            let ch = EarlyGpuChallenge {
+                r: r.to_vec(),
+                e_top: build_eq_scaled(&r_lo[4..], d_inv()),
+                eq_bot: build_eq(&r_lo[..4]),
+                eq_hi: build_eq(&r_outer[self.state.n_lo..]),
+            };
+            let mut g = self.state.launch.lock().unwrap_or_else(|e| e.into_inner());
+            g.challenge = Some(ch);
+            self.state.try_launch_locked(&mut g);
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let _ = r;
+    }
 }
 
 /// Producer of deferred packed A/B rows for the round-one AB precompute.
@@ -1316,6 +1716,41 @@ pub unsafe fn precompute_round1_ab_inner_packed_padded_produced(
     tail: Option<&(dyn Fn() + Sync)>,
     producer: Round1AbProducer<'_>,
 ) -> Round1AbInner {
+    // SAFETY: caller upholds `precompute_round1_ab_inner_packed_padded_produced` contract.
+    unsafe {
+        precompute_round1_ab_inner_packed_padded_produced_with_early(
+            a_packed,
+            b_packed,
+            m,
+            k_skip,
+            inv_table,
+            padding,
+            identity_prefix,
+            tail,
+            producer,
+            None,
+        )
+    }
+}
+
+/// [`precompute_round1_ab_inner_packed_padded_produced`] with optional early
+/// GPU prefix launch handle ([`AbEarlyGpuHandle`]).
+///
+/// # Safety
+/// Same as [`precompute_round1_ab_inner_packed_padded_produced`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn precompute_round1_ab_inner_packed_padded_produced_with_early(
+    a_packed: *const u8,
+    b_packed: *const u8,
+    m: usize,
+    k_skip: usize,
+    inv_table: &InvNttTableByteSingleGf8,
+    padding: &PaddingSpec,
+    identity_prefix: Option<Round1PinnedOnePrefixStatement>,
+    tail: Option<&(dyn Fn() + Sync)>,
+    producer: Round1AbProducer<'_>,
+    early_gpu: Option<AbEarlyGpuHandle>,
+) -> Round1AbInner {
     const OUTER_BYTES: usize = (1 << N_MEDIUM) * 64;
     let total_bytes = (1usize << m) / 8;
     assert!(producer.unit_bytes > 0 && producer.unit_bytes.is_multiple_of(OUTER_BYTES));
@@ -1347,6 +1782,7 @@ pub unsafe fn precompute_round1_ab_inner_packed_padded_produced(
         tail,
         fused.then_some(producer),
         None,
+        early_gpu.map(|h| h.state),
     )
 }
 
@@ -1390,6 +1826,7 @@ pub fn precompute_round1_ab_inner_packed_padded_for_exact_tune(
         false,
         false,
         identity_prefix,
+        None,
         None,
         None,
         None,
@@ -1460,6 +1897,7 @@ pub fn precompute_round1_ab_inner_packed_padded_for_exact_tune_into(
         None,
         None,
         Some(backing),
+        None,
     );
     ExactTuneBacking(core::mem::take(&mut inner.storage))
 }
@@ -1482,7 +1920,7 @@ fn precompute_round1_ab_inner_packed_padded_with_flavor(
 ) -> Round1AbInner {
     precompute_round1_ab_inner_packed_padded_body(
         a_packed, b_packed, m, k_skip, inv_table, padding, nt, compact, true, identity_prefix,
-        None, None, None,
+        None, None, None, None,
     )
 }
 
@@ -1501,6 +1939,7 @@ fn precompute_round1_ab_inner_packed_padded_body(
     tail: Option<&(dyn Fn() + Sync)>,
     producer: Option<Round1AbProducer<'_>>,
     backing: Option<ExactTuneBacking>,
+    early_gpu: Option<std::sync::Arc<AbEarlyGpuState>>,
 ) -> Round1AbInner {
     use rayon::prelude::*;
 
@@ -1516,29 +1955,7 @@ fn precompute_round1_ab_inner_packed_padded_body(
     assert_eq!(inv_table.k, k_skip);
     assert_eq!(total_bytes % core::mem::size_of::<F128>(), 0);
 
-    let representation = if let Some(statement) = identity_prefix {
-        assert!(m >= padding.k_log, "C1 requires complete blocks");
-        assert_eq!(padding.k_log, 14, "C1 requires 16,384-bit blocks");
-        assert_eq!(padding.useful_bits_per_block, 15_409);
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let mixed_residual_enabled = kernels::aarch64::ab_mixed_row_residual_enabled()
-            && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_AB_C_MIXED_RECOVERY").is_none());
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        let mixed_residual_enabled = false;
-        if mixed_residual_enabled
-            && (m == 32 || cfg!(test))
-            && statement.includes_output_window()
-            && statement.includes_mixed_ones()
-        {
-            Round1AbRepresentation::Blake3MixedOnesOmitted
-        } else {
-            Round1AbRepresentation::Blake3IdentityPrefixOmitted {
-                output_window: statement.includes_output_window(),
-            }
-        }
-    } else {
-        Round1AbRepresentation::Complete
-    };
+    let representation = resolve_ab_representation(m, padding, identity_prefix);
 
     let (within_outer_mask, b_med_counts) = build_b_med_counts(padding);
     // The BLAKE3 R1CS has two 8192-bit windows per 16384-bit block. Besides
@@ -1587,28 +2004,16 @@ fn precompute_round1_ab_inner_packed_padded_body(
         eprintln!("[ab-compact-provenance] token_hit={token_hit} totals(hit={hits},miss={misses})");
     }
     let compact = compact && token_hit;
-    let out_bytes: &mut [u8] =
-        unsafe { core::slice::from_raw_parts_mut(storage.as_mut_ptr() as *mut u8, total_bytes) };
+    let out_ptr = storage.as_mut_ptr().cast::<u8>();
 
     if zc_ab_pre_hetero_enabled() {
-        // QS5 hetero drain: feed the precompute through the shared two-pool
-        // chunk queue instead of a main-pool-only `par_chunks_mut`. The
-        // E-side of this queue is a broadcast on the SAME helper pool that is
-        // draining the deferred lincheck stripe, and rayon broadcasts on one
-        // pool run in submission order — so the four E-workers pick up
-        // precompute jobs at the exact moment the stripe releases them,
-        // with no new synchronization. Rationale (measured 2026-08-05, this
-        // hardware class): post-byte16 the commit window is BOUND by this
-        // precompute arm (arm 58.2 ms ≈ window 58.3 ms; the GPU graph
-        // finishes at 41–53 ms with 0.00 ms host wait), while the stripe
-        // releases the E-cluster at ~52 ms (E3) or ~40 ms (E4). Every
-        // E-core-second spent on the tail of THIS queue therefore shortens
-        // the window one-for-one — the inverse of the regime in which the
-        // hetero AB drain was measured dead (GPU-bound join, E-traffic
-        // raising the dominant arm). Chunk-claim order is nondeterministic
-        // but each chunk writes only its own disjoint 1 KiB, so the output
-        // bytes are identical to the incumbent path.
         let n_chunks = total_bytes / OUTER_BYTES;
+        if let Some(early) = early_gpu.as_deref() {
+            early.register_ab_buf(out_ptr as usize, total_bytes, provenance_hit);
+        }
+        let mut buf_guard = early_gpu
+            .as_deref()
+            .map(|state| AbEarlyBufGuard { state, armed: true });
         let ranked_fast_policy = ranked_ab_pre_fast_policy_hoist_shape(
             m,
             k_skip,
@@ -1621,10 +2026,6 @@ fn precompute_round1_ab_inner_packed_padded_body(
             zc_ab_pre_fast_policy_hoist_enabled(),
         ) && kernels::fast_shift_reduce_enabled();
         if ranked_fast_policy {
-            // Resolve the process-wide direct-store switch once before the
-            // queue starts. The ranked/default arm is compiled without the
-            // per-chunk OnceLock probe, temporary buffer, or per-row bounce
-            // branches; the kill-switch arm retains the exact old behavior.
             if nt && ab_pre_nt_direct_enabled() {
                 precompute_ab_hetero::<{ kernels::AB_FAST_POLICY_FORCE_FAST }, true>(
                     a_packed,
@@ -1638,9 +2039,10 @@ fn precompute_round1_ab_inner_packed_padded_body(
                     compact,
                     representation,
                     n_chunks,
-                    out_bytes,
+                    out_ptr,
                     tail,
                     producer,
+                    early_gpu.as_deref(),
                 );
             } else {
                 precompute_ab_hetero::<{ kernels::AB_FAST_POLICY_FORCE_FAST }, false>(
@@ -1655,9 +2057,10 @@ fn precompute_round1_ab_inner_packed_padded_body(
                     compact,
                     representation,
                     n_chunks,
-                    out_bytes,
+                    out_ptr,
                     tail,
                     producer,
+                    early_gpu.as_deref(),
                 );
             }
         } else {
@@ -1673,15 +2076,21 @@ fn precompute_round1_ab_inner_packed_padded_body(
                 compact,
                 representation,
                 n_chunks,
-                out_bytes,
+                out_ptr,
                 tail,
                 producer,
+                early_gpu.as_deref(),
             );
         }
+        if let Some(g) = buf_guard.as_mut() {
+            g.armed = false;
+        }
+        drop(buf_guard);
         return Round1AbInner {
             storage,
             representation,
             provenance_hit,
+            early_gpu: std::sync::Mutex::new(early_gpu),
         };
     }
 
@@ -1689,6 +2098,8 @@ fn precompute_round1_ab_inner_packed_padded_body(
         producer.is_none(),
         "a deferred A/B producer requires the two-pool precompute queue"
     );
+    let out_bytes: &mut [u8] =
+        unsafe { core::slice::from_raw_parts_mut(out_ptr, total_bytes) };
     out_bytes
         .par_chunks_mut(OUTER_BYTES)
         .enumerate()
@@ -1721,6 +2132,7 @@ fn precompute_round1_ab_inner_packed_padded_body(
         storage,
         representation,
         provenance_hit,
+        early_gpu: std::sync::Mutex::new(None),
     }
 }
 
@@ -1803,9 +2215,10 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
     compact: bool,
     representation: Round1AbRepresentation,
     n_chunks: usize,
-    out_bytes: &mut [u8],
+    out_ptr: *mut u8,
     tail: Option<&(dyn Fn() + Sync)>,
     producer: Option<Round1AbProducer<'_>>,
+    early_gpu: Option<&AbEarlyGpuState>,
 ) {
     // This is a private specialization contract, but keep it checked in
     // release builds so a future caller cannot accidentally select
@@ -1822,7 +2235,7 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
     // generation and maximizes spatial locality; queue-level heterogeneity still
     // distributes independent slabs dynamically.
     let chunks_per_job = ab_pre_chunks_per_job(n_chunks);
-    let out_base = crate::epool::SyncPtr(out_bytes.as_mut_ptr());
+    let out_base = crate::epool::SyncPtr(out_ptr);
     // Resolve the rollback once before worker/row dispatch; no table setup.
     #[cfg(target_arch = "aarch64")]
     let transform_trim = ab_transform_trim_enabled();
@@ -1915,6 +2328,11 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
                         );
                     }
                 }
+                if let Some(early) = early_gpu
+                    && job < early.prefix_jobs
+                {
+                    early.note_prefix_job_done();
+                }
             },
             tail,
         );
@@ -1990,6 +2408,11 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
                     window_plan,
                     mixed_plan,
                 );
+            }
+            if let Some(early) = early_gpu
+                && job < early.prefix_jobs
+            {
+                early.note_prefix_job_done();
             }
         },
         tail,
@@ -3692,6 +4115,16 @@ fn zc_ab_k7_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_K7").is_none())
 }
 
+/// Kill switch: `FLOCK_NO_AB_K7_B6=1` keeps `bank_bits = 7` (`128 KiB` banks +
+/// `32` k7 tables) instead of `bank_bits = 6` (`64 KiB` banks + `28 KiB` hot
+/// k7 table = `92 KiB <= 128 KiB` P-core L1D, `64` tables = `1.75 MiB` L2,
+/// half bank-finalize work).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn ab_k7_b6_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_K7_B6").is_none())
+}
+
 /// 7-bank twin of [`build_ab_eq_fold_tables`]: builds only banks `0..7`
 /// (`28 KiB` per `w`) because `convert[b] = x^b * convert[0]` lets the sweep
 /// evaluate a 14-row span as two 7-row halves bridged by one `mul_by_x7`.
@@ -4146,6 +4579,21 @@ fn finish_ab_eq_fold_banks(
             .try_into()
             .expect("ranked deferred fold has exactly 128 weights");
         crate::field::f128_slice::fold_bank_major_128x64_rows2(weights, banks, partial_ab);
+    } else if cfg!(all(target_arch = "aarch64", target_feature = "aes"))
+        && zc_ab_bank_deferred_enabled()
+        && eq_bot.len() == 64
+        && banks.len() == 64 * ELL
+    {
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        {
+            let weights: &[F128; 64] = eq_bot
+                .try_into()
+                .expect("64-bank deferred fold has exactly 64 weights");
+            // SAFETY: cfg gate supplies `aes` (PMULL) and `banks.len() == 64 * 64`.
+            unsafe {
+                kernels::aarch64::fold_bank_major_64x64_neon(weights, banks, partial_ab);
+            }
+        }
     } else {
         partial_ab.fill(F128::ZERO);
         for (bank, eq_bot_val) in banks.chunks_exact(ELL).zip(eq_bot) {
@@ -4286,6 +4734,29 @@ impl AbGpuPrefix {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn gpu_chunks(&self) -> usize {
         self.job.gpu_chunks()
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn steal(&self) -> Option<&crate::gpu_commit::ZcAbSteal> {
+        self.job.steal()
+    }
+
+    fn final_gpu_chunks(&self) -> usize {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            self.job.final_gpu_chunks()
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            0
+        }
+    }
+
+    fn abandon(self) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            crate::gpu_commit::zc_ab_abandon(self.job);
+        }
     }
 
     /// Join the GPU. Admitted prove: writes the GPU's partials into
@@ -4488,19 +4959,7 @@ fn launch_ab_completion_gpu_prefix(
     // Row (x_lo, b) is gathered iff the CPU sweep reads it: window
     // `w = x_lo & within_outer_mask` (the x_hi bits sit above bit n_lo), span
     // `[first_materialized_b_med(w), materialized_b_med_end(w, n_b_med))`.
-    let mut bmask = [0u32; 16];
-    for bot in 0..16usize {
-        let w = bot & within_outer_mask;
-        let n_b_med = b_med_counts[w] as usize;
-        if n_b_med == 0 {
-            continue;
-        }
-        let first = ab_inner.representation.first_materialized_b_med(w);
-        let end = ab_inner.representation.materialized_b_med_end(w, n_b_med);
-        for row in bmask.iter_mut().take(end.min(16)).skip(first) {
-            *row |= 1 << bot;
-        }
-    }
+    let bmask = build_ab_gpu_bmask(within_outer_mask, &b_med_counts, ab_inner.representation);
     let r_lo = &r_outer[..n_lo];
     let eq_bot = build_eq(&r_lo[..4]);
     let e_top = build_eq_scaled(&r_lo[4..], d_inv());
@@ -4572,7 +5031,7 @@ where
     let r_outer = &r[k_skip + N_INNER..];
     let n_hi = fold4_n_hi.min(r_outer.len());
     let n_lo = r_outer.len() - n_hi;
-    let bank_bits = fold.bank_bits(n_lo);
+    let mut bank_bits = fold.bank_bits(n_lo);
     let (within_outer_mask, b_med_counts) = build_b_med_counts(padding);
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     let k7_spec: Option<(usize, usize)> = if cfg!(target_feature = "aes")
@@ -4604,11 +5063,32 @@ where
     };
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     let k7_spec: Option<(usize, usize)> = None;
-    // GPU prefix arm (`FLOCK_NO_GPU_ZC_AB_COMPLETION` kills): submitted first
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if k7_spec.is_some()
+        && matches!(fold, AbEqFold::On(None))
+        && ab_k7_b6_enabled()
+        && bank_bits == Some(7)
+        && n_lo == 12
+    {
+        bank_bits = Some(6);
+    }
+    // GPU prefix arm (`FLOCK_NO_GPU_ZC_AB_COMPLETION` kills): adopt early
+    // commit-root launch if already in flight with exact `r`, else submit now
     // so the GPU starts while the CPU builds its tables. Folded drain only.
+    let early_state = ab_inner.take_early_gpu();
     let gpu_prefix = if bank_bits.is_some() && n_hi > 0 {
-        launch_ab_completion_gpu_prefix(ab_inner, r_outer, n_lo, n_hi, padding)
+        if let Some(staged) = early_state.and_then(|early| early.take_if_r_matches(r, n_lo, n_hi)) {
+            if crate::zc_timing_env_on() || crate::phase_timing_env_on() {
+                eprintln!("[zc-ab-gpu] adopted early commit-root launch");
+            }
+            Some(staged)
+        } else {
+            launch_ab_completion_gpu_prefix(ab_inner, r_outer, n_lo, n_hi, padding)
+        }
     } else {
+        if let Some(early) = early_state {
+            early.disarm_and_abandon();
+        }
         None
     };
     let setup = || {
@@ -4728,20 +5208,20 @@ where
             let cpu_chunks = hi_size - cpu_base;
             // C fold tune fix: this prove's CPU queue length against an
             // admitted prove's (the warm-up probe drains every chunk).
+            // Under closed-loop AB stealing, keep the incumbent 96/128 (0.75)
+            // steady share so `zc_fold` stays at 64/64 GPU (`tail_fill` already
+            // launches `c_fold` at `commit arm root` before `zc_ab_gather_steal`;
+            // dropping `ab_frac` to 0.50 puts the warmup formula on a knife edge
+            // below 64/64 and spills claims to CPU for +1.6..2.6 ms queue cost).
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            crate::gpu_commit::zc_fold_tune_note_ab_chunks(
-                hi_size - gpu_prefix.as_ref().map_or(0, AbGpuPrefix::gpu_chunks),
-                cpu_chunks,
-            );
-            // Tail split (`FLOCK_NO_ZC_AB_TAIL_SPLIT=1` kills): the last
-            // `split` chunks of the queue are claimed as two half-ranges of
-            // `x_outer_lo` each, halving the queue's ragged-tail grain. The
-            // two half partials XOR to the whole chunk's partial exactly.
-            let split = ab_tail_split_chunks(cpu_chunks, big_lo_size, 1usize << bank_bits);
-            let whole = cpu_chunks - split;
-            let half_lo = big_lo_size / 2;
-            let mut half_partials: Vec<[F128; ELL]> = crate::alloc_uninit_vec(2 * split);
-            let half_base = crate::epool::SyncPtr(half_partials.as_mut_ptr());
+            {
+                let steady_ab_chunks = if crate::gpu_commit::d7_ab_steal_enabled() {
+                    hi_size.saturating_sub(32)
+                } else {
+                    hi_size - gpu_prefix.as_ref().map_or(0, AbGpuPrefix::gpu_chunks)
+                };
+                crate::gpu_commit::zc_fold_tune_note_ab_chunks(steady_ab_chunks, cpu_chunks);
+            }
             let fold_chunk = |x_hi: usize, range: std::ops::Range<usize>| -> [F128; ELL] {
                 let mut partial = [F128::ZERO; ELL];
                 AB_EQ_FOLD_BANKS.with(|cell| {
@@ -4808,31 +5288,73 @@ where
                 });
                 partial
             };
-            let out = crate::epool::run_hetero_chunks_caller_tail(
-                whole + 2 * split,
-                |i| {
-                    let (x_hi, range) = if i < whole {
-                        (cpu_base + i, 0..big_lo_size)
-                    } else {
-                        let j = i - whole;
-                        let h = j & 1;
-                        (cpu_base + whole + j / 2, h * half_lo..(h + 1) * half_lo)
-                    };
-                    let partial = fold_chunk(x_hi, range);
-                    // SAFETY: each queue index owns one disjoint output slot
-                    // (whole chunks in `partials`, halves in
-                    // `half_partials`) and the synchronous queue join
-                    // publishes all writes before reduction.
-                    unsafe {
-                        if i < whole {
-                            *partials_base.ptr().add(x_hi) = partial;
-                        } else {
-                            *half_base.ptr().add(i - whole) = partial;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let ab_steal = gpu_prefix.as_ref().and_then(AbGpuPrefix::steal);
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            let ab_steal: Option<&()> = None;
+            let (out, split, whole, half_partials) = if let Some(steal) = ab_steal {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                let out = crate::epool::run_hetero_chunks_then_caller_tail(
+                    cpu_chunks,
+                    |i| {
+                        let x_hi = hi_size - 1 - i;
+                        let partial = fold_chunk(x_hi, 0..big_lo_size);
+                        // SAFETY: disjoint `x_hi` in `cpu_base..hi_size`, owned by task `i`.
+                        unsafe { *partials_base.ptr().add(x_hi) = partial };
+                    },
+                    || {
+                        while let Some(x_hi) = steal.claim() {
+                            let partial = fold_chunk(x_hi, 0..big_lo_size);
+                            // SAFETY: `steal.claim()` hands each `x_hi` in `0..cpu_base`
+                            // to at most one worker, and GPU partials only fill `0..final_cut`.
+                            unsafe { *partials_base.ptr().add(x_hi) = partial };
                         }
-                    }
-                },
-                tail,
-            );
+                    },
+                    tail,
+                );
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                let out = {
+                    let _ = steal;
+                    tail()
+                };
+                (out, 0usize, cpu_chunks, Vec::<[F128; ELL]>::new())
+            } else {
+                // Tail split (`FLOCK_NO_ZC_AB_TAIL_SPLIT=1` kills): the last
+                // `split` chunks of the queue are claimed as two half-ranges of
+                // `x_outer_lo` each, halving the queue's ragged-tail grain. The
+                // two half partials XOR to the whole chunk's partial exactly.
+                let split = ab_tail_split_chunks(cpu_chunks, big_lo_size, 1usize << bank_bits);
+                let whole = cpu_chunks - split;
+                let half_lo = big_lo_size / 2;
+                let mut half_partials: Vec<[F128; ELL]> = crate::alloc_uninit_vec(2 * split);
+                let half_base = crate::epool::SyncPtr(half_partials.as_mut_ptr());
+                let out = crate::epool::run_hetero_chunks_caller_tail(
+                    whole + 2 * split,
+                    |i| {
+                        let (x_hi, range) = if i < whole {
+                            (cpu_base + i, 0..big_lo_size)
+                        } else {
+                            let j = i - whole;
+                            let h = j & 1;
+                            (cpu_base + whole + j / 2, h * half_lo..(h + 1) * half_lo)
+                        };
+                        let partial = fold_chunk(x_hi, range);
+                        // SAFETY: each queue index owns one disjoint output slot
+                        // (whole chunks in `partials`, halves in
+                        // `half_partials`) and the synchronous queue join
+                        // publishes all writes before reduction.
+                        unsafe {
+                            if i < whole {
+                                *partials_base.ptr().add(x_hi) = partial;
+                            } else {
+                                *half_base.ptr().add(i - whole) = partial;
+                            }
+                        }
+                    },
+                    tail,
+                );
+                (out, split, whole, half_partials)
+            };
             // Reassemble each split chunk's partial (XOR is exact).
             let reassemble = |partials: &mut [[F128; ELL]]| {
                 for k in 0..split {
@@ -4850,14 +5372,15 @@ where
                     reassemble(&mut partials);
                 }
                 Some(prefix) => {
+                    let fallback_chunks = prefix.final_gpu_chunks();
                     // The oracle probe compares against the CPU's complete
                     // per-chunk partials, so reassemble before joining.
                     reassemble(&mut partials);
-                    if !prefix.finish(&mut partials) {
-                        // GPU failed after admission: CPU computes its chunks
-                        // with the same kernel (the arm is now disabled).
+                    if !prefix.finish(&mut partials) && fallback_chunks > 0 {
+                        // GPU failed after admission: CPU computes only the
+                        // un-stolen prefix `0..fallback_chunks` (the arm is now disabled).
                         crate::epool::run_hetero_chunks_caller_tail(
-                            cpu_base,
+                            fallback_chunks,
                             |x_hi| {
                                 let partial = fold_chunk(x_hi, 0..big_lo_size);
                                 // SAFETY: one disjoint slot per index; the

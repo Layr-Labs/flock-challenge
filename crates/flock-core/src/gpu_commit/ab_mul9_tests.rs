@@ -218,3 +218,133 @@ unsafe fn ab_chunk_oracle(gpu: &Gpu, psos: &[Id], mul9: bool, next: &mut impl Fn
         }
     }
 }
+
+#[test]
+fn ab_steal_kernel_claim_word() {
+    const CHUNKS: usize = 5;
+    let gpu = gpu().expect("AB steal oracle requires Metal");
+    let mut seed = 0x51a1_cafe_1234_5678u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        F128::new(seed, seed.rotate_left(29) ^ 0xd1b5_4a32_d192_ed03)
+    };
+    let mut basis = [F128::ZERO; 128];
+    for k in 0..8 {
+        basis[k] = next();
+    }
+    for b in 1..16 {
+        for k in 0..8 {
+            basis[b * 8 + k] = crate::field::mul_by_x(basis[(b - 1) * 8 + k]);
+        }
+    }
+    let top: Vec<F128> = (0..256).map(|_| next()).collect();
+    let bot: Vec<F128> = (0..16).map(|_| next()).collect();
+    let hi: Vec<F128> = (0..CHUNKS).map(|_| next()).collect();
+    let bmask = [
+        0xffffu32, 0x5555, 0xaaaa, 0, 0x8001, 0x6996, 0xffff, 0x5555,
+        0xaaaa, 0, 0x8001, 0x6996, 0xffff, 0x5555, 0xaaaa, 0xffff,
+    ];
+    let ab: Vec<u8> = (0..(CHUNKS << ZC_AB_CHUNK_SHIFT))
+        .map(|i| (i as u64).wrapping_mul(0x9e37_79b9).rotate_left((i & 31) as u32) as u8)
+        .collect();
+    unsafe {
+        let pool = gpu.pool_push();
+        let src = source_for(ZC_AB_MSL_SOURCE, None);
+        let p_tables = compile_supplemental_pipeline(gpu, &src, "zc_ab_tables").unwrap();
+        let p_gather = compile_supplemental_pipeline(gpu, &src, "zc_ab_gather").unwrap();
+        let p_finish = compile_supplemental_pipeline(gpu, &src, "zc_ab_finish").unwrap();
+        let p_gather_s = compile_supplemental_pipeline(gpu, &src, "zc_ab_gather_steal").unwrap();
+        let p_finish_s = compile_supplemental_pipeline(gpu, &src, "zc_ab_finish_steal").unwrap();
+        assert_eq!(gpu.pipeline_resources(p_gather).0, gpu.pipeline_resources(p_gather_s).0);
+        assert_eq!(gpu.pipeline_resources(p_gather).1, gpu.pipeline_resources(p_gather_s).1);
+        let basis_buf = ab_upload(gpu, &basis);
+        let top_buf = ab_upload(gpu, &top);
+        let bot_buf = ab_upload(gpu, &bot);
+        let hi_buf = ab_upload(gpu, &hi);
+        let ab_buf = ab_upload(gpu, &ab);
+        let tables = gpu.new_buffer(ZC_AB_TOPS * 16 * 256 * 16).unwrap();
+        let tops = 64usize;
+        let groups_per_chunk = ZC_AB_TOPS / tops;
+        let banks = gpu.new_buffer(CHUNKS * groups_per_chunk * 16 * 64 * 16).unwrap();
+        let out = gpu.new_buffer(CHUNKS * 64 * 16).unwrap();
+        let cut = gpu.new_buffer(16).unwrap();
+        #[repr(C)]
+        struct Params {
+            tops: u32,
+            groups: u32,
+            shift: u32,
+            chunks: u32,
+            bmask: [u32; 16],
+        }
+        let p = Params {
+            tops: tops as u32,
+            groups: groups_per_chunk as u32,
+            shift: ZC_AB_CHUNK_SHIFT,
+            chunks: CHUNKS as u32,
+            bmask,
+        };
+        let pb = core::slice::from_raw_parts((&raw const p).cast::<u8>(), core::mem::size_of::<Params>());
+        // Build tables once.
+        {
+            let cb = gpu.command_buffer().unwrap();
+            let enc = gpu.compute_encoder(cb).unwrap();
+            gpu.set_pipeline(enc, p_tables);
+            gpu.set_buffer(enc, basis_buf, 0, 0);
+            gpu.set_buffer(enc, top_buf, 0, 1);
+            gpu.set_buffer(enc, tables, 0, 2);
+            gpu.dispatch(enc, ZC_AB_TOPS as u64, 256);
+            gpu.end_encoding(enc);
+            gpu.commit_and_wait(cb).unwrap();
+        }
+        let run = |steal: bool, cut_val: u32| -> Vec<[F128; 64]> {
+            std::ptr::write_bytes(gpu.buffer_contents(banks), 0x3c, CHUNKS * groups_per_chunk * 16 * 64 * 16);
+            std::ptr::write_bytes(gpu.buffer_contents(out), 0xa5, CHUNKS * 64 * 16);
+            gpu.buffer_contents(cut).cast::<u32>().write_volatile(cut_val);
+            let cb = gpu.command_buffer().unwrap();
+            let enc = gpu.compute_encoder(cb).unwrap();
+            gpu.set_pipeline(enc, if steal { p_gather_s } else { p_gather });
+            gpu.set_buffer(enc, ab_buf, 0, 0);
+            gpu.set_buffer(enc, tables, 0, 1);
+            gpu.set_buffer(enc, banks, 0, 2);
+            gpu.set_bytes(enc, pb, 3);
+            if steal {
+                gpu.set_buffer(enc, cut, 0, 4);
+            }
+            gpu.dispatch(enc, (CHUNKS.div_ceil(4) * groups_per_chunk) as u64, 256);
+            gpu.set_pipeline(enc, if steal { p_finish_s } else { p_finish });
+            gpu.set_buffer(enc, banks, 0, 0);
+            gpu.set_buffer(enc, bot_buf, 0, 1);
+            gpu.set_buffer(enc, hi_buf, 0, 2);
+            gpu.set_buffer(enc, out, 0, 3);
+            gpu.set_bytes(enc, pb, 4);
+            if steal {
+                gpu.set_buffer(enc, cut, 0, 5);
+            }
+            gpu.dispatch(enc, CHUNKS as u64, 64);
+            gpu.end_encoding(enc);
+            gpu.commit_and_wait(cb).unwrap();
+            core::slice::from_raw_parts(gpu.buffer_contents(out).cast::<[F128; 64]>(), CHUNKS).to_vec()
+        };
+        let want = run(false, 0);
+        let sentinel = F128::new(0xa5a5_a5a5_a5a5_a5a5, 0xa5a5_a5a5_a5a5_a5a5);
+        assert_eq!(run(true, u32::MAX), want, "cut=u32::MAX");
+        assert_eq!(run(true, CHUNKS as u32), want, "cut=CHUNKS");
+        for c in [4usize, 3, 1, 0] {
+            let got = run(true, c as u32);
+            assert_eq!(&got[..c], &want[..c], "completed prefix cut={c}");
+            assert!(
+                got[c..].iter().all(|row| row.iter().all(|&v| v == sentinel)),
+                "skipped suffix must remain untouched cut={c}"
+            );
+        }
+        for pso in [p_tables, p_gather, p_finish, p_gather_s, p_finish_s] {
+            gpu.release(pso);
+        }
+        for buffer in [basis_buf, top_buf, bot_buf, hi_buf, ab_buf, tables, banks, out, cut] {
+            gpu.release(buffer);
+        }
+        gpu.pool_pop(pool);
+    }
+}

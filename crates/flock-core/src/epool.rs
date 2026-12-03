@@ -1061,6 +1061,60 @@ where
     }
 }
 
+/// [`run_hetero_chunks_caller_tail`] with an additional `after_main` phase
+/// run by every main-pool worker once the shared queue is exhausted (before
+/// the calling thread runs `tail`). Efficiency-core helpers run `0..n_chunks`
+/// only so they never steal late chunks from a GPU work-stealing loop.
+/// Works for `n_chunks == 0` too (fanned out across all main workers).
+pub(crate) fn run_hetero_chunks_then_caller_tail<F, A, T, R>(
+    n_chunks: usize,
+    f: F,
+    after_main: A,
+    tail: T,
+) -> R
+where
+    F: Fn(usize) + Sync,
+    A: Fn() + Sync,
+    T: FnOnce() -> R,
+{
+    struct CallerOnly<X>(std::cell::UnsafeCell<Option<X>>);
+    // SAFETY: only touched on the thread whose id is `caller`.
+    unsafe impl<X> Sync for CallerOnly<X> {}
+    let caller = std::thread::current().id();
+    let tail_cell = CallerOnly(std::cell::UnsafeCell::new(Some(tail)));
+    let out_cell: CallerOnly<R> = CallerOnly(std::cell::UnsafeCell::new(None));
+    let (tail_ref, out_ref) = (&tail_cell, &out_cell);
+    let after = || {
+        after_main();
+        if std::thread::current().id() != caller {
+            return;
+        }
+        // SAFETY: caller thread only; `take` ends the borrow before `t()`.
+        let t = unsafe { (*tail_ref.0.get()).take() };
+        if let Some(t) = t {
+            let r = t();
+            unsafe { *out_ref.0.get() = Some(r) };
+        }
+    };
+    if n_chunks == 0 {
+        let main_threads = rayon::current_num_threads();
+        if main_threads <= 1 {
+            after();
+        } else {
+            (0..main_threads)
+                .into_par_iter()
+                .with_max_len(1)
+                .for_each(|_| after());
+        }
+    } else {
+        run_chunks_with_helper_arm_after(n_chunks, &f, epool(), detached_enabled(), &after);
+    }
+    match tail_cell.0.into_inner() {
+        Some(t) => t(),
+        None => out_cell.0.into_inner().expect("caller tail ran"),
+    }
+}
+
 /// Try to process chunks exclusively on the efficiency-core helper pool.
 ///
 /// Unlike [`run_hetero_chunks`], the calling thread and the main Rayon pool do
