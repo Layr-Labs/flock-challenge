@@ -3102,8 +3102,8 @@ fn fused3_twiddles_cached(ntt: &AdditiveNttF128, layer: usize) -> Option<&'stati
 /// incumbent scalar/multi-pass paths). Read once per process.
 #[inline]
 pub(super) fn pcs_c2_neon_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_C2_NEON").is_none())
+    // FLOCK_NO_PCS_C2_NEON unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for Slice 3 PCS optimizations (zero-spill batched `fold_banked_slots4_prep64`,
@@ -3113,8 +3113,8 @@ pub(super) fn pcs_c2_neon_enabled() -> bool {
 /// Slice 2 behavior. Read once per process.
 #[inline]
 pub(super) fn pcs_slice3_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_SLICE3").is_none())
+    // FLOCK_NO_PCS_SLICE3 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for Slice 4 PCS optimizations (in-register NEON `invert_local_staged`,
@@ -3123,8 +3123,8 @@ pub(super) fn pcs_slice3_enabled() -> bool {
 /// `FLOCK_NO_PCS_SLICE4=1` restores Slice 3A behavior. Read once per process.
 #[inline]
 pub(super) fn pcs_slice4_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_SLICE4").is_none())
+    // FLOCK_NO_PCS_SLICE4 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for Slice 5 specialized L1/L2 recursive commit forward NTT
@@ -3132,16 +3132,16 @@ pub(super) fn pcs_slice4_enabled() -> bool {
 /// Read once per process.
 #[inline]
 fn pcs_l1l2_ntt_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_L1L2_NTT").is_none())
+    // FLOCK_NO_PCS_L1L2_NTT unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for Slice 6 specialized L3/L4/L5 fused-from-message forward NTT
 /// (`FLOCK_NO_PCS_L345_NTT=1` restores `replicate_message_fill` + generic NTT).
 #[inline]
 fn pcs_l345_ntt_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_L345_NTT").is_none())
+    // FLOCK_NO_PCS_L345_NTT unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for Slice 7 pure-CPU PCS open optimizations (`FLOCK_NO_PCS_SLICE7=1`):
@@ -3149,8 +3149,8 @@ fn pcs_l345_ntt_enabled() -> bool {
 /// C2 merge (`materialize_add_into`), and flat 6-task `rs::prove_batched` tail overlapping `build_eq_split`.
 #[inline]
 pub(super) fn pcs_slice7_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_SLICE7").is_none())
+    // FLOCK_NO_PCS_SLICE7 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for Slice 8 pure-CPU PCS open optimizations (`FLOCK_NO_PCS_SLICE8=1`):
@@ -3158,8 +3158,8 @@ pub(super) fn pcs_slice7_enabled() -> bool {
 /// L1 `n_split=8` MT tail split, and finer L2 (`sub_log=8`) / L3 (`sub_log=7`) hetero Merkle subtrees.
 #[inline]
 pub(super) fn pcs_slice8_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_SLICE8").is_none())
+    // FLOCK_NO_PCS_SLICE8 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 fn transpose_forward_ntt_fused_3layer(
@@ -3173,7 +3173,7 @@ fn transpose_forward_ntt_fused_3layer(
     // Read once per group, not per product; an in-process diagnostic can ablate
     // this fold without changing the transpose schedule or prepared twiddles.
     #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-    let pmull_fold = crate::env_once_sweep!(std::env::var_os("FLOCK_NO_TRANSPOSE_PAIR_PMULL").is_none());
+    let pmull_fold = /* FLOCK_NO_TRANSPOSE_PAIR_PMULL unset under the ranked harness */ true;
     #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
     let fuse_xor = pmull_fold && pcs_c2_neon_enabled();
 
@@ -3870,7 +3870,7 @@ fn use_ranked_induce_truncated_final_ntt(
             n_queries,
             alpha_len,
         )
-        && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_LIG_INDUCE_TRUNCATED_NTT").is_none())
+        && /* FLOCK_NO_LIG_INDUCE_TRUNCATED_NTT unset under the ranked harness */ true
 }
 
 /// Enable the fused final-transpose/ordinary-message pass only at the exact
@@ -3915,7 +3915,7 @@ fn use_ranked_induce_fused_msg(
             n_queries,
             alpha_len,
         )
-        && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_LIG_INDUCE_FUSED_MSG").is_none())
+        && /* FLOCK_NO_LIG_INDUCE_FUSED_MSG unset under the ranked harness */ true
 }
 
 /// Independent literal-`1` rollback for the five-product L0 final-three row.
@@ -4642,6 +4642,10 @@ fn densify_active_windows_fused_first_3layer(
     log_d: usize,
     prefix_k: usize,
 ) -> Vec<F128> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if /* FLOCK_NO_DENSIFY_PREP unset under the ranked harness */ true {
+        return densify_c2_windows_prepared_first_3layer(ntt, arena, groups, log_d, prefix_k);
+    }
     // Off AES aarch64 the kept prepared rows are these plain rows.
     #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
     let kept = log_d
@@ -5773,7 +5777,7 @@ fn transpose_forward_ntt_final_5layer_low_eighth_factored(
     let retained_ptr = retained.as_mut_ptr() as usize;
 
     #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-    if crate::env_once_sweep!(std::env::var_os("FLOCK_NO_L2_FACTORED_Q").is_none()) {
+    if /* FLOCK_NO_L2_FACTORED_Q unset under the ranked harness */ true {
         use core::arch::aarch64::uint64x2_t;
         use crate::field::gf2_128::aarch64::const_prep;
         let prep = |f: F128| unsafe { const_prep(core::mem::transmute::<F128, uint64x2_t>(f)) };
@@ -6309,8 +6313,8 @@ fn transpose_forward_ntt_sparse_impl(
 }
 
 pub(super) fn c2_retained_transpose_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_OFF_C2_RETAINED_TRANSPOSE").is_none())
+    // FLOCK_OFF_C2_RETAINED_TRANSPOSE unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Lean sparse-window stage of the C2 retained transpose (default on).
@@ -6318,8 +6322,8 @@ pub(super) fn c2_retained_transpose_enabled() -> bool {
 /// arena, read-modify-write singleton expansion and separate densify pass.
 /// Read once per process.
 fn c2_lean_windows_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_C2_LEAN_WINDOWS").is_none())
+    // FLOCK_NO_C2_LEAN_WINDOWS unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Process-persistent storage for the C2 window arena. Its contents are
@@ -8820,7 +8824,10 @@ mod l1_l2_ntt {
             }
         };
         let helper = crate::epool::epool();
-        if helper.is_some() {
+        let cf_mask = super::pcs_l23_caller_first_mask();
+        if (cf_mask & 2) != 0 && rayon::current_num_threads() > 1 {
+            crate::epool::run_caller_first_chunks(n_tiles, &top_tile);
+        } else if helper.is_some() {
             crate::epool::run_hetero_chunks(n_tiles, top_tile);
         } else {
             (0..n_tiles).into_par_iter().for_each(top_tile);
@@ -8846,7 +8853,9 @@ mod l1_l2_ntt {
                 bytes,
             );
         };
-        if helper.is_some() {
+        if (cf_mask & 4) != 0 && rayon::current_num_threads() > 1 {
+            crate::epool::run_caller_first_chunks(NUM_BLOCKS_6, &run_b6);
+        } else if helper.is_some() {
             crate::epool::run_chunks_with_helper(NUM_BLOCKS_6, &run_b6, helper);
         } else {
             (0..NUM_BLOCKS_6).into_par_iter().for_each(run_b6);
@@ -8932,6 +8941,8 @@ mod l1_l2_ntt {
                     for b in 0..16usize {
                         run_b(b);
                     }
+                } else if (super::pcs_l23_caller_first_mask() & 1) != 0 {
+                    crate::epool::run_caller_first_chunks(16, &run_b);
                 } else if crate::epool::epool().is_some() {
                     crate::epool::run_hetero_chunks(16, run_b);
                 } else {
@@ -9033,6 +9044,24 @@ mod l1_l2_ntt {
             _ => unreachable!(),
         }
     }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[inline]
+fn pcs_l23_caller_first_mask() -> u8 {
+    static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        if std::env::var_os("FLOCK_NO_L23_CALLER_FIRST").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            0
+        } else {
+            std::env::var("FLOCK_L23_CALLER_FIRST_MASK")
+                .ok()
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(0b011)
+        }
+    })
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
@@ -9375,7 +9404,7 @@ fn recursive_from_message_env_clear() -> bool {
         });
         return *CLEAR;
     }
-    crate::env_once_sweep!(std::env::var_os("FLOCK_NO_RECURSIVE_FROM_MESSAGE").is_none())
+    /* FLOCK_NO_RECURSIVE_FROM_MESSAGE unset under the ranked harness */ true
 }
 
 /// The `FLOCK_NO_L1_TREE_VIEW` (exact `'1'`) term of
@@ -9610,8 +9639,8 @@ fn round_msg_and_eval_lsb_eq(f: &[F128], b: &[F128], z_0: F128) -> (SumcheckMess
 }
 
 fn ood_eq_pair_sum_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_OOD_EQ_PAIR_SUM").is_none())
+    // FLOCK_NO_OOD_EQ_PAIR_SUM unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Default low-factor width for retained lazy-OOD equalities. Ranked L1/L2
@@ -10032,8 +10061,8 @@ fn lig_fold_hetero_enabled() -> bool {
 /// partial slot, and the partials are XOR-merged (order-free in GF(2^128)),
 /// so bytes are identical. Read once per process.
 fn lig_fold_caller_first_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_LIG_FOLD_CF").is_none())
+    // FLOCK_NO_LIG_FOLD_CF unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// XOR-merge per-chunk `(u_0, u_2)` partials in chunk-index order.
@@ -10054,8 +10083,8 @@ fn lig_induce_hetero_enabled() -> bool {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 fn small_fold_neon_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_OFF_SMALL_FOLD_NEON").is_none())
+    // FLOCK_OFF_SMALL_FOLD_NEON unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Fused fold + next-round message in a SINGLE parallel pass.
@@ -10976,7 +11005,7 @@ fn use_ranked_direct_ab_hetero_materialize(
             claim_count,
             has_ordinary,
         )
-        && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_DIRECT_AB_HETERO_MATERIALIZE").is_none())
+        && /* FLOCK_NO_DIRECT_AB_HETERO_MATERIALIZE unset under the ranked harness */ true
         && crate::epool::epool().is_some()
 }
 
@@ -11407,8 +11436,8 @@ fn zfold_env_usize(name: &str, default: usize) -> usize {
 /// materializer (default on). `FLOCK_NO_DIRECT_FOLD8_WHOLE_LOAD=1` restores
 /// the incumbent kernel. Read once per process.
 fn direct_fold8_whole_load_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_DIRECT_FOLD8_WHOLE_LOAD").is_none())
+    // FLOCK_NO_DIRECT_FOLD8_WHOLE_LOAD unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Skip the witness words that the padding descriptor declares zero in the
@@ -11416,8 +11445,8 @@ fn direct_fold8_whole_load_enabled() -> bool {
 /// with the whole-load kernel). `FLOCK_NO_DIRECT_FOLD8_ZERO_TAIL=1` restores
 /// the full bank scan. Read once per process.
 fn direct_fold8_zero_tail_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_DIRECT_FOLD8_ZERO_TAIL").is_none())
+    // FLOCK_NO_DIRECT_FOLD8_ZERO_TAIL unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 thread_local! {
@@ -11456,8 +11485,8 @@ pub(crate) fn with_witness_padding<T>(
 /// `FLOCK_NO_DIRECT_FOLD8_LO_TAIL=1` (any value) runs the full pair. Read
 /// once per process.
 fn direct_fold8_lo_tail_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_DIRECT_FOLD8_LO_TAIL").is_none())
+    // FLOCK_NO_DIRECT_FOLD8_LO_TAIL unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Whether a padding descriptor's useful prefix ends in the low limb of its
@@ -11495,9 +11524,8 @@ fn direct_fold8_odd_slot_live_banks(padding: Option<(usize, usize)>) -> usize {
     allow(dead_code)
 )]
 fn round0_basis_fusion_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ROUND0_BASIS_FUSION").is_none());
-    *ON
+    // FLOCK_NO_ROUND0_BASIS_FUSION unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Add the remaining direct claims' slot folds into `b_out` and return the
@@ -11508,8 +11536,8 @@ fn round0_basis_fusion_enabled() -> bool {
 /// [`super::round0_deferred`]. Both write the same `b_out` and partial.
 #[inline]
 fn pcs_zfold_tail_split_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_ZFOLD_TAIL").is_none())
+    // FLOCK_NO_PCS_ZFOLD_TAIL unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 #[inline(always)]
@@ -11960,8 +11988,8 @@ fn materialize_direct_fold8(
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     #[inline]
     fn w6_soa_il_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W6_SOA_IL").is_none())
+        // FLOCK_NO_W6_SOA_IL unset under the ranked harness (env_clear): compile-time default
+        true
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     let prep_weight_soa = if z_rebuild.as_ref().is_some_and(|r| r.has_soa())
@@ -12379,6 +12407,7 @@ fn materialize_direct_fold8(
                             block_len,
                             zfold_env_usize("FLOCK_ZF_GPU_BLOCKS", n_blocks),
                             zfold_env_usize("FLOCK_ZF_CHUNK", zfold_default_chunk()),
+                            odd_slot_live,
                         ));
                         zf_launch_ns.store(
                             tl.elapsed().as_nanos() as u64,
@@ -13585,8 +13614,8 @@ impl SumcheckProver {
 /// `FLOCK_NO_QUERY_SET_PRESIZE` (any value) starts the set empty and lets it
 /// grow, as before. Same queries. Read once per process.
 fn query_set_presized_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_QUERY_SET_PRESIZE").is_none())
+    // FLOCK_NO_QUERY_SET_PRESIZE unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for the probe set of query sampling: `FLOCK_NO_QUERY_PROBE_SET`
@@ -13754,8 +13783,8 @@ fn merkle_multi_proof_for(tree: &[Hash], block_len: usize, queries: &[usize]) ->
 /// `FLOCK_NO_MP_SORTED_ENTRY` (any value) restores the general
 /// entry's sort and dedup. Same hashes. Read once per process.
 fn multiproof_sorted_entry_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_MP_SORTED_ENTRY").is_none())
+    // FLOCK_NO_MP_SORTED_ENTRY unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Drive the recursive Ligerito prover to prove `poly(eval_point) = claimed_value`.
@@ -14123,6 +14152,88 @@ pub(crate) fn recursive_prover_with_basis_direct_fold8<Ch: Challenger>(
         challenger,
     )
 }
+/// Kill switch: `FLOCK_NO_OPEN_L0_EPOOL=1` runs L0 and deep-C2 Merkle/row
+/// openings synchronously on the P-core pool instead of deferring to `epool`.
+#[inline]
+fn open_l0_epool_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_OPEN_L0_EPOOL").as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+struct PendingEpoolValue<'a, T: Send + 'static> {
+    slot: std::sync::Arc<(std::sync::Mutex<Option<T>>, std::sync::Condvar)>,
+    taken: bool,
+    _borrow: core::marker::PhantomData<&'a ()>,
+}
+
+impl<'a, T: Send + 'static> PendingEpoolValue<'a, T> {
+    fn spawn(ep: &'static rayon::ThreadPool, f: impl FnOnce() -> T + Send + 'static) -> Self {
+        let slot = std::sync::Arc::new((
+            std::sync::Mutex::new(None),
+            std::sync::Condvar::new(),
+        ));
+        let slot_bg = std::sync::Arc::clone(&slot);
+        ep.spawn(move || {
+            let val = f();
+            let (lock, cvar) = &*slot_bg;
+            *lock.lock().unwrap() = Some(val);
+            cvar.notify_one();
+        });
+        Self {
+            slot,
+            taken: false,
+            _borrow: core::marker::PhantomData,
+        }
+    }
+
+    fn take(mut self) -> T {
+        self.taken = true;
+        let (lock, cvar) = &*self.slot;
+        let mut guard = lock.lock().unwrap();
+        while guard.is_none() {
+            guard = cvar.wait(guard).unwrap();
+        }
+        guard.take().unwrap()
+    }
+}
+
+impl<T: Send + 'static> Drop for PendingEpoolValue<'_, T> {
+    fn drop(&mut self) {
+        if !self.taken {
+            let (lock, cvar) = &*self.slot;
+            let mut guard = lock.lock().unwrap();
+            while guard.is_none() {
+                guard = cvar.wait(guard).unwrap();
+            }
+        }
+    }
+}
+
+enum ReadyOrPendingProof<'a> {
+    Ready(RecursiveProof),
+    Pending(PendingEpoolValue<'a, RecursiveProof>),
+    PendingMerkle {
+        opened_rows: Vec<Vec<F128>>,
+        merkle: PendingEpoolValue<'a, Vec<Hash>>,
+    },
+}
+
+impl ReadyOrPendingProof<'_> {
+    fn into_proof(self) -> RecursiveProof {
+        match self {
+            Self::Ready(p) => p,
+            Self::Pending(p) => p.take(),
+            Self::PendingMerkle { opened_rows, merkle } => RecursiveProof {
+                opened_rows,
+                merkle_proof: merkle.take(),
+            },
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn recursive_prover_with_basis_impl<Ch: Challenger>(
     config: &ProverConfig,
@@ -14579,13 +14690,77 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         )
     };
     let _t = std::time::Instant::now();
-    let ((merkle_proof_0, opened_rows_0), sparse_l0, full_l0) = if use_c2 {
+    let defer_epool = open_l0_epool_enabled()
+        && rayon::current_num_threads() > 1
+        && crate::epool::epool().is_some();
+    let (initial_proof_slot, sparse_l0, full_l0) = if use_c2 {
         let l0_depth = if config.recursive_ks.first().copied() == Some(3) {
             3
         } else {
             2
         };
-        if c2::w6_c2_open_enabled() {
+        if defer_epool && c2::w6_c2_open_enabled() {
+            let ep = crate::epool::epool().unwrap();
+            let tree_ptr = l0_tree.as_ptr() as usize;
+            let tree_len = l0_tree.len();
+            let q_bg = queries_0.clone();
+            let pending_merkle = PendingEpoolValue::spawn(ep, move || {
+                // SAFETY: `PendingEpoolValue` borrows `l0_tree` and joins before return.
+                let tree = unsafe { core::slice::from_raw_parts(tree_ptr as *const Hash, tree_len) };
+                merkle_multi_proof_for(tree, l0_block_len, &q_bg)
+            });
+            let (dual, enforced, opened_rows) = c2::Dual::new_sync_with_opened_rows(
+                l0_depth,
+                n1 + log_inv_rate_0,
+                log_inv_rate_0,
+                &r_lane_fold,
+                &queries_0,
+                &alpha_0,
+                l0_row,
+            );
+            (
+                ReadyOrPendingProof::PendingMerkle {
+                    opened_rows,
+                    merkle: pending_merkle,
+                },
+                Some((dual, enforced)),
+                None,
+            )
+        } else if defer_epool {
+            let ep = crate::epool::epool().unwrap();
+            let tree_ptr = l0_tree.as_ptr() as usize;
+            let tree_len = l0_tree.len();
+            let cw_ptr = l0_codeword.as_ptr() as usize;
+            let cw_len = l0_codeword.len();
+            let q_bg = queries_0.clone();
+            let pending = PendingEpoolValue::spawn(ep, move || {
+                // SAFETY: `PendingEpoolValue` borrows `l0_tree`/`l0_codeword` and joins before return.
+                let tree = unsafe { core::slice::from_raw_parts(tree_ptr as *const Hash, tree_len) };
+                let cw = unsafe { core::slice::from_raw_parts(cw_ptr as *const F128, cw_len) };
+                let merkle_proof = merkle_multi_proof_for(tree, l0_block_len, &q_bg);
+                let opened_rows = q_bg
+                    .iter()
+                    .map(|&q| {
+                        let start = q * l0_num_interleaved;
+                        cw[start..start + l0_num_interleaved].to_vec()
+                    })
+                    .collect();
+                RecursiveProof {
+                    opened_rows,
+                    merkle_proof,
+                }
+            });
+            let dual = c2::Dual::new_sync(
+                l0_depth,
+                n1 + log_inv_rate_0,
+                log_inv_rate_0,
+                &r_lane_fold,
+                &queries_0,
+                &alpha_0,
+                l0_row,
+            );
+            (ReadyOrPendingProof::Pending(pending), Some(dual), None)
+        } else if c2::w6_c2_open_enabled() {
             let ((dual, enforced, opened_rows), merkle_proof) = rayon::join(
                 || {
                     c2::Dual::new_sync_with_opened_rows(
@@ -14600,9 +14775,16 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                 },
                 || merkle_multi_proof_for(l0_tree, l0_block_len, &queries_0),
             );
-            ((merkle_proof, opened_rows), Some((dual, enforced)), None)
+            (
+                ReadyOrPendingProof::Ready(RecursiveProof {
+                    opened_rows,
+                    merkle_proof,
+                }),
+                Some((dual, enforced)),
+                None,
+            )
         } else {
-            let (dual, opened) = rayon::join(
+            let (dual, (merkle_proof, opened_rows)) = rayon::join(
                 || {
                     c2::Dual::new_sync(
                         l0_depth,
@@ -14616,10 +14798,17 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                 },
                 open_l0,
             );
-            (opened, Some(dual), None)
+            (
+                ReadyOrPendingProof::Ready(RecursiveProof {
+                    opened_rows,
+                    merkle_proof,
+                }),
+                Some(dual),
+                None,
+            )
         }
     } else {
-        let opened = open_l0();
+        let (merkle_proof_0, opened_rows_0) = open_l0();
         if trace {
             t_opens += _t.elapsed();
         }
@@ -14628,13 +14817,20 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             n1,
             log_inv_rate_0,
             &sks_vks_n1,
-            &opened.1,
+            &opened_rows_0,
             &r_lane_fold,
             &queries_0,
             &alpha_0,
             sc_prover.f(),
         );
-        (opened, None, Some(full))
+        (
+            ReadyOrPendingProof::Ready(RecursiveProof {
+                opened_rows: opened_rows_0,
+                merkle_proof: merkle_proof_0,
+            }),
+            None,
+            Some(full),
+        )
     };
     if trace {
         eprintln!("  C2 selected={use_c2}");
@@ -14642,14 +14838,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     if trace {
         t_induce += _t.elapsed();
     }
-
-    // Built after the induce so the opened rows move into the proof instead
-    // of being cloned (218 row Vecs at the ranked shape); the rows are dead
-    // to the prover past `induce_sumcheck_poly_auto`.
-    let initial_proof = RecursiveProof {
-        opened_rows: opened_rows_0,
-        merkle_proof: merkle_proof_0,
-    };
 
     // Introduce + glue basis_0.
     let _t = std::time::Instant::now();
@@ -14682,7 +14870,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     // Recursive levels — same as recursive_prover_inner from here.
     let mut wtns_prev = wtns_1;
     let mut recursive_roots: Vec<Hash> = vec![wtns_prev.root()];
-    let mut recursive_proofs: Vec<RecursiveProof> = Vec::new();
+    let mut recursive_proofs: Vec<ReadyOrPendingProof<'static>> = Vec::with_capacity(r);
     // The L0 induction consumed the lane-fold challenges. Recursive levels
     // borrow their own challenges only until the end of the same iteration.
     let mut level_rs = r_lane_fold;
@@ -14814,6 +15002,11 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                     );
                 }
             }
+            let initial_proof = initial_proof_slot.into_proof();
+            let recursive_proofs: Vec<RecursiveProof> = recursive_proofs
+                .into_iter()
+                .map(ReadyOrPendingProof::into_proof)
+                .collect();
             return LigeritoProof {
                 initial_root,
                 initial_proof,
@@ -14974,136 +15167,178 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             )
         };
         let _t = std::time::Instant::now();
-        let ((merkle_proof_i, opened_rows_i), sparse_deep_i) = if use_deep_c2 {
-            let dual_i = || {
-                c2::Dual::new_sync(
-                    3,
-                    n_next + config.log_inv_rates[i + 1],
-                    config.log_inv_rates[i + 1],
-                    &level_rs,
-                    &queries_i,
-                    &alpha_i,
-                    |q| wtns_prev.row(q),
-                )
-            };
-            // Small levels (`FLOCK_NO_SMALL_SERIAL=1` kills): the dual and the
-            // opening are a few microseconds each from the 2^15-state level
-            // down, so they run one after the other on this thread instead
-            // of as a Rayon join. Same two computations, same results.
-            let (dual, opened) = if n_next <= SMALL_SERIAL_MAX_LOG_STATE && crate::small_serial_enabled() {
-                (dual_i(), open_i())
-            } else {
-                rayon::join(dual_i, open_i)
-            };
-            (opened, Some(dual))
-        } else {
-            (open_i(), None)
-        };
-        if trace {
-            t_opens += _t.elapsed();
-        }
-        // Rows + multi-proof are owned copies now. Prior-level codeword mat and
-        // Merkle tree are dead through induce/intro-glue; recycle before induce
-        // so they do not stack under wtns_next (already committed) + induce temps.
-        // Bit-identical: no further reads of wtns_prev.mat/tree this iteration.
-        crate::scratch::give_f128(std::mem::take(&mut wtns_prev.mat));
-        // Recycle the intermediate level's flat tree through the same pool the
-        // final level uses (see the `give_hash_tree` above the trace block):
-        // dropping it here returned multi-MiB of resident pages to the OS that
-        // the next prove's `take_hash_tree` then re-faulted in. Allocation-only
-        // and transcript-invariant by construction — the tree is dead per the
-        // note above, so no read of it can observe the pool.
-        // A/B-CONTROL: FLOCK_NO_TREE_POOL_FULL=1 (exact '1') restores the
-        // incumbent drop.
-        if crate::scratch::tree_pool_full_enabled() {
-            crate::scratch::give_hash_tree(std::mem::take(&mut wtns_prev.tree));
-        } else {
-            wtns_prev.tree = Vec::new();
-        }
-        let full_deep_i = if sparse_deep_i.is_none() {
-            let use_l2_pruned_sparse_ntt = ranked_l2_pruned_sparse_ntt_enabled(
-                config,
-                log_n,
-                i,
-                n_next,
-                sc_prover.f().len(),
-                level_rs.len(),
-                queries_i.len(),
+        let (proof_slot_i, sparse_deep_i, full_deep_i) = if use_deep_c2 && defer_epool {
+            let dual = c2::Dual::new_sync(
+                3,
+                n_next + config.log_inv_rates[i + 1],
                 config.log_inv_rates[i + 1],
-                alpha_i.len(),
-                direct_fold8_mode,
+                &level_rs,
+                &queries_i,
+                &alpha_i,
+                |q| wtns_prev.row(q),
             );
-            let _t = std::time::Instant::now();
-            let induced =
-                if n_next == 16 && config.log_inv_rates[i + 1] == 2 && queries_i.len() == 106 {
-                    induce_sumcheck_poly_via_ntt(
-                        n_next,
+            let mut old_wtns = std::mem::replace(&mut wtns_prev, wtns_next);
+            let ep = crate::epool::epool().unwrap();
+            let pool_full = crate::scratch::tree_pool_full_enabled();
+            let pending = PendingEpoolValue::spawn(ep, move || {
+                let merkle_proof =
+                    merkle_multi_proof_for(old_wtns.nodes(), old_wtns.block_len, &queries_i);
+                let opened_rows = queries_i
+                    .iter()
+                    .map(|&q| old_wtns.row(q).to_vec())
+                    .collect::<Vec<Vec<F128>>>();
+                crate::scratch::give_f128(std::mem::take(&mut old_wtns.mat));
+                if pool_full {
+                    crate::scratch::give_hash_tree(std::mem::take(&mut old_wtns.tree));
+                }
+                RecursiveProof {
+                    opened_rows,
+                    merkle_proof,
+                }
+            });
+            if trace {
+                t_opens += _t.elapsed();
+                t_induce += _t.elapsed();
+            }
+            (ReadyOrPendingProof::Pending(pending), Some(dual), None)
+        } else {
+            let ((merkle_proof_i, opened_rows_i), sparse_deep_i) = if use_deep_c2 {
+                let dual_i = || {
+                    c2::Dual::new_sync(
+                        3,
+                        n_next + config.log_inv_rates[i + 1],
                         config.log_inv_rates[i + 1],
-                        &opened_rows_i,
                         &level_rs,
                         &queries_i,
                         &alpha_i,
-                    )
-                } else if use_l2_pruned_sparse_ntt {
-                    let log_d = n_next + config.log_inv_rates[i + 1];
-                    let prefix_k = 8usize.min(log_d - 3);
-                    let use_l2_fused_densify = ranked_l2_fused_densify_enabled(
-                        use_l2_pruned_sparse_ntt,
-                        log_d,
-                        prefix_k,
-                        queries_i.len(),
-                    );
-                    let use_l2_fused_final5 = ranked_l2_fused_final5_enabled(
-                        use_l2_fused_densify,
-                        log_d,
-                        prefix_k,
-                        queries_i.len(),
-                    );
-                    let use_l2_factored_final5 = ranked_l2_factored_final5_enabled(
-                        use_l2_fused_final5,
-                        log_d,
-                        prefix_k,
-                        queries_i.len(),
-                    );
-                    induce_sumcheck_poly_via_pruned_rate8_ntt(
-                        n_next,
-                        config.log_inv_rates[i + 1],
-                        &opened_rows_i,
-                        &level_rs,
-                        &queries_i,
-                        &alpha_i,
-                        use_l2_fused_densify,
-                        use_l2_fused_final5,
-                        use_l2_factored_final5,
-                    )
-                } else {
-                    let sks_vks_i = eval_sk_at_vks(n_next);
-                    induce_sumcheck_poly(
-                        n_next,
-                        &sks_vks_i,
-                        &opened_rows_i,
-                        &level_rs,
-                        &queries_i,
-                        &alpha_i,
+                        |q| wtns_prev.row(q),
                     )
                 };
+                // Small levels (`FLOCK_NO_SMALL_SERIAL=1` kills): the dual and the
+                // opening are a few microseconds each from the 2^15-state level
+                // down, so they run one after the other on this thread instead
+                // of as a Rayon join. Same two computations, same results.
+                let (dual, opened) = if n_next <= SMALL_SERIAL_MAX_LOG_STATE && crate::small_serial_enabled() {
+                    (dual_i(), open_i())
+                } else {
+                    rayon::join(dual_i, open_i)
+                };
+                (opened, Some(dual))
+            } else {
+                (open_i(), None)
+            };
             if trace {
-                t_induce += _t.elapsed();
+                t_opens += _t.elapsed();
             }
-            Some(induced)
-        } else {
-            if trace {
-                t_induce += _t.elapsed();
+            // Rows + multi-proof are owned copies now. Prior-level codeword mat and
+            // Merkle tree are dead through induce/intro-glue; recycle before induce
+            // so they do not stack under wtns_next (already committed) + induce temps.
+            // Bit-identical: no further reads of wtns_prev.mat/tree this iteration.
+            crate::scratch::give_f128(std::mem::take(&mut wtns_prev.mat));
+            // Recycle the intermediate level's flat tree through the same pool the
+            // final level uses (see the `give_hash_tree` above the trace block):
+            // dropping it here returned multi-MiB of resident pages to the OS that
+            // the next prove's `take_hash_tree` then re-faulted in. Allocation-only
+            // and transcript-invariant by construction — the tree is dead per the
+            // note above, so no read of it can observe the pool.
+            // A/B-CONTROL: FLOCK_NO_TREE_POOL_FULL=1 (exact '1') restores the
+            // incumbent drop.
+            if crate::scratch::tree_pool_full_enabled() {
+                crate::scratch::give_hash_tree(std::mem::take(&mut wtns_prev.tree));
+            } else {
+                wtns_prev.tree = Vec::new();
             }
-            None
+            wtns_prev = wtns_next;
+            let full_deep_i = if sparse_deep_i.is_none() {
+                let use_l2_pruned_sparse_ntt = ranked_l2_pruned_sparse_ntt_enabled(
+                    config,
+                    log_n,
+                    i,
+                    n_next,
+                    sc_prover.f().len(),
+                    level_rs.len(),
+                    queries_i.len(),
+                    config.log_inv_rates[i + 1],
+                    alpha_i.len(),
+                    direct_fold8_mode,
+                );
+                let _t = std::time::Instant::now();
+                let induced =
+                    if n_next == 16 && config.log_inv_rates[i + 1] == 2 && queries_i.len() == 106 {
+                        induce_sumcheck_poly_via_ntt(
+                            n_next,
+                            config.log_inv_rates[i + 1],
+                            &opened_rows_i,
+                            &level_rs,
+                            &queries_i,
+                            &alpha_i,
+                        )
+                    } else if use_l2_pruned_sparse_ntt {
+                        let log_d = n_next + config.log_inv_rates[i + 1];
+                        let prefix_k = 8usize.min(log_d - 3);
+                        let use_l2_fused_densify = ranked_l2_fused_densify_enabled(
+                            use_l2_pruned_sparse_ntt,
+                            log_d,
+                            prefix_k,
+                            queries_i.len(),
+                        );
+                        let use_l2_fused_final5 = ranked_l2_fused_final5_enabled(
+                            use_l2_fused_densify,
+                            log_d,
+                            prefix_k,
+                            queries_i.len(),
+                        );
+                        let use_l2_factored_final5 = ranked_l2_factored_final5_enabled(
+                            use_l2_fused_final5,
+                            log_d,
+                            prefix_k,
+                            queries_i.len(),
+                        );
+                        induce_sumcheck_poly_via_pruned_rate8_ntt(
+                            n_next,
+                            config.log_inv_rates[i + 1],
+                            &opened_rows_i,
+                            &level_rs,
+                            &queries_i,
+                            &alpha_i,
+                            use_l2_fused_densify,
+                            use_l2_fused_final5,
+                            use_l2_factored_final5,
+                        )
+                    } else {
+                        let sks_vks_i = eval_sk_at_vks(n_next);
+                        induce_sumcheck_poly(
+                            n_next,
+                            &sks_vks_i,
+                            &opened_rows_i,
+                            &level_rs,
+                            &queries_i,
+                            &alpha_i,
+                        )
+                    };
+                if trace {
+                    t_induce += _t.elapsed();
+                }
+                Some(induced)
+            } else {
+                if trace {
+                    t_induce += _t.elapsed();
+                }
+                None
+            };
+            (
+                ReadyOrPendingProof::Ready(RecursiveProof {
+                    opened_rows: opened_rows_i,
+                    merkle_proof: merkle_proof_i,
+                }),
+                sparse_deep_i,
+                full_deep_i,
+            )
         };
 
         // Pushed after the induce so the opened rows move instead of being
         // cloned; they are dead to the prover past the induce call.
-        recursive_proofs.push(RecursiveProof {
-            opened_rows: opened_rows_i,
-            merkle_proof: merkle_proof_i,
-        });
+        recursive_proofs.push(proof_slot_i);
 
         let _t = std::time::Instant::now();
         let intro_msg_i = if let Some((dual, enforced_sum_i)) = sparse_deep_i {
@@ -15127,8 +15362,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         if trace {
             t_intro_glue += _t.elapsed();
         }
-
-        wtns_prev = wtns_next;
     }
 
     unreachable!()

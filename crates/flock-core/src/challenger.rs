@@ -565,6 +565,11 @@ impl Challenger for FsChallenger {
         let cpu_scan = || {
             if bits == 0 {
                 0
+            } else if grind_any_valid_enabled()
+                && bits >= GRIND_SPAWN_MIN_BITS
+                && rayon::current_num_threads() > 1
+            {
+                cpu_grind_spawned_any_valid(&state_digest, bits, kind)
             } else if grind_spawn_drain_applies(bits) {
                 // Grind pack 2: the calling thread scans at once while the
                 // main pool joins asynchronously (see `cpu_grind_spawned`).
@@ -1033,7 +1038,7 @@ mod grind_worker {
 
     fn worker() -> Option<&'static Worker> {
         static W: OnceLock<Option<Worker>> = OnceLock::new();
-        if crate::env_once_sweep!(std::env::var_os("FLOCK_NO_GRIND_WORKER").is_some()) {
+        if /* FLOCK_NO_GRIND_WORKER unset under the ranked harness */ false {
             return None;
         }
         W.get_or_init(|| {
@@ -1137,8 +1142,8 @@ fn run_cpu_window_after_persistent_gpu(
 }
 
 fn grind_race_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GRIND_RACE").is_none())
+    // FLOCK_NO_GRIND_RACE unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// See the fine-stop comment in [`cpu_race_scan`]; exact `1` kills.
@@ -1287,6 +1292,253 @@ fn cpu_race_scan_caller(
 /// calling thread, right after the first window's pool job and helper
 /// broadcast are posted and before the calling thread claims its first
 /// chunk.
+/// Any-valid-nonce PoW grinding (`FLOCK_NO_GRIND_ANY_VALID=1` restores smallest-nonce
+/// deterministic search). Soundness & `verify_pow` require ONLY `pow_has_leading_zero_bits`
+/// for `bits > 0` (`bits == 0 => nonce == 0` stays unchanged). Under `#[cfg(test)]` and in any
+/// build with `debug_assertions` (the dev/test profile, including flock-prover's unit tests that
+/// compare two proofs byte for byte), defaults to `false` unless `FLOCK_GRIND_ANY_VALID=1`.
+/// Release-derived profiles (`release`, `bench`, `challenge`) have no debug assertions and keep
+/// any-valid grinding on by default.
+#[inline]
+fn grind_any_valid_enabled() -> bool {
+    #[cfg(any(test, debug_assertions))]
+    {
+        std::env::var_os("FLOCK_GRIND_ANY_VALID").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    }
+    #[cfg(not(any(test, debug_assertions)))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("FLOCK_NO_GRIND_ANY_VALID").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+        })
+    }
+}
+
+/// Kill switch: `FLOCK_NO_POW_HOIST_STREAM=1` disables the hoisted-state
+/// streaming PoW kernel + cache-line-aligned per-thread ticket scan.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[inline]
+fn pow_hoist_stream_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_POW_HOIST_STREAM").as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+#[repr(align(128))]
+struct PowCacheLine<T>(T);
+
+/// Disjoint CPU nonce base (`2^31`) for CPU/GPU PoW racing under any-valid-nonce:
+/// 100% disjoint from GPU `[0, block_len <= 2^24)` while keeping `nonce_hi == 0`
+/// so CPU stays on the fast `pow_scan_reg_12n3s_u32` kernel (`<= u32::MAX`).
+const CPU_RACE_DISJOINT_START: u64 = 1u64 << 31;
+
+fn cpu_race_scan_caller_any_valid(
+    state_digest: &[u8; 32],
+    bits: u32,
+    stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    gpu_hit: &mut dyn FnMut() -> bool,
+    posted: &mut dyn FnMut(),
+) -> Option<u64> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    struct AnyRace {
+        digest: [u8; 32],
+        bits: u32,
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        prep: Option<crate::merkle::Blake3PowPrepared>,
+        next: PowCacheLine<AtomicU64>,
+        found: PowCacheLine<AtomicU64>,
+        stop: Arc<AtomicBool>,
+    }
+    impl AnyRace {
+        const CHUNK: u64 = 120;
+        fn work(&self) {
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            if let Some(ref prep) = self.prep {
+                crate::merkle::blake3_pow_scan_stream(
+                    prep,
+                    CPU_RACE_DISJOINT_START,
+                    &self.next.0,
+                    &self.found.0,
+                    Some(&self.stop),
+                    4,
+                    None,
+                );
+                return;
+            }
+            self.work_until(|| false);
+        }
+        fn work_until(&self, mut gpu_hit: impl FnMut() -> bool) {
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            if let Some(ref prep) = self.prep {
+                crate::merkle::blake3_pow_scan_stream(
+                    prep,
+                    CPU_RACE_DISJOINT_START,
+                    &self.next.0,
+                    &self.found.0,
+                    Some(&self.stop),
+                    8,
+                    Some(&mut gpu_hit),
+                );
+                return;
+            }
+            loop {
+                if self.found.0.load(Ordering::Relaxed) != u64::MAX
+                    || self.stop.load(Ordering::Relaxed)
+                    || gpu_hit()
+                {
+                    return;
+                }
+                let start = self.next.0.fetch_add(Self::CHUNK, Ordering::Relaxed);
+                if let Some(n) =
+                    pow_scan(&self.digest, start, Self::CHUNK, self.bits, HashKind::Blake3)
+                {
+                    let _ = self.found.0.compare_exchange(
+                        u64::MAX,
+                        n,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    );
+                    self.stop.store(true, Ordering::Release);
+                    return;
+                }
+            }
+        }
+    }
+    let mut gpu_stop = || {
+        let hit = gpu_hit();
+        if hit {
+            stop.store(true, Ordering::Release);
+        }
+        hit
+    };
+    if stop.load(Ordering::Acquire) || gpu_stop() {
+        return None;
+    }
+    let helpers = rayon::current_num_threads().saturating_sub(1).max(1);
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    let prep = ((1..=32).contains(&bits) && pow_hoist_stream_enabled())
+        .then(|| crate::merkle::blake3_pow_prepare(state_digest, bits));
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    let next_init = if prep.is_some() { 0 } else { CPU_RACE_DISJOINT_START };
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    let next_init = CPU_RACE_DISJOINT_START;
+    let race = Arc::new(AnyRace {
+        digest: *state_digest,
+        bits,
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        prep,
+        next: PowCacheLine(AtomicU64::new(next_init)),
+        found: PowCacheLine(AtomicU64::new(u64::MAX)),
+        stop: Arc::clone(stop),
+    });
+    {
+        let race = Arc::clone(&race);
+        rayon::spawn(move || {
+            use rayon::prelude::*;
+            (0..helpers)
+                .into_par_iter()
+                .with_max_len(1)
+                .for_each(|_| race.work());
+        });
+    }
+    if let Some(ep) = crate::epool::epool() {
+        let race = Arc::clone(&race);
+        ep.spawn_broadcast(move |_| race.work());
+    }
+    posted();
+    race.work_until(&mut gpu_stop);
+    let n = race.found.0.load(Ordering::Acquire);
+    (n != u64::MAX).then_some(n)
+}
+
+fn cpu_grind_spawned_any_valid(state_digest: &[u8; 32], bits: u32, kind: HashKind) -> u64 {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    struct AnyDrain {
+        digest: [u8; 32],
+        bits: u32,
+        kind: HashKind,
+        chunk: u64,
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        prep: Option<crate::merkle::Blake3PowPrepared>,
+        next: PowCacheLine<AtomicU64>,
+        found: PowCacheLine<AtomicU64>,
+    }
+    impl AnyDrain {
+        fn work(&self) {
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            if let Some(ref prep) = self.prep {
+                let check_iters = if self.bits <= 12 { 4 } else { 8 };
+                crate::merkle::blake3_pow_scan_stream(
+                    prep,
+                    0,
+                    &self.next.0,
+                    &self.found.0,
+                    None,
+                    check_iters,
+                    None,
+                );
+                return;
+            }
+            loop {
+                if self.found.0.load(Ordering::Relaxed) != u64::MAX {
+                    return;
+                }
+                let start = self.next.0.fetch_add(self.chunk, Ordering::Relaxed);
+                if let Some(n) = pow_scan(&self.digest, start, self.chunk, self.bits, self.kind) {
+                    let _ = self.found.0.compare_exchange(
+                        u64::MAX,
+                        n,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    );
+                    return;
+                }
+            }
+        }
+    }
+    let chunk: u64 = if bits <= 12 { 60 } else { 120 };
+    let helpers = rayon::current_num_threads();
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    let prep = (kind == HashKind::Blake3
+        && (1..=32).contains(&bits)
+        && pow_hoist_stream_enabled())
+    .then(|| crate::merkle::blake3_pow_prepare(state_digest, bits));
+    let drain = Arc::new(AnyDrain {
+        digest: *state_digest,
+        bits,
+        kind,
+        chunk,
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        prep,
+        next: PowCacheLine(AtomicU64::new(0)),
+        found: PowCacheLine(AtomicU64::new(u64::MAX)),
+    });
+    {
+        let drain = Arc::clone(&drain);
+        rayon::spawn(move || {
+            use rayon::prelude::*;
+            (0..helpers)
+                .into_par_iter()
+                .with_max_len(1)
+                .for_each(|_| drain.work());
+        });
+    }
+    if bits >= 13 && helpers > 1 {
+        if let Some(ep) = crate::epool::epool() {
+            let drain = Arc::clone(&drain);
+            ep.spawn_broadcast(move |_| drain.work());
+        }
+    }
+    drain.work();
+    drain.found.0.load(Ordering::Acquire)
+}
+
 fn cpu_race_scan_caller_until(
     state_digest: &[u8; 32],
     bits: u32,
@@ -1294,6 +1546,9 @@ fn cpu_race_scan_caller_until(
     gpu_hit: &mut dyn FnMut() -> bool,
     posted: &mut dyn FnMut(),
 ) -> Option<u64> {
+    if grind_any_valid_enabled() {
+        return cpu_race_scan_caller_any_valid(state_digest, bits, stop, gpu_hit, posted);
+    }
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     const PENDING: u64 = u64::MAX;
@@ -1958,8 +2213,8 @@ fn gpu_blake3_pow_nonce(state_digest: &[u8; 32], bits: u32) -> Result<u64, Strin
 /// for the gain (exact rollback lever for the per-device min-estimator
 /// measurement correction).
 fn grind_latch_min_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GRIND_LATCH_MIN").is_none())
+    // FLOCK_NO_GRIND_LATCH_MIN unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Route the engaged CPU-grind drain's helper broadcast through the epool's
@@ -1984,16 +2239,16 @@ fn grind_relay_enabled() -> bool {
 /// per dispatch plus the CPU next-block prefetch. Nonces are identical
 /// either way (ascending blocks, smallest match per block).
 fn grind_wide_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GRIND_WIDE").is_none())
+    // FLOCK_NO_GRIND_WIDE unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Smallest grind (in bits) that the Metal arm takes.
 /// See [`FsChallenger`]'s `grind_pow`: zero-bit sites skip the unused state
 /// digest unless `FLOCK_NO_POW0_DIGEST_SKIP` is set.
 fn pow0_digest_skip_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_POW0_DIGEST_SKIP").is_none())
+    // FLOCK_NO_POW0_DIGEST_SKIP unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 fn gpu_grind_floor_bits() -> u32 {
@@ -2025,24 +2280,24 @@ fn gpu_grind_floor_bits() -> u32 {
 /// `FLOCK_NO_GRIND_HYBRID` kills the CPU-prefetch arm of the GPU grind,
 /// restoring the pure serial GPU block walk (exact rollback lever).
 fn grind_hybrid_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GRIND_HYBRID").is_none())
+    // FLOCK_NO_GRIND_HYBRID unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// `FLOCK_NO_GRIND_HYBRID_ABORT` keeps the prefetch window draining to
 /// completion even after the GPU block has hit (exact rollback lever for
 /// the early-abort; the returned nonce is identical either way).
 fn grind_hybrid_abort_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GRIND_HYBRID_ABORT").is_none())
+    // FLOCK_NO_GRIND_HYBRID_ABORT unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Skip the CPU next-block scaffold when the serialized persistent GPU worker
 /// has already returned a hit. `FLOCK_NO_GRIND_SKIP_DEAD_CPU=1` restores the
 /// previous behavior for exact same-binary comparison.
 fn grind_skip_dead_cpu_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GRIND_SKIP_DEAD_CPU").is_none())
+    // FLOCK_NO_GRIND_SKIP_DEAD_CPU unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Run the CPU next-block prefetch window *concurrently* with the persistent

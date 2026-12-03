@@ -34,16 +34,15 @@ static inline uint zc_r2_cs_leaf3_u16(ushort a0, ushort a1, ushort a2, ushort b0
 }
 
 static inline uint2 zc_r2_cs_clmul32_u16(uint a, uint b) {
-    const ushort m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
-    ushort al = ushort(a), ah = ushort(a >> 16);
-    ushort bl = ushort(b), bh = ushort(b >> 16);
-    ushort al0 = al & m0, al1 = al & m1, al2 = al & m2;
-    ushort ah0 = ah & m0, ah1 = ah & m1, ah2 = ah & m2;
-    ushort bl0 = bl & m0, bl1 = bl & m1, bl2 = bl & m2;
-    ushort bh0 = bh & m0, bh1 = bh & m1, bh2 = bh & m2;
-    uint lo = zc_r2_cs_leaf3_u16(al0, al1, al2, bl0, bl1, bl2);
-    uint hi = zc_r2_cs_leaf3_u16(ah0, ah1, ah2, bh0, bh1, bh2);
-    uint mid = zc_r2_cs_leaf3_u16(al0 ^ ah0, al1 ^ ah1, al2 ^ ah2, bl0 ^ bh0, bl1 ^ bh1, bl2 ^ bh2) ^ lo ^ hi;
+    ushort2 a0 = as_type<ushort2>(a & 0x92499249u);
+    ushort2 a1 = as_type<ushort2>(a & 0x24922492u);
+    ushort2 a2 = as_type<ushort2>(a & 0x49244924u);
+    ushort2 b0 = as_type<ushort2>(b & 0x92499249u);
+    ushort2 b1 = as_type<ushort2>(b & 0x24922492u);
+    ushort2 b2 = as_type<ushort2>(b & 0x49244924u);
+    uint lo = zc_r2_cs_leaf3_u16(a0.x, a1.x, a2.x, b0.x, b1.x, b2.x);
+    uint hi = zc_r2_cs_leaf3_u16(a0.y, a1.y, a2.y, b0.y, b1.y, b2.y);
+    uint mid = zc_r2_cs_leaf3_u16(a0.x ^ a0.y, a1.x ^ a1.y, a2.x ^ a2.y, b0.x ^ b0.y, b1.x ^ b1.y, b2.x ^ b2.y) ^ lo ^ hi;
     return uint2(lo ^ (mid << 16), hi ^ (mid >> 16));
 }
 

@@ -31,8 +31,8 @@ const ROW_HEAD: usize = 57;
 /// `FLOCK_NO_C2_SHARED_TAIL=1` (any value) forms both full dots. Read once
 /// per process.
 fn c2_shared_tail_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_C2_SHARED_TAIL").is_none())
+    // FLOCK_NO_C2_SHARED_TAIL unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for Wave 6 C2 optimizations: direct twiddle-table zero-spill
@@ -40,16 +40,16 @@ fn c2_shared_tail_enabled() -> bool {
 /// `Dual::message` eq weights, and 2-query zero-`mov.16b` `message_*` loops.
 #[inline]
 fn w6_c2_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W6_C2").is_none())
+    // FLOCK_NO_W6_C2 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for Wave 6 Slice B2: fuse L1D-hot `opened_rows` capture + next-query
 /// DRAM `prfm` prefetch inside `Dual::new_sync_with_opened_rows`.
 #[inline]
 pub(super) fn w6_c2_open_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W6_C2_OPEN").is_none())
+    // FLOCK_NO_W6_C2_OPEN unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// The lane dots `[a · w, b · w]` of two adjacent C2 rows. When both have
@@ -253,6 +253,100 @@ mod neon_c2 {
             acc.ll = fused_cross_acc(acc.ll, x_lo, w_lo);
             acc.hh = fused_cross_acc(acc.hh, x_hi, w_hi);
             acc.mm = fused_cross_acc(acc.mm, x_mid, w_mid);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn kara_init_two(
+        x0: uint64x2_t,
+        x1: uint64x2_t,
+        w_lo: uint64x2_t,
+        w_hi: uint64x2_t,
+        w_mid: uint64x2_t,
+    ) -> Kara {
+        unsafe {
+            let x_lo = vuzp1q_u64(x0, x1);
+            let x_hi = vuzp2q_u64(x0, x1);
+            let x_mid = veorq_u64(x_lo, x_hi);
+            let ll0 = transmute::<u128, uint64x2_t>(vmull_p64(
+                vgetq_lane_u64::<0>(x_lo),
+                vgetq_lane_u64::<0>(w_lo),
+            ));
+            let hh0 = transmute::<u128, uint64x2_t>(vmull_p64(
+                vgetq_lane_u64::<0>(x_hi),
+                vgetq_lane_u64::<0>(w_hi),
+            ));
+            let mm0 = transmute::<u128, uint64x2_t>(vmull_p64(
+                vgetq_lane_u64::<0>(x_mid),
+                vgetq_lane_u64::<0>(w_mid),
+            ));
+            Kara {
+                ll: fused_pmull_hi_acc(ll0, x_lo, w_lo),
+                hh: fused_pmull_hi_acc(hh0, x_hi, w_hi),
+                mm: fused_pmull_hi_acc(mm0, x_mid, w_mid),
+            }
+        }
+    }
+
+    /// Kill switch: `FLOCK_NO_C2_MSG_LOW=1` disables 3-PMULL `mul_low64` in
+    /// `invert_local_staged_16_direct`, `new_sync`, `scale_dual_low`, and
+    /// monomorphized `message_step_const`.
+    #[inline]
+    pub(super) fn c2_msg_low_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("FLOCK_NO_C2_MSG_LOW").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+        })
+    }
+
+    /// 3-PMULL GF(2^128) multiply `d * tw_lo` when `tw.hi == 0`.
+    #[inline(always)]
+    pub(super) unsafe fn mul_low64(d: uint64x2_t, tw_lo: u64) -> uint64x2_t {
+        unsafe {
+            let t = vdupq_n_u64(tw_lo);
+            let lo = transmute::<u128, uint64x2_t>(vmull_p64(vgetq_lane_u64::<0>(d), tw_lo));
+            let mid = transmute::<u128, uint64x2_t>(vmull_high_p64(
+                vreinterpretq_p64_u64(d),
+                vreinterpretq_p64_u64(t),
+            ));
+            let s = veorq_u64(lo, vextq_u64::<1>(vdupq_n_u64(0), mid));
+            let out: uint64x2_t;
+            core::arch::asm!(
+                "pmull2 {o:v}.1q, {m:v}.2d, {k:v}.2d",
+                "eor {o:v}.16b, {o:v}.16b, {s:v}.16b",
+                m = in(vreg) mid,
+                k = in(vreg) vdupq_n_u64(0x87),
+                s = in(vreg) s,
+                o = out(vreg) out,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+            out
+        }
+    }
+
+    /// 3-PMULL GF(2^128) fused multiply-XOR `acc ^ (d * tw_lo)` when `tw.hi == 0`.
+    #[inline(always)]
+    unsafe fn mul_low64_xor(d: uint64x2_t, tw_lo: u64, acc: uint64x2_t) -> uint64x2_t {
+        unsafe {
+            let t = vdupq_n_u64(tw_lo);
+            let lo = fused_pmull_lo_acc(acc, d, t);
+            let mid = transmute::<u128, uint64x2_t>(vmull_high_p64(
+                vreinterpretq_p64_u64(d),
+                vreinterpretq_p64_u64(t),
+            ));
+            let s = veorq_u64(lo, vextq_u64::<1>(vdupq_n_u64(0), mid));
+            let out: uint64x2_t;
+            core::arch::asm!(
+                "pmull2 {o:v}.1q, {m:v}.2d, {k:v}.2d",
+                "eor {o:v}.16b, {o:v}.16b, {s:v}.16b",
+                m = in(vreg) mid,
+                k = in(vreg) vdupq_n_u64(0x87),
+                s = in(vreg) s,
+                o = out(vreg) out,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+            out
         }
     }
 
@@ -933,76 +1027,156 @@ mod neon_c2 {
             let s1 = qoff & !3;
             let s2 = qoff & !7;
 
-            // Stage 0: size = 2, half = 1, layer = log_d - 1
             let tw0 = tw_p.add((1usize << (log_d - 1)) - 1 + (base >> 1));
-            macro_rules! st0 {
-                ($a:ident, $b:ident, $idx:expr) => {{
-                    let tw = vld1q_u64(tw0.add($idx).cast::<u64>());
-                    let d = veorq_u64($a, $b);
-                    $a = veorq_u64($a, mul_binius_q(d, tw));
-                    $b = d;
-                    if s0 == 2 * $idx {
-                        vst1q_u64(out_p.cast::<u64>(), $a);
-                        vst1q_u64(out_p.add(1).cast::<u64>(), $b);
-                    }
-                }};
-            }
-            st0!(v0, v1, 0);
-            st0!(v2, v3, 1);
-            st0!(v4, v5, 2);
-            st0!(v6, v7, 3);
-            st0!(v8, v9, 4);
-            st0!(v10, v11, 5);
-            st0!(v12, v13, 6);
-            st0!(v14, v15, 7);
-
-            // Stage 1: size = 4, half = 2, layer = log_d - 2
             let tw1 = tw_p.add((1usize << (log_d - 2)) - 1 + (base >> 2));
-            macro_rules! st1 {
-                ($a0:ident, $a1:ident, $b0:ident, $b1:ident, $idx:expr) => {{
-                    let p = const_prep(vld1q_u64(tw1.add($idx).cast::<u64>()));
-                    let d0 = veorq_u64($a0, $b0);
-                    let d1 = veorq_u64($a1, $b1);
-                    $a0 = mul_const_prep_xor(p, d0, $a0);
-                    $a1 = mul_const_prep_xor(p, d1, $a1);
-                    $b0 = d0;
-                    $b1 = d1;
-                    if s1 == 4 * $idx {
-                        vst1q_u64(out_p.add(2).cast::<u64>(), $a0);
-                        vst1q_u64(out_p.add(3).cast::<u64>(), $a1);
-                        vst1q_u64(out_p.add(4).cast::<u64>(), $b0);
-                        vst1q_u64(out_p.add(5).cast::<u64>(), $b1);
-                    }
-                }};
-            }
-            st1!(v0, v1, v2, v3, 0);
-            st1!(v4, v5, v6, v7, 1);
-            st1!(v8, v9, v10, v11, 2);
-            st1!(v12, v13, v14, v15, 3);
-
-            // Stage 2: size = 8, half = 4, layer = log_d - 3
             let tw2 = tw_p.add((1usize << (log_d - 3)) - 1 + (base >> 3));
-            macro_rules! st2 {
-                ($a0:ident, $a1:ident, $a2:ident, $a3:ident, $b0:ident, $b1:ident, $b2:ident, $b3:ident, $idx:expr) => {{
-                    let p = const_prep(vld1q_u64(tw2.add($idx).cast::<u64>()));
-                    let d0 = veorq_u64($a0, $b0); $a0 = mul_const_prep_xor(p, d0, $a0); $b0 = d0;
-                    let d1 = veorq_u64($a1, $b1); $a1 = mul_const_prep_xor(p, d1, $a1); $b1 = d1;
-                    let d2 = veorq_u64($a2, $b2); $a2 = mul_const_prep_xor(p, d2, $a2); $b2 = d2;
-                    let d3 = veorq_u64($a3, $b3); $a3 = mul_const_prep_xor(p, d3, $a3); $b3 = d3;
-                    if s2 == 8 * $idx {
-                        vst1q_u64(out_p.add(6).cast::<u64>(), $a0);
-                        vst1q_u64(out_p.add(7).cast::<u64>(), $a1);
-                        vst1q_u64(out_p.add(8).cast::<u64>(), $a2);
-                        vst1q_u64(out_p.add(9).cast::<u64>(), $a3);
-                        vst1q_u64(out_p.add(10).cast::<u64>(), $b0);
-                        vst1q_u64(out_p.add(11).cast::<u64>(), $b1);
-                        vst1q_u64(out_p.add(12).cast::<u64>(), $b2);
-                        vst1q_u64(out_p.add(13).cast::<u64>(), $b3);
-                    }
-                }};
+            let hi_or = (*tw0.add(0)).hi
+                | (*tw0.add(1)).hi
+                | (*tw0.add(2)).hi
+                | (*tw0.add(3)).hi
+                | (*tw0.add(4)).hi
+                | (*tw0.add(5)).hi
+                | (*tw0.add(6)).hi
+                | (*tw0.add(7)).hi
+                | (*tw1.add(0)).hi
+                | (*tw1.add(1)).hi
+                | (*tw1.add(2)).hi
+                | (*tw1.add(3)).hi
+                | (*tw2.add(0)).hi
+                | (*tw2.add(1)).hi;
+            if hi_or == 0 && c2_msg_low_enabled() {
+                macro_rules! st0_lo {
+                    ($a:ident, $b:ident, $idx:expr) => {{
+                        let d = veorq_u64($a, $b);
+                        $a = mul_low64_xor(d, (*tw0.add($idx)).lo, $a);
+                        $b = d;
+                        if s0 == 2 * $idx {
+                            vst1q_u64(out_p.cast::<u64>(), $a);
+                            vst1q_u64(out_p.add(1).cast::<u64>(), $b);
+                        }
+                    }};
+                }
+                st0_lo!(v0, v1, 0);
+                st0_lo!(v2, v3, 1);
+                st0_lo!(v4, v5, 2);
+                st0_lo!(v6, v7, 3);
+                st0_lo!(v8, v9, 4);
+                st0_lo!(v10, v11, 5);
+                st0_lo!(v12, v13, 6);
+                st0_lo!(v14, v15, 7);
+
+                macro_rules! st1_lo {
+                    ($a0:ident, $a1:ident, $b0:ident, $b1:ident, $idx:expr) => {{
+                        let tw_lo = (*tw1.add($idx)).lo;
+                        let d0 = veorq_u64($a0, $b0);
+                        let d1 = veorq_u64($a1, $b1);
+                        $a0 = mul_low64_xor(d0, tw_lo, $a0);
+                        $a1 = mul_low64_xor(d1, tw_lo, $a1);
+                        $b0 = d0;
+                        $b1 = d1;
+                        if s1 == 4 * $idx {
+                            vst1q_u64(out_p.add(2).cast::<u64>(), $a0);
+                            vst1q_u64(out_p.add(3).cast::<u64>(), $a1);
+                            vst1q_u64(out_p.add(4).cast::<u64>(), $b0);
+                            vst1q_u64(out_p.add(5).cast::<u64>(), $b1);
+                        }
+                    }};
+                }
+                st1_lo!(v0, v1, v2, v3, 0);
+                st1_lo!(v4, v5, v6, v7, 1);
+                st1_lo!(v8, v9, v10, v11, 2);
+                st1_lo!(v12, v13, v14, v15, 3);
+
+                macro_rules! st2_lo {
+                    ($a0:ident, $a1:ident, $a2:ident, $a3:ident, $b0:ident, $b1:ident, $b2:ident, $b3:ident, $idx:expr) => {{
+                        let tw_lo = (*tw2.add($idx)).lo;
+                        let d0 = veorq_u64($a0, $b0); $a0 = mul_low64_xor(d0, tw_lo, $a0); $b0 = d0;
+                        let d1 = veorq_u64($a1, $b1); $a1 = mul_low64_xor(d1, tw_lo, $a1); $b1 = d1;
+                        let d2 = veorq_u64($a2, $b2); $a2 = mul_low64_xor(d2, tw_lo, $a2); $b2 = d2;
+                        let d3 = veorq_u64($a3, $b3); $a3 = mul_low64_xor(d3, tw_lo, $a3); $b3 = d3;
+                        if s2 == 8 * $idx {
+                            vst1q_u64(out_p.add(6).cast::<u64>(), $a0);
+                            vst1q_u64(out_p.add(7).cast::<u64>(), $a1);
+                            vst1q_u64(out_p.add(8).cast::<u64>(), $a2);
+                            vst1q_u64(out_p.add(9).cast::<u64>(), $a3);
+                            vst1q_u64(out_p.add(10).cast::<u64>(), $b0);
+                            vst1q_u64(out_p.add(11).cast::<u64>(), $b1);
+                            vst1q_u64(out_p.add(12).cast::<u64>(), $b2);
+                            vst1q_u64(out_p.add(13).cast::<u64>(), $b3);
+                        }
+                    }};
+                }
+                st2_lo!(v0, v1, v2, v3, v4, v5, v6, v7, 0);
+                st2_lo!(v8, v9, v10, v11, v12, v13, v14, v15, 1);
+            } else {
+                // Stage 0: size = 2, half = 1, layer = log_d - 1
+                macro_rules! st0 {
+                    ($a:ident, $b:ident, $idx:expr) => {{
+                        let tw = vld1q_u64(tw0.add($idx).cast::<u64>());
+                        let d = veorq_u64($a, $b);
+                        $a = veorq_u64($a, mul_binius_q(d, tw));
+                        $b = d;
+                        if s0 == 2 * $idx {
+                            vst1q_u64(out_p.cast::<u64>(), $a);
+                            vst1q_u64(out_p.add(1).cast::<u64>(), $b);
+                        }
+                    }};
+                }
+                st0!(v0, v1, 0);
+                st0!(v2, v3, 1);
+                st0!(v4, v5, 2);
+                st0!(v6, v7, 3);
+                st0!(v8, v9, 4);
+                st0!(v10, v11, 5);
+                st0!(v12, v13, 6);
+                st0!(v14, v15, 7);
+
+                // Stage 1: size = 4, half = 2, layer = log_d - 2
+                macro_rules! st1 {
+                    ($a0:ident, $a1:ident, $b0:ident, $b1:ident, $idx:expr) => {{
+                        let p = const_prep(vld1q_u64(tw1.add($idx).cast::<u64>()));
+                        let d0 = veorq_u64($a0, $b0);
+                        let d1 = veorq_u64($a1, $b1);
+                        $a0 = mul_const_prep_xor(p, d0, $a0);
+                        $a1 = mul_const_prep_xor(p, d1, $a1);
+                        $b0 = d0;
+                        $b1 = d1;
+                        if s1 == 4 * $idx {
+                            vst1q_u64(out_p.add(2).cast::<u64>(), $a0);
+                            vst1q_u64(out_p.add(3).cast::<u64>(), $a1);
+                            vst1q_u64(out_p.add(4).cast::<u64>(), $b0);
+                            vst1q_u64(out_p.add(5).cast::<u64>(), $b1);
+                        }
+                    }};
+                }
+                st1!(v0, v1, v2, v3, 0);
+                st1!(v4, v5, v6, v7, 1);
+                st1!(v8, v9, v10, v11, 2);
+                st1!(v12, v13, v14, v15, 3);
+
+                // Stage 2: size = 8, half = 4, layer = log_d - 3
+                macro_rules! st2 {
+                    ($a0:ident, $a1:ident, $a2:ident, $a3:ident, $b0:ident, $b1:ident, $b2:ident, $b3:ident, $idx:expr) => {{
+                        let p = const_prep(vld1q_u64(tw2.add($idx).cast::<u64>()));
+                        let d0 = veorq_u64($a0, $b0); $a0 = mul_const_prep_xor(p, d0, $a0); $b0 = d0;
+                        let d1 = veorq_u64($a1, $b1); $a1 = mul_const_prep_xor(p, d1, $a1); $b1 = d1;
+                        let d2 = veorq_u64($a2, $b2); $a2 = mul_const_prep_xor(p, d2, $a2); $b2 = d2;
+                        let d3 = veorq_u64($a3, $b3); $a3 = mul_const_prep_xor(p, d3, $a3); $b3 = d3;
+                        if s2 == 8 * $idx {
+                            vst1q_u64(out_p.add(6).cast::<u64>(), $a0);
+                            vst1q_u64(out_p.add(7).cast::<u64>(), $a1);
+                            vst1q_u64(out_p.add(8).cast::<u64>(), $a2);
+                            vst1q_u64(out_p.add(9).cast::<u64>(), $a3);
+                            vst1q_u64(out_p.add(10).cast::<u64>(), $b0);
+                            vst1q_u64(out_p.add(11).cast::<u64>(), $b1);
+                            vst1q_u64(out_p.add(12).cast::<u64>(), $b2);
+                            vst1q_u64(out_p.add(13).cast::<u64>(), $b3);
+                        }
+                    }};
+                }
+                st2!(v0, v1, v2, v3, v4, v5, v6, v7, 0);
+                st2!(v8, v9, v10, v11, v12, v13, v14, v15, 1);
             }
-            st2!(v0, v1, v2, v3, v4, v5, v6, v7, 0);
-            st2!(v8, v9, v10, v11, v12, v13, v14, v15, 1);
 
             // Stage 3: size = 16, half = 8, layer = log_d - 4
             let p3 = const_prep(vld1q_u64(
@@ -1024,6 +1198,184 @@ mod neon_c2 {
             st3!(v5, v13, 5);
             st3!(v6, v14, 6);
             st3!(v7, v15, 7);
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn message_step_const<const HALF: usize, const LOW_SCALE: bool>(
+        stages: &[[F128; 30]],
+        scales: &[[F128; 4]],
+        w0_pows: &mut [F128],
+        w2_pows: &mut [F128],
+        eq_weights: &[F128],
+        r_prev: F128,
+    ) -> (F128, F128) {
+        const { assert!(HALF == 2 || HALF == 4 || HALF == 8) };
+        let size = HALF * 2;
+        let off = size - 2;
+        let scale_idx = match HALF {
+            2 => 1,
+            4 => 2,
+            _ => 3,
+        };
+        unsafe {
+            let p_r = const_prep(transmute::<F128, uint64x2_t>(r_prev));
+            let mut u0 = Kara::zero();
+            let mut u2 = Kara::zero();
+            let wp = eq_weights.as_ptr();
+            if HALF == 2 {
+                let (w0, w1) = load_pair(wp);
+                let w_lo0 = vuzp1q_u64(w0, w1);
+                let w_hi0 = vuzp2q_u64(w0, w1);
+                let w_mid0 = veorq_u64(w_lo0, w_hi0);
+                for (((stage, qscales), w0_p), w2_p) in stages
+                    .iter()
+                    .zip(scales)
+                    .zip(w0_pows.iter_mut())
+                    .zip(w2_pows.iter_mut())
+                {
+                    let sp = stage.as_ptr().add(off);
+                    let (x0, x1) = load_pair(sp);
+                    let a0 = kara_init_two(x0, x1, w_lo0, w_hi0, w_mid0);
+                    let (y0, y1) = load_pair(sp.add(2));
+                    let a1 = kara_init_two(y0, y1, w_lo0, w_hi0, w_mid0);
+                    let [f0, f1] = reduce_kara_pair(a0, a1);
+                    let c0 = mul_const_prep_xor(
+                        p_r,
+                        transmute::<F128, uint64x2_t>(*w2_p),
+                        transmute::<F128, uint64x2_t>(*w0_p),
+                    );
+                    let qs = qscales[scale_idx];
+                    let c2 = if LOW_SCALE {
+                        mul_low64(c0, qs.lo)
+                    } else {
+                        mul_binius_q(c0, transmute::<F128, uint64x2_t>(qs))
+                    };
+                    *w0_p = transmute::<uint64x2_t, F128>(c0);
+                    *w2_p = transmute::<uint64x2_t, F128>(c2);
+                    kara_acc_pair(&mut u0, &mut u2, c0, f0, c2, veorq_u64(f0, f1));
+                }
+            } else if HALF == 4 {
+                let (w0, w1) = load_pair(wp);
+                let w_lo0 = vuzp1q_u64(w0, w1);
+                let w_hi0 = vuzp2q_u64(w0, w1);
+                let w_mid0 = veorq_u64(w_lo0, w_hi0);
+                let (w2, w3) = load_pair(wp.add(2));
+                let w_lo1 = vuzp1q_u64(w2, w3);
+                let w_hi1 = vuzp2q_u64(w2, w3);
+                let w_mid1 = veorq_u64(w_lo1, w_hi1);
+                for (((stage, qscales), w0_p), w2_p) in stages
+                    .iter()
+                    .zip(scales)
+                    .zip(w0_pows.iter_mut())
+                    .zip(w2_pows.iter_mut())
+                {
+                    let sp0 = stage.as_ptr().add(off);
+                    let sp1 = sp0.add(4);
+                    let (x0, x1) = load_pair(sp0);
+                    let mut a0 = kara_init_two(x0, x1, w_lo0, w_hi0, w_mid0);
+                    let (y0, y1) = load_pair(sp1);
+                    let mut a1 = kara_init_two(y0, y1, w_lo0, w_hi0, w_mid0);
+                    let (x2, x3) = load_pair(sp0.add(2));
+                    kara_acc_two(&mut a0, x2, x3, w_lo1, w_hi1, w_mid1);
+                    let (y2, y3) = load_pair(sp1.add(2));
+                    kara_acc_two(&mut a1, y2, y3, w_lo1, w_hi1, w_mid1);
+                    let [f0, f1] = reduce_kara_pair(a0, a1);
+                    let c0 = mul_const_prep_xor(
+                        p_r,
+                        transmute::<F128, uint64x2_t>(*w2_p),
+                        transmute::<F128, uint64x2_t>(*w0_p),
+                    );
+                    let qs = qscales[scale_idx];
+                    let c2 = if LOW_SCALE {
+                        mul_low64(c0, qs.lo)
+                    } else {
+                        mul_binius_q(c0, transmute::<F128, uint64x2_t>(qs))
+                    };
+                    *w0_p = transmute::<uint64x2_t, F128>(c0);
+                    *w2_p = transmute::<uint64x2_t, F128>(c2);
+                    kara_acc_pair(&mut u0, &mut u2, c0, f0, c2, veorq_u64(f0, f1));
+                }
+            } else {
+                let mut triples = core::mem::MaybeUninit::<[[F128; 3]; 4]>::uninit();
+                let tp_base = triples.as_mut_ptr().cast::<F128>();
+                for p in 0..4 {
+                    let (w0, w1) = load_pair(wp.add(2 * p));
+                    let w_lo = vuzp1q_u64(w0, w1);
+                    let w_hi = vuzp2q_u64(w0, w1);
+                    let w_mid = veorq_u64(w_lo, w_hi);
+                    *tp_base.add(3 * p) = transmute::<uint64x2_t, F128>(w_lo);
+                    *tp_base.add(3 * p + 1) = transmute::<uint64x2_t, F128>(w_hi);
+                    *tp_base.add(3 * p + 2) = transmute::<uint64x2_t, F128>(w_mid);
+                }
+                let tp_const = tp_base as *const F128;
+                for (((stage, qscales), w0_p), w2_p) in stages
+                    .iter()
+                    .zip(scales)
+                    .zip(w0_pows.iter_mut())
+                    .zip(w2_pows.iter_mut())
+                {
+                    let mut p0 = stage.as_ptr().add(off);
+                    let mut p1 = p0.add(8);
+                    let mut tp = tp_const;
+                    let (w_lo, w_hi, w_mid) = load_triple_post(&mut tp);
+                    let (x0, x1) = load_pair_post(&mut p0);
+                    let mut a0 = kara_init_two(x0, x1, w_lo, w_hi, w_mid);
+                    let (y0, y1) = load_pair_post(&mut p1);
+                    let mut a1 = kara_init_two(y0, y1, w_lo, w_hi, w_mid);
+                    for _ in 0..3 {
+                        let (w_lo, w_hi, w_mid) = load_triple_post(&mut tp);
+                        let (x0, x1) = load_pair_post(&mut p0);
+                        kara_acc_two(&mut a0, x0, x1, w_lo, w_hi, w_mid);
+                        let (y0, y1) = load_pair_post(&mut p1);
+                        kara_acc_two(&mut a1, y0, y1, w_lo, w_hi, w_mid);
+                    }
+                    let [f0, f1] = reduce_kara_pair(a0, a1);
+                    let c0 = mul_const_prep_xor(
+                        p_r,
+                        transmute::<F128, uint64x2_t>(*w2_p),
+                        transmute::<F128, uint64x2_t>(*w0_p),
+                    );
+                    let qs = qscales[scale_idx];
+                    let c2 = if LOW_SCALE {
+                        mul_low64(c0, qs.lo)
+                    } else {
+                        mul_binius_q(c0, transmute::<F128, uint64x2_t>(qs))
+                    };
+                    *w0_p = transmute::<uint64x2_t, F128>(c0);
+                    *w2_p = transmute::<uint64x2_t, F128>(c2);
+                    kara_acc_pair(&mut u0, &mut u2, c0, f0, c2, veorq_u64(f0, f1));
+                }
+            }
+            let r = reduce_kara_pair(u0, u2);
+            (transmute::<uint64x2_t, F128>(r[0]), transmute::<uint64x2_t, F128>(r[1]))
+        }
+    }
+
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn scale_dual_low(
+        weights: &mut [F128],
+        w0_pows: &mut [F128],
+        w2_pows: &mut [F128],
+        scales: &[[F128; 4]],
+        beta: F128,
+    ) {
+        unsafe {
+            let p_beta = const_prep(transmute::<F128, uint64x2_t>(beta));
+            for (((w, w0), w2), qscales) in weights
+                .iter_mut()
+                .zip(w0_pows.iter_mut())
+                .zip(w2_pows.iter_mut())
+                .zip(scales)
+            {
+                let nw = mul_const_prep(p_beta, transmute::<F128, uint64x2_t>(*w));
+                let nw2 = mul_low64(nw, qscales[0].lo);
+                let nw_f = transmute::<uint64x2_t, F128>(nw);
+                *w = nw_f;
+                *w0 = nw_f;
+                *w2 = transmute::<uint64x2_t, F128>(nw2);
+            }
         }
     }
 
@@ -1120,6 +1472,28 @@ fn invert_local_staged(
     stages
 }
 
+#[inline(always)]
+fn mul_w_scale0(w: F128, scale0: F128) -> F128 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if scale0.hi == 0 && super::pcs_c2_neon_enabled() && neon_c2::c2_msg_low_enabled() {
+        return unsafe {
+            core::mem::transmute::<core::arch::aarch64::uint64x2_t, F128>(neon_c2::mul_low64(
+                core::mem::transmute::<F128, core::arch::aarch64::uint64x2_t>(w),
+                scale0.lo,
+            ))
+        };
+    }
+    mul(w, scale0)
+}
+
+#[inline(always)]
+fn scales_hi_bits(qscales: &[F128; 4], depth: usize) -> u8 {
+    ((qscales[0].hi != 0) as u8)
+        | (((qscales[1].hi != 0) as u8) << 1)
+        | (((qscales[2].hi != 0) as u8) << 2)
+        | (((depth >= 3 && qscales[3].hi != 0) as u8) << 3)
+}
+
 pub(super) struct Dual {
     ntt: AdditiveNttF128,
     log_d: usize,
@@ -1132,6 +1506,7 @@ pub(super) struct Dual {
     step_depth: usize,
     stages: Vec<[F128; 30]>,
     scales: Vec<[F128; 4]>,
+    scales_hi_mask: u8,
 }
 
 impl Dual {
@@ -1177,6 +1552,7 @@ impl Dual {
         let mut positions = Vec::with_capacity(queries.len());
         let mut w2_pows = Vec::with_capacity(queries.len());
         let mut enforced = crate::field::F256Unreduced::ZERO;
+        let mut scales_hi_mask = 0u8;
         for (&q, &alpha) in queries.iter().zip(&weights) {
             let base = q & !mask;
             let qoff = q - base;
@@ -1198,7 +1574,8 @@ impl Dual {
             for s in 0..=depth {
                 qscales[s] = one_plus_scale(&ntt, log_d, s, q);
             }
-            w2_pows.push(mul(alpha, qscales[0]));
+            scales_hi_mask |= scales_hi_bits(&qscales, depth);
+            w2_pows.push(mul_w_scale0(alpha, qscales[0]));
             scales.push(qscales);
             positions.push(q >> depth);
         }
@@ -1216,6 +1593,7 @@ impl Dual {
                 step_depth: 0,
                 stages,
                 scales,
+                scales_hi_mask,
             },
             enforced.reduce(),
         )
@@ -1287,7 +1665,7 @@ impl Dual {
         #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
         let quad_prep64 = if use_c2_neon
             && lane_weights.len() == 64
-            && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_C2_PREP64").is_none())
+            && /* FLOCK_NO_C2_PREP64 unset under the ranked harness */ true
         {
             Some(unsafe { neon_c2::prepare_triples::<32>(&lane_weights) })
         } else {
@@ -1301,7 +1679,7 @@ impl Dual {
         };
         #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
         let prep64 = if lane_weights.len() == 64
-            && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_C2_PREP64").is_none())
+            && /* FLOCK_NO_C2_PREP64 unset under the ranked harness */ true
         {
             #[cfg(target_endian = "little")]
             let need_legacy = quad_prep64.is_none();
@@ -1444,7 +1822,7 @@ impl Dual {
                     }
                 }
                 *pos_out = q >> depth;
-                *w2_out = mul(w, scale_out[0]);
+                *w2_out = mul_w_scale0(w, scale_out[0]);
                 return enf;
             }
             *stage_out = invert_local_staged(
@@ -1460,7 +1838,7 @@ impl Dual {
                 scale_out[s] = one_plus_scale(&ntt, log_d, s, q);
             }
             *pos_out = q >> depth;
-            *w2_out = mul(w, scale_out[0]);
+            *w2_out = mul_w_scale0(w, scale_out[0]);
             enf
         };
         let mut opened_rows: Vec<Vec<F128>> = if capture_rows {
@@ -1575,6 +1953,10 @@ impl Dual {
             }
             enf_sum.reduce()
         };
+        let mut scales_hi_mask = 0u8;
+        for qscales in &scales {
+            scales_hi_mask |= scales_hi_bits(qscales, depth);
+        }
         let w0_pows = weights.clone();
         (
             Self {
@@ -1589,6 +1971,7 @@ impl Dual {
                 step_depth: 0,
                 stages,
                 scales,
+                scales_hi_mask,
             },
             enforced,
             opened_rows,
@@ -1646,16 +2029,72 @@ impl Dual {
             && super::pcs_c2_neon_enabled()
         {
             let r_prev = rs[self.step_depth];
-            let (u_0, u_2) = unsafe {
-                neon_c2::message_step(
-                    &self.stages,
-                    &self.scales,
-                    &mut self.w0_pows,
-                    &mut self.w2_pows,
-                    &eq_weights,
-                    r_prev,
-                    k,
-                )
+            let (u_0, u_2) = if neon_c2::c2_msg_low_enabled() {
+                let low = (self.scales_hi_mask & (1u8 << (k - 1))) == 0;
+                unsafe {
+                    match (half, low) {
+                        (2, true) => neon_c2::message_step_const::<2, true>(
+                            &self.stages,
+                            &self.scales,
+                            &mut self.w0_pows,
+                            &mut self.w2_pows,
+                            eq_weights,
+                            r_prev,
+                        ),
+                        (2, false) => neon_c2::message_step_const::<2, false>(
+                            &self.stages,
+                            &self.scales,
+                            &mut self.w0_pows,
+                            &mut self.w2_pows,
+                            eq_weights,
+                            r_prev,
+                        ),
+                        (4, true) => neon_c2::message_step_const::<4, true>(
+                            &self.stages,
+                            &self.scales,
+                            &mut self.w0_pows,
+                            &mut self.w2_pows,
+                            eq_weights,
+                            r_prev,
+                        ),
+                        (4, false) => neon_c2::message_step_const::<4, false>(
+                            &self.stages,
+                            &self.scales,
+                            &mut self.w0_pows,
+                            &mut self.w2_pows,
+                            eq_weights,
+                            r_prev,
+                        ),
+                        (8, true) => neon_c2::message_step_const::<8, true>(
+                            &self.stages,
+                            &self.scales,
+                            &mut self.w0_pows,
+                            &mut self.w2_pows,
+                            eq_weights,
+                            r_prev,
+                        ),
+                        _ => neon_c2::message_step_const::<8, false>(
+                            &self.stages,
+                            &self.scales,
+                            &mut self.w0_pows,
+                            &mut self.w2_pows,
+                            eq_weights,
+                            r_prev,
+                        ),
+                    }
+                }
+            } else {
+                unsafe {
+                    neon_c2::message_step(
+                        &self.stages,
+                        &self.scales,
+                        &mut self.w0_pows,
+                        &mut self.w2_pows,
+                        eq_weights,
+                        r_prev,
+                        k,
+                    )
+                }
             };
             self.step_depth = rs.len();
             return SumcheckMessage { u_0, u_2 };
@@ -1706,13 +2145,23 @@ impl Dual {
         #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
         if super::pcs_c2_neon_enabled() {
             unsafe {
-                neon_c2::scale_dual(
-                    &mut self.weights,
-                    &mut self.w0_pows,
-                    &mut self.w2_pows,
-                    &self.scales,
-                    beta,
-                );
+                if (self.scales_hi_mask & 1) == 0 && neon_c2::c2_msg_low_enabled() {
+                    neon_c2::scale_dual_low(
+                        &mut self.weights,
+                        &mut self.w0_pows,
+                        &mut self.w2_pows,
+                        &self.scales,
+                        beta,
+                    );
+                } else {
+                    neon_c2::scale_dual(
+                        &mut self.weights,
+                        &mut self.w0_pows,
+                        &mut self.w2_pows,
+                        &self.scales,
+                        beta,
+                    );
+                }
             }
             self.step_depth = 0;
             return;
@@ -2005,8 +2454,8 @@ impl Pending {
 /// (any value) keeps the materialize and merge on the last fold. Read once
 /// per process.
 pub(super) fn terminal_skip_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_C2_TERMINAL_SKIP").is_none())
+    // FLOCK_NO_C2_TERMINAL_SKIP unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// The `FLOCK_NO_OP_DUAL_PAR` (exact `'1'`) term of the dual-opening

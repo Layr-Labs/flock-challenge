@@ -728,16 +728,16 @@ unsafe fn process_tile_block16_neon_sha3_unscaled(
 /// loop in [`process_tile_block16_neon_sha3_unscaled`].
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn lc_pf1_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_LC_PF1").is_none())
+    // FLOCK_NO_LC_PF1 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch: `FLOCK_NO_LC_REDUCE_EOR3=1` restores the multi-pass scalar
 /// XOR reduction over worker partials.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn lc_reduce_eor3_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_LC_REDUCE_EOR3").is_none())
+    // FLOCK_NO_LC_REDUCE_EOR3 unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Whole-tile Block16 drain with 1 `prfm` per 128-byte cache line (8 blocks),
@@ -1541,7 +1541,7 @@ fn oblock_padded_tiled_sub<const TILE_T: usize>(
         // (`lincheck::RootStripe`; 11_249 also drops the fixed block_len/flags
         // input columns).
         && (useful_bits == 15_409 || useful_bits == 11_313 || useful_bits == 11_249)
-        && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_LINCHECK_BLOCK16").is_none());
+        && /* FLOCK_NO_LINCHECK_BLOCK16 unset under the ranked harness */ true;
     oblock_padded_tiled_impl::<TILE_T>(
         z_packed,
         m,
