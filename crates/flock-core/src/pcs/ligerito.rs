@@ -3102,8 +3102,8 @@ fn fused3_twiddles_cached(ntt: &AdditiveNttF128, layer: usize) -> Option<&'stati
 /// incumbent scalar/multi-pass paths). Read once per process.
 #[inline]
 pub(super) fn pcs_c2_neon_enabled() -> bool {
-    // FLOCK_NO_PCS_C2_NEON unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_C2_NEON").is_none())
 }
 
 /// Kill switch for Slice 3 PCS optimizations (zero-spill batched `fold_banked_slots4_prep64`,
@@ -3113,8 +3113,8 @@ pub(super) fn pcs_c2_neon_enabled() -> bool {
 /// Slice 2 behavior. Read once per process.
 #[inline]
 pub(super) fn pcs_slice3_enabled() -> bool {
-    // FLOCK_NO_PCS_SLICE3 unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_SLICE3").is_none())
 }
 
 /// Kill switch for Slice 4 PCS optimizations (in-register NEON `invert_local_staged`,
@@ -3123,8 +3123,8 @@ pub(super) fn pcs_slice3_enabled() -> bool {
 /// `FLOCK_NO_PCS_SLICE4=1` restores Slice 3A behavior. Read once per process.
 #[inline]
 pub(super) fn pcs_slice4_enabled() -> bool {
-    // FLOCK_NO_PCS_SLICE4 unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_SLICE4").is_none())
 }
 
 /// Kill switch for Slice 5 specialized L1/L2 recursive commit forward NTT
@@ -3132,16 +3132,16 @@ pub(super) fn pcs_slice4_enabled() -> bool {
 /// Read once per process.
 #[inline]
 fn pcs_l1l2_ntt_enabled() -> bool {
-    // FLOCK_NO_PCS_L1L2_NTT unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_L1L2_NTT").is_none())
 }
 
 /// Kill switch for Slice 6 specialized L3/L4/L5 fused-from-message forward NTT
 /// (`FLOCK_NO_PCS_L345_NTT=1` restores `replicate_message_fill` + generic NTT).
 #[inline]
 fn pcs_l345_ntt_enabled() -> bool {
-    // FLOCK_NO_PCS_L345_NTT unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_L345_NTT").is_none())
 }
 
 /// Kill switch for Slice 7 pure-CPU PCS open optimizations (`FLOCK_NO_PCS_SLICE7=1`):
@@ -3149,8 +3149,8 @@ fn pcs_l345_ntt_enabled() -> bool {
 /// C2 merge (`materialize_add_into`), and flat 6-task `rs::prove_batched` tail overlapping `build_eq_split`.
 #[inline]
 pub(super) fn pcs_slice7_enabled() -> bool {
-    // FLOCK_NO_PCS_SLICE7 unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_SLICE7").is_none())
 }
 
 /// Kill switch for Slice 8 pure-CPU PCS open optimizations (`FLOCK_NO_PCS_SLICE8=1`):
@@ -3158,8 +3158,8 @@ pub(super) fn pcs_slice7_enabled() -> bool {
 /// L1 `n_split=8` MT tail split, and finer L2 (`sub_log=8`) / L3 (`sub_log=7`) hetero Merkle subtrees.
 #[inline]
 pub(super) fn pcs_slice8_enabled() -> bool {
-    // FLOCK_NO_PCS_SLICE8 unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_SLICE8").is_none())
 }
 
 fn transpose_forward_ntt_fused_3layer(
@@ -3173,7 +3173,7 @@ fn transpose_forward_ntt_fused_3layer(
     // Read once per group, not per product; an in-process diagnostic can ablate
     // this fold without changing the transpose schedule or prepared twiddles.
     #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-    let pmull_fold = /* FLOCK_NO_TRANSPOSE_PAIR_PMULL unset under the ranked harness */ true;
+    let pmull_fold = crate::env_once_sweep!(std::env::var_os("FLOCK_NO_TRANSPOSE_PAIR_PMULL").is_none());
     #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
     let fuse_xor = pmull_fold && pcs_c2_neon_enabled();
 
@@ -3870,7 +3870,7 @@ fn use_ranked_induce_truncated_final_ntt(
             n_queries,
             alpha_len,
         )
-        && /* FLOCK_NO_LIG_INDUCE_TRUNCATED_NTT unset under the ranked harness */ true
+        && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_LIG_INDUCE_TRUNCATED_NTT").is_none())
 }
 
 /// Enable the fused final-transpose/ordinary-message pass only at the exact
@@ -3915,7 +3915,7 @@ fn use_ranked_induce_fused_msg(
             n_queries,
             alpha_len,
         )
-        && /* FLOCK_NO_LIG_INDUCE_FUSED_MSG unset under the ranked harness */ true
+        && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_LIG_INDUCE_FUSED_MSG").is_none())
 }
 
 /// Independent literal-`1` rollback for the five-product L0 final-three row.
@@ -4642,10 +4642,6 @@ fn densify_active_windows_fused_first_3layer(
     log_d: usize,
     prefix_k: usize,
 ) -> Vec<F128> {
-    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-    if /* FLOCK_NO_DENSIFY_PREP unset under the ranked harness */ true {
-        return densify_c2_windows_prepared_first_3layer(ntt, arena, groups, log_d, prefix_k);
-    }
     // Off AES aarch64 the kept prepared rows are these plain rows.
     #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
     let kept = log_d
@@ -5777,7 +5773,7 @@ fn transpose_forward_ntt_final_5layer_low_eighth_factored(
     let retained_ptr = retained.as_mut_ptr() as usize;
 
     #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-    if /* FLOCK_NO_L2_FACTORED_Q unset under the ranked harness */ true {
+    if crate::env_once_sweep!(std::env::var_os("FLOCK_NO_L2_FACTORED_Q").is_none()) {
         use core::arch::aarch64::uint64x2_t;
         use crate::field::gf2_128::aarch64::const_prep;
         let prep = |f: F128| unsafe { const_prep(core::mem::transmute::<F128, uint64x2_t>(f)) };
@@ -6313,8 +6309,8 @@ fn transpose_forward_ntt_sparse_impl(
 }
 
 pub(super) fn c2_retained_transpose_enabled() -> bool {
-    // FLOCK_OFF_C2_RETAINED_TRANSPOSE unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_OFF_C2_RETAINED_TRANSPOSE").is_none())
 }
 
 /// Lean sparse-window stage of the C2 retained transpose (default on).
@@ -6322,8 +6318,8 @@ pub(super) fn c2_retained_transpose_enabled() -> bool {
 /// arena, read-modify-write singleton expansion and separate densify pass.
 /// Read once per process.
 fn c2_lean_windows_enabled() -> bool {
-    // FLOCK_NO_C2_LEAN_WINDOWS unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_C2_LEAN_WINDOWS").is_none())
 }
 
 /// Process-persistent storage for the C2 window arena. Its contents are
@@ -8824,10 +8820,7 @@ mod l1_l2_ntt {
             }
         };
         let helper = crate::epool::epool();
-        let cf_mask = super::pcs_l23_caller_first_mask();
-        if (cf_mask & 2) != 0 && rayon::current_num_threads() > 1 {
-            crate::epool::run_caller_first_chunks(n_tiles, &top_tile);
-        } else if helper.is_some() {
+        if helper.is_some() {
             crate::epool::run_hetero_chunks(n_tiles, top_tile);
         } else {
             (0..n_tiles).into_par_iter().for_each(top_tile);
@@ -8853,9 +8846,7 @@ mod l1_l2_ntt {
                 bytes,
             );
         };
-        if (cf_mask & 4) != 0 && rayon::current_num_threads() > 1 {
-            crate::epool::run_caller_first_chunks(NUM_BLOCKS_6, &run_b6);
-        } else if helper.is_some() {
+        if helper.is_some() {
             crate::epool::run_chunks_with_helper(NUM_BLOCKS_6, &run_b6, helper);
         } else {
             (0..NUM_BLOCKS_6).into_par_iter().for_each(run_b6);
@@ -8941,8 +8932,6 @@ mod l1_l2_ntt {
                     for b in 0..16usize {
                         run_b(b);
                     }
-                } else if (super::pcs_l23_caller_first_mask() & 1) != 0 {
-                    crate::epool::run_caller_first_chunks(16, &run_b);
                 } else if crate::epool::epool().is_some() {
                     crate::epool::run_hetero_chunks(16, run_b);
                 } else {
@@ -9044,24 +9033,6 @@ mod l1_l2_ntt {
             _ => unreachable!(),
         }
     }
-}
-
-#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
-#[inline]
-fn pcs_l23_caller_first_mask() -> u8 {
-    static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MASK.get_or_init(|| {
-        if std::env::var_os("FLOCK_NO_L23_CALLER_FIRST").as_deref()
-            == Some(std::ffi::OsStr::new("1"))
-        {
-            0
-        } else {
-            std::env::var("FLOCK_L23_CALLER_FIRST_MASK")
-                .ok()
-                .and_then(|v| v.parse::<u8>().ok())
-                .unwrap_or(0b011)
-        }
-    })
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
@@ -9404,7 +9375,7 @@ fn recursive_from_message_env_clear() -> bool {
         });
         return *CLEAR;
     }
-    /* FLOCK_NO_RECURSIVE_FROM_MESSAGE unset under the ranked harness */ true
+    crate::env_once_sweep!(std::env::var_os("FLOCK_NO_RECURSIVE_FROM_MESSAGE").is_none())
 }
 
 /// The `FLOCK_NO_L1_TREE_VIEW` (exact `'1'`) term of
@@ -9639,8 +9610,8 @@ fn round_msg_and_eval_lsb_eq(f: &[F128], b: &[F128], z_0: F128) -> (SumcheckMess
 }
 
 fn ood_eq_pair_sum_enabled() -> bool {
-    // FLOCK_NO_OOD_EQ_PAIR_SUM unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_OOD_EQ_PAIR_SUM").is_none())
 }
 
 /// Default low-factor width for retained lazy-OOD equalities. Ranked L1/L2
@@ -10061,8 +10032,8 @@ fn lig_fold_hetero_enabled() -> bool {
 /// partial slot, and the partials are XOR-merged (order-free in GF(2^128)),
 /// so bytes are identical. Read once per process.
 fn lig_fold_caller_first_enabled() -> bool {
-    // FLOCK_NO_LIG_FOLD_CF unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_LIG_FOLD_CF").is_none())
 }
 
 /// XOR-merge per-chunk `(u_0, u_2)` partials in chunk-index order.
@@ -10083,8 +10054,8 @@ fn lig_induce_hetero_enabled() -> bool {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 fn small_fold_neon_enabled() -> bool {
-    // FLOCK_OFF_SMALL_FOLD_NEON unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_OFF_SMALL_FOLD_NEON").is_none())
 }
 
 /// Fused fold + next-round message in a SINGLE parallel pass.
@@ -11005,7 +10976,7 @@ fn use_ranked_direct_ab_hetero_materialize(
             claim_count,
             has_ordinary,
         )
-        && /* FLOCK_NO_DIRECT_AB_HETERO_MATERIALIZE unset under the ranked harness */ true
+        && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_DIRECT_AB_HETERO_MATERIALIZE").is_none())
         && crate::epool::epool().is_some()
 }
 
@@ -11435,9 +11406,9 @@ fn zfold_env_usize(name: &str, default: usize) -> usize {
 /// Whole-element loads in the four-slot witness fold of the direct-fold8
 /// materializer (default on). `FLOCK_NO_DIRECT_FOLD8_WHOLE_LOAD=1` restores
 /// the incumbent kernel. Read once per process.
-fn direct_fold8_whole_load_enabled() -> bool {
-    // FLOCK_NO_DIRECT_FOLD8_WHOLE_LOAD unset under the ranked harness (env_clear): compile-time default
-    true
+pub(crate) fn direct_fold8_whole_load_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_DIRECT_FOLD8_WHOLE_LOAD").is_none())
 }
 
 /// Skip the witness words that the padding descriptor declares zero in the
@@ -11445,8 +11416,8 @@ fn direct_fold8_whole_load_enabled() -> bool {
 /// with the whole-load kernel). `FLOCK_NO_DIRECT_FOLD8_ZERO_TAIL=1` restores
 /// the full bank scan. Read once per process.
 fn direct_fold8_zero_tail_enabled() -> bool {
-    // FLOCK_NO_DIRECT_FOLD8_ZERO_TAIL unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_DIRECT_FOLD8_ZERO_TAIL").is_none())
 }
 
 thread_local! {
@@ -11485,8 +11456,8 @@ pub(crate) fn with_witness_padding<T>(
 /// `FLOCK_NO_DIRECT_FOLD8_LO_TAIL=1` (any value) runs the full pair. Read
 /// once per process.
 fn direct_fold8_lo_tail_enabled() -> bool {
-    // FLOCK_NO_DIRECT_FOLD8_LO_TAIL unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_DIRECT_FOLD8_LO_TAIL").is_none())
 }
 
 /// Whether a padding descriptor's useful prefix ends in the low limb of its
@@ -11524,8 +11495,9 @@ fn direct_fold8_odd_slot_live_banks(padding: Option<(usize, usize)>) -> usize {
     allow(dead_code)
 )]
 fn round0_basis_fusion_enabled() -> bool {
-    // FLOCK_NO_ROUND0_BASIS_FUSION unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ROUND0_BASIS_FUSION").is_none());
+    *ON
 }
 
 /// Add the remaining direct claims' slot folds into `b_out` and return the
@@ -11536,8 +11508,8 @@ fn round0_basis_fusion_enabled() -> bool {
 /// [`super::round0_deferred`]. Both write the same `b_out` and partial.
 #[inline]
 fn pcs_zfold_tail_split_enabled() -> bool {
-    // FLOCK_NO_PCS_ZFOLD_TAIL unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PCS_ZFOLD_TAIL").is_none())
 }
 
 #[inline(always)]
@@ -11988,8 +11960,8 @@ fn materialize_direct_fold8(
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     #[inline]
     fn w6_soa_il_enabled() -> bool {
-        // FLOCK_NO_W6_SOA_IL unset under the ranked harness (env_clear): compile-time default
-        true
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W6_SOA_IL").is_none())
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     let prep_weight_soa = if z_rebuild.as_ref().is_some_and(|r| r.has_soa())
@@ -12401,14 +12373,40 @@ fn materialize_direct_fold8(
                         && !zf_launch_claimed.swap(true, std::sync::atomic::Ordering::AcqRel)
                     {
                         let tl = std::time::Instant::now();
-                        let _ = zf_cell.set(crate::gpu_commit::zfold_launch(
-                            &packed_witness,
-                            &challenges,
-                            block_len,
-                            zfold_env_usize("FLOCK_ZF_GPU_BLOCKS", n_blocks),
-                            zfold_env_usize("FLOCK_ZF_CHUNK", zfold_default_chunk()),
-                            odd_slot_live,
-                        ));
+                        let gpu_blocks = zfold_env_usize("FLOCK_ZF_GPU_BLOCKS", n_blocks);
+                        let chunk_blocks = zfold_env_usize("FLOCK_ZF_CHUNK", zfold_default_chunk());
+                        let job = if crate::gpu_commit::d7_zf_witgen_enabled()
+                            && let Some(seed_init) = z_rebuild.as_ref().and_then(|r| r.seed_init())
+                        {
+                            let wj = crate::gpu_commit::zfold_launch_witgen(
+                                seed_init,
+                                packed_witness.len(),
+                                &challenges,
+                                block_len,
+                                gpu_blocks,
+                                chunk_blocks,
+                            );
+                            if wj.is_some() || crate::gpu_commit::d7_cb1_witgen_active() {
+                                wj
+                            } else {
+                                crate::gpu_commit::zfold_launch(
+                                    &packed_witness,
+                                    &challenges,
+                                    block_len,
+                                    gpu_blocks,
+                                    chunk_blocks,
+                                )
+                            }
+                        } else {
+                            crate::gpu_commit::zfold_launch(
+                                &packed_witness,
+                                &challenges,
+                                block_len,
+                                gpu_blocks,
+                                chunk_blocks,
+                            )
+                        };
+                        let _ = zf_cell.set(job);
                         zf_launch_ns.store(
                             tl.elapsed().as_nanos() as u64,
                             std::sync::atomic::Ordering::Relaxed,
@@ -13614,8 +13612,8 @@ impl SumcheckProver {
 /// `FLOCK_NO_QUERY_SET_PRESIZE` (any value) starts the set empty and lets it
 /// grow, as before. Same queries. Read once per process.
 fn query_set_presized_enabled() -> bool {
-    // FLOCK_NO_QUERY_SET_PRESIZE unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_QUERY_SET_PRESIZE").is_none())
 }
 
 /// Kill switch for the probe set of query sampling: `FLOCK_NO_QUERY_PROBE_SET`
@@ -13783,8 +13781,8 @@ fn merkle_multi_proof_for(tree: &[Hash], block_len: usize, queries: &[usize]) ->
 /// `FLOCK_NO_MP_SORTED_ENTRY` (any value) restores the general
 /// entry's sort and dedup. Same hashes. Read once per process.
 fn multiproof_sorted_entry_enabled() -> bool {
-    // FLOCK_NO_MP_SORTED_ENTRY unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_MP_SORTED_ENTRY").is_none())
 }
 
 /// Drive the recursive Ligerito prover to prove `poly(eval_point) = claimed_value`.

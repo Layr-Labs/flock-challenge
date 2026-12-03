@@ -1038,7 +1038,7 @@ mod grind_worker {
 
     fn worker() -> Option<&'static Worker> {
         static W: OnceLock<Option<Worker>> = OnceLock::new();
-        if /* FLOCK_NO_GRIND_WORKER unset under the ranked harness */ false {
+        if crate::env_once_sweep!(std::env::var_os("FLOCK_NO_GRIND_WORKER").is_some()) {
             return None;
         }
         W.get_or_init(|| {
@@ -1142,8 +1142,8 @@ fn run_cpu_window_after_persistent_gpu(
 }
 
 fn grind_race_enabled() -> bool {
-    // FLOCK_NO_GRIND_RACE unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GRIND_RACE").is_none())
 }
 
 /// See the fine-stop comment in [`cpu_race_scan`]; exact `1` kills.
@@ -1294,24 +1294,22 @@ fn cpu_race_scan_caller(
 /// chunk.
 /// Any-valid-nonce PoW grinding (`FLOCK_NO_GRIND_ANY_VALID=1` restores smallest-nonce
 /// deterministic search). Soundness & `verify_pow` require ONLY `pow_has_leading_zero_bits`
-/// for `bits > 0` (`bits == 0 => nonce == 0` stays unchanged). Under `#[cfg(test)]` and in any
-/// build with `debug_assertions` (the dev/test profile, including flock-prover's unit tests that
-/// compare two proofs byte for byte), defaults to `false` unless `FLOCK_GRIND_ANY_VALID=1`.
-/// Release-derived profiles (`release`, `bench`, `challenge`) have no debug assertions and keep
-/// any-valid grinding on by default.
+/// for `bits > 0` (`bits == 0 => nonce == 0` stays unchanged). Under `#[cfg(test)]`, defaults
+/// to `false` (unless `FLOCK_GRIND_ANY_VALID=1`) so existing determinism unit tests stay exact.
 #[inline]
 fn grind_any_valid_enabled() -> bool {
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(test)]
     {
         std::env::var_os("FLOCK_GRIND_ANY_VALID").as_deref()
             == Some(std::ffi::OsStr::new("1"))
     }
-    #[cfg(not(any(test, debug_assertions)))]
+    #[cfg(not(test))]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
-            std::env::var_os("FLOCK_NO_GRIND_ANY_VALID").as_deref()
-                != Some(std::ffi::OsStr::new("1"))
+            crate::is_ranked_worker_process()
+                && std::env::var_os("FLOCK_NO_GRIND_ANY_VALID").as_deref()
+                    != Some(std::ffi::OsStr::new("1"))
         })
     }
 }
@@ -2213,8 +2211,8 @@ fn gpu_blake3_pow_nonce(state_digest: &[u8; 32], bits: u32) -> Result<u64, Strin
 /// for the gain (exact rollback lever for the per-device min-estimator
 /// measurement correction).
 fn grind_latch_min_enabled() -> bool {
-    // FLOCK_NO_GRIND_LATCH_MIN unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GRIND_LATCH_MIN").is_none())
 }
 
 /// Route the engaged CPU-grind drain's helper broadcast through the epool's
@@ -2239,16 +2237,16 @@ fn grind_relay_enabled() -> bool {
 /// per dispatch plus the CPU next-block prefetch. Nonces are identical
 /// either way (ascending blocks, smallest match per block).
 fn grind_wide_enabled() -> bool {
-    // FLOCK_NO_GRIND_WIDE unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GRIND_WIDE").is_none())
 }
 
 /// Smallest grind (in bits) that the Metal arm takes.
 /// See [`FsChallenger`]'s `grind_pow`: zero-bit sites skip the unused state
 /// digest unless `FLOCK_NO_POW0_DIGEST_SKIP` is set.
 fn pow0_digest_skip_enabled() -> bool {
-    // FLOCK_NO_POW0_DIGEST_SKIP unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_POW0_DIGEST_SKIP").is_none())
 }
 
 fn gpu_grind_floor_bits() -> u32 {
@@ -2280,24 +2278,24 @@ fn gpu_grind_floor_bits() -> u32 {
 /// `FLOCK_NO_GRIND_HYBRID` kills the CPU-prefetch arm of the GPU grind,
 /// restoring the pure serial GPU block walk (exact rollback lever).
 fn grind_hybrid_enabled() -> bool {
-    // FLOCK_NO_GRIND_HYBRID unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GRIND_HYBRID").is_none())
 }
 
 /// `FLOCK_NO_GRIND_HYBRID_ABORT` keeps the prefetch window draining to
 /// completion even after the GPU block has hit (exact rollback lever for
 /// the early-abort; the returned nonce is identical either way).
 fn grind_hybrid_abort_enabled() -> bool {
-    // FLOCK_NO_GRIND_HYBRID_ABORT unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GRIND_HYBRID_ABORT").is_none())
 }
 
 /// Skip the CPU next-block scaffold when the serialized persistent GPU worker
 /// has already returned a hit. `FLOCK_NO_GRIND_SKIP_DEAD_CPU=1` restores the
 /// previous behavior for exact same-binary comparison.
 fn grind_skip_dead_cpu_enabled() -> bool {
-    // FLOCK_NO_GRIND_SKIP_DEAD_CPU unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GRIND_SKIP_DEAD_CPU").is_none())
 }
 
 /// Run the CPU next-block prefetch window *concurrently* with the persistent

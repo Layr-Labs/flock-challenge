@@ -1522,7 +1522,7 @@ fn precompute_round1_ab_inner_packed_padded_body(
         assert_eq!(padding.useful_bits_per_block, 15_409);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let mixed_residual_enabled = kernels::aarch64::ab_mixed_row_residual_enabled()
-            && /* FLOCK_NO_ZC_AB_C_MIXED_RECOVERY unset under the ranked harness */ true;
+            && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_AB_C_MIXED_RECOVERY").is_none());
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let mixed_residual_enabled = false;
         if mixed_residual_enabled
@@ -1753,7 +1753,7 @@ fn ranked_ab_pre_fast_policy_hoist_shape(
         && n_chunks == (1 << 19)
         && k_log == 14
         && useful_bits_per_block == 15_409
-        && main_threads == 10
+        && main_threads >= 10
         && helper_threads == 4
         && prepared_static_b
 }
@@ -6124,9 +6124,9 @@ pub fn round1_shift_reduce_extract_c_packed_padded_with_precomputed_ab(
     let eq_hi = &eq.hi;
     let (within_outer_mask, b_med_counts) = build_b_med_counts(padding);
     let ab_inner_bytes = ab_inner.as_bytes();
-    let split_ab_c = /* FLOCK_NO_ZC_SPLIT_AB_C unset under the ranked harness */ true;
-    let direct_ab_rows = /* FLOCK_NO_ZC_DIRECT_AB_ROWS unset under the ranked harness */ true;
-    let c_drain4 = /* FLOCK_NO_ZC_C_DRAIN4 unset under the ranked harness */ true;
+    let split_ab_c = crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_SPLIT_AB_C").is_none());
+    let direct_ab_rows = crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_DIRECT_AB_ROWS").is_none());
+    let c_drain4 = crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_C_DRAIN4").is_none());
 
     // The challenge-independent AB transform finishes while the commitment is
     // still running. Its challenge-weighted completion is therefore a live

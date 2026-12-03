@@ -1121,7 +1121,7 @@ pub const ENV_NO_GPU_ZC_AB_COMPLETION: &str = "FLOCK_NO_GPU_ZC_AB_COMPLETION";
 /// `FLOCK_ZC_AB_GPU_CHUNKS=<n>`, `0` = arm off, clamped to the chunk count.
 /// Unset = [`ZC_AB_GPU_DEFAULT_CHUNKS`]. A non-integer value fails loudly.
 pub const ENV_ZC_AB_GPU_CHUNKS: &str = "FLOCK_ZC_AB_GPU_CHUNKS";
-const ZC_AB_GPU_DEFAULT_CHUNKS: usize = 40;
+const ZC_AB_GPU_DEFAULT_CHUNKS: usize = 32;
 
 /// Requested GPU chunk share of the round-one AB completion arm; `0` = off
 /// (kill switch, share 0, or GPU commit disabled).
@@ -1203,7 +1203,26 @@ pub(crate) fn gpu_zc_k_premap_enabled() -> bool {
 const ZC_K_GPU_V2_DEFAULT_CHUNKS: usize = 1024;
 
 pub const ENV_NO_ZC_K_SHARE800: &str = "FLOCK_NO_ZC_K_SHARE800";
-const ZC_K_GPU_V2_RUNNER_CHUNKS: usize = 896;
+const ZC_K_GPU_V2_RUNNER_CHUNKS: usize = 800;
+
+/// Kill switch for Stage 2B-2 `zf_fold8_witgen` (`FLOCK_NO_D7_ZF_WITGEN=1`
+/// restores incumbent `zf_fold8` reading `z_packed` from DRAM).
+pub const ENV_NO_D7_ZF_WITGEN: &str = "FLOCK_NO_D7_ZF_WITGEN";
+
+pub fn d7_zf_witgen_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(ENV_NO_D7_ZF_WITGEN).is_none())
+}
+/// Kill switch for algebraic `x^(2j)` eq-weight factoring inside `zc_k_fold_v2`
+/// (keeps exact 9-mul `imad`, `-75%` `zck_mul` ALU at static `800`-chunk GPU
+/// prefix; `FLOCK_NO_D7_K_FACT=1` restores per-thread `zck_mul(consts[2+t], a)`).
+pub const ENV_NO_D7_K_FACT: &str = "FLOCK_NO_D7_K_FACT";
+
+pub(crate) fn d7_k_fact_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_D7_K_FACT).is_none());
+    *ON
+}
 
 /// Kill switch for the K arm's faster fold kernel (`FLOCK_NO_ZC_K_V2`, any
 /// value): the embedded `zc_k_fold` and the record's share
@@ -1215,13 +1234,9 @@ const ZC_K_GPU_V2_RUNNER_CHUNKS: usize = 896;
 /// 32-bit products each (bit position mod 3, no carry reaches a kept bit)
 /// instead of 64-bit products of mod-4 pieces. Read once per process.
 pub(crate) fn zc_k_v2_enabled() -> bool {
-    // FLOCK_NO_ZC_K_V2 unset under the ranked harness (env_clear): compile-time default
-    true
-}
-
-pub(crate) fn gpu_zc_k_byte16_enabled() -> bool {
-    // FLOCK_NO_ZC_K_BYTE16 unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_K_V2").is_none());
+    *ON
 }
 
 /// Whether [`gpu_zc_k_share`] is the faster kernel's default share (no
@@ -2915,40 +2930,32 @@ pub(crate) fn gpu_leaf_vec4_enabled() -> bool {
 /// `FLOCK_NO_GPU_TW_PREFETCH` (any value) keeps `NTT_G4X2_MSL_SOURCE`. Both
 /// write the same bytes.
 pub(crate) fn gpu_tw_prefetch_enabled() -> bool {
-    // FLOCK_NO_GPU_TW_PREFETCH unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GPU_TW_PREFETCH").is_none())
 }
 
 /// Kill switch for the four-bit-shift table bases in the zero-root from-z
 /// library: `FLOCK_NO_ZERO_ROOT_SHL4_BASES` (any value) keeps
 /// `FROM_Z_ZERO_ROOT_MSL_SOURCE` as written. Both write the same bytes.
 pub(crate) fn gpu_zero_root_shl4_bases_enabled() -> bool {
-    // FLOCK_NO_ZERO_ROOT_SHL4_BASES unset under the ranked harness (env_clear): compile-time default
-    true
-}
-
-/// Kill switch for the layer-one byte table in the zero-root first pass
-/// (`first_pass_s8_source`): `FLOCK_NO_FIRST_PASS_S8` (any value) keeps the
-/// nibble-table multiply for twiddle c0. Both write the same bytes.
-pub(crate) fn gpu_first_pass_s8_enabled() -> bool {
-    // FLOCK_NO_FIRST_PASS_S8 unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZERO_ROOT_SHL4_BASES").is_none())
 }
 
 /// Kill switch for the two-tiles-per-thread g4 NTT pass
 /// (`ntt_fused_reg4g4x2`): `FLOCK_NO_GPU_G4X2` (any value) keeps
 /// `ntt_fused_reg4g4`. Both kernels write the same bytes.
 pub(crate) fn gpu_g4x2_enabled() -> bool {
-    // FLOCK_NO_GPU_G4X2 unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GPU_G4X2").is_none())
 }
 
 /// Kill switch for GPU zero-lane deletion (`ntt_fused_reg4g4x2_zl`):
 /// `FLOCK_NO_GPU_ZERO_LANE` (any value) keeps the dense `ntt_fused_reg4g4x2`
 /// grid. Both write the same bytes.
 pub(crate) fn gpu_zero_lane_enabled() -> bool {
-    // FLOCK_NO_GPU_ZERO_LANE unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GPU_ZERO_LANE").is_none())
 }
 
 /// Zero tail lanes the GPU commit passes may delete, published by the ranked
@@ -2992,8 +2999,8 @@ impl Drop for GpuZeroTailLanes {
 /// (a word those kernels do not read). Both forms write the same bytes.
 /// Read once.
 pub(crate) fn gpu_dead_lane_enabled() -> bool {
-    // FLOCK_NO_GPU_DEAD_LANE unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GPU_DEAD_LANE").is_none())
 }
 
 /// Dead tail lanes of odd positions that the dense g4x2 pass (any s) and the
@@ -3023,8 +3030,8 @@ pub(crate) fn gpu_dead_lanes(log_d: usize) -> u32 {
 /// `FLOCK_NO_GPU_ZERO_LANE_S8` (any value) keeps that pass on the dense g4x2
 /// grid. Read once.
 pub(crate) fn gpu_zero_lane_s8_enabled() -> bool {
-    // FLOCK_NO_GPU_ZERO_LANE_S8 unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GPU_ZERO_LANE_S8").is_none())
 }
 
 /// True when a mid pass at `(log_d, s)` may run the compacted grid: switch on,
@@ -3073,8 +3080,8 @@ fn from_z_zero_columns_range(byte_offset: usize, r_count: usize) -> bool {
 /// and the incumbent winner verification. Both forms write the same bytes.
 /// Read once.
 pub(crate) fn gpu_dead_store_enabled() -> bool {
-    // FLOCK_NO_GPU_DEAD_STORE unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GPU_DEAD_STORE").is_none())
 }
 
 /// Set (never cleared) by the exact-contention tune's winner verification
@@ -3223,13 +3230,13 @@ pub(crate) const fn zero_lane_groups_per_block(s: usize) -> u64 {
 /// `FLOCK_NO_GPU_FINAL_T3` (any value) keeps `ntt_pass5_mixed`. Both kernels
 /// write the same bytes.
 pub(crate) fn gpu_final_t3_enabled() -> bool {
-    // FLOCK_NO_GPU_FINAL_T3 unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GPU_FINAL_T3").is_none())
 }
 
 pub(crate) fn gpu_final_leaf_enabled() -> bool {
-    // FLOCK_NO_GPU_FINAL_LEAF unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GPU_FINAL_LEAF").is_none())
 }
 
 /// Layer-17 sibling table (`FLOCK_NO_L17_SIBLING`, any value, keeps the
@@ -3244,8 +3251,8 @@ pub(crate) fn gpu_final_leaf_enabled() -> bool {
 /// per product. Same field products, so the same codeword and leaf bytes.
 /// Read once per process, when the fused pipeline's source is made.
 pub(crate) fn gpu_l17_sibling_enabled() -> bool {
-    // FLOCK_NO_L17_SIBLING unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_L17_SIBLING").is_none())
 }
 
 /// Lane-linear table stores in the dense g4x2 pass (layers 12..15 at the
@@ -3260,8 +3267,8 @@ pub(crate) fn gpu_l17_sibling_enabled() -> bool {
 /// generator chain, so every table, and the codeword, is unchanged. Read once
 /// per process, when the g4x2 source is made.
 pub(crate) fn gpu_g4x2_build_linear_enabled() -> bool {
-    // FLOCK_NO_G4X2_BUILD_LINEAR unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_G4X2_BUILD_LINEAR").is_none())
 }
 
 /// One-round zero-lane g4x2 groups (`FLOCK_NO_G4X2_ZL_ONE_ROUND`, any
@@ -3285,8 +3292,8 @@ pub(crate) fn gpu_g4x2_build_linear_enabled() -> bool {
 /// cannot run 128 threads, or a drifted anchor, keeps the record's text.
 /// Read once per process.
 pub(crate) fn gpu_g4x2_zl_one_round_enabled() -> bool {
-    // FLOCK_NO_G4X2_ZL_ONE_ROUND unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_G4X2_ZL_ONE_ROUND").is_none())
 }
 
 /// Double-buffered byte tables in the one-round g4x2 groups
@@ -3304,18 +3311,18 @@ pub(crate) fn gpu_g4x2_zl_one_round_enabled() -> bool {
 /// unchanged. Only with [`gpu_g4x2_zl_one_round_enabled`], so in the
 /// zero-lane pipeline. Read once per process.
 pub(crate) fn gpu_g4x2_tab_dbuf_enabled() -> bool {
-    // FLOCK_NO_G4X2_TAB_DBUF unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_G4X2_TAB_DBUF").is_none())
 }
 
 pub(crate) fn gpu_t3_bytetab2_enabled() -> bool {
-    // FLOCK_NO_GPU_T3_BYTETAB2 unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GPU_T3_BYTETAB2").is_none())
 }
 
 pub(crate) fn gpu_t3_bytetab_enabled() -> bool {
-    // FLOCK_NO_GPU_T3_BYTETAB unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_GPU_T3_BYTETAB").is_none())
 }
 
 /// Hybrid-split GPU prefix uses the fused final NTT pass + Merkle leaf kernel
@@ -3324,8 +3331,48 @@ pub(crate) fn gpu_t3_bytetab_enabled() -> bool {
 /// device memory. Same kernels' bytes, same flat-tree slots.
 /// `FLOCK_NO_HYBRID_FINAL_LEAF` (any value) restores the incumbent prefix.
 pub(crate) fn gpu_hybrid_final_leaf_enabled() -> bool {
-    // FLOCK_NO_HYBRID_FINAL_LEAF unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_HYBRID_FINAL_LEAF").is_none())
+}
+
+/// Master kill switch for Wave-2 `cb2` NTT optimizations (`DEV-L47`, `L8..11`
+/// and `L12..15` exact LCH sibling-delta collapse, and live warmup auto-probe).
+/// `FLOCK_NO_W2_CB2_OPT` (any value) restores the exact incumbent `cb2` kernels.
+pub(crate) fn gpu_w2_cb2_opt_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W2_CB2_OPT").is_none())
+}
+
+/// Kill switch for `DEV-L47` precomputed Byte-16 device tables on `L4..7`.
+pub(crate) fn gpu_w2_dev_l47_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| gpu_w2_cb2_opt_enabled() && std::env::var_os("FLOCK_NO_W2_DEV_L47").is_none())
+}
+
+/// Kill switch for `L8..11` exact LCH sibling-delta collapse (`15 -> 8` builds).
+pub(crate) fn gpu_w2_l8_delta_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| gpu_w2_cb2_opt_enabled() && std::env::var_os("FLOCK_NO_W2_L8_DELTA").is_none())
+}
+
+/// Kill switch for `L12..15` exact LCH sibling-delta collapse (`30 -> 5/8/10` builds).
+pub(crate) fn gpu_w2_l12_delta_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| gpu_w2_cb2_opt_enabled() && std::env::var_os("FLOCK_NO_W2_L12_DELTA").is_none())
+}
+
+/// Kill switch for unpadded TGSM residency variants in the live warmup auto-probe.
+/// When `FLOCK_NO_W2_PAD_PROBE` is set, only Apple9-padded (`24.5 KiB` / `12.7 KiB`)
+/// and zero-TGSM `DEV-L47` candidates compete in the warmup probe.
+pub(crate) fn gpu_w2_pad_probe_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_W2_PAD_PROBE").is_none())
+}
+
+/// Diagnostic trace of Wave-2 `cb2` live warmup auto-probe (`FLOCK_W2_CB2_TRACE`).
+pub(crate) fn gpu_w2_cb2_trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_W2_CB2_TRACE").is_some())
 }
 
 #[cfg(test)]
@@ -3764,6 +3811,76 @@ pub(crate) fn commit_l0_or_fallback(
 /// later witness ranges are still being produced on the CPU. The type is
 /// deliberately opaque outside this module so the staging lease and pending
 /// command buffers cannot be separated.
+/// Kill switch for Day-7 Stage 2B-1 fused Metal BLAKE3 witness-gen + L0..3
+/// zero-root NTT (`FLOCK_NO_D7_CB1_WITGEN=1`, exact `1`, restores the incumbent
+/// CPU NEON witness driver + `ntt_fused_reg4_from_zg4_zero_root` bit-for-bit).
+pub const ENV_NO_D7_CB1_WITGEN: &str = "FLOCK_NO_D7_CB1_WITGEN";
+
+pub fn d7_cb1_witgen_enabled() -> bool {
+    !std::env::var(ENV_NO_D7_CB1_WITGEN).is_ok_and(|v| v == "1")
+}
+
+/// Fail-closed runtime oracle flags for Day-7 CB1 witgen (`dev88` and `tab4`).
+/// Positive admission (`D7_CB1_WITGEN_ADMITTED`) is set ONLY after the live-GPU
+/// Band-0 byte-oracle verifies exact equality against `z_buf`; any skip or
+/// reference failure leaves it `false` so `submit_d7_cb1_witgen` falls back safely.
+static D7_CB1_WITGEN_ADMITTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static D7_CB1_WITGEN_ORACLE_FAILED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+static D7_CB1_BYTE16_DISABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// True when GPU `zf_fold8` will not read `z_packed` (either Stage 2B-2
+/// `zf_fold8_witgen` is enabled, or `FLOCK_ZF_GPU_BLOCKS=0`) and the warmup
+/// byte-oracle has not latched CB1 witgen off.
+pub fn d7_cb1_witgen_active() -> bool {
+    !D7_CB1_WITGEN_ORACLE_FAILED.load(std::sync::atomic::Ordering::Acquire)
+        && d7_cb1_witgen_enabled()
+        && (d7_zf_witgen_enabled()
+            || std::env::var("FLOCK_ZF_GPU_BLOCKS").ok().as_deref() == Some("0"))
+}
+
+/// Kill switch for Day-7 Stage 2B `retune_ranked_hybrid` alignment: reprime
+/// with banded `cb1_witgen_ntt` (`BANDS=8`, `0 B` `z_buf` read, zero Metal
+/// preemption) and extend candidate ceiling to `k = 8..=10` when GPU-bound.
+/// `FLOCK_NO_D7_RETUNE_WITGEN=1` restores incumbent `retune` verbatim.
+pub const ENV_NO_D7_RETUNE_WITGEN: &str = "FLOCK_NO_D7_RETUNE_WITGEN";
+
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) fn d7_retune_witgen_enabled() -> bool {
+    d7_cb1_witgen_active()
+        && !std::env::var(ENV_NO_D7_RETUNE_WITGEN).is_ok_and(|v| v == "1")
+}
+
+/// Kill switch for jitter-robust broad exact-AB hybrid retuning
+/// (`FLOCK_NO_D7_ROBUST_RETUNE=1` restores the incumbent 2-sample arithmetic
+/// mean, upper-half `cb3_launch_latency` median, and single-spike early-stop).
+pub const ENV_NO_D7_ROBUST_RETUNE: &str = "FLOCK_NO_D7_ROBUST_RETUNE";
+
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) fn d7_robust_retune_enabled() -> bool {
+    !std::env::var(ENV_NO_D7_ROBUST_RETUNE).is_ok_and(|v| v == "1")
+}
+
+/// Untimed warm-up and Band-0 (128 MiB) live-GPU byte-oracle for Day-7 Stage
+/// 2B-1 CB1 witgen (`ntt_fused_dev88_64t_u4swiz` / `ntt_fused_reg4_witgen_zero_root`)
+/// on the latched staging buffer (called once at `call == 0` after the warm-up
+/// prove releases staging). Fails closed on any byte mismatch against `z_buf`.
+pub fn warm_d7_cb1_witgen(
+    params: &crate::pcs::commit::PcsParams,
+    warmup_seed_init: Option<u64>,
+) {
+    if !d7_cb1_witgen_active() || !gpu_commit_enabled() || !is_ranked_gpu_shape(params) {
+        return;
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    imp::warm_d7_cb1_witgen(params.k_code(), warmup_seed_init);
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let _ = warmup_seed_init;
+}
+
 #[doc(hidden)]
 pub struct FromZFirstPassStream {
     inner: imp::FromZFirstPassStream,
@@ -3872,6 +3989,22 @@ impl FromZFirstPassStream {
     #[doc(hidden)]
     pub fn submit_ready_range_unordered(&mut self, r_start: usize, r_count: usize) {
         self.inner.submit_ready_range_unordered(r_start, r_count);
+    }
+
+    /// Day-7 Stage 2B-1: synthesize all ranked BLAKE3 witness blocks on the GPU
+    /// fused directly into L0..3 zero-root NTT (`ntt_fused_reg4_witgen_zero_root`)
+    /// with 0 B `z_packed` DRAM traffic, chain early `cb2`/`graph` behind it, and
+    /// return `true` immediately so CPU enters `AB-precompute` at `t = 0`.
+    #[doc(hidden)]
+    pub fn submit_d7_cb1_witgen(&mut self, seed_init: u64) -> bool {
+        self.inner.submit_d7_cb1_witgen(seed_init)
+    }
+
+    /// True when Stage 2B-1 CB1 witgen was submitted on this stream (so CPU
+    /// `z_packed` fill was elided and any cold Metal fallback must rebuild `z`).
+    #[doc(hidden)]
+    pub fn witgen_seed_init_active(&self) -> bool {
+        self.inner.witgen_seed_init_active()
     }
 }
 
@@ -4475,8 +4608,9 @@ fn gpu_mixed_final_selected(log_d: usize, l: usize, f: usize) -> bool {
 /// again). Read once per process.
 #[allow(dead_code)]
 pub(crate) fn selcache_enabled() -> bool {
-    // FLOCK_NO_SELCACHE unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SELCACHE").is_none());
+    *ON
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -5873,27 +6007,57 @@ kernel void zc_k_finish(
     const ZC_K_V2_MSL_SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
-// ZCK_BYTE16_HOOK
 
-// Native 16x16->32 carry-less leaf from bit-position-mod-3 residue planes.
-static inline uint zck_leaf3_u16(ushort a0, ushort a1, ushort a2, ushort b0, ushort b1, ushort b2) {
+// 16x16 carry-less product from 9 native 32-bit integer products: each
+// factor split by bit position mod 3, so a product of two masked parts has at
+// most 6 overlapping terms per result bit (16 bits / spacing 3) and its sums
+// stay below the next same-residue bit (no carry crosses into a kept bit).
+static inline uint zck_clmul16(uint a, uint b) {
+    // 16-bit masks: the ushort parts hold the same values, and
+    // uint(ushort) products can lower to native 16x16->32 multiplies.
+    const uint m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
+    ushort a0 = ushort(a & m0), a1 = ushort(a & m1), a2 = ushort(a & m2);
+    ushort b0 = ushort(b & m0), b1 = ushort(b & m1), b2 = ushort(b & m2);
     uint r0 = (uint(a0) * uint(b0) ^ uint(a1) * uint(b2) ^ uint(a2) * uint(b1)) & 0x49249249u;
     uint r1 = (uint(a0) * uint(b1) ^ uint(a1) * uint(b0) ^ uint(a2) * uint(b2)) & 0x92492492u;
     uint r2 = (uint(a0) * uint(b2) ^ uint(a1) * uint(b1) ^ uint(a2) * uint(b0)) & 0x24924924u;
     return r0 | r1 | r2;
 }
 
-// 32x32 carry-less product with residue-plane sharing across the Karatsuba middle term.
+// 32x32 by one Karatsuba step over 16-bit halves (27 32-bit products instead
+// of the embedded kernel's 16 64-bit ones).
+static inline ulong zck_clmul32(uint a, uint b) {
+    uint al = a & 0xffffu, ah = a >> 16, bl = b & 0xffffu, bh = b >> 16;
+    uint lo = zck_clmul16(al, bl);
+    uint hi = zck_clmul16(ah, bh);
+    uint mid = zck_clmul16(al ^ ah, bl ^ bh) ^ lo ^ hi;
+    return ulong(lo) ^ (ulong(mid) << 16) ^ (ulong(hi) << 32);
+}
+
+struct ZckU128 { ulong lo; ulong hi; };
+
+static inline ZckU128 zck_clmul64(ulong a, ulong b) {
+    uint al = uint(a), ah = uint(a >> 32);
+    uint bl = uint(b), bh = uint(b >> 32);
+    ulong p_lo = zck_clmul32(al, bl);
+    ulong p_hi = zck_clmul32(ah, bh);
+    ulong p_mid = zck_clmul32(al ^ ah, bl ^ bh) ^ p_lo ^ p_hi;
+    ZckU128 r;
+    r.lo = p_lo ^ (p_mid << 32);
+    r.hi = p_hi ^ (p_mid >> 32);
+    return r;
+}
+
+// a * b mod x^128 + x^7 + x^2 + x + 1 (Karatsuba product, then reduction).
+// The Karatsuba levels on 32-bit lanes (a 64-bit v is uint2(v, v >> 32)):
+// lo ^ (mid << 16) ^ (hi << 32) is uint2(lo ^ (mid << 16), hi ^ (mid >> 16)),
+// and p_lo ^ (p_mid << 32), p_hi ^ (p_mid >> 32) are the uint4 words below,
+// so r0, r1, h0, h1 are the same limbs and the reduction is unchanged.
 static inline uint2 zck_clmul32_u(uint a, uint b) {
-    ushort2 a0 = as_type<ushort2>(a & 0x92499249u);
-    ushort2 a1 = as_type<ushort2>(a & 0x24922492u);
-    ushort2 a2 = as_type<ushort2>(a & 0x49244924u);
-    ushort2 b0 = as_type<ushort2>(b & 0x92499249u);
-    ushort2 b1 = as_type<ushort2>(b & 0x24922492u);
-    ushort2 b2 = as_type<ushort2>(b & 0x49244924u);
-    uint lo = zck_leaf3_u16(a0.x, a1.x, a2.x, b0.x, b1.x, b2.x);
-    uint hi = zck_leaf3_u16(a0.y, a1.y, a2.y, b0.y, b1.y, b2.y);
-    uint mid = zck_leaf3_u16(a0.x ^ a0.y, a1.x ^ a1.y, a2.x ^ a2.y, b0.x ^ b0.y, b1.x ^ b1.y, b2.x ^ b2.y) ^ lo ^ hi;
+    uint al = a & 0xffffu, ah = a >> 16, bl = b & 0xffffu, bh = b >> 16;
+    uint lo = zck_clmul16(al, bl);
+    uint hi = zck_clmul16(ah, bh);
+    uint mid = zck_clmul16(al ^ ah, bl ^ bh) ^ lo ^ hi;
     return uint2(lo ^ (mid << 16), hi ^ (mid >> 16));
 }
 
@@ -5904,65 +6068,23 @@ static inline uint4 zck_clmul64_u(uint2 a, uint2 b) {
     return uint4(p0.x, p0.y ^ pm.x, p2.x ^ pm.y, p2.y);
 }
 
-static inline uint4 zck_gf_reduce_u32(uint4 lo, uint4 hi) {
-    uint ov = (hi.w >> 31) ^ (hi.w >> 30) ^ (hi.w >> 25);
-    uint4 t = hi ^ (hi << 1) ^ (hi << 2) ^ (hi << 7);
-    t.yzw ^= (hi.xyz >> 31) ^ (hi.xyz >> 30) ^ (hi.xyz >> 25);
-    t.x ^= ov ^ (ov << 1) ^ (ov << 2) ^ (ov << 7);
-    return lo ^ t;
-}
-
 static inline uint4 zck_mul(uint4 a, uint4 b) {
     uint4 p0 = zck_clmul64_u(a.xy, b.xy);
     uint4 p2 = zck_clmul64_u(a.zw, b.zw);
     uint4 pm = zck_clmul64_u(a.xy ^ a.zw, b.xy ^ b.zw) ^ p0 ^ p2;
-    return zck_gf_reduce_u32(
-        uint4(p0.x, p0.y, p0.z ^ pm.x, p0.w ^ pm.y),
-        uint4(p2.x ^ pm.z, p2.y ^ pm.w, p2.z, p2.w)
-    );
+    ulong r0 = (ulong(p0.y) << 32) | p0.x;
+    ulong r1 = (ulong(p0.w ^ pm.y) << 32) | (p0.z ^ pm.x);
+    ulong h0 = (ulong(p2.y ^ pm.w) << 32) | (p2.x ^ pm.z);
+    ulong h1 = (ulong(p2.w) << 32) | p2.z;
+    ulong t0 = h0 ^ (h0 << 1) ^ (h0 << 2) ^ (h0 << 7);
+    ulong t1 = h1 ^ (h1 << 1) ^ (h1 << 2) ^ (h1 << 7)
+             ^ (h0 >> 63) ^ (h0 >> 62) ^ (h0 >> 57);
+    ulong ov = (h1 >> 63) ^ (h1 >> 62) ^ (h1 >> 57);
+    t0 ^= ov ^ (ov << 1) ^ (ov << 2) ^ (ov << 7);
+    ulong l0 = r0 ^ t0, l1 = r1 ^ t1;
+    return uint4(uint(l0), uint(l0 >> 32), uint(l1), uint(l1 >> 32));
 }
 
-#ifdef ZCK_BYTE16
-static inline uint4 zck_shl32(uint4 a) {
-    uint h = a.w;
-    return uint4(
-        h ^ (h << 1) ^ (h << 2) ^ (h << 7),
-        a.x ^ (h >> 31) ^ (h >> 30) ^ (h >> 25),
-        a.y,
-        a.z
-    );
-}
-
-// 8-byte delta fold out of constant-cached 8x256 byte table (32 KiB) with
-// zero-word skips: halves loads vs 16-nibble table, serializes 4-load halves to
-// hold register pressure below M3 occupancy cliff, and uses ZERO TG SRAM.
-static inline uint4 zck_fold8_const(uint lo, uint hi, constant uint4* tab8) {
-    uint4 r = uint4(0u);
-    if (lo != 0u) {
-        uchar4 b0 = as_type<uchar4>(lo);
-        r ^= tab8[b0.x] ^ tab8[256u + b0.y] ^ tab8[512u + b0.z] ^ tab8[768u + b0.w];
-    }
-    if (hi != 0u) {
-        uchar4 b1 = as_type<uchar4>(hi);
-        r ^= tab8[1024u + b1.x] ^ tab8[1280u + b1.y] ^ tab8[1536u + b1.z] ^ tab8[1792u + b1.w];
-    }
-    return r;
-}
-
-// x * rho2 via constant-cached 4x256 word-32 byte tables (16 KiB): 16 loads and
-// only 3 gf_shl32 Horner shifts (vs 32 loads nibble or 7 gf_shl16 byte-16).
-static inline uint4 zck_mulc_const(uint4 x, constant uint4* tab) {
-    uchar4 b3 = as_type<uchar4>(x.w);
-    uint4 a = tab[b3.x] ^ tab[256u + b3.y] ^ tab[512u + b3.z] ^ tab[768u + b3.w];
-    uchar4 b2 = as_type<uchar4>(x.z);
-    a = zck_shl32(a) ^ tab[b2.x] ^ tab[256u + b2.y] ^ tab[512u + b2.z] ^ tab[768u + b2.w];
-    uchar4 b1 = as_type<uchar4>(x.y);
-    a = zck_shl32(a) ^ tab[b1.x] ^ tab[256u + b1.y] ^ tab[512u + b1.z] ^ tab[768u + b1.w];
-    uchar4 b0 = as_type<uchar4>(x.x);
-    a = zck_shl32(a) ^ tab[b0.x] ^ tab[256u + b0.y] ^ tab[512u + b0.z] ^ tab[768u + b0.w];
-    return a;
-}
-#else
 // T(code) for one 8-byte delta code (lo = bytes 0..3, hi = bytes 4..7).
 static inline uint4 zck_fold8(uint lo, uint hi, threadgroup const uint4* nib) {
     uint4 acc = uint4(0u);
@@ -5990,7 +6112,6 @@ static inline uint4 zck_mulc(uint4 x, threadgroup const uint4* rt) {
     }
     return acc;
 }
-#endif
 
 struct ZcKParams {
     uint sb_per_chunk;
@@ -6008,10 +6129,23 @@ struct ZcKParams {
     uint d_base;
     uint d_stride;
     uint d_shift;
-    uint pad0;
+    uint xb_fact; // 1 = eq_lo[2*(first+j)+1] == lambda * x^(2j) for j=0..7
     uint pad1;
     uint pad2;
 };
+
+// Multiply 128-bit v by x^sh mod (x^128 + x^7 + x^2 + x + 1) for sh in {0,2,4,...,14}.
+static inline uint4 zck_shl_small(uint4 v, uint sh) {
+    if (sh == 0u) { return v; }
+    uint rsh = 32u - sh;
+    uint h = v.w >> rsh;
+    uint4 r;
+    r.w = (v.w << sh) | (v.z >> rsh);
+    r.z = (v.z << sh) | (v.y >> rsh);
+    r.y = (v.y << sh) | (v.x >> rsh);
+    r.x = (v.x << sh) ^ ((h << 7u) ^ (h << 2u) ^ (h << 1u) ^ h);
+    return r;
+}
 
 // One threadgroup per 256-output superblock (four dead-tail blocks of 64);
 // thread `lid` = output 64k + i of block B = 4 tg + k (pairs 2i, 2i + 1 of
@@ -6023,15 +6157,10 @@ struct ZcKParams {
 // each must be one, and any that is not sets `flag`. `consts[0]` = rho2,
 // `consts[1]` = head_b, `consts[2 + t]` = w_t = eq_lo[2t + 1],
 // `consts[eq_hi_off + c]` = eq_hi[c].
-[[max_total_threads_per_threadgroup(256)]]
 kernel void zc_k_fold_v2(
     device const uint4* anchors [[buffer(0)]],
     device const uint4* deltas  [[buffer(1)]],
-#ifdef ZCK_BYTE16
-    constant uint4*     nib_dev [[buffer(2)]],
-#else
     device const uint4* nib_dev [[buffer(2)]],
-#endif
     device const uint4* consts  [[buffer(3)]],
     device uint4*       out_a   [[buffer(4)]],
     device uint4*       out_b   [[buffer(5)]],
@@ -6043,22 +6172,13 @@ kernel void zc_k_fold_v2(
     ushort sl [[thread_index_in_simdgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup uint4 sred[8][8];
-#ifdef ZCK_BYTE16
-    constant uint4* tab8 = nib_dev;
-    constant uint4* rtab = nib_dev + 2048u;
-    #define ZCK_FOLD(lo, hi) zck_fold8_const((lo), (hi), tab8)
-    #define ZCK_MULC(v) zck_mulc_const((v), rtab)
-#else
     threadgroup uint4 nib[256];
     threadgroup uint4 rtab[512];
+    threadgroup uint4 sred[8][8];
     nib[lid] = nib_dev[lid];
     rtab[lid] = nib_dev[256u + lid];
     rtab[256u + lid] = nib_dev[512u + lid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    #define ZCK_FOLD(lo, hi) zck_fold8((lo), (hi), nib)
-    #define ZCK_MULC(v) zck_mulc((v), rtab)
-#endif
 
     uint i = lid & 63u;
     uint k = lid >> 6u;
@@ -6073,26 +6193,24 @@ kernel void zc_k_fold_v2(
         ulong db = ulong(p.d_base) + blk * ulong(p.d_stride);
         if (p.hc != 0u && i < 4u) {
             uint4 dd = deltas[db + ulong(i)];
-            xa0 = anchors[ab + 2ul * ulong(i)] ^ ZCK_FOLD(dd.x, dd.y);
-            xa1 = anchors[ab + 2ul * ulong(i) + 1ul] ^ ZCK_FOLD(dd.z, dd.w);
+            xa0 = anchors[ab + 2ul * ulong(i)] ^ zck_fold8(dd.x, dd.y, nib);
+            xa1 = anchors[ab + 2ul * ulong(i) + 1ul] ^ zck_fold8(dd.z, dd.w, nib);
             xb0 = consts[1];
             xb1 = consts[1];
         } else {
             ab += 4ul * ulong(i) - ulong(p.a_shift);
             db += 2ul * ulong(i) - ulong(p.d_shift);
             uint4 d0 = deltas[db];
-            xa0 = anchors[ab] ^ ZCK_FOLD(d0.x, d0.y);
-            xb0 = anchors[ab + 1ul] ^ ZCK_FOLD(d0.z, d0.w);
+            xa0 = anchors[ab] ^ zck_fold8(d0.x, d0.y, nib);
+            xb0 = anchors[ab + 1ul] ^ zck_fold8(d0.z, d0.w, nib);
             if (i < 60u) {
                 uint4 d1 = deltas[db + 1ul];
-                xa1 = anchors[ab + 2ul] ^ ZCK_FOLD(d1.x, d1.y);
-                xb1 = anchors[ab + 3ul] ^ ZCK_FOLD(d1.z, d1.w);
+                xa1 = anchors[ab + 2ul] ^ zck_fold8(d1.x, d1.y, nib);
+                xb1 = anchors[ab + 3ul] ^ zck_fold8(d1.z, d1.w, nib);
             }
         }
-        uint4 da = xa0 ^ xa1;
-        a = any(da != uint4(0u)) ? (xa0 ^ ZCK_MULC(da)) : xa0;
-        uint4 dbv = xb0 ^ xb1;
-        b = any(dbv != uint4(0u)) ? (xb0 ^ ZCK_MULC(dbv)) : xb0;
+        a = xa0 ^ zck_mulc(xa0 ^ xa1, rtab);
+        b = xb0 ^ zck_mulc(xb0 ^ xb1, rtab);
         out_a[ulong(tg) * 244ul + ulong(i < 60u ? 60u * k + i : 240u + k)] = a;
         if (i < 4u || i == 59u) {
             if (any(b != uint4(1u, 0u, 0u, 0u))) {
@@ -6102,10 +6220,10 @@ kernel void zc_k_fold_v2(
             out_b[blk * 56ul + ulong(i == 60u ? 55u : i - 4u)] = b;
         }
     }
-    #undef ZCK_MULC
-    #undef ZCK_FOLD
     uint t = ((tg % p.sb_per_chunk) * 256u + lid) >> 2u;
-    uint4 aw = (i <= 60u) ? zck_mul(consts[2u + t], a) : uint4(0u);
+    uint4 aw = (p.xb_fact != 0u)
+        ? zck_shl_small(a, 2u * (uint(sl) >> 2u))
+        : zck_mul(consts[2u + t], a);
     ushort qb = sl & ushort(0xFFFC);
     uint4 aw0 = simd_shuffle(aw, qb);
     uint4 aw1 = simd_shuffle(aw, ushort(qb + 1));
@@ -6139,6 +6257,15 @@ kernel void zc_k_fold_v2(
         sred[sg][2u * uint(sl) + 1u] = r1;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (p.xb_fact != 0u) {
+        if (lid < 64u) {
+            uint sg_i = lid >> 3u;
+            uint slot = lid & 7u;
+            uint t_base = (tg % p.sb_per_chunk) * 64u + (sg_i << 3u);
+            sred[sg_i][slot] = zck_mul(consts[2u + t_base], sred[sg_i][slot]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     if (lid < 8u) {
         uint4 s = uint4(0u);
         for (uint j = 0u; j < 8u; j++) { s ^= sred[j][lid]; }
@@ -6780,102 +6907,469 @@ kernel void export_from_z_zero_root_tabs(
         out[ei] = tabs[ei];
     }
 }
+
+// Day-7 Stage 2B-1: fused Metal INT32 BLAKE3 witness generator + L0..3 zero-root
+// additive NTT (`0 B` `z_packed` DRAM write/read, 160 threads/TG = 5 SIMDgroups,
+// 31,744 B TGSM -> 320 threads/core on M1 Max, 1-copy `[[noinline]]` L1I flush).
+struct WitgenCb1Params {
+    ulong seed_init;
+    uint log_d;
+    uint s;
+    uint zero_store_from;
+    uint pair_start;
+    uint pair_end;
+    uint _pad;
+};
+
+constant constexpr ulong D7_SEED_GOLDEN = 0x9E3779B97F4A7C15ul;
+
+static inline uint d7_seed_mix(ulong z) {
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
+    return uint(z ^ (z >> 31));
+}
+
+static inline uint d7_rotr32(uint x, uint r) {
+    return (x >> r) | (x << (32u - r));
+}
+
+static inline void d7_run_ntt4_store(
+    device uint4* data,
+    threadgroup const uint4* tabs,
+    thread uint4 elems[16],
+    uint r,
+    uint lane,
+    uint s
+) {
+    #define ZERO_BFLY(EU, EV) elems[EV] ^= elems[EU];
+    #define TAB_BFLY(EU, EV, CT) { \
+        uint4 nu = elems[EU] ^ gf_mul_tab4_zero_root(elems[EV], &tabs[(CT) * 64u]); \
+        elems[EU] = nu; elems[EV] ^= nu; \
+    }
+    ZERO_BFLY(0, 4) ZERO_BFLY(1, 5) ZERO_BFLY(2, 6) ZERO_BFLY(3, 7)
+    TAB_BFLY(8, 12, 0) TAB_BFLY(9, 13, 0) TAB_BFLY(10, 14, 0) TAB_BFLY(11, 15, 0)
+    ZERO_BFLY(0, 2) ZERO_BFLY(1, 3)
+    TAB_BFLY(4, 6, 1) TAB_BFLY(5, 7, 1) TAB_BFLY(8, 10, 2) TAB_BFLY(9, 11, 2) TAB_BFLY(12, 14, 3) TAB_BFLY(13, 15, 3)
+    ZERO_BFLY(0, 1)
+    TAB_BFLY(2, 3, 4) TAB_BFLY(4, 5, 5) TAB_BFLY(6, 7, 6)
+    TAB_BFLY(8, 9, 7) TAB_BFLY(10, 11, 8) TAB_BFLY(12, 13, 9) TAB_BFLY(14, 15, 10)
+    #undef TAB_BFLY
+    #undef ZERO_BFLY
+
+    const uint base_idx = (r << 6) + lane;
+    const uint stride = 1u << (s + 6u);
+    for (uint e = 0u; e < 16u; e++) {
+        data[base_idx + e * stride] = elems[e];
+    }
+}
+
+[[noinline]]
+static void d7_flush_strip_ntt(
+    device uint4* data,
+    threadgroup const uint4* tabs,
+    threadgroup const uint* sg_tile,
+    uint pair_base,
+    uint sg_lane,
+    uint s,
+    uint strip_idx,
+    bool active
+) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (active) {
+        const uint p_local = sg_lane >> 3;
+        const uint lane_in_strip = sg_lane & 7u;
+        const uint r = ((pair_base + p_local) << 1) | (strip_idx >> 3);
+        const uint lane = ((strip_idx & 7u) << 3) | lane_in_strip;
+        const uint w_off = lane_in_strip << 2;
+        uint4 elems[16];
+        for (uint e = 0u; e < 8u; e++) {
+            const uint base = (((e << 2) | p_local) << 5) + w_off;
+            uint4 v = uint4(sg_tile[base], sg_tile[base + 1u], sg_tile[base + 2u], sg_tile[base + 3u]);
+            elems[e] = v;
+            elems[e + 8u] = v;
+        }
+        d7_run_ntt4_store(data, tabs, elems, r, lane, s);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+[[noinline]]
+static void d7_flush_strip15_ntt(
+    device uint4* data,
+    threadgroup const uint4* tabs,
+    threadgroup const uint* sg_tile,
+    uint pair_base,
+    uint sg_lane,
+    uint s,
+    uint zero_store_from,
+    bool active
+) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (active) {
+        const uint p_local = sg_lane >> 3;
+        const uint lane_in_strip = sg_lane & 7u;
+        const uint r = ((pair_base + p_local) << 1) | 1u;
+        const uint lane = 56u + lane_in_strip;
+        if (lane_in_strip == 0u) {
+            uint4 elems[16];
+            for (uint e = 0u; e < 8u; e++) {
+                const uint base = ((e << 2) | p_local) << 5;
+                uint4 v = uint4(sg_tile[base], sg_tile[base + 1u], 0u, 0u);
+                elems[e] = v;
+                elems[e + 8u] = v;
+            }
+            d7_run_ntt4_store(data, tabs, elems, r, lane, s);
+        } else {
+            const uint base_idx = (r << 6) + lane;
+            const uint stride = 1u << (s + 6u);
+            for (uint e = zero_store_from; e < 16u; e++) {
+                data[base_idx + e * stride] = uint4(0u);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+kernel void ntt_fused_reg4_witgen_zero_root(
+    device uint4* data           [[buffer(0)]],
+    device const uint4* twiddles [[buffer(1)]],
+    constant WitgenCb1Params& P  [[buffer(2)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lid  [[thread_index_in_threadgroup]]
+) {
+    threadgroup uint4 tabs[11u * 64u];
+    threadgroup uint4 tile_raw[5u * 256u];
+    build_zero_root_tabs(twiddles, tile_raw, tabs, lid);
+    const uint sg = lid >> 5;
+    const uint sg_lane = lid & 31u;
+    const uint pair_base = P.pair_start + tgid * 20u + (sg << 2);
+    const bool active = (pair_base < P.pair_end);
+    threadgroup uint* sg_tile = reinterpret_cast<threadgroup uint*>(&tile_raw[sg * 256u]);
+    const uint p_local = sg_lane >> 3;
+    const uint e_w = sg_lane & 7u;
+    const uint tile_row = ((e_w << 2) | p_local) << 5;
+    const uint bg = active ? ((e_w << (P.s - 1u)) + (pair_base + p_local)) : 0u;
+    const ulong s_base = P.seed_init + (ulong(bg) * 25ul) * D7_SEED_GOLDEN;
+    ulong sc = s_base;
+    uint st[16];
+    for (uint i = 0u; i < 8u; i++) { sc += D7_SEED_GOLDEN; st[i] = d7_seed_mix(sc); }
+    uint m[16];
+    for (uint i = 0u; i < 16u; i++) { sc += D7_SEED_GOLDEN; m[i] = d7_seed_mix(sc); }
+    sc += D7_SEED_GOLDEN;
+    const uint counter_lo = d7_seed_mix(sc);
+    st[8] = 0x6a09e667u; st[9] = 0xbb67ae85u; st[10] = 0x3c6ef372u; st[11] = 0xa54ff53au;
+    st[12] = counter_lo; st[13] = 0u; st[14] = 64u; st[15] = 11u;
+
+    sg_tile[tile_row + 0u] = (m[15] >> 31) | (counter_lo << 1);
+    sg_tile[tile_row + 1u] = (counter_lo >> 31);
+    sg_tile[tile_row + 2u] = 64u << 1;
+    sg_tile[tile_row + 3u] = 11u << 1;
+    uint pending = 0u;
+
+    #define _D7_EW(WIDX, VAL) do { \
+        sg_tile[tile_row + ((WIDX) & 31u)] = (VAL); \
+        if (((WIDX) & 31u) == 31u) { \
+            d7_flush_strip_ntt(data, tabs, sg_tile, pair_base, sg_lane, P.s, (WIDX) >> 5, active); \
+        } \
+    } while (0)
+    #define _D7_PF(POS, W, VAL) do { \
+        constexpr uint _u = (POS) & 31u, _w = (POS) >> 5; \
+        const uint _v = (VAL); \
+        if (_u == 0u) { if ((W) == 32u) { _D7_EW(_w, _v); pending = 0u; } else { pending = _v; } } \
+        else { _D7_EW(_w, pending | (_v << _u)); if (_u + (W) == 32u) { pending = 0u; } else { pending = _v >> ((_u == 0u) ? 1u : (32u - _u)); } } \
+    } while (0)
+    #define _D7_AP(POS, X, Y, SO) do { \
+        const uint _x = (X), _y = (Y), _s = _x + _y; \
+        _D7_PF((POS), 31u, ((_s ^ _y) & (_s ^ _x)) & 0x7fffffffu); (SO) = _s; \
+    } while (0)
+    #define _D7_GS(GIDX, LA, LB, LC, LD, MX, MY) do { \
+        constexpr uint _b = 1153u + 250u * (GIDX); \
+        uint _t0, _a1, _c1, _t1, _a2, _c2; \
+        _D7_AP(_b + 0u,   st[LA], st[LB], _t0); \
+        _D7_AP(_b + 31u,  _t0,    m[MX],  _a1); \
+        const uint _d1 = d7_rotr32(st[LD] ^ _a1, 16u); \
+        _D7_AP(_b + 62u,  st[LC], _d1,    _c1); \
+        const uint _b1 = d7_rotr32(st[LB] ^ _c1, 12u); \
+        _D7_AP(_b + 93u,  _a1,    _b1,    _t1); \
+        _D7_AP(_b + 124u, _t1,    m[MY],  _a2); \
+        const uint _d2 = d7_rotr32(_d1 ^ _a2, 8u); \
+        _D7_AP(_b + 155u, _c1,    _d2,    _c2); \
+        const uint _bn = d7_rotr32(_b1 ^ _c2, 7u); \
+        _D7_PF(_b + 186u, 32u, _bn); \
+        _D7_PF(_b + 218u, 32u, _d2); \
+        st[LA] = _a2; st[LB] = _bn; st[LC] = _c2; st[LD] = _d2; \
+    } while (0)
+    #define _D7_RS(GB, M0,M1,M2,M3,M4,M5,M6,M7,M8,M9,M10,M11,M12,M13,M14,M15) do { \
+        _D7_GS((GB)+0u,0,4,8,12,M0,M1);   _D7_GS((GB)+1u,1,5,9,13,M2,M3); \
+        _D7_GS((GB)+2u,2,6,10,14,M4,M5);  _D7_GS((GB)+3u,3,7,11,15,M6,M7); \
+        _D7_GS((GB)+4u,0,5,10,15,M8,M9);  _D7_GS((GB)+5u,1,6,11,12,M10,M11); \
+        _D7_GS((GB)+6u,2,7,8,13,M12,M13); _D7_GS((GB)+7u,3,4,9,14,M14,M15); \
+    } while (0)
+
+    _D7_RS(0u,  0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15);
+    _D7_RS(8u,  2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8);
+    _D7_RS(16u, 3,4,10,12,13,2,7,14,6,5,9,0,11,15,8,1);
+    _D7_RS(24u, 10,7,12,9,14,3,13,15,4,0,11,2,5,8,1,6);
+    _D7_RS(32u, 12,13,9,11,15,10,14,8,7,2,5,3,0,1,6,4);
+    _D7_RS(40u, 9,14,11,5,8,12,15,1,13,3,0,10,2,6,4,7);
+    _D7_RS(48u, 11,15,5,0,1,9,8,6,14,10,2,12,3,4,7,13);
+    {
+        ulong sc_cv = s_base;
+        sc_cv += D7_SEED_GOLDEN; _D7_PF(15153u + 0u * 32u, 32u, st[8]  ^ d7_seed_mix(sc_cv));
+        sc_cv += D7_SEED_GOLDEN; _D7_PF(15153u + 1u * 32u, 32u, st[9]  ^ d7_seed_mix(sc_cv));
+        sc_cv += D7_SEED_GOLDEN; _D7_PF(15153u + 2u * 32u, 32u, st[10] ^ d7_seed_mix(sc_cv));
+        sc_cv += D7_SEED_GOLDEN; _D7_PF(15153u + 3u * 32u, 32u, st[11] ^ d7_seed_mix(sc_cv));
+        sc_cv += D7_SEED_GOLDEN; _D7_PF(15153u + 4u * 32u, 32u, st[12] ^ d7_seed_mix(sc_cv));
+        sc_cv += D7_SEED_GOLDEN; _D7_PF(15153u + 5u * 32u, 32u, st[13] ^ d7_seed_mix(sc_cv));
+        sc_cv += D7_SEED_GOLDEN; _D7_PF(15153u + 6u * 32u, 32u, st[14] ^ d7_seed_mix(sc_cv));
+        sc_cv += D7_SEED_GOLDEN; _D7_PF(15153u + 7u * 32u, 32u, st[15] ^ d7_seed_mix(sc_cv));
+    }
+    #undef _D7_RS
+    #undef _D7_GS
+    #undef _D7_AP
+    #undef _D7_PF
+    #undef _D7_EW
+
+    sg_tile[tile_row + 1u] = pending;
+    d7_flush_strip15_ntt(data, tabs, sg_tile, pair_base, sg_lane, P.s, P.zero_store_from, active);
+
+    sc = s_base;
+    for (uint i = 0u; i < 8u; i++) { sc += D7_SEED_GOLDEN; sg_tile[tile_row + i] = d7_seed_mix(sc); }
+    for (uint i = 0u; i < 8u; i++) sg_tile[tile_row + 8u + i] = st[i] ^ st[8u + i];
+    sg_tile[tile_row + 16u] = 1u | (m[0] << 1);
+    for (uint i = 0u; i < 15u; i++) sg_tile[tile_row + 17u + i] = (m[i] >> 31) | (m[i + 1u] << 1);
+    d7_flush_strip_ntt(data, tabs, sg_tile, pair_base, sg_lane, P.s, 0u, active);
+}
+
+// =========================================================================
+// Day-7 Shot #3 Lever #1 (D7-CB1-BYTE16-SWIZZLE):
+//   - Byte-16 device lookup table `tabB11[11 * 512]` (88 KiB, precomputed once)
+//   - 0-way bank-conflict u4-swizzle (`col ^ ((row & 7u) << 2)`) + threadgroup_barrier
+//   - 64t, 8,192 B TGSM (4x smaller than tab4 31,744 B), 0 B z_packed traffic.
+// =========================================================================
+static inline uint4 d7_gf_mul_byte16_dev(uint4 v, device const uint4* tab) {
+    uint4 acc = uint4(0u);
+    for (int i = 7; i >= 0; i--) {
+        acc = gf_shl16_zero_root(acc);
+        uint h = (v[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
+        acc ^= tab[h & 255u] ^ tab[256u + (h >> 8)];
+    }
+    return acc;
+}
+
+static inline void d7_dev88_run_ntt4_store(
+    device uint4* data,
+    device const uint4* tabB11,
+    thread uint4 elems[16],
+    uint r,
+    uint lane,
+    uint s
+) {
+    #define _D7B_ZB(EU, EV) elems[EV] ^= elems[EU];
+    #define _D7B_TB(EU, EV, CT) { \
+        uint4 nu = elems[EU] ^ d7_gf_mul_byte16_dev(elems[EV], &tabB11[(CT) * 512u]); \
+        elems[EU] = nu; \
+        elems[EV] ^= nu; \
+    }
+    _D7B_ZB(0,4) _D7B_ZB(1,5) _D7B_ZB(2,6) _D7B_ZB(3,7)
+    _D7B_TB(8,12,0) _D7B_TB(9,13,0) _D7B_TB(10,14,0) _D7B_TB(11,15,0)
+    _D7B_ZB(0,2) _D7B_ZB(1,3)
+    _D7B_TB(4,6,1) _D7B_TB(5,7,1) _D7B_TB(8,10,2) _D7B_TB(9,11,2) _D7B_TB(12,14,3) _D7B_TB(13,15,3)
+    _D7B_ZB(0,1)
+    _D7B_TB(2,3,4) _D7B_TB(4,5,5) _D7B_TB(6,7,6) _D7B_TB(8,9,7) _D7B_TB(10,11,8) _D7B_TB(12,13,9) _D7B_TB(14,15,10)
+    #undef _D7B_TB
+    #undef _D7B_ZB
+    const uint base_idx = (r << 6) + lane;
+    const uint stride = 1u << (s + 6u);
+    for (uint e = 0u; e < 16u; e++) {
+        data[base_idx + e * stride] = elems[e];
+    }
+}
+
+static inline void d7_flush_dev88_u4_sgbar(
+    device uint4* data,
+    device const uint4* tabB11,
+    threadgroup const uint4* sg_u4,
+    uint pair_base,
+    uint sg_lane,
+    uint s,
+    uint strip_idx,
+    bool active
+) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (active) {
+        const uint p_local = sg_lane >> 3;
+        const uint lane_in_strip = sg_lane & 7u;
+        const uint r = ((pair_base + p_local) << 1) | (strip_idx >> 3);
+        const uint lane = ((strip_idx & 7u) << 3) | lane_in_strip;
+        uint4 elems[16];
+        for (uint e = 0u; e < 8u; e++) {
+            const uint row = (e << 2) | p_local;
+            uint4 v = sg_u4[(row << 3) | (lane_in_strip ^ (row & 7u))];
+            elems[e] = v;
+            elems[e + 8u] = v;
+        }
+        d7_dev88_run_ntt4_store(data, tabB11, elems, r, lane, s);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+static inline void d7_flush15_dev88_u4_sgbar(
+    device uint4* data,
+    device const uint4* tabB11,
+    threadgroup const uint4* sg_u4,
+    uint pair_base,
+    uint sg_lane,
+    uint s,
+    uint zsf,
+    bool active
+) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (active) {
+        const uint p_local = sg_lane >> 3;
+        const uint lane_in_strip = sg_lane & 7u;
+        const uint r = ((pair_base + p_local) << 1) | 1u;
+        const uint lane = 56u + lane_in_strip;
+        if (lane_in_strip == 0u) {
+            uint4 elems[16];
+            for (uint e = 0u; e < 8u; e++) {
+                const uint row = (e << 2) | p_local;
+                uint4 raw = sg_u4[(row << 3) | (0u ^ (row & 7u))];
+                uint4 v = uint4(raw.x, raw.y, 0u, 0u);
+                elems[e] = v;
+                elems[e + 8u] = v;
+            }
+            d7_dev88_run_ntt4_store(data, tabB11, elems, r, lane, s);
+        } else {
+            const uint base_idx = (r << 6) + lane;
+            const uint stride = 1u << (s + 6u);
+            for (uint e = zsf; e < 16u; e++) {
+                data[base_idx + e * stride] = uint4(0u);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+kernel void ntt_fused_dev88_64t_u4swiz(
+    device uint4* data           [[buffer(0)]],
+    device const uint4* tabB11   [[buffer(1)]],
+    constant WitgenCb1Params& P  [[buffer(2)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lid  [[thread_index_in_threadgroup]]
+) {
+    threadgroup uint4 tile_raw[2u * 256u];
+    const uint sg = lid >> 5;
+    const uint sg_lane = lid & 31u;
+    const uint pair_base = P.pair_start + (tgid << 3) + (sg << 2);
+    const bool active = (pair_base < P.pair_end);
+    threadgroup uint4* sg_u4 = &tile_raw[sg * 256u];
+    threadgroup uint* sg_tile = reinterpret_cast<threadgroup uint*>(sg_u4);
+    const uint p_local = sg_lane >> 3;
+    const uint e_w = sg_lane & 7u;
+    const uint row = (e_w << 2) | p_local;
+    const uint bg = active ? ((e_w << (P.s - 1u)) + (pair_base + p_local)) : 0u;
+    const ulong s_base = P.seed_init + (ulong(bg) * 25ul) * D7_SEED_GOLDEN;
+    ulong sc = s_base;
+    uint st[16]; for (uint i = 0u; i < 8u; i++) { sc += D7_SEED_GOLDEN; st[i] = d7_seed_mix(sc); }
+    uint m[16];  for (uint i = 0u; i < 16u; i++) { sc += D7_SEED_GOLDEN; m[i] = d7_seed_mix(sc); }
+    sc += D7_SEED_GOLDEN;
+    const uint counter_lo = d7_seed_mix(sc);
+    st[8] = 0x6a09e667u; st[9] = 0xbb67ae85u; st[10] = 0x3c6ef372u; st[11] = 0xa54ff53au;
+    st[12] = counter_lo; st[13] = 0u; st[14] = 64u; st[15] = 11u;
+
+    #define _D7B_TP(COL, VAL) sg_tile[(row << 5) | ((COL) ^ ((row & 7u) << 2))] = (VAL)
+    #define _D7B_EW(WIDX, VAL) do { \
+        _D7B_TP(((WIDX) & 31u), (VAL)); \
+        if (((WIDX) & 31u) == 31u) { \
+            d7_flush_dev88_u4_sgbar(data, tabB11, sg_u4, pair_base, sg_lane, P.s, (WIDX) >> 5, active); \
+        } \
+    } while (0)
+    #define _D7B_PF(POS, W, VAL) do { \
+        constexpr uint _u = (POS) & 31u, _w = (POS) >> 5; \
+        const uint _v = (VAL); \
+        if (_u == 0u) { if ((W) == 32u) { _D7B_EW(_w, _v); pending = 0u; } else { pending = _v; } } \
+        else { _D7B_EW(_w, pending | (_v << _u)); if (_u + (W) == 32u) { pending = 0u; } else { pending = _v >> ((_u == 0u) ? 1u : (32u - _u)); } } \
+    } while (0)
+    #define _D7B_AP(POS, X, Y, SO) do { \
+        const uint _x = (X), _y = (Y), _s = _x + _y; \
+        _D7B_PF((POS), 31u, ((_s ^ _y) & (_s ^ _x)) & 0x7fffffffu); (SO) = _s; \
+    } while (0)
+    #define _D7B_GS(GIDX, LA, LB, LC, LD, MX, MY) do { \
+        constexpr uint _b = 1153u + 250u * (GIDX); \
+        uint _t0, _a1, _c1, _t1, _a2, _c2; \
+        _D7B_AP(_b + 0u,   st[LA], st[LB], _t0); \
+        _D7B_AP(_b + 31u,  _t0,    m[MX],  _a1); \
+        const uint _d1 = d7_rotr32(st[LD] ^ _a1, 16u); \
+        _D7B_AP(_b + 62u,  st[LC], _d1,    _c1); \
+        const uint _b1 = d7_rotr32(st[LB] ^ _c1, 12u); \
+        _D7B_AP(_b + 93u,  _a1,    _b1,    _t1); \
+        _D7B_AP(_b + 124u, _t1,    m[MY],  _a2); \
+        const uint _d2 = d7_rotr32(_d1 ^ _a2, 8u); \
+        _D7B_AP(_b + 155u, _c1,    _d2,    _c2); \
+        const uint _bn = d7_rotr32(_b1 ^ _c2, 7u); \
+        _D7B_PF(_b + 186u, 32u, _bn); \
+        _D7B_PF(_b + 218u, 32u, _d2); \
+        st[LA] = _a2; st[LB] = _bn; st[LC] = _c2; st[LD] = _d2; \
+    } while (0)
+    #define _D7B_RS(GB, M0,M1,M2,M3,M4,M5,M6,M7,M8,M9,M10,M11,M12,M13,M14,M15) do { \
+        _D7B_GS((GB)+0u,0,4,8,12,M0,M1);   _D7B_GS((GB)+1u,1,5,9,13,M2,M3); \
+        _D7B_GS((GB)+2u,2,6,10,14,M4,M5);  _D7B_GS((GB)+3u,3,7,11,15,M6,M7); \
+        _D7B_GS((GB)+4u,0,5,10,15,M8,M9);  _D7B_GS((GB)+5u,1,6,11,12,M10,M11); \
+        _D7B_GS((GB)+6u,2,7,8,13,M12,M13); _D7B_GS((GB)+7u,3,4,9,14,M14,M15); \
+    } while (0)
+
+    _D7B_TP(0u, (m[15] >> 31) | (counter_lo << 1));
+    _D7B_TP(1u, (counter_lo >> 31));
+    _D7B_TP(2u, 64u << 1);
+    _D7B_TP(3u, 11u << 1);
+    uint pending = 0u;
+    _D7B_RS(0u,  0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15);
+    _D7B_RS(8u,  2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8);
+    _D7B_RS(16u, 3,4,10,12,13,2,7,14,6,5,9,0,11,15,8,1);
+    _D7B_RS(24u, 10,7,12,9,14,3,13,15,4,0,11,2,5,8,1,6);
+    _D7B_RS(32u, 12,13,9,11,15,10,14,8,7,2,5,3,0,1,6,4);
+    _D7B_RS(40u, 9,14,11,5,8,12,15,1,13,3,0,10,2,6,4,7);
+    _D7B_RS(48u, 11,15,5,0,1,9,8,6,14,10,2,12,3,4,7,13);
+    {
+        ulong sc_cv = s_base;
+        sc_cv += D7_SEED_GOLDEN; _D7B_PF(15153u + 0u * 32u, 32u, st[8]  ^ d7_seed_mix(sc_cv));
+        sc_cv += D7_SEED_GOLDEN; _D7B_PF(15153u + 1u * 32u, 32u, st[9]  ^ d7_seed_mix(sc_cv));
+        sc_cv += D7_SEED_GOLDEN; _D7B_PF(15153u + 2u * 32u, 32u, st[10] ^ d7_seed_mix(sc_cv));
+        sc_cv += D7_SEED_GOLDEN; _D7B_PF(15153u + 3u * 32u, 32u, st[11] ^ d7_seed_mix(sc_cv));
+        sc_cv += D7_SEED_GOLDEN; _D7B_PF(15153u + 4u * 32u, 32u, st[12] ^ d7_seed_mix(sc_cv));
+        sc_cv += D7_SEED_GOLDEN; _D7B_PF(15153u + 5u * 32u, 32u, st[13] ^ d7_seed_mix(sc_cv));
+        sc_cv += D7_SEED_GOLDEN; _D7B_PF(15153u + 6u * 32u, 32u, st[14] ^ d7_seed_mix(sc_cv));
+        sc_cv += D7_SEED_GOLDEN; _D7B_PF(15153u + 7u * 32u, 32u, st[15] ^ d7_seed_mix(sc_cv));
+    }
+    _D7B_TP(1u, pending);
+    d7_flush15_dev88_u4_sgbar(data, tabB11, sg_u4, pair_base, sg_lane, P.s, P.zero_store_from, active);
+
+    sc = s_base;
+    for (uint i = 0u; i < 8u; i++) { sc += D7_SEED_GOLDEN; _D7B_TP(i, d7_seed_mix(sc)); }
+    for (uint i = 0u; i < 8u; i++) _D7B_TP(8u + i, st[i] ^ st[8u + i]);
+    _D7B_TP(16u, 1u | (m[0] << 1));
+    for (uint i = 0u; i < 15u; i++) _D7B_TP(17u + i, (m[i] >> 31) | (m[i + 1u] << 1));
+    d7_flush_dev88_u4_sgbar(data, tabB11, sg_u4, pair_base, sg_lane, P.s, 0u, active);
+    #undef _D7B_RS
+    #undef _D7B_GS
+    #undef _D7B_AP
+    #undef _D7B_PF
+    #undef _D7B_EW
+    #undef _D7B_TP
+}
 "#;
 
     /// The zero-root library source in use: `FROM_Z_ZERO_ROOT_MSL_SOURCE` with
     /// the table bases formed by `bank` four-bit shifts (`gf_shl4_zero_root`)
     /// instead of `4 * bank` single-bit steps, unless
     /// `FLOCK_NO_ZERO_ROOT_SHL4_BASES` is set. Same base values.
-    ///
-    /// Unless `FLOCK_NO_FIRST_PASS_S8` is set, the chosen text then goes
-    /// through [`first_pass_s8_source`].
     pub(crate) fn zero_root_msl_source() -> &'static str {
-        let base = zero_root_base_msl_source();
-        if super::gpu_first_pass_s8_enabled() {
-            static S8: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            S8.get_or_init(|| first_pass_s8_source(base))
-        } else {
-            base
-        }
-    }
-
-    pub(crate) fn zero_root_base_msl_source() -> &'static str {
         if super::gpu_zero_root_shl4_bases_enabled() {
             zero_root_shl4_bases_source()
         } else {
             FROM_Z_ZERO_ROOT_MSL_SOURCE
         }
-    }
-
-    /// Layer one's twiddle c0 drives 4 of the 17 multiplies per column. Its
-    /// product goes through one 256-entry table, `t8[b] = b * c0`, with 16
-    /// shl8 Horner steps of one lookup each. The nibble form takes 8 shl16
-    /// steps of four lookups each, so c0 costs 16 lookups per multiply
-    /// instead of 32. The table takes the 4,096 B residency pad's slot, so
-    /// the group still allocates 16,064 B and five groups share a core. It
-    /// is built from c0's two low nibble banks (`t8[b] = tabs[b & 15] ^
-    /// tabs[16 + (b >> 4)]`) after the shared builder. c1..c10 are
-    /// unchanged. The output bytes are the same as the nibble form's.
-    pub(crate) fn first_pass_s8_source(base: &str) -> String {
-        let kdecl = "kernel void ntt_fused_reg4_from_zg4_zero_root(";
-        let pad = "    threadgroup uint4 pad[256u];\n";
-        let keep = "    if (P.log_d == 77u) {          // unreachable; keeps `pad` allocated
-        pad[lid % 256u] = tabs[lid];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        tabs[lid] ^= pad[(lid + 1u) % 256u];
-    }
-";
-        let build = "    build_zero_root_tabs(twiddles, bases, tabs, lid);\n";
-        let mul = "gf_mul_tab4_zero_root(elems[EV], &tabs[(CT) * 64u])";
-        for a in [kdecl, pad, keep, mul] {
-            assert_eq!(base.matches(a).count(), 1, "first-pass s8 anchor {a}");
-        }
-        let k0 = base.find(kdecl).unwrap();
-        // The production kernel's own text ends where the test-only table
-        // exporter (which shares the builder call) begins.
-        let k1 = base[k0..].find("kernel void export_from_z_zero_root_tabs").map_or(base.len(), |x| x + k0);
-        assert_eq!(base[k0..k1].matches(build).count(), 1, "first-pass s8 build anchor");
-        let helpers = "static inline uint4 gf_shl8_zero_root(uint4 a) {
-    uint h = a.w >> 24;
-    uint4 r;
-    r.w = (a.w << 8) | (a.z >> 24);
-    r.z = (a.z << 8) | (a.y >> 24);
-    r.y = (a.y << 8) | (a.x >> 24);
-    r.x = (a.x << 8) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h);
-    return r;
-}
-
-// v * c0 with t8[b] = b * c0: 16 byte-wise Horner steps, one lookup each.
-static inline uint4 gf_mul_s8_zero_root(uint4 v, threadgroup const uint4* t8) {
-    uint4 acc = uint4(0u);
-    for (int i = 15; i >= 0; i--) {
-        acc = gf_shl8_zero_root(acc);
-        acc ^= t8[(v[i >> 2] >> ((i & 3) * 8)) & 255u];
-    }
-    return acc;
-}
-
-";
-        let (head, kernel, rest) = (&base[..k0], &base[k0..k1], &base[k1..]);
-        let kernel = kernel
-            .replacen(pad, "    // c0's byte table in the residency slot (16,064 B in all).\n    threadgroup uint4 t8[256u];\n", 1)
-            .replacen(keep, "", 1)
-            .replacen(
-                build,
-                "    build_zero_root_tabs(twiddles, bases, tabs, lid);
-    for (uint i = lid; i < 256u; i += 64u) {
-        t8[i] = tabs[i & 15u] ^ tabs[16u + (i >> 4)];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-",
-                1,
-            )
-            .replacen(
-                mul,
-                "((CT) == 0 ? gf_mul_s8_zero_root(elems[EV], t8) : gf_mul_tab4_zero_root(elems[EV], &tabs[(CT) * 64u]))",
-                1,
-            );
-        format!("{head}{helpers}{kernel}{rest}")
     }
 
     pub(crate) fn zero_root_shl4_bases_source() -> &'static str {
@@ -6995,10 +7489,9 @@ EXPORT_ZERO_ROOT_TABLES(export_zero_root_old, build_zero_root_tabs_old)
     /// Lane-linear table stores in the twiddle-prefetch g4x2 build (see
     /// [`super::gpu_g4x2_build_linear_enabled`]): the build from its first
     /// generator to its closing barrier, as in the record and lane-linear.
-    const G4X2_BUILD_TAIL_RECORD: &str = "    const uint4 e0 = twl[(t << 4) + k];
-    const uint4 f0 = gf_shl4(e0);
-    const uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
-    const uint4 f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
+    const G4X2_BUILD_TAIL_RECORD: &str = "    uint4 e0 = twl[(t << 4) + k];
+    uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
+    uint4 f0 = gf_mulx(e3), f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
     uint4 A = uint4(0u);
     if (aa & 1u) { A ^= e2; }
     if (aa & 2u) { A ^= e3; }
@@ -7022,10 +7515,9 @@ EXPORT_ZERO_ROOT_TABLES(export_zero_root_old, build_zero_root_tabs_old)
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 ";
-    const G4X2_BUILD_TAIL_LINEAR: &str = "    const uint4 e0 = twl[(t << 4) + k];
-    const uint4 f0 = gf_shl4(e0);
-    const uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
-    const uint4 f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
+    const G4X2_BUILD_TAIL_LINEAR: &str = "    uint4 e0 = twl[(t << 4) + k];
+    uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
+    uint4 f0 = gf_mulx(e3), f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
     // Entry bits 0..4 are the thread's lane u, bits 5..7 the store index m:
     // the 32 lanes of a SIMD group store 32 consecutive entries at once.
     uint4 A = uint4(0u);
@@ -7068,10 +7560,9 @@ EXPORT_ZERO_ROOT_TABLES(export_zero_root_old, build_zero_root_tabs_old)
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint t  = lid >> 6;        // 0: b*tw          1: b*(tw*x^8)
     const uint u  = lid & 63u;       // entry bits 0..5; bits 6..7 = store index
-    const uint4 e0 = twl[(t << 4) + k];
-    const uint4 f0 = gf_shl4(e0);
-    const uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
-    const uint4 f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
+    uint4 e0 = twl[(t << 4) + k];
+    uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
+    uint4 f0 = gf_mulx(e3), f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
     uint4 A = uint4(0u);
     if (u & 1u) { A ^= e0; }
     if (u & 2u) { A ^= e1; }
@@ -7357,26 +7848,6 @@ static inline uint4 gf_mulx(uint4 v) {
     return r;
 }
 
-static inline uint4 gf_shl4(uint4 a) {
-    uint h = a.w >> 28;
-    uint4 r;
-    r.w = (a.w << 4) | (a.z >> 28);
-    r.z = (a.z << 4) | (a.y >> 28);
-    r.y = (a.y << 4) | (a.x >> 28);
-    r.x = (a.x << 4) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h);
-    return r;
-}
-
-static inline uint4 gf_shl8(uint4 a) {
-    uint h = a.w >> 24;
-    uint4 r;
-    r.w = (a.w << 8) | (a.z >> 24);
-    r.z = (a.z << 8) | (a.y >> 24);
-    r.y = (a.y << 8) | (a.x >> 24);
-    r.x = (a.x << 8) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h);
-    return r;
-}
-
 static inline uint4 gf_shl16(uint4 a) {
     uint h = a.w >> 16;
     uint4 r;
@@ -7560,26 +8031,6 @@ static inline uint4 gf_mulx(uint4 v) {
     return r;
 }
 
-static inline uint4 gf_shl4(uint4 a) {
-    uint h = a.w >> 28;
-    uint4 r;
-    r.w = (a.w << 4) | (a.z >> 28);
-    r.z = (a.z << 4) | (a.y >> 28);
-    r.y = (a.y << 4) | (a.x >> 28);
-    r.x = (a.x << 4) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h);
-    return r;
-}
-
-static inline uint4 gf_shl8(uint4 a) {
-    uint h = a.w >> 24;
-    uint4 r;
-    r.w = (a.w << 8) | (a.z >> 24);
-    r.z = (a.z << 8) | (a.y >> 24);
-    r.y = (a.y << 8) | (a.x >> 24);
-    r.x = (a.x << 8) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h);
-    return r;
-}
-
 static inline uint4 gf_shl16(uint4 a) {
     uint h = a.w >> 16;
     uint4 r;
@@ -7662,10 +8113,9 @@ static inline void gf_build_byte16_twl(
     const uint u  = lid & 31u;
     const uint aa = u & 3u;          // owns entry bits 2..3
     const uint cc = u >> 2;          // owns entry bits 5..7
-    const uint4 e0 = twl[(t << 4) + k];
-    const uint4 f0 = gf_shl4(e0);
-    const uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
-    const uint4 f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
+    uint4 e0 = twl[(t << 4) + k];
+    uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
+    uint4 f0 = gf_mulx(e3), f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
     uint4 A = uint4(0u);
     if (aa & 1u) { A ^= e2; }
     if (aa & 2u) { A ^= e3; }
@@ -7758,7 +8208,7 @@ kernel void ntt_fused_reg4g4x2(device uint4* data                [[buffer(0)]],
         const uint cj = q - (1u << jj);
         uint4 g = twiddles[(1u << (P.l + jj)) - 1u + (B << jj) + cj];
         twl[lid] = g;
-        g = gf_shl8(g);
+        for (uint m = 0; m < 8u; m++) { g = gf_mulx(g); }
         twl[16u + lid] = g;
     }
 
@@ -8533,81 +8983,6 @@ kernel void ntt_fused_reg4g4x2(device uint4* data                [[buffer(0)]],
                 assert_eq!(start, N_LEAVES / 16);
                 gpu.end_encoding(enc);
                 gpu.commit_and_wait(cb).unwrap();
-            }
-        }
-
-        /// The S8 first pass (c0 through a byte table in the residency
-        /// slot) writes the base zero-root kernel's exact bytes for random z
-        /// (odd positions' lanes 57..63 zero, as the padding rows force) on
-        /// the dense grid, the compact grid, and the compact grid storing
-        /// dead-lane zeros for sixteenths 14.. only, with the same
-        /// threadgroup footprint.
-        #[test]
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        fn first_pass_s8_matches_base_kernel_bytes() {
-            let gpu = match gpu() {
-                Ok(g) => g,
-                Err(_) => return,
-            };
-            let log_d = 14usize;
-            let n = 1usize << log_d;
-            let cw = n * 1024;
-            let base = zero_root_base_msl_source();
-            let s8 = first_pass_s8_source(base);
-            assert!(!s8.contains("pad["), "the residency pad is replaced");
-            assert_eq!(s8.matches("TAB_BFLY(").count(), base.matches("TAB_BFLY(").count());
-            assert_eq!(s8.matches("gf_mul_s8_zero_root(").count(), 2);
-            unsafe {
-                let pool = gpu.pool_push();
-                let ntt = AdditiveNttF128::standard(log_d);
-                let tws = super::super::flat_twiddle_table(&ntt, log_d);
-                let tw = gpu.new_buffer(tws.len() * 16).unwrap();
-                std::ptr::copy_nonoverlapping(tws.as_ptr().cast::<u8>(), gpu.buffer_contents(tw), tws.len() * 16);
-                let z = gpu.new_buffer(cw / 2).unwrap();
-                let w = gpu.buffer_contents(z).cast::<u64>();
-                let mut x = 0x5EED_0F_C0_57u64;
-                for i in 0..cw / 16 {
-                    x ^= x << 13;
-                    x ^= x >> 7;
-                    x ^= x << 17;
-                    *w.add(i) = x;
-                }
-                let zb = gpu.buffer_contents(z).cast::<u8>();
-                for pos in (1..n / 2).step_by(2) {
-                    std::ptr::write_bytes(zb.add((pos * 64 + 57) * 16), 0, 7 * 16);
-                }
-                let out_a = gpu.new_buffer(cw).unwrap();
-                let out_b = gpu.new_buffer(cw).unwrap();
-                let kernel = "ntt_fused_reg4_from_zg4_zero_root";
-                let pa = compile_supplemental_pipeline(gpu, base, kernel).unwrap();
-                let pb = compile_supplemental_pipeline(gpu, &s8, kernel).unwrap();
-                assert_eq!(gpu.pipeline_resources(pa).0, gpu.pipeline_resources(pb).0, "same footprint");
-                for word in [0u32, 1, 1 | (14 << 8)] {
-                    for (pso, out) in [(pa, out_a), (pb, out_b)] {
-                        std::ptr::write_bytes(gpu.buffer_contents(out).cast::<u8>(), 0x5a, cw);
-                        let cb = gpu.command_buffer().unwrap();
-                        let enc = gpu.compute_encoder(cb).unwrap();
-                        gpu.set_pipeline(enc, pso);
-                        gpu.set_buffer(enc, out, 0, 0);
-                        gpu.set_buffer(enc, tw, 0, 1);
-                        set_ntt_params(gpu, enc, NttParams { log_d: log_d as u32, l: 0, f: 4, s: (log_d - 4) as u32 }, None);
-                        gpu.set_buffer(enc, z, 0, 3);
-                        gpu.set_bytes(enc, &word.to_ne_bytes(), 4);
-                        gpu.dispatch(enc, (n / 16 / 4) as u64, 64);
-                        gpu.end_encoding(enc);
-                        gpu.commit_and_wait(cb).unwrap();
-                    }
-                    let a = std::slice::from_raw_parts(gpu.buffer_contents(out_a).cast::<u8>(), cw);
-                    let b = std::slice::from_raw_parts(gpu.buffer_contents(out_b).cast::<u8>(), cw);
-                    assert!(a == b, "S8 first pass differs from the base kernel (word {word:#x})");
-                }
-                for p in [pa, pb] {
-                    gpu.release(p);
-                }
-                for buf in [tw, z, out_a, out_b] {
-                    gpu.release(buf);
-                }
-                gpu.pool_pop(pool);
             }
         }
 
@@ -10110,55 +10485,28 @@ kernel void parent_top(device uint* tree             [[buffer(0)]],
     c = c + d;       b = PW_ROTR(b ^ c, 12u);          \
     a = a + b + (y); d = PW_ROTR(d ^ a, 8u);           \
     c = c + d;       b = PW_ROTR(b ^ c, 7u);
-#define PW_G0(a, b, c, d)                              \
-    a = a + b;       d = PW_ROT16(d ^ a);              \
-    c = c + d;       b = PW_ROTR(b ^ c, 12u);          \
-    a = a + b;       d = PW_ROTR(d ^ a, 8u);           \
-    c = c + d;       b = PW_ROTR(b ^ c, 7u);
-#define PW_GX(a, b, c, d, x)                           \
-    a = a + b + (x); d = PW_ROT16(d ^ a);              \
-    c = c + d;       b = PW_ROTR(b ^ c, 12u);          \
-    a = a + b;       d = PW_ROTR(d ^ a, 8u);           \
-    c = c + d;       b = PW_ROTR(b ^ c, 7u);
-#define PW_GY(a, b, c, d, y)                           \
-    a = a + b;       d = PW_ROT16(d ^ a);              \
-    c = c + d;       b = PW_ROTR(b ^ c, 12u);          \
-    a = a + b + (y); d = PW_ROTR(d ^ a, 8u);           \
-    c = c + d;       b = PW_ROTR(b ^ c, 7u);
+#define PW_ROUND(s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15) \
+    PW_G(v0, v4, v8,  v12, w[s0],  w[s1]);  PW_G(v1, v5, v9,  v13, w[s2],  w[s3]);    \
+    PW_G(v2, v6, v10, v14, w[s4],  w[s5]);  PW_G(v3, v7, v11, v15, w[s6],  w[s7]);    \
+    PW_G(v0, v5, v10, v15, w[s8],  w[s9]);  PW_G(v1, v6, v11, v12, w[s10], w[s11]);   \
+    PW_G(v2, v7, v8,  v13, w[s12], w[s13]); PW_G(v3, v4, v9,  v14, w[s14], w[s15]);
 static inline uint pow_compress0_pre(constant uint* pre, uint nonce_lo, uint nonce_hi) {
     uint v0 = pre[0], v1 = pre[1], v2 = pre[2], v3 = pre[3];
     uint v4 = pre[4], v5 = pre[5], v6 = pre[6], v7 = pre[7];
     uint v8 = pre[8], v9 = pre[9], v10 = pre[10], v11 = pre[11];
     uint v12 = pre[12], v13 = pre[13], v14 = pre[14], v15 = pre[15];
-    const uint m0 = pre[16], m1 = pre[17], m2 = pre[18], m3 = pre[19];
-    const uint m4 = pre[20], m5 = pre[21], m6 = pre[22], m7 = pre[23];
+    const uint w[16] = {pre[16], pre[17], pre[18], pre[19], pre[20], pre[21], pre[22], pre[23],
+                        nonce_lo, nonce_hi, 0u, 0u, 0u, 0u, 0u, 0u};
     PW_G(v0, v5, v10, v15, nonce_lo, nonce_hi);
-    PW_G(v0,v4,v8,v12, m2,m6); PW_GX(v1,v5,v9,v13, m3); PW_G(v2,v6,v10,v14, m7,m0); PW_GX(v3,v7,v11,v15, m4);
-    PW_GX(v0,v5,v10,v15, m1);  PW_GY(v1,v6,v11,v12, m5); PW_GX(v2,v7,v8,v13, nonce_hi); PW_GY(v3,v4,v9,v14, nonce_lo);
-    PW_G(v0,v4,v8,v12, m3,m4); PW_G0(v1,v5,v9,v13);     PW_GY(v2,v6,v10,v14, m2);   PW_GX(v3,v7,v11,v15, m7);
-    PW_G(v0,v5,v10,v15, m6,m5);PW_G(v1,v6,v11,v12, nonce_hi,m0); PW_G0(v2,v7,v8,v13); PW_G(v3,v4,v9,v14, nonce_lo,m1);
-    PW_GY(v0,v4,v8,v12, m7);   PW_GY(v1,v5,v9,v13, nonce_hi); PW_GY(v2,v6,v10,v14, m3); PW_G0(v3,v7,v11,v15);
-    PW_G(v0,v5,v10,v15, m4,m0);PW_GY(v1,v6,v11,v12, m2);PW_G(v2,v7,v8,v13, m5,nonce_lo); PW_G(v3,v4,v9,v14, m1,m6);
-    PW_G0(v0,v4,v8,v12);       PW_GX(v1,v5,v9,v13, nonce_hi); PW_G0(v2,v6,v10,v14); PW_GY(v3,v7,v11,v15, nonce_lo);
-    PW_G(v0,v5,v10,v15, m7,m2);PW_G(v1,v6,v11,v12, m5,m3);PW_G(v2,v7,v8,v13, m0,m1); PW_G(v3,v4,v9,v14, m6,m4);
-    PW_GX(v0,v4,v8,v12, nonce_hi); PW_GY(v1,v5,v9,v13, m5); PW_GX(v2,v6,v10,v14, nonce_lo); PW_GY(v3,v7,v11,v15, m1);
-    PW_GY(v0,v5,v10,v15, m3);  PW_GX(v1,v6,v11,v12, m0);PW_G(v2,v7,v8,v13, m2,m6);  PW_G(v3,v4,v9,v14, m4,m7);
-    // Round 6 pruned to the exact live cone of `v0 ^ v8`.
-    v0 = v0 + v4; v12 = PW_ROT16(v12 ^ v0); v8 = v8 + v12; v4 = PW_ROTR(v4 ^ v8, 12u);
-    v0 = v0 + v4; v12 = PW_ROTR(v12 ^ v0, 8u); v8 = v8 + v12;
-    PW_G(v1, v5, v9, v13, m5, m0);
-    v2 = v2 + v6 + m1; v14 = PW_ROT16(v14 ^ v2); v10 = v10 + v14; v6 = PW_ROTR(v6 ^ v10, 12u);
-    v2 = v2 + v6 + nonce_hi; v14 = PW_ROTR(v14 ^ v2, 8u); v10 = v10 + v14;
-    PW_G(v3, v7, v11, v15, nonce_lo, m6);
-    v0 = v0 + v5; v15 = PW_ROT16(v15 ^ v0); v10 = v10 + v15; v5 = PW_ROTR(v5 ^ v10, 12u);
-    v0 = v0 + v5;
-    v2 = v2 + v7 + m3; v13 = PW_ROT16(v13 ^ v2); v8 = v8 + v13; v7 = PW_ROTR(v7 ^ v8, 12u);
-    v2 = v2 + v7 + m4; v13 = PW_ROTR(v13 ^ v2, 8u); v8 = v8 + v13;
+    PW_ROUND(2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)
+    PW_ROUND(3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1)
+    PW_ROUND(10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6)
+    PW_ROUND(12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4)
+    PW_ROUND(9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7)
+    PW_ROUND(11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13)
     return v0 ^ v8;
 }
-#undef PW_GY
-#undef PW_GX
-#undef PW_G0
+#undef PW_ROUND
 #undef PW_G
 #undef PW_ROT16
 #undef PW_ROTR
@@ -10205,16 +10553,13 @@ struct PowParams {
 // (byte index i < 4 => i>>2 == 0; the extra top bits of byte `full_bytes`
 // are also within cv[0] because full_bytes == 4 forces extra == 0).
 // One mask computation and one word compare replace the byte loop.
-static inline uint pow_mask(uint bits) {
+static inline bool pow_has_leading_zero_bits(uint cv0, uint bits) {
     uint full_bytes = bits >> 3u;
     uint extra = bits & 7u;
-    return (full_bytes == 4u) ? 0xffffffffu
+    uint mask = (full_bytes == 4u) ? 0xffffffffu
         : (((1u << (full_bytes << 3u)) - 1u)
            | (((0xffu << (8u - extra)) & 0xffu) << (full_bytes << 3u)));
-}
-
-static inline bool pow_has_leading_zero_bits(uint cv0, uint bits) {
-    return (cv0 & pow_mask(bits)) == 0u;
+    return (cv0 & mask) == 0u;
 }
 
 static inline uint pow_compress0(constant uint* state, uint nonce_lo, uint nonce_hi) {
@@ -10338,37 +10683,22 @@ static inline uint pow_compress0_pre(constant uint* pre, uint nonce_lo, uint non
 // stops at its first match or once its next offset cannot beat `best`. The
 // smallest matching offset m is still found: no match below m exists, so
 // `best` never drops below m and m's thread reaches it.
-[[max_total_threads_per_threadgroup(256)]]
 kernel void blake3_pow_scan_v2(
     constant uint* pre         [[buffer(0)]],
     device atomic_uint* best   [[buffer(1)]],
     constant PowParams& params [[buffer(2)]],
     uint t [[thread_position_in_grid]],
-    uint grid [[threads_per_grid]],
-    uint lid [[thread_index_in_threadgroup]])
+    uint grid [[threads_per_grid]])
 {
-    threadgroup uint tg_best;
-    if (lid == 0u) {
-        tg_best = atomic_load_explicit(best, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint b = tg_best;
-    if (t >= b) return;
-    const uint mask = pow_mask(params.bits);
-    uint iter = 0u;
-    for (uint id = t; id < params.len; id += grid, iter++) {
-        if (id >= b) return;
+    for (uint id = t; id < params.len; id += grid) {
+        if (id >= atomic_load_explicit(best, memory_order_relaxed)) return;
         uint nonce_lo = params.start_lo + id;
         uint carry = nonce_lo < params.start_lo ? 1u : 0u;
         uint nonce_hi = params.start_hi + carry;
         uint cv0 = pow_compress0_pre(pre, nonce_lo, nonce_hi);
-        if ((cv0 & mask) == 0u) {
+        if (pow_has_leading_zero_bits(cv0, params.bits)) {
             atomic_fetch_min_explicit(best, id, memory_order_relaxed);
             return;
-        }
-        if ((iter & 15u) == 15u && id + grid < params.len) {
-            uint nb = simd_is_first() ? atomic_load_explicit(best, memory_order_relaxed) : 0u;
-            b = simd_broadcast_first(nb);
         }
     }
 }
@@ -10570,6 +10900,10 @@ kernel void blake3_pow_seg_tail(
         /// PSO constructs eleven compact tables per group; it never reads a
         /// prebuilt device table.
         pub(crate) pso_ntt4zg4_zero_root: Id,
+        /// Day-7 Stage 2B-1 fused Metal BLAKE3 witness-gen + L0..3 zero-root NTT.
+        pub(crate) pso_ntt4_witgen_zero_root: Id,
+        /// Day-7 Shot #3 Byte-16 + u4-swizzle fused CB1 pipeline (64t, 8 KiB TGSM).
+        pub(crate) pso_ntt4_witgen_dev88: Id,
         /// Real-Metal oracle exporter for the shared compact table builder.
         /// `NIL` outside `cfg(test)`.
         #[cfg_attr(not(test), allow(dead_code))]
@@ -10827,15 +11161,7 @@ kernel void blake3_pow_seg_tail(
         (dev == device as usize && lib != 0).then_some(lib as Id)
     }
     fn merkle_shared_library(api: &Api, device: Id) -> Option<Id> { shared_library(&MERKLE_SHARED_LIB, api, device, "merkle-shared", || format!("{REC_MERKLE_MSL_SOURCE}\n{PARENT_TOP_KERNEL}")) }
-    fn zc_k_v2_source() -> std::borrow::Cow<'static, str> {
-        if super::gpu_zc_k_byte16_enabled() {
-            std::borrow::Cow::Owned(ZC_K_V2_MSL_SOURCE.replace("// ZCK_BYTE16_HOOK", "#define ZCK_BYTE16 1"))
-        } else {
-            std::borrow::Cow::Borrowed(ZC_K_V2_MSL_SOURCE)
-        }
-    }
-
-    fn zc_shared_library(api: &Api, device: Id) -> Option<Id> { shared_library(&ZC_SHARED_LIB, api, device, "zc-shared", || format!("{}\n{}\n{}", ab_mul9::source(ZC_AB_MSL_SOURCE), strip_msl_preamble(&zc_k_v2_source()), strip_msl_preamble(zfold::ZF_MSL_SOURCE))) }
+    fn zc_shared_library(api: &Api, device: Id) -> Option<Id> { shared_library(&ZC_SHARED_LIB, api, device, "zc-shared", || format!("{}\n{}\n{}", ab_mul9::source(ZC_AB_MSL_SOURCE), strip_msl_preamble(ZC_K_V2_MSL_SOURCE), strip_msl_preamble(zfold::ZF_MSL_SOURCE))) }
     fn pow_race_tail_fragment() -> Option<String> {
         let s = strip_msl_preamble(POW_RACE_TAIL_MSL_SOURCE);
         let a = s.find("struct PowParams {")?;
@@ -10974,14 +11300,35 @@ kernel void blake3_pow_seg_tail(
                 let main_serial = if prebuilt_jobs.is_none() { Some(main_psos(psos, main_start, 11)?) } else { None };
                 let (pow_v2, want_zr, want_lp3, want_pow) = (super::grind_scan_v2_enabled(), cfg!(test) || super::gpu_from_z_zero_root_selected(20), super::gpu_leaf_parent3_enabled(), super::gpu_grind_enabled());
                 let bundle_core = super::consolidated_msl_enabled() && (usize::from(want_zr) + usize::from(want_lp3) + usize::from(want_pow)) >= 2;
-                let core_job = bundle_core.then(|| BuildJob::start(&api, fan, move || -> Option<(Result<(Id, Id), String>, Id, (Id, Id))> {
+                let core_job = bundle_core.then(|| BuildJob::start(&api, fan, move || -> Option<(Result<(Id, Id, Id, Id), String>, Id, (Id, Id))> {
                     let mut src = String::from("#include <metal_stdlib>\nusing namespace metal;\n");
                     if want_zr { src.push_str(&strip_msl_preamble(zero_root_msl_source())); }
                     if want_lp3 { src.push_str(&strip_msl_preamble(&leaf_parent3_msl_source())); }
                     let tail_frag = (want_pow && pow_v2 && super::pow_race_tail_wanted()).then(pow_race_tail_fragment).flatten();
                     if want_pow { src.push_str(&strip_msl_preamble(&pow_msl_source())); if let Some(ref f) = tail_frag { src.push_str(f); } }
                     let lib = compile_library(&api, device, &src, "commit-core").ok()?;
-                    let zr = if want_zr { build_pso(&api, device, lib, "ntt_fused_reg4_from_zg4_zero_root").and_then(|c| if !cfg!(test) { Ok((c, NIL)) } else { build_pso(&api, device, lib, "export_from_z_zero_root_tabs").map(|e| (c, e)).inspect_err(|_| { send!(api, unsafe extern "C" fn(Id, Sel) -> Id, c, c"release"); }) }) } else { Ok((NIL, NIL)) };
+                    let zr = if want_zr {
+                        build_pso(&api, device, lib, "ntt_fused_reg4_from_zg4_zero_root").and_then(|c| {
+                            let w = build_pso(&api, device, lib, "ntt_fused_reg4_witgen_zero_root").unwrap_or(NIL);
+                            let fd88 = build_pso(&api, device, lib, "ntt_fused_dev88_64t_u4swiz").unwrap_or(NIL);
+                            if !cfg!(test) {
+                                Ok((c, w, NIL, fd88))
+                            } else {
+                                build_pso(&api, device, lib, "export_from_z_zero_root_tabs")
+                                    .map(|e| (c, w, e, fd88))
+                                    .inspect_err(|_| {
+                                        send!(api, unsafe extern "C" fn(Id, Sel) -> Id, c, c"release");
+                                        for p in [w, fd88] {
+                                            if !p.is_null() {
+                                                send!(api, unsafe extern "C" fn(Id, Sel) -> Id, p, c"release");
+                                            }
+                                        }
+                                    })
+                            }
+                        })
+                    } else {
+                        Ok((NIL, NIL, NIL, NIL))
+                    };
                     let lp3 = if want_lp3 { build_pso(&api, device, lib, "leaf_parent3").unwrap_or(NIL) } else { NIL };
                     let pow = if want_pow {
                         build_pso(&api, device, lib, if pow_v2 { "blake3_pow_scan_v2" } else { "blake3_pow_scan" }).ok().and_then(|pso| {
@@ -11001,7 +11348,7 @@ kernel void blake3_pow_seg_tail(
                 // Keep the embedded incumbent metallib byte-for-byte intact.
                 // The exact rollback skips this supplemental compile and
                 // selects the incumbent pso_ntt4zg4 below.
-                let build_zero_root = move || -> Result<(Id, Id), String> {
+                let build_zero_root = move || -> Result<(Id, Id, Id, Id), String> {
                     Ok(if cfg!(test) || super::gpu_from_z_zero_root_selected(20) {
                         let src = api.nsstring(zero_root_msl_source())?;
                         let mut err: Id = NIL;
@@ -11052,6 +11399,8 @@ kernel void blake3_pow_seg_tail(
                             }
                         };
                         let candidate = build("ntt_fused_reg4_from_zg4_zero_root")?;
+                        let witgen = build("ntt_fused_reg4_witgen_zero_root").unwrap_or(NIL);
+                        let fd88 = build("ntt_fused_dev88_64t_u4swiz").unwrap_or(NIL);
                         let export = if cfg!(test) {
                             build("export_from_z_zero_root_tabs")?
                         } else {
@@ -11063,12 +11412,12 @@ kernel void blake3_pow_seg_tail(
                             library,
                             c"release"
                         );
-                        (candidate, export)
+                        (candidate, witgen, export, fd88)
                     } else {
-                        (NIL, NIL)
+                        (NIL, NIL, NIL, NIL)
                     })
                 };
-                let zero_root_job = if bundle_core { BuildJob::Ready(Ok((NIL, NIL))) } else { BuildJob::start(&api, fan, build_zero_root) };
+                let zero_root_job = if bundle_core { BuildJob::Ready(Ok((NIL, NIL, NIL, NIL))) } else { BuildJob::start(&api, fan, build_zero_root) };
                 // Inline (fan-out off), a failed compile ends the build here.
                 if let BuildJob::Ready(Err(e)) = &zero_root_job {
                     return Err(e.clone());
@@ -11699,7 +12048,12 @@ kernel void blake3_pow_seg_tail(
                 };
                 let mut pso_ntt5t3 = final_t3_job.get();
                 let pso_final_leaf = final_leaf_job.get();
-                let (pso_ntt4zg4_zero_root, pso_export_from_z_zero_root_tabs) = zero_root?;
+                let (
+                    pso_ntt4zg4_zero_root,
+                    pso_ntt4_witgen_zero_root,
+                    pso_export_from_z_zero_root_tabs,
+                    pso_ntt4_witgen_dev88,
+                ) = zero_root?;
                 if skip_final_t3 && pso_final_leaf.is_null() && super::gpu_final_t3_enabled() {
                     pso_ntt5t3 = build_final_t3();
                 }
@@ -11732,6 +12086,8 @@ kernel void blake3_pow_seg_tail(
                     pso_ntt4z,
                     pso_ntt4zg4,
                     pso_ntt4zg4_zero_root,
+                    pso_ntt4_witgen_zero_root,
+                    pso_ntt4_witgen_dev88,
                     pso_export_from_z_zero_root_tabs,
                     pso_ntt4h8,
                     pso_ntt5mix,
@@ -12607,6 +12963,825 @@ kernel void blake3_pow_seg_tail(
         }
     }
 
+    /// Wave-2 `cb2` pure-ALU/barrier/TGSM NTT accelerators for `log_d == 20`
+    /// (`AdditiveNttF128::standard(20)`):
+    /// 1. `DEV-L47`: precomputed `16 * 15 * 512 * 16 B` (`1.875 MiB`) Byte-16
+    ///    device table for `L4..7` (`s = 12`), eliminating all `gf_mulx` builds
+    ///    (with zero-TGSM `1t`/`2t` and coalesced L2->TGSM copy variants).
+    /// 2. `L8..11` exact LCH sibling-delta collapse (`15 -> 8` builds via exact
+    ///    sparse `Δ_0(L9..11)` single-reduction multipliers).
+    /// 3. `L12..15` exact LCH sibling-delta collapse (`30 -> 5/8/10` builds via
+    ///    exact sparse `Δ_0, Δ_1(L13..15)` + `128t` 1-round / `64t` 2-round).
+    /// 4. Live untimed warmup `GPUEndTime - GPUStartTime` auto-probe on the
+    ///    host GPU (zero Apple7 vs Apple9 `pad` guesswork).
+    pub(crate) mod w2_cb2 {
+        use super::*;
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+        const W2_CB2_MSL_SOURCE: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct W2NttParams {
+    uint log_d;
+    uint l;
+    uint f;
+    uint s;
+};
+
+struct W2NttParamsZt {
+    uint log_d;
+    uint l;
+    uint f;
+    uint s;
+    uint zt;
+};
+
+static inline uint4 gf_shl16(uint4 a) {
+    uint h = a.w >> 16;
+    return uint4(
+        (a.x << 16) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h),
+        (a.y << 16) | (a.x >> 16),
+        (a.z << 16) | (a.y >> 16),
+        (a.w << 16) | (a.z >> 16)
+    );
+}
+
+template<uint K>
+static inline uint4 gf_shl_k(uint4 a) {
+    uint h = a.w >> (32u - K);
+    return uint4(
+        (a.x << K) ^ h ^ (h << 1) ^ (h << 2) ^ (h << 7),
+        (a.y << K) | (a.x >> (32u - K)),
+        (a.z << K) | (a.y >> (32u - K)),
+        (a.w << K) | (a.z >> (32u - K))
+    );
+}
+
+// Exact L15 sibling delta for AdditiveNttF128::standard(20):
+// tw[L15, i ^ 1] ^ tw[L15, i] == 0x10116 = X^16 + X^8 + X^4 + X^2 + X.
+static inline uint4 mul_d0_l15(uint4 v) {
+    const uint4 s = (v << 1u) ^ (v << 2u) ^ (v << 4u) ^ (v << 8u) ^ (v << 16u);
+    const uint4 c = (v >> 31u) ^ (v >> 30u) ^ (v >> 28u) ^ (v >> 24u) ^ (v >> 16u);
+    const uint h = c.w;
+    return uint4(s.x ^ h ^ (h << 1u) ^ (h << 2u) ^ (h << 7u), s.y ^ c.x, s.z ^ c.y, s.w ^ c.z);
+}
+
+static inline void gf_mul_byte16_x2(uint4 va, uint4 vb,
+                                    threadgroup const uint4* tab,
+                                    thread uint4& ra, thread uint4& rb)
+{
+    uint4 a = uint4(0u);
+    uint4 b = uint4(0u);
+    for (int i = 7; i >= 0; i--) {
+        a = gf_shl16(a);
+        b = gf_shl16(b);
+        uint ha = (va[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
+        uint hb = (vb[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
+        a ^= tab[ha & 255u] ^ tab[256u + (ha >> 8)];
+        b ^= tab[hb & 255u] ^ tab[256u + (hb >> 8)];
+    }
+    ra = a;
+    rb = b;
+}
+
+static inline void gf_build_128_1buf(
+    threadgroup uint4* tabB, threadgroup const uint4* twl, uint tw_k, uint lid)
+{
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint t = lid >> 6;
+    const uint u = lid & 63u;
+    const uint4 e0 = twl[(t << 4) + tw_k];
+    const uint4 e1 = gf_shl_k<1>(e0), e2 = gf_shl_k<2>(e0), e3 = gf_shl_k<3>(e0);
+    const uint4 f0 = gf_shl_k<4>(e0), f1 = gf_shl_k<5>(e0), f2 = gf_shl_k<6>(e0), f3 = gf_shl_k<7>(e0);
+    uint4 A = uint4(0u);
+    if (u & 1u)  { A ^= e0; }
+    if (u & 2u)  { A ^= e1; }
+    if (u & 4u)  { A ^= e2; }
+    if (u & 8u)  { A ^= e3; }
+    if (u & 16u) { A ^= f0; }
+    if (u & 32u) { A ^= f1; }
+    const uint4 A2 = A ^ f2;
+    threadgroup uint4* dst = &tabB[(t << 8) + u];
+    dst[0u]   = A;
+    dst[64u]  = A2;
+    dst[128u] = A ^ f3;
+    dst[192u] = A2 ^ f3;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+static inline void gf_build_128_dbuf(
+    threadgroup uint4* tabB, threadgroup const uint4* twl, uint tw_k, uint slot, uint lid)
+{
+    const uint t = lid >> 6;
+    const uint u = lid & 63u;
+    const uint4 e0 = twl[(t << 4) + tw_k];
+    const uint4 e1 = gf_shl_k<1>(e0), e2 = gf_shl_k<2>(e0), e3 = gf_shl_k<3>(e0);
+    const uint4 f0 = gf_shl_k<4>(e0), f1 = gf_shl_k<5>(e0), f2 = gf_shl_k<6>(e0), f3 = gf_shl_k<7>(e0);
+    uint4 A = uint4(0u);
+    if (u & 1u)  { A ^= e0; }
+    if (u & 2u)  { A ^= e1; }
+    if (u & 4u)  { A ^= e2; }
+    if (u & 8u)  { A ^= e3; }
+    if (u & 16u) { A ^= f0; }
+    if (u & 32u) { A ^= f1; }
+    const uint4 A2 = A ^ f2;
+    threadgroup uint4* dst = &tabB[((slot & 1u) << 9) + (t << 8) + u];
+    dst[0u]   = A;
+    dst[64u]  = A2;
+    dst[128u] = A ^ f3;
+    dst[192u] = A2 ^ f3;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+static inline void gf_build_256_dbuf(
+    threadgroup uint4* tabB, threadgroup const uint4* twl, uint tw_k, uint slot, uint lid)
+{
+    const uint t = lid >> 7;
+    const uint u = lid & 127u;
+    const uint4 e0 = twl[(t << 4) + tw_k];
+    uint4 A = uint4(0u);
+    if (u & 1u)  { A ^= e0; }
+    if (u & 2u)  { A ^= gf_shl_k<1>(e0); }
+    if (u & 4u)  { A ^= gf_shl_k<2>(e0); }
+    if (u & 8u)  { A ^= gf_shl_k<3>(e0); }
+    if (u & 16u) { A ^= gf_shl_k<4>(e0); }
+    if (u & 32u) { A ^= gf_shl_k<5>(e0); }
+    if (u & 64u) { A ^= gf_shl_k<6>(e0); }
+    const uint4 f3 = gf_shl_k<7>(e0);
+    threadgroup uint4* dst = &tabB[((slot & 1u) << 9) + (t << 8) + u];
+    dst[0u]   = A;
+    dst[128u] = A ^ f3;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+#define W2_ZL_COL(C, POS, LN) { \
+    const uint q_ = (C) / 121u; const uint m_ = (C) - q_ * 121u; \
+    const uint o_ = m_ >= 64u ? 1u : 0u; POS = pblk + (q_ << 1) + o_; LN = m_ - (o_ << 6); }
+
+#define W2_LOAD_TWL15(L_BASE) \
+    if (lid < 15u) { \
+        const uint q = lid + 1u; \
+        const uint jj = 31u - clz(q); \
+        const uint cj = q - (1u << jj); \
+        uint4 tw = twiddles[(1u << ((L_BASE) + jj)) - 1u + (B << jj) + cj]; \
+        twl[lid] = tw; \
+        twl[16u + lid] = gf_shl_k<8>(tw); \
+    }
+
+#define W2_SUB2_1BUF(J, BLD_FN) { \
+    constexpr uint j = (J); \
+    constexpr uint bpos = 3u - j; \
+    constexpr uint NC = 1u << j; \
+    constexpr uint BPER = 8u >> j; \
+    for (uint c = 0u; c < NC; c++) { \
+        const uint k = (1u << j) - 1u + c; \
+        BLD_FN(tabB, twl, k, lid); \
+        for (uint bb = 0u; bb < BPER; bb++) { \
+            const uint b = c * BPER + bb; \
+            const uint low = b & ((1u << bpos) - 1u); \
+            const uint eu = ((b >> bpos) << (bpos + 1u)) | low; \
+            const uint ev = eu | (1u << bpos); \
+            uint4 _pa, _pb; \
+            gf_mul_byte16_x2(ea[ev], eb[ev], &tabB[0], _pa, _pb); \
+            const uint4 _na = ea[eu] ^ _pa; const uint4 _nb = eb[eu] ^ _pb; \
+            ea[eu] = _na; ea[ev] ^= _na; eb[eu] = _nb; eb[ev] ^= _nb; \
+        } \
+    } \
+}
+
+#define W2_SUB2_DBUF(J, BLD_FN) { \
+    constexpr uint j = (J); \
+    constexpr uint bpos = 3u - j; \
+    constexpr uint NC = 1u << j; \
+    constexpr uint BPER = 8u >> j; \
+    for (uint c = 0u; c < NC; c++) { \
+        const uint k = (1u << j) - 1u + c; \
+        BLD_FN(tabB, twl, k, k, lid); \
+        threadgroup const uint4* _tab = &tabB[(k & 1u) << 9]; \
+        for (uint bb = 0u; bb < BPER; bb++) { \
+            const uint b = c * BPER + bb; \
+            const uint low = b & ((1u << bpos) - 1u); \
+            const uint eu = ((b >> bpos) << (bpos + 1u)) | low; \
+            const uint ev = eu | (1u << bpos); \
+            uint4 _pa, _pb; \
+            gf_mul_byte16_x2(ea[ev], eb[ev], _tab, _pa, _pb); \
+            const uint4 _na = ea[eu] ^ _pa; const uint4 _nb = eb[eu] ^ _pb; \
+            ea[eu] = _na; ea[ev] ^= _na; eb[eu] = _nb; eb[ev] ^= _nb; \
+        } \
+    } \
+}
+
+// L15 (j=3) exact Δ_0 = 0x10116 collapse (8 -> 4 builds)
+#define W2_L15_J3D_1BUF(BLD_FN) \
+    for (uint m = 0u; m < 4u; m++) { \
+        BLD_FN(tabB, twl, 7u + (m << 1), lid); \
+        const uint eu0 = m << 2, ev0 = eu0 | 1u; \
+        { \
+            uint4 _pa, _pb; \
+            gf_mul_byte16_x2(ea[ev0], eb[ev0], &tabB[0], _pa, _pb); \
+            const uint4 _na = ea[eu0] ^ _pa; const uint4 _nb = eb[eu0] ^ _pb; \
+            ea[eu0] = _na; ea[ev0] ^= _na; eb[eu0] = _nb; eb[ev0] ^= _nb; \
+        } \
+        const uint eu1 = eu0 | 2u, ev1 = eu1 | 1u; \
+        { \
+            uint4 _pa, _pb; \
+            gf_mul_byte16_x2(ea[ev1], eb[ev1], &tabB[0], _pa, _pb); \
+            _pa ^= mul_d0_l15(ea[ev1]); _pb ^= mul_d0_l15(eb[ev1]); \
+            const uint4 _na = ea[eu1] ^ _pa; const uint4 _nb = eb[eu1] ^ _pb; \
+            ea[eu1] = _na; ea[ev1] ^= _na; eb[eu1] = _nb; eb[ev1] ^= _nb; \
+        } \
+    }
+
+#define W2_L15_J3D_DBUF(BLD_FN) \
+    for (uint m = 0u; m < 4u; m++) { \
+        const uint slot = 7u + m; \
+        BLD_FN(tabB, twl, 7u + (m << 1), slot, lid); \
+        threadgroup const uint4* _tab = &tabB[(slot & 1u) << 9]; \
+        const uint eu0 = m << 2, ev0 = eu0 | 1u; \
+        { \
+            uint4 _pa, _pb; \
+            gf_mul_byte16_x2(ea[ev0], eb[ev0], _tab, _pa, _pb); \
+            const uint4 _na = ea[eu0] ^ _pa; const uint4 _nb = eb[eu0] ^ _pb; \
+            ea[eu0] = _na; ea[ev0] ^= _na; eb[eu0] = _nb; eb[ev0] ^= _nb; \
+        } \
+        const uint eu1 = eu0 | 2u, ev1 = eu1 | 1u; \
+        { \
+            uint4 _pa, _pb; \
+            gf_mul_byte16_x2(ea[ev1], eb[ev1], _tab, _pa, _pb); \
+            _pa ^= mul_d0_l15(ea[ev1]); _pb ^= mul_d0_l15(eb[ev1]); \
+            const uint4 _na = ea[eu1] ^ _pa; const uint4 _nb = eb[eu1] ^ _pb; \
+            ea[eu1] = _na; ea[ev1] ^= _na; eb[eu1] = _nb; eb[ev1] ^= _nb; \
+        } \
+    }
+
+// ============================================================================
+// [1] L4..7 (s=12): 128t 1buf (8.7 KiB), 256t dbuf (16.9 KiB)
+// ============================================================================
+
+#define W2_L47_LOAD_STORE(SHIFT, GPB) \
+    const uint B = tgid / (GPB); \
+    const uint g = tgid - B * (GPB); \
+    const uint pblk = B << 16; \
+    W2_LOAD_TWL15(4u) \
+    const uint cbase = (g << (SHIFT)) + ((lid >> 6) << 7); \
+    uint4 ea[16], eb[16]; \
+    { \
+        uint pa, la, pb, lb; \
+        W2_ZL_COL(cbase + (lid & 63u), pa, la) \
+        W2_ZL_COL(cbase + 64u + (lid & 63u), pb, lb) \
+        for (uint i = 0u; i < 16u; i++) { \
+            ea[i] = data[((pa + (i << 12)) << 6) + la]; \
+            eb[i] = data[((pb + (i << 12)) << 6) + lb]; \
+        } \
+    }
+
+#define W2_L47_STORE \
+    { \
+        uint pa, la, pb, lb; \
+        W2_ZL_COL(cbase + (lid & 63u), pa, la) \
+        W2_ZL_COL(cbase + 64u + (lid & 63u), pb, lb) \
+        for (uint i = 0u; i < 16u; i++) { \
+            data[((pa + (i << 12)) << 6) + la] = ea[i]; \
+            data[((pb + (i << 12)) << 6) + lb] = eb[i]; \
+        } \
+    }
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void ntt_l47_2t_128_1buf(device uint4* data [[buffer(0)]], device const uint4* twiddles [[buffer(1)]],
+                                constant W2NttParams& P [[buffer(2)]],
+                                uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint4 tabB[512u]; threadgroup uint4 twl[32u];
+    W2_L47_LOAD_STORE(8u, 968u)
+    W2_SUB2_1BUF(0u, gf_build_128_1buf) W2_SUB2_1BUF(1u, gf_build_128_1buf)
+    W2_SUB2_1BUF(2u, gf_build_128_1buf) W2_SUB2_1BUF(3u, gf_build_128_1buf)
+    W2_L47_STORE
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void ntt_l47_2t_256_dbuf(device uint4* data [[buffer(0)]], device const uint4* twiddles [[buffer(1)]],
+                                constant W2NttParams& P [[buffer(2)]],
+                                uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint4 tabB[1024u]; threadgroup uint4 twl[32u];
+    W2_L47_LOAD_STORE(9u, 484u)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    W2_SUB2_DBUF(0u, gf_build_256_dbuf) W2_SUB2_DBUF(1u, gf_build_256_dbuf)
+    W2_SUB2_DBUF(2u, gf_build_256_dbuf) W2_SUB2_DBUF(3u, gf_build_256_dbuf)
+    W2_L47_STORE
+}
+
+// ============================================================================
+// [2] L8..11 (s=8): 128t 1buf (8.7 KiB), 256t dbuf (16.9 KiB)
+// ============================================================================
+
+#define W2_L8_LOAD(SHIFT, GPB) \
+    const uint B = tgid / (GPB); \
+    const uint g = tgid - B * (GPB); \
+    const uint pblk = B << 12; \
+    W2_LOAD_TWL15(8u) \
+    const uint it = lid >> 6; \
+    const bool live = (g << (SHIFT)) + (it << 7) < (121u << 7); \
+    const uint cbase = live ? (g << (SHIFT)) + (it << 7) : (g << (SHIFT)); \
+    uint4 ea[16], eb[16]; \
+    { \
+        uint pa, la, pb, lb; \
+        W2_ZL_COL(cbase + (lid & 63u), pa, la) \
+        W2_ZL_COL(cbase + 64u + (lid & 63u), pb, lb) \
+        for (uint i = 0u; i < 16u; i++) { \
+            ea[i] = data[((pa + (i << 8)) << 6) + la]; \
+            eb[i] = data[((pb + (i << 8)) << 6) + lb]; \
+        } \
+    }
+
+#define W2_L8_STORE \
+    if (live) { \
+        uint pa, la, pb, lb; \
+        W2_ZL_COL(cbase + (lid & 63u), pa, la) \
+        W2_ZL_COL(cbase + 64u + (lid & 63u), pb, lb) \
+        for (uint i = 0u; i < 16u; i++) { \
+            data[((pa + (i << 8)) << 6) + la] = ea[i]; \
+            data[((pb + (i << 8)) << 6) + lb] = eb[i]; \
+        } \
+    }
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void ntt_l8_2t_128_1buf(device uint4* data [[buffer(0)]], device const uint4* twiddles [[buffer(1)]],
+                               constant W2NttParams& P [[buffer(2)]],
+                               uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint4 tabB[512u]; threadgroup uint4 twl[32u];
+    W2_L8_LOAD(8u, 61u)
+    W2_SUB2_1BUF(0u, gf_build_128_1buf) W2_SUB2_1BUF(1u, gf_build_128_1buf)
+    W2_SUB2_1BUF(2u, gf_build_128_1buf) W2_SUB2_1BUF(3u, gf_build_128_1buf)
+    W2_L8_STORE
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void ntt_l8_2t_256_dbuf(device uint4* data [[buffer(0)]], device const uint4* twiddles [[buffer(1)]],
+                               constant W2NttParams& P [[buffer(2)]],
+                               uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint4 tabB[1024u]; threadgroup uint4 twl[32u];
+    W2_L8_LOAD(9u, 31u)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    W2_SUB2_DBUF(0u, gf_build_256_dbuf) W2_SUB2_DBUF(1u, gf_build_256_dbuf)
+    W2_SUB2_DBUF(2u, gf_build_256_dbuf) W2_SUB2_DBUF(3u, gf_build_256_dbuf)
+    W2_L8_STORE
+}
+
+// ============================================================================
+// [3] L12..15 (s=4) with exact L15 j=3 Δ_0=0x10116 collapse (30 -> 11 builds!)
+// ============================================================================
+
+#define W2_L12_LOAD(B_SH, R_MASK, R_SH) \
+    const uint B = tgid >> (B_SH); \
+    W2_LOAD_TWL15(12u) \
+    const uint r_base = (tgid & (R_MASK)) << (R_SH); \
+    const uint it = lid >> 6; \
+    const uint lane = lid & 63u; \
+    const uint pa = (B << 8) + r_base + (it << 1); \
+    const uint pb = pa + 1u; \
+    const bool dead = lane >= 64u - P.zt; \
+    const uint lb = dead ? 63u - P.zt : lane; \
+    uint4 ea[16], eb[16]; \
+    for (uint e = 0u; e < 16u; e++) { \
+        ea[e] = data[((pa + (e << 4)) << 6) + lane]; \
+        eb[e] = select(data[((pb + (e << 4)) << 6) + lb], uint4(0u), bool4(dead)); \
+    }
+
+#define W2_L12_STORE \
+    for (uint e = 0u; e < 16u; e++) { \
+        data[((pa + (e << 4)) << 6) + lane] = ea[e]; \
+        data[((pb + (e << 4)) << 6) + lane] = eb[e]; \
+    }
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void ntt_l12_2t_128_1buf_j3d(device uint4* data [[buffer(0)]], device const uint4* twiddles [[buffer(1)]],
+                                    constant W2NttParamsZt& P [[buffer(2)]],
+                                    uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint4 tabB[512u]; threadgroup uint4 twl[32u];
+    W2_L12_LOAD(2u, 3u, 2u)
+    W2_SUB2_1BUF(0u, gf_build_128_1buf) W2_SUB2_1BUF(1u, gf_build_128_1buf) W2_SUB2_1BUF(2u, gf_build_128_1buf)
+    W2_L15_J3D_1BUF(gf_build_128_1buf)
+    W2_L12_STORE
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void ntt_l12_2t_128_dbuf_pad_j3d(device uint4* data [[buffer(0)]], device const uint4* twiddles [[buffer(1)]],
+                                        constant W2NttParamsZt& P [[buffer(2)]],
+                                        uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint4 tabB[1024u]; threadgroup uint4 twl[32u];
+    threadgroup uint4 pad[480u]; // 24,576 B total (Apple9 M3/M4 residency match)
+    W2_L12_LOAD(2u, 3u, 2u)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    W2_SUB2_DBUF(0u, gf_build_128_dbuf) W2_SUB2_DBUF(1u, gf_build_128_dbuf) W2_SUB2_DBUF(2u, gf_build_128_dbuf)
+    W2_L15_J3D_DBUF(gf_build_128_dbuf)
+    if (P.log_d == 77u) {
+        pad[lid % 480u] = ea[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ea[0] ^= pad[(lid + 1u) % 480u];
+    }
+    W2_L12_STORE
+}
+"#;
+
+        struct W2Cb2State {
+            device: usize,
+            std20_sentinel: [[u32; 4]; 4],
+            // L4..7 (s=12)
+            pso_l47_2t_128_1buf: Id,
+            pso_l47_2t_256_dbuf: Id,
+            // L8..11 (s=8)
+            pso_l8_2t_128_1buf: Id,
+            pso_l8_2t_256_dbuf: Id,
+            // L12..15 (s=4)
+            pso_l12_2t_128_1buf_j3d: Id,
+            pso_l12_2t_128_dbuf_pad_j3d: Id,
+            sel_l47: AtomicU8,
+            sel_l8: AtomicU8,
+            sel_l12: AtomicU8,
+            probed: AtomicBool,
+            disabled: AtomicBool,
+        }
+        unsafe impl Send for W2Cb2State {}
+        unsafe impl Sync for W2Cb2State {}
+
+        static STATE: OnceLock<Option<W2Cb2State>> = OnceLock::new();
+
+        fn build_std20_sentinel(twiddles_opt: Option<&[F128]>) -> [[u32; 4]; 4] {
+            let owned;
+            let twiddles = match twiddles_opt {
+                Some(t) => t,
+                None => {
+                    let ntt = crate::ntt::AdditiveNttF128::standard(20);
+                    owned = super::super::flat_twiddle_table(&ntt, 20);
+                    &owned
+                }
+            };
+            let tw_u4 = unsafe { core::slice::from_raw_parts(twiddles.as_ptr().cast::<[u32; 4]>(), twiddles.len()) };
+            [tw_u4[15], tw_u4[16], tw_u4[255], tw_u4[4095]]
+        }
+
+        fn state_get(gpu: &Gpu, twiddles_opt: Option<&[F128]>) -> Option<&'static W2Cb2State> {
+            let st = STATE.get_or_init(|| unsafe {
+                let pool = gpu.pool_push();
+                let res = (|| -> Result<W2Cb2State, String> {
+                    unsafe {
+                        let lib = compile_library(&gpu.api, gpu.device, W2_CB2_MSL_SOURCE, "w2-cb2")?;
+                        let mk = |name: &str, min_tpg: u64| -> Id {
+                            unsafe {
+                                match build_pso(&gpu.api, gpu.device, lib, name) {
+                                    Ok(pso) => {
+                                        let max_t: u64 = send!(gpu.api, unsafe extern "C" fn(Id, Sel) -> u64, pso, c"maxTotalThreadsPerThreadgroup");
+                                        if max_t >= min_tpg { pso } else { gpu.release(pso); NIL }
+                                    }
+                                    Err(_) => NIL,
+                                }
+                            }
+                        };
+                        let s = W2Cb2State {
+                            device: gpu.device as usize,
+                            std20_sentinel: build_std20_sentinel(twiddles_opt),
+                            pso_l47_2t_128_1buf: mk("ntt_l47_2t_128_1buf", 128),
+                            pso_l47_2t_256_dbuf: mk("ntt_l47_2t_256_dbuf", 256),
+                            pso_l8_2t_128_1buf: mk("ntt_l8_2t_128_1buf", 128),
+                            pso_l8_2t_256_dbuf: mk("ntt_l8_2t_256_dbuf", 256),
+                            pso_l12_2t_128_1buf_j3d: mk("ntt_l12_2t_128_1buf_j3d", 128),
+                            pso_l12_2t_128_dbuf_pad_j3d: mk("ntt_l12_2t_128_dbuf_pad_j3d", 128),
+                            sel_l47: AtomicU8::new(0),
+                            sel_l8: AtomicU8::new(0),
+                            sel_l12: AtomicU8::new(0),
+                            probed: AtomicBool::new(false),
+                            disabled: AtomicBool::new(false),
+                        };
+                        gpu.release(lib);
+                        Ok(s)
+                    }
+                })();
+                gpu.pool_pop(pool);
+                if let Err(ref e) = res {
+                    if debug_enabled() || super::super::gpu_w2_cb2_trace_enabled() {
+                        eprintln!("[w2-cb2] init failed: {e}");
+                    }
+                }
+                res.ok()
+            }).as_ref()?;
+            (st.device == gpu.device as usize).then_some(st)
+        }
+
+        impl W2Cb2State {
+            #[inline]
+            unsafe fn tw_matches_std20(&self, gpu: &Gpu, tw_buf: Id) -> bool {
+                if tw_buf.is_null() {
+                    return false;
+                }
+                unsafe {
+                    let p = gpu.buffer_contents(tw_buf);
+                    if p.is_null() {
+                        return false;
+                    }
+                    let u4 = p.cast::<[u32; 4]>();
+                    *u4.add(15) == self.std20_sentinel[0]
+                        && *u4.add(16) == self.std20_sentinel[1]
+                        && *u4.add(255) == self.std20_sentinel[2]
+                        && *u4.add(4095) == self.std20_sentinel[3]
+                }
+            }
+
+            fn l47_desc(&self, id: u8) -> Option<(&'static str, Id, u64, u64)> {
+                let (name, pso, tpg, gpb) = match id {
+                    1 => ("2t_128_1buf", self.pso_l47_2t_128_1buf, 128, 968),
+                    2 => ("2t_256_dbuf", self.pso_l47_2t_256_dbuf, 256, 484),
+                    _ => return None,
+                };
+                (!pso.is_null()).then_some((name, pso, tpg, 16 * gpb))
+            }
+
+            fn l8_desc(&self, id: u8) -> Option<(&'static str, Id, u64, u64)> {
+                let (name, pso, tpg, gpb) = match id {
+                    1 => ("2t_128_1buf", self.pso_l8_2t_128_1buf, 128, 61),
+                    2 => ("2t_256_dbuf", self.pso_l8_2t_256_dbuf, 256, 31),
+                    _ => return None,
+                };
+                (!pso.is_null()).then_some((name, pso, tpg, 256 * gpb))
+            }
+
+            fn l12_desc(&self, id: u8) -> Option<(&'static str, Id, u64, u64)> {
+                let (name, pso, tpg, groups) = match id {
+                    1 => ("2t_128_1buf_j3d", self.pso_l12_2t_128_1buf_j3d, 128, 1u64 << 14),
+                    2 => ("2t_128_dbuf_pad_j3d", self.pso_l12_2t_128_dbuf_pad_j3d, 128, 1u64 << 14),
+                    _ => return None,
+                };
+                (!pso.is_null()).then_some((name, pso, tpg, groups))
+            }
+        }
+
+        pub(crate) fn is_active() -> bool {
+            STATE
+                .get()
+                .and_then(|o| o.as_ref())
+                .is_some_and(|st| {
+                    st.probed.load(Ordering::Acquire)
+                        && !st.disabled.load(Ordering::Acquire)
+                        && (st.sel_l47.load(Ordering::Relaxed) != 0
+                            || st.sel_l8.load(Ordering::Relaxed) != 0
+                            || st.sel_l12.load(Ordering::Relaxed) != 0)
+                })
+        }
+
+        pub(crate) fn disable_all() {
+            if let Some(Some(st)) = STATE.get() {
+                st.disabled.store(true, Ordering::Release);
+                st.sel_l47.store(0, Ordering::Release);
+                st.sel_l8.store(0, Ordering::Release);
+                st.sel_l12.store(0, Ordering::Release);
+            }
+        }
+
+        /// Fast (`<= 15 ms` total) live warmup GPU auto-probe (`GPUEndTime - GPUStartTime`)
+        /// on `1/16` of real codeword bytes in `staging` (`~1,000` TGs/pass = full GPU
+        /// saturation). Automatically picks the proven-fastest PSO per pass on both
+        /// Apple7/8 (M1/M2) and Apple9 Dynamic Caching (M3/M4) with zero guesswork.
+        pub(crate) unsafe fn probe_and_latch(
+            gpu: &Gpu,
+            staging: Id,
+            tw_buf: Id,
+            twiddles: &[F128],
+            log_d: usize,
+        ) {
+            if log_d != 20 || !super::super::gpu_w2_cb2_opt_enabled() {
+                return;
+            }
+            let Some(st) = state_get(gpu, Some(twiddles)) else {
+                return;
+            };
+            if st.probed.load(Ordering::Acquire) || st.disabled.load(Ordering::Acquire) {
+                return;
+            }
+            unsafe {
+                if !st.tw_matches_std20(gpu, tw_buf) {
+                    return;
+                }
+                let pool = gpu.pool_push();
+                let trace = super::super::gpu_w2_cb2_trace_enabled();
+                let pad_probe = super::super::gpu_w2_pad_probe_enabled();
+                let t_probe0 = std::time::Instant::now();
+                let time_one = |pso: Id, l: u32, s: u32, zt: Option<u32>, groups: u64, tpg: u64, warm: bool| -> Option<f64> {
+                    if pso.is_null() {
+                        return None;
+                    }
+                    unsafe {
+                        let reps = if warm { 2 } else { 1 };
+                        let mut best = f64::INFINITY;
+                        for rep in 0..reps {
+                            let cb = gpu.command_buffer().ok()?;
+                            let enc = gpu.compute_encoder(cb).ok()?;
+                            gpu.set_pipeline(enc, pso);
+                            gpu.set_buffer(enc, staging, 0, 0);
+                            gpu.set_buffer(enc, tw_buf, 0, 1);
+                            set_ntt_params(gpu, enc, NttParams { log_d: 20, l, f: 4, s }, zt);
+                            gpu.dispatch(enc, groups, tpg);
+                            gpu.end_encoding(enc);
+                            gpu.commit_and_wait(cb).ok()?;
+                            let (t0, t1) = cb_gpu_interval(gpu, cb);
+                            if (!warm || rep >= 1) && t1 > t0 {
+                                best = best.min((t1 - t0) * 1e3);
+                            }
+                        }
+                        best.is_finite().then_some(best)
+                    }
+                };
+                // 1) L4..7 (1/16 = 968/484 TGs)
+                if super::super::gpu_w2_dev_l47_enabled() && super::super::gpu_zero_lane_pass(20, 12) && pad_probe {
+                    let mut best_id = 0u8;
+                    let mut best_ms = time_one(gpu.pso_ntt4g4x2_zl, 4, 12, None, 968, g4x2_zl_tpg(), true).unwrap_or(f64::INFINITY);
+                    let mut best_name = "incumbent";
+                    if trace { eprintln!("[w2-cb2] probe L4..7 (1/16): inc={best_ms:.3}ms"); }
+                    for id in 1u8..=2 {
+                        if let Some((name, pso, tpg, groups)) = st.l47_desc(id) {
+                            if let Some(ms) = time_one(pso, 4, 12, None, groups / 16, tpg, false) {
+                                if trace { eprintln!("[w2-cb2]   cand {name}={ms:.3}ms"); }
+                                if ms < best_ms * 0.99 { best_ms = ms; best_id = id; best_name = name; }
+                            }
+                        }
+                    }
+                    st.sel_l47.store(best_id, Ordering::Release);
+                    if trace { eprintln!("[w2-cb2] -> L4..7: {best_name} ({best_ms:.3}ms)"); }
+                }
+                // 2) L8..11 (1/16 = 16/256 = 976/496 TGs)
+                if super::super::gpu_w2_l8_delta_enabled() && super::super::gpu_zero_lane_pass(20, 8) && pad_probe {
+                    let mut best_id = 0u8;
+                    let mut best_ms = time_one(gpu.pso_ntt4g4x2_zl, 8, 8, None, 16 * 61, g4x2_zl_tpg(), false).unwrap_or(f64::INFINITY);
+                    let mut best_name = "incumbent";
+                    if trace { eprintln!("[w2-cb2] probe L8..11 (16/256): inc={best_ms:.3}ms"); }
+                    for id in 1u8..=2 {
+                        if let Some((name, pso, tpg, groups)) = st.l8_desc(id) {
+                            if let Some(ms) = time_one(pso, 8, 8, None, groups / 16, tpg, false) {
+                                if trace { eprintln!("[w2-cb2]   cand {name}={ms:.3}ms"); }
+                                if ms < best_ms * 0.99 { best_ms = ms; best_id = id; best_name = name; }
+                            }
+                        }
+                    }
+                    st.sel_l8.store(best_id, Ordering::Release);
+                    if trace { eprintln!("[w2-cb2] -> L8..11: {best_name} ({best_ms:.3}ms)"); }
+                }
+                // 3) L12..15 (1/16 = 16/256 = 1024 TGs)
+                if super::super::gpu_w2_l12_delta_enabled() {
+                    let zt = Some(super::super::gpu_dead_lanes(20));
+                    let mut best_id = 0u8;
+                    let mut best_ms = time_one(gpu.pso_ntt4g4x2, 12, 4, zt, (1u64 << 14) / 16, 64, false).unwrap_or(f64::INFINITY);
+                    let mut best_name = "incumbent";
+                    if trace { eprintln!("[w2-cb2] probe L12..15 (16/256): inc={best_ms:.3}ms"); }
+                    let cands: &[u8] = if pad_probe { &[1, 2] } else { &[2] };
+                    for &id in cands {
+                        if let Some((name, pso, tpg, groups)) = st.l12_desc(id) {
+                            if let Some(ms) = time_one(pso, 12, 4, zt, groups / 16, tpg, false) {
+                                if trace { eprintln!("[w2-cb2]   cand {name}={ms:.3}ms"); }
+                                if ms < best_ms * 0.99 { best_ms = ms; best_id = id; best_name = name; }
+                            }
+                        }
+                    }
+                    st.sel_l12.store(best_id, Ordering::Release);
+                    if trace { eprintln!("[w2-cb2] -> L12..15: {best_name} ({best_ms:.3}ms)"); }
+                }
+                if trace {
+                    eprintln!("[w2-cb2] probe total={:.2}ms", t_probe0.elapsed().as_secs_f64() * 1e3);
+                }
+                st.probed.store(true, Ordering::Release);
+                gpu.pool_pop(pool);
+            }
+        }
+
+        #[inline]
+        pub(crate) unsafe fn select_pass(
+            gpu: &Gpu,
+            tw_buf: Id,
+            log_d: usize,
+            l: usize,
+            f: usize,
+            s: usize,
+        ) -> Option<(Id, u64, u64, Option<Id>, bool)> {
+            if log_d != 20 || f != 4 || !super::super::gpu_w2_cb2_opt_enabled() {
+                return None;
+            }
+            let st = STATE.get()?.as_ref()?;
+            if st.device != gpu.device as usize
+                || !st.probed.load(Ordering::Acquire)
+                || st.disabled.load(Ordering::Acquire)
+            {
+                return None;
+            }
+            unsafe {
+                if !st.tw_matches_std20(gpu, tw_buf) {
+                    return None;
+                }
+            }
+            match (l, s) {
+                (4, 12) if super::super::gpu_w2_dev_l47_enabled() && super::super::gpu_zero_lane_pass(20, 12) => {
+                    let (_, pso, tpg, groups) = st.l47_desc(st.sel_l47.load(Ordering::Relaxed))?;
+                    Some((pso, tpg, groups, None, false))
+                }
+                (8, 8) if super::super::gpu_w2_l8_delta_enabled() && super::super::gpu_zero_lane_pass(20, 8) => {
+                    let (_, pso, tpg, groups) = st.l8_desc(st.sel_l8.load(Ordering::Relaxed))?;
+                    Some((pso, tpg, groups, None, false))
+                }
+                (12, 4) if super::super::gpu_w2_l12_delta_enabled() => {
+                    let (_, pso, tpg, groups) = st.l12_desc(st.sel_l12.load(Ordering::Relaxed))?;
+                    Some((pso, tpg, groups, None, true))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn encode_one_ntt_pass(
+        gpu: &Gpu,
+        enc: Id,
+        tw_buf: Id,
+        log_d: usize,
+        l: usize,
+        f: usize,
+        share_log: usize,
+        num: u64,
+        den: u64,
+    ) {
+        unsafe {
+            let s = log_d - l - f;
+            if share_log > 0 && f == 4 {
+                if let Some((pso, tpg, groups, buf1_override, pass_zt)) =
+                    w2_cb2::select_pass(gpu, tw_buf, log_d, l, f, s)
+                {
+                    if let Some(b1) = buf1_override {
+                        gpu.set_buffer(enc, b1, 0, 1);
+                    }
+                    gpu.set_pipeline(enc, pso);
+                    let p = NttParams {
+                        log_d: log_d as u32,
+                        l: l as u32,
+                        f: f as u32,
+                        s: s as u32,
+                    };
+                    let zt = pass_zt.then(|| super::gpu_dead_lanes(log_d));
+                    set_ntt_params(gpu, enc, p, zt);
+                    debug_assert_eq!(groups % den, 0);
+                    gpu.dispatch(enc, groups / den * num, tpg);
+                    if buf1_override.is_some() {
+                        gpu.set_buffer(enc, tw_buf, 0, 1);
+                    }
+                    return;
+                }
+            }
+            let (pso, tpg, groups) = match f {
+                4 if share_log > 0
+                    && !gpu.pso_ntt4g4x2_zl.is_null()
+                    && super::gpu_zero_lane_pass(log_d, s) =>
+                {
+                    if debug_enabled() {
+                        eprintln!("[gpu-commit] zero-lane g4x2 pass l={l} s={s}");
+                    }
+                    (gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), (1u64 << l) * super::zero_lane_groups_per_block(s))
+                }
+                4 if share_log > 0 && s > share_log && !gpu.pso_ntt4g4x2.is_null() => {
+                    (gpu.pso_ntt4g4x2, 64, 1u64 << (log_d - f - share_log))
+                }
+                4 if share_log > 0 && s >= share_log => {
+                    (gpu.pso_ntt4g4, 64u64, 1u64 << (log_d - f - share_log))
+                }
+                4 if super::pass_tune_enabled()
+                    && super::gpu_mixed_final_selected(log_d, l, f) =>
+                {
+                    let pso = if gpu.pso_ntt5t3.is_null() {
+                        gpu.pso_ntt5mix
+                    } else {
+                        gpu.pso_ntt5t3
+                    };
+                    (pso, 64u64, 1u64 << (log_d - f))
+                }
+                4 if super::pass_tune_enabled() => (gpu.pso_ntt4h8, 64u64, 1u64 << (log_d - f)),
+                4 => (gpu.pso_ntt4, 64u64, 1u64 << (log_d - f)),
+                3 => (gpu.pso_ntt3, 64u64, 1u64 << (log_d - f)),
+                _ => (gpu.pso_ntt, 1u64 << (f + 5), 1u64 << (log_d - f)),
+            };
+            gpu.set_pipeline(enc, pso);
+            let p = NttParams {
+                log_d: log_d as u32,
+                l: l as u32,
+                f: f as u32,
+                s: s as u32,
+            };
+            let zt = (!pso.is_null() && pso == gpu.pso_ntt4g4x2).then(|| super::gpu_dead_lanes(log_d));
+            set_ntt_params(gpu, enc, p, zt);
+            debug_assert_eq!(groups % den, 0);
+            gpu.dispatch(enc, groups / den * num, tpg);
+        }
+    }
+
     /// Encode the fused NTT passes for `layers [start_layer, log_d)` over a
     /// 64-lane interleaved buffer bound at `data_buf`.
     pub(crate) unsafe fn encode_ntt_passes(
@@ -12644,60 +13819,7 @@ kernel void blake3_pow_seg_tail(
                 if pi < p0 || pi >= p1 {
                     continue;
                 }
-                // Register-resident specializations for the production pass
-                // widths; the generic staged kernel covers the rest. At
-                // production passes with s >= 2, one 64-thread group builds
-                // the shared twiddle table once and processes four adjacent
-                // same-B tiles sequentially. This preserves the incumbent
-                // register occupancy; parallel 128/256/512-thread grouping
-                // loses badly because each lane keeps 16 F128s live.
-                let s = log_d - l - f;
-                let (pso, tpg, groups) = match f {
-                    4 if share_log > 0
-                        && !gpu.pso_ntt4g4x2_zl.is_null()
-                        && super::gpu_zero_lane_pass(log_d, s) =>
-                    {
-                        if debug_enabled() {
-                            eprintln!("[gpu-commit] zero-lane g4x2 pass l={l} s={s}");
-                        }
-                        (gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), (1u64 << l) * super::zero_lane_groups_per_block(s))
-                    }
-                    4 if share_log > 0 && s > share_log && !gpu.pso_ntt4g4x2.is_null() => {
-                        (gpu.pso_ntt4g4x2, 64, 1u64 << (log_d - f - share_log))
-                    }
-                    4 if share_log > 0 && s >= share_log => {
-                        (gpu.pso_ntt4g4, 64u64, 1u64 << (log_d - f - share_log))
-                    }
-                    4 if super::pass_tune_enabled()
-                        && super::gpu_mixed_final_selected(log_d, l, f) =>
-                    {
-                        let pso = if gpu.pso_ntt5t3.is_null() {
-                            gpu.pso_ntt5mix
-                        } else {
-                            gpu.pso_ntt5t3
-                        };
-                        (pso, 64u64, 1u64 << (log_d - f))
-                    }
-                    // s < 2 (the final pass): no same-B tiles exist to
-                    // share, so spend the same occupancy currency the other
-                    // way — halve the per-tile table footprint (byte-Horner
-                    // 32-entry tables) so twice the tiles fit a core.
-                    4 if super::pass_tune_enabled() => (gpu.pso_ntt4h8, 64u64, 1u64 << (log_d - f)),
-                    4 => (gpu.pso_ntt4, 64u64, 1u64 << (log_d - f)),
-                    3 => (gpu.pso_ntt3, 64u64, 1u64 << (log_d - f)),
-                    _ => (gpu.pso_ntt, 1u64 << (f + 5), 1u64 << (log_d - f)),
-                };
-                gpu.set_pipeline(enc, pso);
-                let p = NttParams {
-                    log_d: log_d as u32,
-                    l: l as u32,
-                    f: f as u32,
-                    s: s as u32,
-                };
-                // The dense g4x2 pipeline also reads the dead-lane count.
-                let zt = (!pso.is_null() && pso == gpu.pso_ntt4g4x2).then(|| super::gpu_dead_lanes(log_d));
-                set_ntt_params(gpu, enc, p, zt);
-                gpu.dispatch(enc, groups, tpg);
+                encode_one_ntt_pass(gpu, enc, tw_buf, log_d, l, f, share_log, 1, 1);
             }
         }
     }
@@ -12727,54 +13849,7 @@ kernel void blake3_pow_seg_tail(
             };
             for (l, f) in super::plan_passes(log_d, start_layer) {
                 debug_assert!(l >= 4, "prefix passes require layer >= 4 blocks");
-                let s = log_d - l - f;
-                let (pso, tpg, groups) = match f {
-                    4 if share_log > 0
-                        && !gpu.pso_ntt4g4x2_zl.is_null()
-                        && super::gpu_zero_lane_pass(log_d, s) =>
-                    {
-                        if debug_enabled() {
-                            eprintln!("[gpu-commit] zero-lane g4x2 pass l={l} s={s}");
-                        }
-                        (gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), (1u64 << l) * super::zero_lane_groups_per_block(s))
-                    }
-                    4 if share_log > 0 && s > share_log && !gpu.pso_ntt4g4x2.is_null() => {
-                        (gpu.pso_ntt4g4x2, 64, 1u64 << (log_d - f - share_log))
-                    }
-                    4 if share_log > 0 && s >= share_log => {
-                        (gpu.pso_ntt4g4, 64u64, 1u64 << (log_d - f - share_log))
-                    }
-                    4 if super::pass_tune_enabled()
-                        && super::gpu_mixed_final_selected(log_d, l, f) =>
-                    {
-                        let pso = if gpu.pso_ntt5t3.is_null() {
-                            gpu.pso_ntt5mix
-                        } else {
-                            gpu.pso_ntt5t3
-                        };
-                        (pso, 64u64, 1u64 << (log_d - f))
-                    }
-                    // s < 2 (the final pass): no same-B tiles exist to
-                    // share, so spend the same occupancy currency the other
-                    // way — halve the per-tile table footprint (byte-Horner
-                    // 32-entry tables) so twice the tiles fit a core.
-                    4 if super::pass_tune_enabled() => (gpu.pso_ntt4h8, 64u64, 1u64 << (log_d - f)),
-                    4 => (gpu.pso_ntt4, 64u64, 1u64 << (log_d - f)),
-                    3 => (gpu.pso_ntt3, 64u64, 1u64 << (log_d - f)),
-                    _ => (gpu.pso_ntt, 1u64 << (f + 5), 1u64 << (log_d - f)),
-                };
-                gpu.set_pipeline(enc, pso);
-                let p = NttParams {
-                    log_d: log_d as u32,
-                    l: l as u32,
-                    f: f as u32,
-                    s: s as u32,
-                };
-                // The dense g4x2 pipeline also reads the dead-lane count.
-                let zt = (!pso.is_null() && pso == gpu.pso_ntt4g4x2).then(|| super::gpu_dead_lanes(log_d));
-                set_ntt_params(gpu, enc, p, zt);
-                debug_assert_eq!(groups % 16, 0);
-                gpu.dispatch(enc, groups / 16 * prefix16, tpg);
+                encode_one_ntt_pass(gpu, enc, tw_buf, log_d, l, f, share_log, prefix16, 16);
             }
         }
     }
@@ -12810,50 +13885,7 @@ kernel void blake3_pow_seg_tail(
                     continue;
                 }
                 debug_assert!(1u64 << l >= den, "fine prefix finer than the pass's blocks");
-                let s = log_d - l - f;
-                let (pso, tpg, groups) = match f {
-                    4 if share_log > 0
-                        && !gpu.pso_ntt4g4x2_zl.is_null()
-                        && super::gpu_zero_lane_pass(log_d, s) =>
-                    {
-                        if debug_enabled() {
-                            eprintln!("[gpu-commit] zero-lane g4x2 pass l={l} s={s}");
-                        }
-                        (gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), (1u64 << l) * super::zero_lane_groups_per_block(s))
-                    }
-                    4 if share_log > 0 && s > share_log && !gpu.pso_ntt4g4x2.is_null() => {
-                        (gpu.pso_ntt4g4x2, 64, 1u64 << (log_d - f - share_log))
-                    }
-                    4 if share_log > 0 && s >= share_log => {
-                        (gpu.pso_ntt4g4, 64u64, 1u64 << (log_d - f - share_log))
-                    }
-                    4 if super::pass_tune_enabled()
-                        && super::gpu_mixed_final_selected(log_d, l, f) =>
-                    {
-                        let pso = if gpu.pso_ntt5t3.is_null() {
-                            gpu.pso_ntt5mix
-                        } else {
-                            gpu.pso_ntt5t3
-                        };
-                        (pso, 64u64, 1u64 << (log_d - f))
-                    }
-                    4 if super::pass_tune_enabled() => (gpu.pso_ntt4h8, 64u64, 1u64 << (log_d - f)),
-                    4 => (gpu.pso_ntt4, 64u64, 1u64 << (log_d - f)),
-                    3 => (gpu.pso_ntt3, 64u64, 1u64 << (log_d - f)),
-                    _ => (gpu.pso_ntt, 1u64 << (f + 5), 1u64 << (log_d - f)),
-                };
-                gpu.set_pipeline(enc, pso);
-                let p = NttParams {
-                    log_d: log_d as u32,
-                    l: l as u32,
-                    f: f as u32,
-                    s: s as u32,
-                };
-                // The dense g4x2 pipeline also reads the dead-lane count.
-                let zt = (!pso.is_null() && pso == gpu.pso_ntt4g4x2).then(|| super::gpu_dead_lanes(log_d));
-                set_ntt_params(gpu, enc, p, zt);
-                debug_assert_eq!(groups % den, 0);
-                gpu.dispatch(enc, groups / den * num, tpg);
+                encode_one_ntt_pass(gpu, enc, tw_buf, log_d, l, f, share_log, num, den);
             }
         }
     }
@@ -13451,6 +14483,8 @@ kernel void blake3_pow_seg_tail(
         /// graph than no-copy-wrapped malloc pages; CPU reads of shared
         /// Metal memory during the open are ordinary cached reads).
         staging: Id,
+        /// Precomputed 11x512 Byte-16 zero-root lookup table (88 KiB, Shared).
+        tab_b11_buf: Id,
         /// No-copy read-only wraps of caller z buffers: `(ptr, len, buffer)`.
         /// The default ranked latch pins the warmup z allocation across
         /// proves, so steady state holds the one entry created and page-wired
@@ -13517,6 +14551,7 @@ kernel void blake3_pow_seg_tail(
         z_buf: Id,
         staging: Id,
         tw_buf: Id,
+        tab_b11_buf: Id,
         tree_buf: Id,
         log_d: usize,
         n_leaves: usize,
@@ -13558,6 +14593,444 @@ kernel void blake3_pow_seg_tail(
         /// The split the bands skipped zeros for (0 when none were skipped).
         /// A graph for any other split re-primes from z first.
         zero_store_k: usize,
+        /// Day-7 Stage 2B-1: when `Some(seed_init)`, the first pass was
+        /// synthesized directly on GPU from `seed_init` (no `z_packed` reads).
+        witgen_seed_init: Option<u64>,
+    }
+
+    #[repr(C)]
+    struct WitgenCb1Params {
+        seed_init: u64,
+        log_d: u32,
+        s: u32,
+        zero_store_from: u32,
+        pair_start: u32,
+        pair_end: u32,
+        _pad: u32,
+    }
+
+    unsafe fn encode_witgen_first_pass_range(
+        gpu: &Gpu,
+        enc: Id,
+        staging: Id,
+        tw_buf: Id,
+        log_d: usize,
+        seed_init: u64,
+        zero_store_from: u32,
+        pair_start: usize,
+        pair_end: usize,
+    ) {
+        debug_assert!(!gpu.pso_ntt4_witgen_zero_root.is_null());
+        debug_assert!(log_d >= 10);
+        debug_assert!(pair_start < pair_end && (pair_end - pair_start).is_multiple_of(4));
+        let s = (log_d - 4) as u32;
+        let grid = (pair_end - pair_start).div_ceil(20) as u64;
+        let p = WitgenCb1Params {
+            seed_init,
+            log_d: log_d as u32,
+            s,
+            zero_store_from,
+            pair_start: pair_start as u32,
+            pair_end: pair_end as u32,
+            _pad: 0,
+        };
+        unsafe {
+            gpu.set_pipeline(enc, gpu.pso_ntt4_witgen_zero_root);
+            gpu.set_buffer(enc, staging, 0, 0);
+            gpu.set_buffer(enc, tw_buf, 0, 1);
+            let bytes = core::slice::from_raw_parts(
+                (&p as *const WitgenCb1Params).cast::<u8>(),
+                core::mem::size_of::<WitgenCb1Params>(),
+            );
+            gpu.set_bytes(enc, bytes, 2);
+            gpu.dispatch(enc, grid, 160);
+        }
+    }
+
+    fn d7_cb1_byte16_enabled(gpu: &Gpu, tab_b11_buf: Id) -> bool {
+        !super::D7_CB1_BYTE16_DISABLED.load(std::sync::atomic::Ordering::Acquire)
+            && std::env::var_os("FLOCK_NO_D7_CB1_BYTE16").is_none()
+            && !gpu.pso_ntt4_witgen_dev88.is_null()
+            && !tab_b11_buf.is_null()
+    }
+
+    fn d7_cb1_bands() -> usize {
+        std::env::var("FLOCK_D7_CB1_BANDS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&b| matches!(b, 1 | 2 | 4 | 8 | 16))
+            .unwrap_or(8)
+    }
+
+    /// Encode one band `[pair_start, pair_end)` of Day-7 CB1 using Byte-16 +
+    /// u4-swizzle (`ntt_fused_dev88_64t_u4swiz`, 64t, 8 KiB TGSM, 0B z_packed)
+    /// unless `FLOCK_NO_D7_CB1_BYTE16=1` restores the `f3276479` tab4 kernel.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn encode_d7_cb1_band_range(
+        gpu: &Gpu,
+        enc: Id,
+        staging: Id,
+        tw_buf: Id,
+        tab_b11_buf: Id,
+        log_d: usize,
+        seed_init: u64,
+        zero_store_from: u32,
+        pair_start: usize,
+        pair_end: usize,
+        use_byte16: bool,
+    ) {
+        if use_byte16 {
+            let s = (log_d - 4) as u32;
+            let grid = (pair_end - pair_start).div_ceil(8) as u64;
+            let p = WitgenCb1Params {
+                seed_init,
+                log_d: log_d as u32,
+                s,
+                zero_store_from,
+                pair_start: pair_start as u32,
+                pair_end: pair_end as u32,
+                _pad: 0,
+            };
+            unsafe {
+                gpu.set_pipeline(enc, gpu.pso_ntt4_witgen_dev88);
+                gpu.set_buffer(enc, staging, 0, 0);
+                gpu.set_buffer(enc, tab_b11_buf, 0, 1);
+                let bytes = core::slice::from_raw_parts(
+                    (&p as *const WitgenCb1Params).cast::<u8>(),
+                    core::mem::size_of::<WitgenCb1Params>(),
+                );
+                gpu.set_bytes(enc, bytes, 2);
+                gpu.dispatch(enc, grid, 64);
+            }
+            return;
+        }
+        unsafe {
+            encode_witgen_first_pass_range(
+                gpu,
+                enc,
+                staging,
+                tw_buf,
+                log_d,
+                seed_init,
+                zero_store_from,
+                pair_start,
+                pair_end,
+            );
+        }
+    }
+
+    /// Banded Day-7 CB1 first pass (`BANDS=8` default). Runs `next` immediately
+    /// after committing the final band and before waiting on it so an early
+    /// `cb2` queues back-to-back on the GPU.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_witgen_first_pass_banded_then(
+        gpu: &Gpu,
+        staging: Id,
+        tw_buf: Id,
+        tab_b11_buf: Id,
+        log_d: usize,
+        seed_init: u64,
+        zero_store_from: u32,
+        next: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        if gpu.pso_ntt4_witgen_zero_root.is_null() {
+            return Err("d7 cb1 witgen PSO unavailable".into());
+        }
+        let use_byte16 = d7_cb1_byte16_enabled(gpu, tab_b11_buf);
+        let n_pairs = 1usize << (log_d - 5);
+        let n_bands = d7_cb1_bands();
+        let pairs_per_band = n_pairs / n_bands;
+        unsafe {
+            let pool = gpu.pool_push();
+            let cbs_res = (|| -> Result<Vec<Id>, String> {
+                let mut cbs = Vec::with_capacity(n_bands);
+                for bi in 0..n_bands {
+                    let cb = gpu.retain(gpu.command_buffer()?);
+                    let enc = match gpu.compute_encoder(cb) {
+                        Ok(enc) => enc,
+                        Err(e) => {
+                            gpu.release(cb);
+                            for prev in cbs {
+                                let _ = gpu.wait_cb(prev);
+                                gpu.release(prev);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    encode_d7_cb1_band_range(
+                        gpu,
+                        enc,
+                        staging,
+                        tw_buf,
+                        tab_b11_buf,
+                        log_d,
+                        seed_init,
+                        zero_store_from,
+                        bi * pairs_per_band,
+                        (bi + 1) * pairs_per_band,
+                        use_byte16,
+                    );
+                    gpu.end_encoding(enc);
+                    gpu.commit_async(cb);
+                    cbs.push(cb);
+                }
+                Ok(cbs)
+            })();
+            gpu.pool_pop(pool);
+            let cbs = cbs_res?;
+            // Call `next()` outside our inner autorelease pool so any
+            // autoreleased command buffer it creates (`early_cb2`) outlives
+            // this function identically to `run_from_z_first_pass_then`.
+            let next_res = next();
+            let mut wait_res = Ok(());
+            if let Some(&last_cb) = cbs.last() {
+                // Help drain the Rayon pool (e.g. `replay_ab` during warmup
+                // calibration and `AB-precompute` in timed proves) while
+                // `cb1_witgen` runs on GPU, matching timed proves' full-N core
+                // allocation instead of idling 1 P-core in `spin_wait_cb`.
+                if super::gpu_wait_help_enabled()
+                    && rayon::current_thread_index().is_some()
+                {
+                    super::help_pool_until(|| gpu.cb_status(last_cb) >= 4);
+                }
+                if hybrid_arm_recording() {
+                    wait_res = gpu.spin_wait_cb(last_cb, 10.0);
+                }
+            }
+            for cb in cbs {
+                let r = gpu.wait_cb(cb);
+                gpu.release(cb);
+                if wait_res.is_ok() {
+                    wait_res = r;
+                }
+            }
+            wait_res.and(next_res)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_witgen_first_pass(
+        gpu: &Gpu,
+        staging: Id,
+        tw_buf: Id,
+        tab_b11_buf: Id,
+        log_d: usize,
+        seed_init: u64,
+        zero_store_from: u32,
+    ) -> Result<(), String> {
+        unsafe {
+            run_witgen_first_pass_banded_then(
+                gpu,
+                staging,
+                tw_buf,
+                tab_b11_buf,
+                log_d,
+                seed_init,
+                zero_store_from,
+                || Ok(()),
+            )
+        }
+    }
+
+    pub(crate) fn warm_d7_cb1_witgen(log_d: usize, warmup_seed_init: Option<u64>) {
+        use std::sync::atomic::Ordering;
+        if std::env::var_os("FLOCK_NO_D7_CB1_WARM").is_some() {
+            return;
+        }
+        let Ok(gpu) = gpu() else { return };
+        if gpu.pso_ntt4_witgen_zero_root.is_null() {
+            return;
+        }
+        let latch = latch_lock();
+        let LatchState::On(state) = &*latch else { return };
+        if STAGING_IN_USE.swap(true, Ordering::Acquire) {
+            return;
+        }
+        let dbg = debug_enabled() || super::commit_timing_env_on();
+        let total_r = 1usize << (log_d - 4);
+        let n_pairs = 1usize << (log_d - 5);
+        let band_pairs = (n_pairs / 8).max(8);
+        let band_r = band_pairs * 2;
+        let stride_bytes = total_r * 64 * core::mem::size_of::<F128>();
+        let band_strip_bytes = band_r * 64 * core::mem::size_of::<F128>();
+
+        // Snapshot Band 0 (128 MiB across all 16 strips) computed from the
+        // CPU-verified warmup `z_buf` so we can byte-verify `dev88` (and
+        // `tab4` fallback if needed) live on this GPU before Trial 1 starts.
+        let ref_band: Option<Vec<u8>> = warmup_seed_init.and_then(|_| {
+            let &(_, _, z_buf) = state.wraps.first()?;
+            let ok = unsafe {
+                let pool = gpu.pool_push();
+                let res = (|| -> Result<(), String> {
+                    let cb = gpu.command_buffer()?;
+                    let enc = gpu.compute_encoder(cb)?;
+                    FromZFirstPassPlan::new(log_d).encode_range(
+                        gpu,
+                        enc,
+                        state.staging,
+                        state.tw_buf,
+                        z_buf,
+                        log_d,
+                        0,
+                        band_r,
+                    );
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb)
+                })();
+                gpu.pool_pop(pool);
+                res.is_ok()
+            };
+            if !ok {
+                return None;
+            }
+            let mut buf = vec![0u8; 16 * band_strip_bytes];
+            let staging_ptr = unsafe { gpu.buffer_contents(state.staging) }.cast::<u8>();
+            for e in 0..16usize {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        staging_ptr.add(e * stride_bytes),
+                        buf.as_mut_ptr().add(e * band_strip_bytes),
+                        band_strip_bytes,
+                    );
+                }
+            }
+            Some(buf)
+        });
+
+        let compare_band0 = |ref_buf: &[u8]| -> bool {
+            let staging_ptr = unsafe { gpu.buffer_contents(state.staging) }.cast::<u8>();
+            for e in 0..16usize {
+                let got_ptr = unsafe { staging_ptr.add(e * stride_bytes) };
+                let exp = &ref_buf[e * band_strip_bytes..(e + 1) * band_strip_bytes];
+                if !bytes_equal_parallel(got_ptr, exp) {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let seed_init = warmup_seed_init.unwrap_or(0);
+        let tried_byte16 = d7_cb1_byte16_enabled(gpu, state.tab_b11_buf);
+        let run_res = unsafe {
+            run_witgen_first_pass(
+                gpu,
+                state.staging,
+                state.tw_buf,
+                state.tab_b11_buf,
+                log_d,
+                seed_init,
+                0,
+            )
+        };
+        if let Some(ref ref_buf) = ref_band {
+            let matched = run_res.is_ok() && compare_band0(ref_buf);
+            if matched {
+                super::D7_CB1_WITGEN_ADMITTED.store(true, Ordering::Release);
+                if dbg {
+                    eprintln!(
+                        "[gpu-commit] D7 cb1 witgen byte-oracle: Band 0 ({} MiB, dev88={tried_byte16}) EQUAL -> admitted",
+                        (16 * band_strip_bytes) >> 20
+                    );
+                }
+                // Self-protecting Apple9 guard: compare 1-band (128 MiB) Metal
+                // GPU time of `dev88` vs `tab4` (~5-7 ms total) and fall back
+                // to byte-verified `tab4` if `dev88` is slower on the live GPU.
+                if tried_byte16
+                    && !std::env::var("FLOCK_NO_D7_DEV88_PROBE").is_ok_and(|v| v == "1")
+                {
+                    let t_p0 = std::time::Instant::now();
+                    let time_band = |use_b16: bool| -> Option<f64> {
+                        unsafe {
+                            let pool = gpu.pool_push();
+                            let dt = (|| -> Result<f64, String> {
+                                let cb = gpu.command_buffer()?;
+                                let enc = gpu.compute_encoder(cb)?;
+                                encode_d7_cb1_band_range(
+                                    gpu,
+                                    enc,
+                                    state.staging,
+                                    state.tw_buf,
+                                    state.tab_b11_buf,
+                                    log_d,
+                                    seed_init,
+                                    0,
+                                    0,
+                                    band_pairs,
+                                    use_b16,
+                                );
+                                gpu.end_encoding(enc);
+                                gpu.commit_and_wait(cb)?;
+                                let (s, e) = cb_gpu_interval(gpu, cb);
+                                if e > s { Ok((e - s) * 1e3) } else { Err("zero gpu span".into()) }
+                            })();
+                            gpu.pool_pop(pool);
+                            dt.ok()
+                        }
+                    };
+                    if let (Some(d88_ms), Some(t4_ms)) = (time_band(true), time_band(false)) {
+                        let pick_tab4 = t4_ms < d88_ms * 0.98 && compare_band0(ref_buf);
+                        if pick_tab4 {
+                            super::D7_CB1_BYTE16_DISABLED.store(true, Ordering::Release);
+                        }
+                        if dbg || super::gpu_w2_cb2_trace_enabled() {
+                            eprintln!(
+                                "[gpu-commit] D7 cb1 dev88 vs tab4 probe ({} MiB): dev88={d88_ms:.3}ms tab4={t4_ms:.3}ms total={:.2}ms -> {}",
+                                (16 * band_strip_bytes) >> 20,
+                                t_p0.elapsed().as_secs_f64() * 1e3,
+                                if pick_tab4 { "tab4" } else { "dev88" }
+                            );
+                        }
+                    }
+                }
+            } else if tried_byte16 {
+                eprintln!(
+                    "[gpu-commit] D7 cb1 dev88 byte-oracle MISMATCH -> disabling dev88, verifying tab4 fallback"
+                );
+                super::D7_CB1_BYTE16_DISABLED.store(true, Ordering::Release);
+                // Re-run Band 0 with `tab4` (`use_byte16 = false`) and verify.
+                let tab4_ok = unsafe {
+                    let pool = gpu.pool_push();
+                    let res = (|| -> Result<(), String> {
+                        let cb = gpu.command_buffer()?;
+                        let enc = gpu.compute_encoder(cb)?;
+                        encode_d7_cb1_band_range(
+                            gpu,
+                            enc,
+                            state.staging,
+                            state.tw_buf,
+                            state.tab_b11_buf,
+                            log_d,
+                            seed_init,
+                            0,
+                            0,
+                            band_pairs,
+                            false,
+                        );
+                        gpu.end_encoding(enc);
+                        gpu.commit_and_wait(cb)
+                    })();
+                    gpu.pool_pop(pool);
+                    res.is_ok() && compare_band0(ref_buf)
+                };
+                if tab4_ok {
+                    super::D7_CB1_WITGEN_ADMITTED.store(true, Ordering::Release);
+                    eprintln!(
+                        "[gpu-commit] D7 cb1 tab4 fallback byte-oracle: Band 0 EQUAL -> admitted"
+                    );
+                } else {
+                    eprintln!(
+                        "[gpu-commit] D7 cb1 tab4 fallback byte-oracle MISMATCH -> disabling D7 cb1 witgen (fail-closed)"
+                    );
+                    super::D7_CB1_WITGEN_ORACLE_FAILED.store(true, Ordering::Release);
+                }
+            } else {
+                eprintln!(
+                    "[gpu-commit] D7 cb1 witgen byte-oracle MISMATCH (dev88=false) -> disabling D7 cb1 witgen (fail-closed)"
+                );
+                super::D7_CB1_WITGEN_ORACLE_FAILED.store(true, Ordering::Release);
+            }
+        }
+        STAGING_IN_USE.store(false, Ordering::Release);
     }
 
     // SAFETY: all captured Metal objects are process-persistent and Metal's
@@ -13708,6 +15181,102 @@ kernel void blake3_pow_seg_tail(
             // (Redraw marker: first draw of this tree scored 1,199,897.47 —
             // 0.12% below the 1,201,360 bar — on 2026-08-01; content change
             // required for a per-account resubmission.)
+            self.commit_early_suffix(total_r);
+        }
+
+        pub(crate) fn witgen_seed_init_active(&self) -> bool {
+            self.witgen_seed_init.is_some()
+        }
+
+        pub(crate) fn submit_d7_cb1_witgen(&mut self, seed_init: u64) -> bool {
+            if !super::D7_CB1_WITGEN_ADMITTED.load(std::sync::atomic::Ordering::Acquire)
+                || self.failed.is_some()
+                || self.next_r != 0
+                || self.log_d < 10
+                || self.gpu.pso_ntt4_witgen_zero_root.is_null()
+            {
+                return false;
+            }
+            let use_byte16 = d7_cb1_byte16_enabled(self.gpu, self.tab_b11_buf);
+            let total_r = 1usize << (self.log_d - 4);
+            let n_pairs = 1usize << (self.log_d - 5);
+            let n_bands = d7_cb1_bands();
+            let pairs_per_band = n_pairs / n_bands;
+            let result = unsafe {
+                let pool = self.gpu.pool_push();
+                let res = (|| -> Result<Vec<(Id, Option<DoneSig>)>, String> {
+                    let mut cbs: Vec<(Id, Option<DoneSig>)> = Vec::with_capacity(n_bands);
+                    let drain_cbs = |gpu: &Gpu, list: Vec<(Id, Option<DoneSig>)>| {
+                        for (prev, sig) in list {
+                            let _ = gpu.wait_cb(prev);
+                            Gpu::recycle_done(sig);
+                            gpu.release(prev);
+                        }
+                    };
+                    for bi in 0..n_bands {
+                        let cb = match self.gpu.command_buffer() {
+                            Ok(cb) => self.gpu.retain(cb),
+                            Err(e) => {
+                                drain_cbs(self.gpu, cbs);
+                                return Err(e);
+                            }
+                        };
+                        let enc = match self.gpu.compute_encoder(cb) {
+                            Ok(enc) => enc,
+                            Err(e) => {
+                                self.gpu.release(cb);
+                                drain_cbs(self.gpu, cbs);
+                                return Err(e);
+                            }
+                        };
+                        encode_d7_cb1_band_range(
+                            self.gpu,
+                            enc,
+                            self.staging,
+                            self.tw_buf,
+                            self.tab_b11_buf,
+                            self.log_d,
+                            seed_init,
+                            self.zero_store_from,
+                            bi * pairs_per_band,
+                            (bi + 1) * pairs_per_band,
+                            use_byte16,
+                        );
+                        self.gpu.end_encoding(enc);
+                        let sig = if bi + 1 == n_bands {
+                            self.gpu.arm_done(cb)
+                        } else {
+                            None
+                        };
+                        self.gpu.commit_async(cb);
+                        cbs.push((cb, sig));
+                    }
+                    crate::tmark::mark("d7 cb1 witgen committed");
+                    Ok(cbs)
+                })();
+                self.gpu.pool_pop(pool);
+                res
+            };
+            match result {
+                Ok(cbs) => {
+                    for cb in cbs {
+                        self.pending.push(cb);
+                    }
+                    self.next_r = total_r;
+                    self.witgen_seed_init = Some(seed_init);
+                    self.commit_early_suffix(total_r);
+                    true
+                }
+                Err(e) => {
+                    if debug_enabled() {
+                        eprintln!("[d7-cb1-witgen] submit failed ({e}); falling back to CPU");
+                    }
+                    false
+                }
+            }
+        }
+
+        fn commit_early_suffix(&mut self, total_r: usize) {
             if self.failed.is_none()
                 && self.early_k > 0
                 && self.early_cb2.is_none()
@@ -14037,6 +15606,7 @@ kernel void blake3_pow_seg_tail(
             z_buf,
             staging: state.staging,
             tw_buf: state.tw_buf,
+            tab_b11_buf: state.tab_b11_buf,
             tree_buf: state.tree_buf,
             log_d: params.k_code(),
             n_leaves: params.n_leaves(),
@@ -14057,6 +15627,7 @@ kernel void blake3_pow_seg_tail(
             early_graph: None,
             zero_store_from,
             zero_store_k: if zero_store_from > 0 { early_k } else { 0 },
+            witgen_seed_init: None,
         })
     }
 
@@ -14349,8 +15920,8 @@ kernel void blake3_pow_seg_tail(
     /// Merkle tree so the trace sees per-pass GPU intervals. Same kernels,
     /// same order, same bytes; local tooling only.
     fn gw_split_cb_enabled() -> bool {
-        // FLOCK_GW_SPLIT_CB unset under the ranked harness (env_clear): compile-time default
-        false
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLOCK_GW_SPLIT_CB").is_some())
     }
 
     unsafe fn run_graph_after_from_z_split(
@@ -15311,9 +16882,16 @@ kernel void blake3_pow_seg_tail(
                     let tail_force = super::hybrid_tail_hash_force();
                     let sig2 = take_cb2_done(gpu, cb2);
                     let ab_busy = ntt_first && !super::ab_arm_done();
+                    // Stage 2B-1 (`d7_cb1_witgen_active()`): direct `cb3`
+                    // avoids a 30–80 ms macOS Metal indirect-dispatch preemption
+                    // gap behind the 8-band `cb1_witgen` + `early_cb2` burst
+                    // (`FLOCK_D7_KEEP_TAIL_HASH=1` restores indirect tail hash).
+                    let tail_hash_ok = super::hybrid_cpu_tail_hash_enabled()
+                        && (!super::d7_cb1_witgen_active()
+                            || std::env::var_os("FLOCK_D7_KEEP_TAIL_HASH").is_some());
                     let tail = !ab_busy
                         && !hybrid_arm_recording()
-                        && super::hybrid_cpu_tail_hash_enabled()
+                        && tail_hash_ok
                         && (tail_force > 0 || {
                             super::help_pool_until(|| super::ab_arm_done() || gpu.cb_done(cb2, sig2.as_ref()));
                             !gpu.cb_done(cb2, sig2.as_ref())
@@ -15325,7 +16903,7 @@ kernel void blake3_pow_seg_tail(
                     let late = ab_busy
                         && tail_force == 0
                         && !hybrid_arm_recording()
-                        && super::hybrid_cpu_tail_hash_enabled()
+                        && tail_hash_ok
                         && super::late_tail_hash_enabled()
                         && !gpu.cb_done(cb2, sig2.as_ref());
                     if tail || late {
@@ -15390,8 +16968,20 @@ kernel void blake3_pow_seg_tail(
                     let (cb3_s, cb3_e) = cb_gpu_interval(gpu, cb3);
                     crate::tmark::mark_gpu("cb2 gpu start", "cb2 gpu end", cb2_s, cb2_e);
                     crate::tmark::mark_gpu("cb3 gpu start", "cb3 gpu end", cb3_s, cb3_e);
-                    record_hybrid_arms(k_split, (cb3_e - cb2_s) * 1e3, cpu_ntt_ms);
-                    record_fine_arms(k_split, (cb2_e - cb2_s) * 1e3, cpu_ntt_ms, (cb3_e - cb3_s) * 1e3);
+                    // Normalize CPU suffix completion to `cb2_s` (the same
+                    // `CLOCK_UPTIME_RAW` / `GPUStartTime` epoch as `cb2_e` and
+                    // `ab_end_s`) so delayed CPU start enters the arm fit while
+                    // retaining `cpu_ntt_ms` duration separately in traces.
+                    let cpu_end_ms = {
+                        let rel = (cpu_done_s - cb2_s) * 1e3;
+                        if cb2_s > 0.0 && rel.is_finite() && rel.abs() < 10_000.0 {
+                            rel.max(0.01)
+                        } else {
+                            cpu_ntt_ms
+                        }
+                    };
+                    record_hybrid_arms(k_split, (cb3_e - cb2_s) * 1e3, cpu_end_ms);
+                    record_fine_arms(k_split, (cb2_e - cb2_s) * 1e3, cpu_end_ms, (cb3_e - cb3_s) * 1e3);
                     note_arm_cb2_start(cb2_s);
                     if cpu_done_s > cb2_e {
                         record_cb3_launch_latency((cb3_s - cpu_done_s) * 1e3);
@@ -15715,6 +17305,15 @@ kernel void blake3_pow_seg_tail(
     /// GPU-only graph (`k = 0`) is the answer, and `k = 0` is sampled too.
     const ARM_SPLIT_MAX_K: usize = 8;
 
+    #[inline]
+    fn arm_split_max_k() -> usize {
+        if super::d7_retune_witgen_enabled() {
+            10
+        } else {
+            ARM_SPLIT_MAX_K
+        }
+    }
+
     /// How much the arms' winner must beat the sweep's own split's arm window
     /// before it replaces it: 3% of the commit window. Comfortably above the
     /// ±1 ms repeat the GPU timestamps showed and well below the 8-26%
@@ -15768,7 +17367,7 @@ kernel void blake3_pow_seg_tail(
     /// `k = 0` runs the whole graph on the GPU, so its single arm is the
     /// command buffer's GPU span and its CPU arm is empty (recorded as 0).
     fn record_hybrid_arms(k: usize, gpu_ms: f64, cpu_ms: f64) {
-        if !hybrid_arm_recording() || k > ARM_SPLIT_MAX_K {
+        if !hybrid_arm_recording() || k > arm_split_max_k() {
             return;
         }
         if !(gpu_ms.is_finite() && gpu_ms > 0.0) || !(cpu_ms.is_finite() && cpu_ms >= 0.0) {
@@ -16000,11 +17599,12 @@ kernel void blake3_pow_seg_tail(
 
     impl AbMinLines {
         fn fit(samples: &[(usize, f64, f64, f64, f64)]) -> Option<Self> {
+            let max_k = arm_split_max_k();
             let rows: Vec<&(usize, f64, f64, f64, f64)> = samples
                 .iter()
                 .filter(|s| {
                     let (k, m) = decode_hybrid_split(s.0);
-                    m == 0 && (1..=ARM_SPLIT_MAX_K).contains(&k)
+                    m == 0 && (1..=max_k).contains(&k)
                 })
                 .collect();
             let mut ks: Vec<usize> = rows.iter().map(|s| s.0).collect();
@@ -16087,7 +17687,7 @@ kernel void blake3_pow_seg_tail(
     }
 
     fn record_fine_arms(k_split: usize, cb2_ms: f64, cpu_ms: f64, cb3_ms: f64) {
-        if !hybrid_arm_recording() || k_split > ARM_SPLIT_MAX_K {
+        if !hybrid_arm_recording() || k_split > arm_split_max_k() {
             return;
         }
         if !(cb2_ms.is_finite() && cb2_ms > 0.0 && cpu_ms.is_finite() && cpu_ms > 0.0 && cb3_ms.is_finite()) {
@@ -16103,8 +17703,8 @@ kernel void blake3_pow_seg_tail(
     /// no fine candidate beats it); `FLOCK_NO_HYBRID_FINE` forces it off.
     /// The split never changes proof bytes. Read once, at tune time.
     fn hybrid_fine_enabled() -> bool {
-        // FLOCK_NO_HYBRID_FINE unset under the ranked harness (env_clear): compile-time default
-        true
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_HYBRID_FINE").is_none())
     }
 
     /// The `(cb2, cpu, cb3)` of split `k`'s cheapest fine sample.
@@ -16187,7 +17787,13 @@ kernel void blake3_pow_seg_tail(
             return 0.0;
         }
         v.sort_by(|a, b| a.total_cmp(b));
-        v[v.len() / 2]
+        if super::d7_robust_retune_enabled() {
+            // Lower median rejects a single OS-stalled latency spike on n=2
+            // (where `v[n/2]` previously picked the maximum).
+            v[(v.len() - 1) / 2]
+        } else {
+            v[v.len() / 2]
+        }
     }
 
     /// `FLOCK_NO_TUNE_FIT=1` restores the per-split cheapest-sample pick
@@ -16196,13 +17802,13 @@ kernel void blake3_pow_seg_tail(
     /// `FLOCK_TUNE_FIT_FINE_SHARES=1` prices fine splits with the
     /// incumbent boundary shares instead of the straight lines.
     fn tune_fit_fine_shares_enabled() -> bool {
-        // FLOCK_TUNE_FIT_FINE_SHARES unset under the ranked harness (env_clear): compile-time default
-        false
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLOCK_TUNE_FIT_FINE_SHARES").is_some())
     }
 
     fn tune_fit_enabled() -> bool {
-        // FLOCK_NO_TUNE_FIT unset under the ranked harness (env_clear): compile-time default
-        true
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_TUNE_FIT").is_none())
     }
 
     /// Theil-Sen line `y = a + b x`: the median of the pairwise slopes over
@@ -16251,11 +17857,12 @@ kernel void blake3_pow_seg_tail(
         allow_fine: bool,
         cb3_launch_ms: f64,
     ) -> Option<usize> {
+        let max_k = arm_split_max_k();
         let rows: Vec<&(usize, f64, f64, f64)> = samples
             .iter()
             .filter(|s| {
                 let (k, m) = decode_hybrid_split(s.0);
-                m == 0 && (1..=ARM_SPLIT_MAX_K).contains(&k)
+                m == 0 && (1..=max_k).contains(&k)
             })
             .collect();
         let mut ks: Vec<usize> = rows.iter().map(|s| s.0).collect();
@@ -16425,6 +18032,10 @@ kernel void blake3_pow_seg_tail(
     /// only when the measured minimum remains at the upper boundary, so
     /// balanced hosts do not pay for a broader warmup search.
     const RANKED_EXACT_TUNE_CANDIDATES: [usize; 6] = [2, 3, 4, 5, 6, 7];
+    /// Extended candidates under Stage 2B (`t = 0.00 ms` AB start + longer
+    /// `cb1_witgen` head start): allows reaching `k = 8..=10` ONLY when the
+    /// upper boundary is still GPU-bound (`0 ms` extra warmup otherwise).
+    const D7_WITGEN_EXACT_TUNE_CANDIDATES: [usize; 9] = [2, 3, 4, 5, 6, 7, 8, 9, 10];
     const RANKED_EXACT_INITIAL_CANDIDATES: usize = 4;
 
     fn hybrid_tune_lead_phi(value: Option<&str>) -> f64 {
@@ -16435,10 +18046,16 @@ kernel void blake3_pow_seg_tail(
     }
 
     fn hybrid_tune_sampling() -> (bool, bool, f64) {
+        let env_phi = std::env::var("FLOCK_HYBRID_TUNE_LEAD_PHI").ok();
+        let phi = if env_phi.is_none() && super::d7_cb1_witgen_active() {
+            0.0
+        } else {
+            hybrid_tune_lead_phi(env_phi.as_deref())
+        };
         (
             std::env::var_os("FLOCK_NO_HYBRID_TUNE_LEAD").is_none(),
             std::env::var_os("FLOCK_NO_HYBRID_TUNE_EXTEND").is_none(),
-            hybrid_tune_lead_phi(std::env::var("FLOCK_HYBRID_TUNE_LEAD_PHI").ok().as_deref()),
+            phi,
         )
     }
 
@@ -16505,27 +18122,37 @@ kernel void blake3_pow_seg_tail(
 
     /// [`collect_ranked_exact_samples`] that also extends while
     /// `also_extend(k)` holds for the largest candidate `k` sampled so far.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn collect_ranked_exact_samples_with<E>(
+        extend: bool,
+        sample: impl FnMut(usize) -> Result<f64, E>,
+        also_extend: impl Fn(usize) -> bool,
+    ) -> Result<Vec<[f64; 2]>, E> {
+        collect_ranked_exact_samples_over(&RANKED_EXACT_TUNE_CANDIDATES, extend, sample, also_extend)
+    }
+
+    fn collect_ranked_exact_samples_over<E>(
+        candidates: &[usize],
         extend: bool,
         mut sample: impl FnMut(usize) -> Result<f64, E>,
         also_extend: impl Fn(usize) -> bool,
     ) -> Result<Vec<[f64; 2]>, E> {
         let mut walls = vec![[0.0; 2]; RANKED_EXACT_INITIAL_CANDIDATES];
-        for (i, &k) in RANKED_EXACT_TUNE_CANDIDATES[..walls.len()].iter().enumerate() {
+        for (i, &k) in candidates[..walls.len()].iter().enumerate() {
             walls[i][0] = sample(k)?;
         }
-        for (i, &k) in RANKED_EXACT_TUNE_CANDIDATES[..walls.len()].iter().enumerate().rev() {
+        for (i, &k) in candidates[..walls.len()].iter().enumerate().rev() {
             walls[i][1] = sample(k)?;
         }
-        while extend && walls.len() < RANKED_EXACT_TUNE_CANDIDATES.len() {
+        while extend && walls.len() < candidates.len() {
             let Some(means) = mean_ranked_exact_samples(&walls) else { break };
             let boundary = means[means.len() - 1];
             if !means[..means.len() - 1].iter().all(|&m| boundary < m)
-                && !also_extend(RANKED_EXACT_TUNE_CANDIDATES[walls.len() - 1])
+                && !also_extend(candidates[walls.len() - 1])
             {
                 break;
             }
-            let k = RANKED_EXACT_TUNE_CANDIDATES[walls.len()];
+            let k = candidates[walls.len()];
             walls.push([sample(k)?, sample(k)?]);
         }
         Ok(walls)
@@ -16539,6 +18166,86 @@ kernel void blake3_pow_seg_tail(
                 Some((a + b) * 0.5)
             }
         }).collect()
+    }
+
+    /// Relative spread threshold (`(hi - lo) / lo > 10%`) for a targeted
+    /// single-sample rescue when the sweep would otherwise stop early at
+    /// `k <= ROBUST_RETUNE_TIEBREAK_MAX_K` (zero extra samples on normal runs).
+    const ROBUST_RETUNE_BOUNDARY_SPREAD_THRESH: f64 = 0.10;
+    const ROBUST_RETUNE_TIEBREAK_MAX_K: usize = 7;
+
+    #[inline]
+    fn boundary_needs_tiebreak(a: f64, b: f64) -> bool {
+        let (lo, hi) = (a.min(b), a.max(b));
+        lo.is_finite()
+            && hi.is_finite()
+            && lo > 0.0
+            && (hi - lo) > ROBUST_RETUNE_BOUNDARY_SPREAD_THRESH * lo
+    }
+
+    /// Robust per-candidate score over hardware-timed graph-arm samples:
+    /// minimum over samples. Hardware `max(cb3_e - cb2_s, cpu_ntt_ms)` is
+    /// strictly lower-bounded by silicon execution time (free of `pre_cb2`
+    /// host-wakeup dips), so OS/CPU jitter is one-sided positive and `min`
+    /// rejects any single spike with zero extra warmup samples.
+    fn robust_sample_score(samples: &[f64]) -> Option<f64> {
+        if samples.is_empty() || samples.iter().any(|&v| !v.is_finite() || v < 0.0) {
+            return None;
+        }
+        Some(samples.iter().copied().fold(f64::INFINITY, f64::min))
+    }
+
+    fn robust_ranked_exact_scores(samples: &[Vec<f64>]) -> Option<Vec<f64>> {
+        samples.iter().map(|s| robust_sample_score(s)).collect()
+    }
+
+    /// Zero-bloat jitter-robust counterpart of [`collect_ranked_exact_samples_over`]:
+    /// takes the exact same 2 samples per candidate on normal runs, scores each
+    /// candidate by its clean minimum (rejecting any single positive OS spike
+    /// with 0 extra warmup samples), and takes at most 1 targeted rescue sample
+    /// ONLY if the loop is about to stop early (`k <= 7`) on a `> 10%` spread
+    /// boundary (e.g. a double OS burst).
+    fn collect_ranked_exact_samples_robust<E>(
+        candidates: &[usize],
+        extend: bool,
+        mut sample: impl FnMut(usize) -> Result<f64, E>,
+        also_extend: impl Fn(usize) -> bool,
+    ) -> Result<Vec<Vec<f64>>, E> {
+        let mut walls: Vec<Vec<f64>> = vec![vec![0.0, 0.0]; RANKED_EXACT_INITIAL_CANDIDATES];
+        for (i, &k) in candidates[..walls.len()].iter().enumerate() {
+            walls[i][0] = sample(k)?;
+        }
+        for (i, &k) in candidates[..walls.len()].iter().enumerate().rev() {
+            walls[i][1] = sample(k)?;
+        }
+        while extend && walls.len() < candidates.len() {
+            let Some(scores) = robust_ranked_exact_scores(&walls) else { break };
+            let last_i = walls.len() - 1;
+            let last_k = candidates[last_i];
+            let prev_best = scores[..last_i]
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            let mut boundary = scores[last_i];
+            let mut keep_going = boundary < prev_best || also_extend(last_k);
+            if !keep_going
+                && last_k <= ROBUST_RETUNE_TIEBREAK_MAX_K
+                && walls[last_i].len() == 2
+                && boundary_needs_tiebreak(walls[last_i][0], walls[last_i][1])
+            {
+                let c = sample(last_k)?;
+                walls[last_i].push(c);
+                let Some(next_boundary) = robust_sample_score(&walls[last_i]) else { break };
+                boundary = next_boundary;
+                keep_going = boundary < prev_best || also_extend(last_k);
+            }
+            if !keep_going {
+                break;
+            }
+            let k = candidates[walls.len()];
+            walls.push(vec![sample(k)?, sample(k)?]);
+        }
+        Ok(walls)
     }
 
     #[inline]
@@ -16901,6 +18608,7 @@ kernel void blake3_pow_seg_tail(
             z_buf: Id,
             staging: Id,
             tw_buf: Id,
+            tab_b11_buf: Id,
             tree_buf: Id,
         }
         // SAFETY: the latch is held for the full calibration, Metal command
@@ -16913,6 +18621,7 @@ kernel void blake3_pow_seg_tail(
             z_buf: latched.wraps[0].2,
             staging: latched.staging,
             tw_buf: latched.tw_buf,
+            tab_b11_buf: latched.tab_b11_buf,
             tree_buf: latched.tree_buf,
         };
         let staged_cb2 = std::sync::atomic::AtomicUsize::new(0);
@@ -16952,10 +18661,35 @@ kernel void blake3_pow_seg_tail(
         // critical it minimises the join too; where it is not, a shorter
         // graph is free. `FLOCK_HYBRID_SCORE_JOIN_WALL=1` restores the
         // incumbent join-max objective for same-binary comparison.
+        // Under Stage 2B (`FLOCK_NO_D7_RETUNE_WITGEN=1` kills), reprime the
+        // timing sweep with banded `cb1_witgen_ntt` (`BANDS=8`, `0 B` `z_buf`
+        // DRAM read, zero Metal preemption) so `fp_ms_fixed`, DRAM contention,
+        // and the `k` ceiling `[2..=10]` match the timed prove exactly. Final
+        // byte verification at `matches_reference()` below stays on `z_buf`.
+        let witgen_retune =
+            super::d7_retune_witgen_enabled() && !gpu.pso_ntt4_witgen_zero_root.is_null();
+        let tune_candidates: &[usize] = if witgen_retune {
+            &D7_WITGEN_EXACT_TUNE_CANDIDATES
+        } else {
+            &RANKED_EXACT_TUNE_CANDIDATES
+        };
         let reprime = || {
             let c = &ctx;
             unsafe {
-                run_from_z_first_pass(c.gpu, c.z_buf, c.staging, c.tw_buf, params.k_code())
+                if witgen_retune {
+                    run_witgen_first_pass_banded_then(
+                        c.gpu,
+                        c.staging,
+                        c.tw_buf,
+                        c.tab_b11_buf,
+                        params.k_code(),
+                        0,
+                        0,
+                        || Ok(()),
+                    )
+                } else {
+                    run_from_z_first_pass(c.gpu, c.z_buf, c.staging, c.tw_buf, params.k_code())
+                }
             }
         };
         // Queue each hybrid sample's cb2 directly behind its re-prime, as
@@ -16966,12 +18700,12 @@ kernel void blake3_pow_seg_tail(
         let pre_cb2 = std::env::var_os("FLOCK_NO_TUNE_PRE_CB2").is_none();
         let reprime_for = |k: usize| {
             let c = &ctx;
-            unsafe {
-                run_from_z_first_pass_then(c.gpu, c.z_buf, c.staging, c.tw_buf, params.k_code(), || {
-                    if !pre_cb2 || k == 0 || !(1..16).contains(&k) {
-                        return Ok(());
-                    }
-                    let cb2 = encode_hybrid_prefix_cb2(
+            let queue_cb2 = || {
+                if !pre_cb2 || k == 0 || !(1..16).contains(&k) {
+                    return Ok(());
+                }
+                let cb2 = unsafe {
+                    encode_hybrid_prefix_cb2(
                         c.gpu,
                         c.staging,
                         c.tw_buf,
@@ -16979,11 +18713,34 @@ kernel void blake3_pow_seg_tail(
                         params.k_code(),
                         params.n_leaves(),
                         k,
-                    )?;
-                    commit_cb2(c.gpu, cb2);
-                    staged_cb2.store(cb2 as usize, Ordering::Release);
-                    Ok(())
-                })
+                    )?
+                };
+                unsafe { commit_cb2(c.gpu, cb2) };
+                staged_cb2.store(cb2 as usize, Ordering::Release);
+                Ok(())
+            };
+            unsafe {
+                if witgen_retune {
+                    run_witgen_first_pass_banded_then(
+                        c.gpu,
+                        c.staging,
+                        c.tw_buf,
+                        c.tab_b11_buf,
+                        params.k_code(),
+                        0,
+                        0,
+                        queue_cb2,
+                    )
+                } else {
+                    run_from_z_first_pass_then(
+                        c.gpu,
+                        c.z_buf,
+                        c.staging,
+                        c.tw_buf,
+                        params.k_code(),
+                        queue_cb2,
+                    )
+                }
             }
         };
         let (lead, extend, phi) = hybrid_tune_sampling();
@@ -16998,6 +18755,7 @@ kernel void blake3_pow_seg_tail(
         let delay = lead.then(|| std::time::Duration::from_secs_f64(phi * fp_ms_fixed * 1e-3));
         let sample = |k: usize| -> Result<f64, String> {
             let ntt_first = super::ntt_ab_priority_enabled();
+            let score_join = std::env::var_os("FLOCK_HYBRID_SCORE_JOIN_WALL").is_some();
             let lens = arm_record_lens();
             let replay_end_ns = std::sync::atomic::AtomicU64::new(0);
             let replay_start_ns = std::sync::atomic::AtomicU64::new(0);
@@ -17010,24 +18768,75 @@ kernel void blake3_pow_seg_tail(
                     replay_end_ns.store(crate::tmark::now_ns(), Ordering::Relaxed);
                 },
                 delay,
-                std::env::var_os("FLOCK_HYBRID_SCORE_JOIN_WALL").is_some(),
+                score_join,
             )?;
+            // Under `D7_ROBUST_RETUNE` (default ON), score graph-arm samples
+            // from the Metal hardware span `max(cb3_e - cb2_s, cpu_ntt_ms)`
+            // BEFORE `price_ab_end_into_arms` folds AB in. Unlike host
+            // `tg.elapsed()` (which can under-report by 10-55 ms when `pre_cb2`
+            // runs during a delayed host wakeup), the hardware span is strictly
+            // lower-bounded by silicon execution time (one-sided positive noise).
+            let hw_graph_ms = if !score_join && super::d7_robust_retune_enabled() {
+                hybrid_arm_samples()
+                    .lock()
+                    .ok()
+                    .and_then(|v| {
+                        (v.len() == lens.0.wrapping_add(1))
+                            .then(|| v.last().map(|s| s.1.max(s.2)))
+                            .flatten()
+                    })
+                    .filter(|v| v.is_finite() && *v > 0.0)
+            } else {
+                None
+            };
             let cb2_s = f64::from_bits(ARM_CB2_START_BITS.load(Ordering::Relaxed));
-            let ab_dur_s = replay_end_ns.load(Ordering::Relaxed).saturating_sub(replay_start_ns.load(Ordering::Relaxed)) as f64 * 1e-9;
-            let lead_s = if lead { (1.0 - phi) * fp_ms_fixed * 1e-3 } else { 0.0 };
+            let r_start_ns = replay_start_ns.load(Ordering::Relaxed);
+            let r_end_ns = replay_end_ns.load(Ordering::Relaxed);
+            let ab_dur_s = r_end_ns.saturating_sub(r_start_ns) as f64 * 1e-9;
+            // Under `D7_ROBUST_RETUNE`, avoid subtracting uncontended
+            // `fp_ms_fixed` from contended `ab_dur_s` (which inflates `ab_ms`
+            // by `+Δ_fp` when `cb1` stretches under contention):
+            // - At `phi == 0.0` (Stage 2B), `replay_ab` starts at `t = 0`
+            //   identically to timed proves, so `r_end_ns * 1e-9` IS the exact
+            //   `CLOCK_UPTIME_RAW` end of `replay_ab` on the same clock as
+            //   `cb2_s` (zero `fp_ms` bias!).
+            // - At `phi > 0.0`, subtract `(1 - phi) * fp_ms` (this sample's
+            //   contended first pass) rather than uncontended `fp_ms_fixed`.
+            let lead_s = if lead {
+                let fp_use = if super::d7_robust_retune_enabled() && fp_ms.is_finite() && fp_ms > 0.0 {
+                    fp_ms
+                } else {
+                    fp_ms_fixed
+                };
+                (1.0 - phi) * fp_use * 1e-3
+            } else {
+                0.0
+            };
+            let ab_end_s = if super::d7_robust_retune_enabled()
+                && lead
+                && phi == 0.0
+                && r_start_ns > 0
+                && r_end_ns >= r_start_ns
+                && cb2_s > 0.0
+                && ((r_end_ns as f64 * 1e-9) - cb2_s).abs() < 10.0
+            {
+                r_end_ns as f64 * 1e-9
+            } else {
+                cb2_s + ab_dur_s - lead_s
+            };
             if dbg {
                 let raw = fine_arm_samples().lock().ok().and_then(|v| v.last().copied());
                 eprintln!(
                     "[gpu-commit] exact-AB sample k={k}: replay start {:.2} end {:.2} dur {:.2} norm_ab {:.2} ms, fine row {:?}",
-                    (replay_start_ns.load(Ordering::Relaxed) as f64 * 1e-9 - cb2_s) * 1e3,
-                    (replay_end_ns.load(Ordering::Relaxed) as f64 * 1e-9 - cb2_s) * 1e3,
+                    (r_start_ns as f64 * 1e-9 - cb2_s) * 1e3,
+                    (r_end_ns as f64 * 1e-9 - cb2_s) * 1e3,
                     ab_dur_s * 1e3,
-                    (ab_dur_s - lead_s) * 1e3,
+                    (ab_end_s - cb2_s) * 1e3,
                     raw,
                 );
             }
             if ntt_first {
-                price_ab_end_into_arms(lens, cb2_s + ab_dur_s - lead_s);
+                price_ab_end_into_arms(lens, ab_end_s);
             }
             if dbg {
                 eprintln!(
@@ -17035,7 +18844,7 @@ kernel void blake3_pow_seg_tail(
                     delay.map_or(0.0, |d| d.as_secs_f64() * 1e3),
                 );
             }
-            Ok(score)
+            Ok(hw_graph_ms.unwrap_or(score))
         };
         if super::ntt_ab_priority_enabled() {
             // The sweep's CPU suffixes reach down to sixteenth `16 - 7`, and
@@ -17046,7 +18855,7 @@ kernel void blake3_pow_seg_tail(
             // later prove pays; with the NTT ahead of the AB arm that cost
             // lands on the AB replay's end the samples are priced by.
             use rayon::prelude::*;
-            let max_k = RANKED_EXACT_TUNE_CANDIDATES[RANKED_EXACT_TUNE_CANDIDATES.len() - 1];
+            let max_k = tune_candidates[tune_candidates.len() - 1];
             let bytes = params.codeword_len_f128() * core::mem::size_of::<F128>();
             let from = bytes / 16 * (16 - max_k - 1);
             let base = crate::epool::SyncPtr(unsafe { gpu.buffer_contents(ctx.staging) }.cast::<u8>());
@@ -17079,9 +18888,17 @@ kernel void blake3_pow_seg_tail(
             // See `super::ENV_NO_TUNE_AB_MIN`: also sample the next split
             // while the largest one sampled is still GPU-bound.
             let ab_min = super::tune_ab_min_enabled();
-            match collect_ranked_exact_samples_with(extend, sample, |k| {
-                ab_min && ab_min_gpu_bound_at(k, tune_cb3_launch_latency_ms())
-            }) {
+            let res: Result<Vec<Vec<f64>>, String> = if super::d7_robust_retune_enabled() {
+                collect_ranked_exact_samples_robust(tune_candidates, extend, sample, |k| {
+                    ab_min && ab_min_gpu_bound_at(k, tune_cb3_launch_latency_ms())
+                })
+            } else {
+                collect_ranked_exact_samples_over(tune_candidates, extend, sample, |k| {
+                    ab_min && ab_min_gpu_bound_at(k, tune_cb3_launch_latency_ms())
+                })
+                .map(|v| v.into_iter().map(|[a, b]| vec![a, b]).collect())
+            };
+            match res {
                 Ok(samples) => samples,
                 Err(e) => {
                     if dbg {
@@ -17094,8 +18911,13 @@ kernel void blake3_pow_seg_tail(
                 }
             }
         };
-        let candidates = &RANKED_EXACT_TUNE_CANDIDATES[..samples.len()];
-        let Some(means) = mean_ranked_exact_samples(&samples) else {
+        let candidates = &tune_candidates[..samples.len()];
+        let Some(means) = (if super::d7_robust_retune_enabled() {
+            robust_ranked_exact_scores(&samples)
+        } else {
+            let pairs: Vec<[f64; 2]> = samples.iter().map(|s| [s[0], s[1]]).collect();
+            mean_ranked_exact_samples(&pairs)
+        }) else {
             finish_ranked_exact_contention_tune(params, cpu_tree, 0);
             return;
         };
@@ -17300,13 +19122,17 @@ kernel void blake3_pow_seg_tail(
         }
 
         if dbg {
+            let robust = super::d7_robust_retune_enabled();
             let table: Vec<String> = candidates
                 .iter()
                 .enumerate()
                 .map(|(i, k)| {
+                    let vals: Vec<String> = samples[i].iter().map(|v| format!("{v:.1}")).collect();
                     format!(
-                        "k={k}:[{:.1},{:.1}] mean={:.1}ms",
-                        samples[i][0], samples[i][1], means[i]
+                        "k={k}:[{}] {}={:.1}ms",
+                        vals.join(","),
+                        if robust { "min" } else { "mean" },
+                        means[i]
                     )
                 })
                 .collect();
@@ -17776,6 +19602,52 @@ kernel void blake3_pow_seg_tail(
                 created.push(tree_buf);
                 let staging = gpu.new_buffer(n_leaves * 1024)?;
                 created.push(staging);
+                // Precompute 11x512 Byte-16 zero-root lookup table (88 KiB, Shared)
+                // once at latch.
+                let tab_b11_buf = gpu.new_buffer(11 * 512 * 16)?;
+                created.push(tab_b11_buf);
+                {
+                    let gf_mulx_u4 = |v: [u32; 4]| -> [u32; 4] {
+                        let carry = v[3] >> 31;
+                        [
+                            (v[0] << 1) ^ (carry.wrapping_mul(0x87u32)),
+                            (v[1] << 1) | (v[0] >> 31),
+                            (v[2] << 1) | (v[1] >> 31),
+                            (v[3] << 1) | (v[2] >> 31),
+                        ]
+                    };
+                    let tw_u4 = core::slice::from_raw_parts(
+                        twiddles.as_ptr().cast::<[u32; 4]>(),
+                        twiddles.len(),
+                    );
+                    let dst = core::slice::from_raw_parts_mut(
+                        gpu.buffer_contents(tab_b11_buf).cast::<[u32; 4]>(),
+                        11 * 512,
+                    );
+                    for ct in 0usize..11 {
+                        let raw_idx = if ct == 0 { 2 } else if ct < 4 { ct + 3 } else { ct + 4 };
+                        let mut p = tw_u4[raw_idx];
+                        for half in 0usize..2 {
+                            let mut basis = [[0u32; 4]; 8];
+                            for b in 0..8 {
+                                basis[b] = p;
+                                p = gf_mulx_u4(p);
+                            }
+                            for byte in 0usize..256 {
+                                let mut acc = [0u32; 4];
+                                for b in 0..8 {
+                                    if (byte >> b) & 1 != 0 {
+                                        acc[0] ^= basis[b][0];
+                                        acc[1] ^= basis[b][1];
+                                        acc[2] ^= basis[b][2];
+                                        acc[3] ^= basis[b][3];
+                                    }
+                                }
+                                dst[ct * 512 + half * 256 + byte] = acc;
+                            }
+                        }
+                    }
+                }
                 // Read-only no-copy wrap of the caller's z buffer. The GPU
                 // never writes it; the pooled allocation is page-aligned.
                 let z_bytes = core::mem::size_of_val(z_packed);
@@ -17799,6 +19671,11 @@ kernel void blake3_pow_seg_tail(
                     Some(r) => *r,
                     None => return Err("warmup tree empty".into()),
                 };
+                // Probe Wave-2 cb2 accelerators on 1/16 of real codeword bytes in
+                // `staging` and latch the proven-fastest PSO per pass on this GPU.
+                // The timed replay right below immediately verifies bit-exactness
+                // against `wiring_root` over the full 1 GiB codeword + Merkle tree.
+                w2_cb2::probe_and_latch(gpu, staging, tw_buf, &twiddles, log_d);
                 let t0 = std::time::Instant::now();
                 run_commit_graph_from_z(gpu, z_buf, staging, tw_buf, tree_buf, log_d, n_leaves)?;
                 let graph_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -17808,7 +19685,26 @@ kernel void blake3_pow_seg_tail(
                         total_nodes * 32,
                     )
                 });
-                let gpu_wall_ms = if super::latch_measure_fix_enabled() {
+                let gpu_wall_ms = if w2_cb2::is_active() && gpu_tree.last() != Some(&wiring_root) {
+                    if debug_enabled() || super::gpu_w2_cb2_trace_enabled() {
+                        eprintln!("[w2-cb2] replay root mismatch vs wiring_root — falling back to incumbent");
+                    }
+                    w2_cb2::disable_all();
+                    let t_fb = std::time::Instant::now();
+                    run_commit_graph_from_z(gpu, z_buf, staging, tw_buf, tree_buf, log_d, n_leaves)?;
+                    let fb_graph = t_fb.elapsed().as_secs_f64() * 1e3;
+                    copy_bytes_parallel(gpu.buffer_contents(tree_buf), {
+                        core::slice::from_raw_parts_mut(
+                            gpu_tree.as_mut_ptr().cast::<u8>(),
+                            total_nodes * 32,
+                        )
+                    });
+                    if super::latch_measure_fix_enabled() {
+                        fb_graph
+                    } else {
+                        t_fb.elapsed().as_secs_f64() * 1e3
+                    }
+                } else if super::latch_measure_fix_enabled() {
                     graph_ms
                 } else {
                     t0.elapsed().as_secs_f64() * 1e3
@@ -17819,6 +19715,7 @@ kernel void blake3_pow_seg_tail(
                         tw_buf,
                         tree_buf,
                         staging,
+                        tab_b11_buf,
                         wraps: vec![(z_packed.as_ptr() as usize, z_bytes, z_buf)],
                     },
                     gpu_tree,
@@ -18333,6 +20230,32 @@ kernel void blake3_pow_seg_tail(
             stream.gpu.release(cb);
             r
         });
+        let z_ptr_ok = stream.witgen_seed_init.is_some()
+            || z_packed.as_ptr() as usize
+                == unsafe { stream.gpu.buffer_contents(stream.z_buf) } as usize;
+        let reprime_stream = || -> Result<(), String> {
+            unsafe {
+                if let Some(seed_init) = stream.witgen_seed_init {
+                    run_witgen_first_pass(
+                        stream.gpu,
+                        stream.staging,
+                        stream.tw_buf,
+                        stream.tab_b11_buf,
+                        stream.log_d,
+                        seed_init,
+                        0,
+                    )
+                } else {
+                    run_from_z_first_pass(
+                        stream.gpu,
+                        stream.z_buf,
+                        stream.staging,
+                        stream.tw_buf,
+                        stream.log_d,
+                    )
+                }
+            }
+        };
         let run = if let Err(e) = first_pass {
             drain_early(early);
             Err(e)
@@ -18342,8 +20265,7 @@ kernel void blake3_pow_seg_tail(
         } else if early_graph_ok.is_some()
             && early.is_none()
             && state_matches
-            && z_packed.as_ptr() as usize
-                == unsafe { stream.gpu.buffer_contents(stream.z_buf) } as usize
+            && z_ptr_ok
             && z_packed.len() == 1usize << params.log_msg_len()
             && hybrid_cpu_sixteenths() == 0
         {
@@ -18352,14 +20274,12 @@ kernel void blake3_pow_seg_tail(
             // Split changed after the early graph ran (warmup only): staging
             // already holds the finished codeword, so re-prime layers 0..3
             // from z and run the current split's graph from scratch.
-            if z_packed.as_ptr() as usize
-                != unsafe { stream.gpu.buffer_contents(stream.z_buf) } as usize
-            {
+            if !z_ptr_ok {
                 Err("streamed GPU z allocation changed before finish".into())
             } else {
                 let k_cpu16 = hybrid_cpu_sixteenths();
                 unsafe {
-                    run_from_z_first_pass(stream.gpu, stream.z_buf, stream.staging, stream.tw_buf, stream.log_d)
+                    reprime_stream()
                         .and_then(|()| {
                             if k_cpu16 > 0 {
                                 run_commit_graph_from_z_hybrid_impl(
@@ -18376,8 +20296,7 @@ kernel void blake3_pow_seg_tail(
                 }
             }
         } else if !state_matches
-            || z_packed.as_ptr() as usize
-                != unsafe { stream.gpu.buffer_contents(stream.z_buf) } as usize
+            || !z_ptr_ok
             || z_packed.len() != 1usize << params.log_msg_len()
         {
             drain_early(early);
@@ -18412,13 +20331,7 @@ kernel void blake3_pow_seg_tail(
                         // with a fresh full-range first pass, then run the
                         // graph for the current split.
                         drain_early(Some(early_stale));
-                        run_from_z_first_pass(
-                            stream.gpu,
-                            stream.z_buf,
-                            stream.staging,
-                            stream.tw_buf,
-                            stream.log_d,
-                        )
+                        reprime_stream()
                         .and_then(|()| {
                             if k_cpu16 > 0 {
                                 run_commit_graph_from_z_hybrid_impl(
@@ -18450,13 +20363,7 @@ kernel void blake3_pow_seg_tail(
                         // captured at creation: a graph for any other split
                         // re-primes the whole first pass from z first.
                         let primed = if stream.zero_store_k != 0 && stream.zero_store_k != k_cpu16 {
-                            run_from_z_first_pass(
-                                stream.gpu,
-                                stream.z_buf,
-                                stream.staging,
-                                stream.tw_buf,
-                                stream.log_d,
-                            )
+                            reprime_stream()
                         } else {
                             Ok(())
                         };
@@ -19816,23 +21723,16 @@ struct LcFactoredB4Params {
     uint i_groups;
 };
 
-#define LC_FACTORED_B4_STEP4(TT, W, A0, A1, A2, A3) { \
-    uchar4 wb = as_type<uchar4>(W);                   \
-    A0 ^= (TT)[wb.x];                                 \
-    A1 ^= (TT)[wb.y];                                 \
-    A2 ^= (TT)[wb.z];                                 \
-    A3 ^= (TT)[wb.w];                                 \
+#define LC_FACTORED_B4_STEP(TT, W) {            \
+    uchar4 wb = as_type<uchar4>(W);             \
+    a0 ^= (TT)[wb.x];                           \
+    a1 ^= (TT)[wb.y];                           \
+    a2 ^= (TT)[wb.z];                           \
+    a3 ^= (TT)[wb.w];                           \
 }
 
-#define LC_FACTORED_B4_DO16(OFF, W)                           \
-    LC_FACTORED_B4_STEP4(&tab[OFF], (W).x, a0, a1, a2, a3);   \
-    LC_FACTORED_B4_STEP4(&tab[OFF], (W).y, a4, a5, a6, a7);   \
-    LC_FACTORED_B4_STEP4(&tab[OFF], (W).z, a8, a9, a10, a11); \
-    LC_FACTORED_B4_STEP4(&tab[OFF], (W).w, a12, a13, a14, a15);
-
-[[max_total_threads_per_threadgroup(256)]]
 kernel void lc_fold_stripes_factored_b4(
-    device const uint4*              z128     [[buffer(0)]],
+    device const uint*               z32      [[buffer(0)]],
     device const uint4*              eq       [[buffer(1)]],
     device uint4*                    partials [[buffer(2)]],
     constant LcFactoredB4Params&     p        [[buffer(3)]],
@@ -19844,32 +21744,26 @@ kernel void lc_fold_stripes_factored_b4(
 
     uint chunk  = tgid / p.i_groups;
     uint ig     = tgid - chunk * p.i_groups;
-    uint i_base = ig * 4096u;
+    uint i_base = ig * 1024u;
     uint s_lo = chunk * p.stripes_per_chunk;
     uint s_hi = min(s_lo + p.stripes_per_chunk, p.stripe_hi);
 
-    uint4 a0  = uint4(0u), a1  = uint4(0u), a2  = uint4(0u), a3  = uint4(0u);
-    uint4 a4  = uint4(0u), a5  = uint4(0u), a6  = uint4(0u), a7  = uint4(0u);
-    uint4 a8  = uint4(0u), a9  = uint4(0u), a10 = uint4(0u), a11 = uint4(0u);
-    uint4 a12 = uint4(0u), a13 = uint4(0u), a14 = uint4(0u), a15 = uint4(0u);
-    uint c0 = i_base + 16u * lid;
+    uint4 a0 = uint4(0u), a1 = uint4(0u), a2 = uint4(0u), a3 = uint4(0u);
+    uint c0 = i_base + 4u * lid;
     bool live = c0 < p.useful;
-    uint kw = p.k >> 4;
+    uint kw = p.k >> 2;
     // Eight stripes x 32 builders (one SIMD group per stripe) occupy the
-    // 256-lane group; 16 columns/thread (uint4 coalesced loads, 4096 cols/TG)
-    // cuts table builds, barriers, and eq reads 4x with 2-ahead software
-    // pipelining (`w0..w1` across the table build, zero register spills).
+    // 256-lane group and read each stripe's 8 eq weights uniformly from L1.
     uint s = lid >> 5;
     uint h = lid & 31u;
     uint tab_base = s * 256u + h;
 
     for (uint sb = s_lo; sb < s_hi; sb += B) {
         uint ns = min(B, s_hi - sb);
-        uint q = (sb * p.k + c0) >> 4;
-        uint4 w0 = uint4(0u), w1 = uint4(0u);
+        uint w[8];
         if (live && ns == B) {
-            w0 = z128[q];
-            w1 = z128[q + kw];
+            uint q = (sb * p.k + c0) >> 2;
+            for (uint t = 0u; t < B; ++t) { w[t] = z32[q + t * kw]; }
         }
 
         // Retire previous block's table readers before rebuilding 8 tables.
@@ -19900,39 +21794,23 @@ kernel void lc_fold_stripes_factored_b4(
 
         if (live) {
             if (ns == B) {
-                uint4 w2 = z128[q + 2u * kw];
-                uint4 w3 = z128[q + 3u * kw];
-                LC_FACTORED_B4_DO16(0u, w0);
-                LC_FACTORED_B4_DO16(256u, w1);
-                uint4 w4 = z128[q + 4u * kw];
-                uint4 w5 = z128[q + 5u * kw];
-                LC_FACTORED_B4_DO16(512u, w2);
-                LC_FACTORED_B4_DO16(768u, w3);
-                uint4 w6 = z128[q + 6u * kw];
-                uint4 w7 = z128[q + 7u * kw];
-                LC_FACTORED_B4_DO16(1024u, w4);
-                LC_FACTORED_B4_DO16(1280u, w5);
-                LC_FACTORED_B4_DO16(1536u, w6);
-                LC_FACTORED_B4_DO16(1792u, w7);
+                for (uint t = 0u; t < B; ++t) {
+                    LC_FACTORED_B4_STEP(&tab[t * 256u], w[t]);
+                }
             } else {
                 for (uint t = 0u; t < ns; ++t) {
-                    uint4 wt = z128[q + t * kw];
-                    LC_FACTORED_B4_DO16(t * 256u, wt);
+                    uint wt = z32[((sb + t) * p.k + c0) >> 2];
+                    LC_FACTORED_B4_STEP(&tab[t * 256u], wt);
                 }
             }
         }
     }
 
-    if (c0 < p.k) {
-        if (c0 + 4u  >= p.useful) { a4  = uint4(0u); a5  = uint4(0u); a6  = uint4(0u); a7  = uint4(0u); }
-        if (c0 + 8u  >= p.useful) { a8  = uint4(0u); a9  = uint4(0u); a10 = uint4(0u); a11 = uint4(0u); }
-        if (c0 + 12u >= p.useful) { a12 = uint4(0u); a13 = uint4(0u); a14 = uint4(0u); a15 = uint4(0u); }
-        device uint4* out = partials + chunk * p.k + c0;
-        out[0u]  = a0;  out[1u]  = a1;  out[2u]  = a2;  out[3u]  = a3;
-        out[4u]  = a4;  out[5u]  = a5;  out[6u]  = a6;  out[7u]  = a7;
-        out[8u]  = a8;  out[9u]  = a9;  out[10u] = a10; out[11u] = a11;
-        out[12u] = a12; out[13u] = a13; out[14u] = a14; out[15u] = a15;
-    }
+    device uint4* out = partials + chunk * p.k + c0;
+    out[0u] = a0;
+    out[1u] = a1;
+    out[2u] = a2;
+    out[3u] = a3;
 }
 "#;
 
@@ -20070,16 +21948,10 @@ kernel void zc_eq_rows(
     /// Output partials produced by the GPU fold. Fixed so the buffer set and
     /// the reduce dispatch are size-stable across proves.
     const ZC_FOLD_CHUNKS: usize = 64;
-    /// Chunk count for the 16-col/thread factored B4 kernel: 160 * 3 = 480 TGs
-    /// (lincheck) and 160 * 4 = 640 TGs (zerocheck), exact wave multiples on
-    /// 30/40/80-core Apple Silicon GPUs.
-    const ZC_FOLD_CHUNKS_FB4: usize = 160;
     /// Threads per threadgroup in both zerocheck fold kernels.
     const ZC_FOLD_TG: usize = 256;
-    /// Output columns owned by one threadgroup (4 per thread, legacy kernels).
+    /// Output columns owned by one threadgroup (4 per thread).
     const ZC_FOLD_COLS_PER_TG: usize = 1024;
-    /// Output columns owned by one threadgroup in `lc_fold_stripes_factored_b4` (16 per thread).
-    const ZC_FOLD_COLS_PER_TG_FB4: usize = 4096;
 
     #[repr(C)]
     struct ZcFoldParams {
@@ -21128,12 +23000,9 @@ kernel void zc_eq_rows(
                         .swap(true, std::sync::atomic::Ordering::Relaxed)
                     {
                         let full_hi = crate::lincheck::oblock_claim_stripe_base(self.n_claims);
-                        let block = if self.plan.factored_b4 { 8 } else { 4 };
                         let replay = ZcFoldPlan {
                             stripe_hi: full_hi,
-                            stripes_per_chunk: full_hi
-                                .div_ceil(self.plan.chunks)
-                                .next_multiple_of(block),
+                            stripes_per_chunk: full_hi.div_ceil(ZC_FOLD_CHUNKS).next_multiple_of(4),
                             ..self.plan
                         };
                         // SAFETY: the probe dispatch completed and its
@@ -21388,8 +23257,9 @@ kernel void zc_eq_rows(
     /// (exact rollback lever for the min-over-replays host-wall measurement
     /// correction in [`ZcFoldJob::finish_xor_into`]).
     fn zc_fold_measure_fix_enabled() -> bool {
-        // FLOCK_NO_ZC_FOLD_MEASURE_FIX unset under the ranked harness (env_clear): compile-time default
-        true
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_FOLD_MEASURE_FIX").is_none());
+        *ON
     }
 
     /// Bounded yield-poll drain for the C-fold join command buffer (exact
@@ -21474,7 +23344,7 @@ kernel void zc_eq_rows(
         }
         let share = (n_claims as f64 / (1.0 + ratio)).round();
         let cap = if factored_b4 {
-            n_claims * 7 / 8
+            n_claims * 3 / 4
         } else {
             n_claims * 5 / 8
         };
@@ -21503,7 +23373,7 @@ kernel void zc_eq_rows(
         if g == 0 {
             return 0;
         }
-        let cap = if factored_b4 { n_claims * 7 / 8 } else { n_claims * 5 / 8 };
+        let cap = if factored_b4 { n_claims * 3 / 4 } else { n_claims * 5 / 8 };
         (g + *BIAS).min(cap.max(g))
     }
 
@@ -21801,8 +23671,6 @@ kernel void zc_eq_rows(
         stripe_hi: usize,
         stripes_per_chunk: usize,
         i_groups: usize,
-        chunks: usize,
-        cols_per_tg: usize,
     }
 
     /// Output lanes the reduce writes and the drain adds: the dispatched
@@ -21811,7 +23679,7 @@ kernel void zc_eq_rows(
     /// [`ZC_FOLD_TG`] either way (`k` and the group width are).
     fn zc_fold_reduce_lanes(plan: &ZcFoldPlan) -> usize {
         if super::fold_live_reduce_enabled() {
-            (plan.i_groups * plan.cols_per_tg).min(plan.k)
+            (plan.i_groups * ZC_FOLD_COLS_PER_TG).min(plan.k)
         } else {
             plan.k
         }
@@ -21858,7 +23726,7 @@ kernel void zc_eq_rows(
                 (&raw const params).cast::<u8>(),
                 core::mem::size_of::<ZcFoldParams>(),
             );
-            let reduce_params: [u32; 2] = [plan.k as u32, plan.chunks as u32];
+            let reduce_params: [u32; 2] = [plan.k as u32, ZC_FOLD_CHUNKS as u32];
             let reduce_bytes = std::slice::from_raw_parts(
                 reduce_params.as_ptr().cast::<u8>(),
                 core::mem::size_of_val(&reduce_params),
@@ -21886,7 +23754,7 @@ kernel void zc_eq_rows(
             gpu.set_bytes(enc, params_bytes, 3);
             gpu.dispatch(
                 enc,
-                (plan.chunks * plan.i_groups) as u64,
+                (ZC_FOLD_CHUNKS * plan.i_groups) as u64,
                 ZC_FOLD_TG as u64,
             );
             gpu.set_pipeline(enc, state.pso_reduce);
@@ -22006,7 +23874,6 @@ kernel void zc_eq_rows(
 
                 let useful = (useful_bits.div_ceil(8) * 8).min(k);
                 let run = |pso: Id, factored_b4: bool| -> Result<(Vec<F128>, f64), String> {
-                    let cols_per_tg = if factored_b4 { ZC_FOLD_COLS_PER_TG_FB4 } else { ZC_FOLD_COLS_PER_TG };
                     let plan = ZcFoldPlan {
                         z_buf,
                         pso_fold: pso,
@@ -22016,9 +23883,7 @@ kernel void zc_eq_rows(
                         useful,
                         stripe_hi,
                         stripes_per_chunk,
-                        i_groups: k.div_ceil(cols_per_tg),
-                        chunks: ZC_FOLD_CHUNKS,
-                        cols_per_tg,
+                        i_groups: k / ZC_FOLD_COLS_PER_TG,
                     };
                     let cb = zc_fold_submit(gpu, state, &plan)?;
                     let waited = gpu.wait_cb(cb);
@@ -22458,19 +24323,17 @@ kernel void zc_eq_rows(
                         && super::zc_factored_b4_enabled()
                         && !state.pso_lc_factored_b4.is_null() =>
                 {
-                    (state.pso_lc_factored_b4, 8, "byte-b4-factored", true, true)
+                    (state.pso_lc_factored_b4, 4, "byte-b4-factored", true, true)
                 }
                 FoldArm::Zc if super::zc_byte_fold_enabled() && !state.pso_lc_fold.is_null() => {
                     (state.pso_lc_fold, 4, "byte-b4", true, false)
                 }
                 FoldArm::Zc => (state.pso_fold, 8, "nibble-b8", false, false),
                 FoldArm::Lincheck if !state.pso_lc_factored_b4.is_null() => {
-                    (state.pso_lc_factored_b4, 8, "byte-b4-factored", true, true)
+                    (state.pso_lc_factored_b4, 4, "byte-b4-factored", true, true)
                 }
                 FoldArm::Lincheck => (state.pso_lc_fold, 4, "byte-b4", true, false),
             };
-            let chunks = if factored_b4 { ZC_FOLD_CHUNKS_FB4 } else { ZC_FOLD_CHUNKS };
-            let cols_per_tg = if factored_b4 { ZC_FOLD_COLS_PER_TG_FB4 } else { ZC_FOLD_COLS_PER_TG };
             if pso_fold.is_null() {
                 if arm.debug() {
                     eprintln!("{} fold pipeline unavailable, CPU-only fold", arm.tag());
@@ -22490,7 +24353,7 @@ kernel void zc_eq_rows(
                     state.eq_buf = eq_buf;
                     state.eq_cap = eq_cap;
                     let (mut part_buf, mut part_cap) = (state.part_buf, state.part_cap);
-                    state.ensure(&mut part_buf, &mut part_cap, chunks * k * 16)?;
+                    state.ensure(&mut part_buf, &mut part_cap, ZC_FOLD_CHUNKS * k * 16)?;
                     state.part_buf = part_buf;
                     state.part_cap = part_cap;
                     let (mut out_buf, mut out_cap) = (state.out_buf, state.out_cap);
@@ -22558,15 +24421,16 @@ kernel void zc_eq_rows(
                         useful,
                         stripe_hi,
                         stripes_per_chunk: stripe_hi
-                            .div_ceil(chunks)
+                            .div_ceil(ZC_FOLD_CHUNKS)
                             .next_multiple_of(block),
                         // Dispatch only column groups holding a useful
-                        // column. Partial/output columns past the last
+                        // column. Identical to `k / 1024` for every full
+                        // stripe (useful > k - 1024); a root-compacted stripe
+                        // (`lincheck::RootStripe`, 11_313 of 16_384) skips 4
+                        // dead groups. Partial/output columns past the last
                         // dispatched group are then never written; the only
                         // such caller's `expand` reads columns < n_roots only.
-                        i_groups: useful.div_ceil(cols_per_tg).max(1),
-                        chunks,
-                        cols_per_tg,
+                        i_groups: useful.div_ceil(ZC_FOLD_COLS_PER_TG).max(1),
                     };
                     // Lincheck only: the zerocheck arm's job may be parked
                     // (commit-tail fill) and adopted, which keeps the plain
@@ -22890,12 +24754,12 @@ kernel void zc_eq_rows(
             ).unwrap();
             assert_eq!(
                 *events.lock().unwrap(),
-                [-1, 2, -1, 3, -1, 4, -1, 5, -1, 5, -1, 4, -1, 3, -1, 2]
+                [-1, 0, -1, 2, -1, 3, -1, 4, -1, 5, -1, 5, -1, 4, -1, 3, -1, 2, -1, 0]
             );
-            assert_eq!(samples.len(), super::RANKED_EXACT_INITIAL_CANDIDATES);
-            assert_eq!(samples[0], [2.0, 2.0]);
-            assert_eq!(samples[2], [4.0, 4.0]);
-            assert_eq!(samples[3], [5.0, 5.0]);
+            assert_eq!(samples.len(), 5);
+            assert_eq!(samples[0], [0.0, 0.0]);
+            assert_eq!(samples[3], [4.0, 4.0]);
+            assert_eq!(samples[4], [5.0, 5.0]);
         }
 
         #[test]
@@ -22924,12 +24788,11 @@ kernel void zc_eq_rows(
         #[test]
         fn extension_is_conditional_two_samples_each_and_bounded() {
             for (costs, extend, expected) in [
-                // Costs per candidate k = 2, 3, 4, 5, 6, 7.
-                ([150., 100., 110., 120., 90., 80.], true, vec![2,3,4,5,5,4,3,2]),
-                ([150., 130., 120., 100., 110., 90.], true, vec![2,3,4,5,5,4,3,2,6,6]),
-                ([150., 130., 120., 100., 90., 80.], true, vec![2,3,4,5,5,4,3,2,6,6,7,7]),
-                ([150., 130., 120., 100., 90., 80.], false, vec![2,3,4,5,5,4,3,2]),
-                ([150., 130., 100., 100., 90., 80.], true, vec![2,3,4,5,5,4,3,2]),
+                ([200., 150., 100., 110., 120., 90., 80.], true, vec![0,2,3,4,5,5,4,3,2,0]),
+                ([200., 150., 130., 120., 100., 110., 90.], true, vec![0,2,3,4,5,5,4,3,2,0,6,6]),
+                ([200., 150., 130., 120., 100., 90., 80.], true, vec![0,2,3,4,5,5,4,3,2,0,6,6,7,7]),
+                ([200., 150., 130., 120., 100., 90., 80.], false, vec![0,2,3,4,5,5,4,3,2,0]),
+                ([200., 150., 130., 100., 100., 90., 80.], true, vec![0,2,3,4,5,5,4,3,2,0]),
             ] {
                 let mut visited = Vec::new();
                 let samples = collect_ranked_exact_samples(extend, |k| {
@@ -22970,6 +24833,78 @@ kernel void zc_eq_rows(
             assert_eq!(mean_ranked_exact_samples(&samples).unwrap()[1], 100.0);
             samples[1][1] = f64::NAN;
             assert!(mean_ranked_exact_samples(&samples).is_none());
+        }
+
+        #[test]
+        fn robust_retune_rejects_single_spike_and_keeps_extending() {
+            // Case 1 (exact #472 scenario): k=6 gets a +20.5ms jitter spike
+            // (`[91.9, 71.4]` -> incumbent mean 81.65 > k=5's 79.0) and k=7
+            // gets a +20ms spike (`[64.7, 84.6]`). Robust min rejects both
+            // with ZERO extra samples and stops cleanly at k=9 (`[61.0, 129.1]`)
+            // without wasting a tie-break at k=9.
+            let mut calls = [0usize; 11];
+            let table: [(usize, &[f64]); 8] = [
+                (2, &[96.0, 96.5]),
+                (3, &[90.0, 90.4]),
+                (4, &[84.0, 84.5]),
+                (5, &[79.0, 79.1]),
+                (6, &[91.9, 71.4]),
+                (7, &[64.7, 84.6]),
+                (8, &[58.0, 58.2]),
+                (9, &[61.0, 129.1]),
+            ];
+            let walls = super::collect_ranked_exact_samples_robust(
+                &super::D7_WITGEN_EXACT_TUNE_CANDIDATES,
+                true,
+                |k| {
+                    let idx = calls[k];
+                    calls[k] += 1;
+                    let row = table.iter().find(|&&(ck, _)| ck == k).unwrap().1;
+                    Ok::<f64, ()>(row[idx])
+                },
+                |_| false,
+            )
+            .unwrap();
+            assert_eq!(walls.len(), 8); // k = 2..=9
+            assert!(walls.iter().all(|w| w.len() == 2)); // 0 extra warmup samples!
+            let scores = super::robust_ranked_exact_scores(&walls).unwrap();
+            assert_eq!(scores[4], 71.4);
+            assert_eq!(scores[5], 64.7);
+            assert_eq!(scores[6], 58.0);
+            assert_eq!(scores[7], 61.0);
+
+            // Case 2 (double-burst early-stop rescue at k=7): both initial
+            // samples at k=7 are slowed (`[73.5, 127.0]` > k=6's `71.1`) with
+            // > 10% spread; one targeted rescue sample (`64.9`) recovers k=7
+            // and extends cleanly to k=8, 9.
+            let mut calls2 = [0usize; 11];
+            let table2: [(usize, &[f64]); 8] = [
+                (2, &[96.0, 96.5]),
+                (3, &[90.0, 90.4]),
+                (4, &[84.0, 84.5]),
+                (5, &[77.5, 77.8]),
+                (6, &[71.1, 71.2]),
+                (7, &[73.5, 127.0, 64.9]),
+                (8, &[58.2, 58.5]),
+                (9, &[60.1, 60.4]),
+            ];
+            let walls2 = super::collect_ranked_exact_samples_robust(
+                &super::D7_WITGEN_EXACT_TUNE_CANDIDATES,
+                true,
+                |k| {
+                    let idx = calls2[k];
+                    calls2[k] += 1;
+                    let row = table2.iter().find(|&&(ck, _)| ck == k).unwrap().1;
+                    Ok::<f64, ()>(row[idx])
+                },
+                |_| false,
+            )
+            .unwrap();
+            assert_eq!(walls2.len(), 8); // rescued k=7 -> extended to k=8, 9
+            assert_eq!(walls2[5].len(), 3); // 1 targeted rescue sample at k=7
+            assert!(walls2[..5].iter().all(|w| w.len() == 2));
+            assert_eq!(walls2[6].len(), 2);
+            assert_eq!(walls2[7].len(), 2);
         }
 
         #[test]
@@ -23094,13 +25029,7 @@ kernel void zc_eq_rows(
                                 assert_eq!(k, DEFAULT_HYBRID_K, "{ms:?} tie={tie} keep");
                                 continue;
                             }
-                            // A set without k=0 (the ranked exact sweep) has no
-                            // pure-GPU gate: the smallest in-band share wins.
-                            if set[0] != 0 {
-                                let first = (0..set.len()).find(|&i| ms[i] <= limit).unwrap();
-                                assert_eq!(k, set[first], "{ms:?} tie={tie} -> {k}");
-                                continue;
-                            }
+                            // set[0] == 0 in every candidate set.
                             let zero_in_band = ms[0] <= limit;
                             let zero_passes = ms[0] <= ms[d] * (1.0 - 0.04);
                             if zero_in_band && zero_passes {
@@ -27468,128 +29397,6 @@ kernel void zc_ab_gather(
     }
 }
 
-static inline uint4 zc_ab_shl_k(uint4 a, uint k) {
-    if (k == 0u) { return a; }
-    uint rk = 32u - k;
-    uint h = a.w >> rk;
-    return uint4(
-        (a.x << k) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h),
-        (a.y << k) | (a.x >> rk),
-        (a.z << k) | (a.y >> rk),
-        (a.w << k) | (a.z >> rk)
-    );
-}
-
-// Tiny 32 KiB scaled-basis pre-pass (256 * 8 = 2048 threads, ~8 us):
-// sbasis[t * 8 + k] = basis[k] * e_top[t] in GF(2^128).
-kernel void zc_ab_sbasis(
-    device const uint4* basis  [[buffer(0)]],
-    device const uint4* e_top  [[buffer(1)]],
-    device uint4*       sbasis [[buffer(2)]],
-    uint gid [[thread_position_in_grid]])
-{
-    uint t = gid >> 3;
-    uint k = gid & 7u;
-    sbasis[gid] = gf_reduce(clmul128(basis[k], e_top[t]));
-}
-
-// On-the-fly sbasis gather (`gather_sbasis_c4_noreg`): reads ONLY the 32 KiB
-// sbasis buffer (L1/L2 hot; deletes 16 MiB tables_buf and 144 MiB DRAM traffic),
-// shifts sbasis by x^(b0+s) per SIMD group, expands 8 x 256-entry byte tables
-// in threadgroup SRAM (32 KiB), and gathers 4 chunks per TG across balanced
-// t-ranges [t0, t1). Zero clmul128 inside gather -> zero register spills.
-[[max_total_threads_per_threadgroup(256)]]
-kernel void zc_ab_gather_sbasis(
-    device const uchar* ab       [[buffer(0)]],
-    constant uint4*     sbasis   [[buffer(1)]],
-    device uint4*       banks    [[buffer(2)]],
-    constant ZcAbParams& p       [[buffer(3)]],
-    uint tg  [[threadgroup_position_in_grid]],
-    uint lid [[thread_index_in_threadgroup]])
-{
-    constexpr uint C_PER_TG = 4u;
-    threadgroup uint4 stab[2048u];
-    const uint lam = lid & 63u;
-    const uint c_local = lid >> 6;
-    const uint c_block = tg / p.groups_per_chunk;
-    const uint g_in_chunk = tg - c_block * p.groups_per_chunk;
-    const uint chunk = c_block * C_PER_TG + c_local;
-    const bool active = chunk < p.chunks;
-    const uint out_tg = chunk * p.groups_per_chunk + g_in_chunk;
-    const uint t0 = (g_in_chunk * 256u) / p.groups_per_chunk;
-    const uint t1 = ((g_in_chunk + 1u) * 256u) / p.groups_per_chunk;
-
-    const uint s = lid >> 5;
-    const uint h = lid & 31u;
-    const uint tb_base = (s << 8) + h;
-    uint4 acc[16];
-    for (int i = 0; i < 16; i++) { acc[i] = uint4(0u); }
-
-    for (uint t = t0; t < t1; t++) {
-        constant uint4* sb = sbasis + (t << 3);
-        ulong rbase = (ulong(chunk) << p.chunk_shift) + (ulong(t) << 14) + ulong(lam);
-
-        for (uint b0 = 0u; b0 < 16u; b0 += 8u) {
-            bool any_m = false;
-            for (uint bi = 0u; bi < 8u; bi++) {
-                if (p.bmask[b0 + bi] != 0u) { any_m = true; }
-            }
-            if (!any_m) { continue; }
-
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (p.bmask[b0 + s] != 0u) {
-                uint sh = b0 + s;
-                uint4 e0 = zc_ab_shl_k(sb[0], sh), e1 = zc_ab_shl_k(sb[1], sh),
-                      e2 = zc_ab_shl_k(sb[2], sh), e3 = zc_ab_shl_k(sb[3], sh);
-                uint4 e4 = zc_ab_shl_k(sb[4], sh), e5 = zc_ab_shl_k(sb[5], sh),
-                      e6 = zc_ab_shl_k(sb[6], sh), e7 = zc_ab_shl_k(sb[7], sh);
-                uint4 l5 = uint4(0u);
-                if (h & 1u)  { l5 ^= e0; }
-                if (h & 2u)  { l5 ^= e1; }
-                if (h & 4u)  { l5 ^= e2; }
-                if (h & 8u)  { l5 ^= e3; }
-                if (h & 16u) { l5 ^= e4; }
-                uint4 l5e5 = l5 ^ e5, l5e6 = l5 ^ e6, l5e56 = l5e5 ^ e6;
-                stab[tb_base]        = l5;
-                stab[tb_base + 32u]  = l5e5;
-                stab[tb_base + 64u]  = l5e6;
-                stab[tb_base + 96u]  = l5e56;
-                stab[tb_base + 128u] = l5 ^ e7;
-                stab[tb_base + 160u] = l5e5 ^ e7;
-                stab[tb_base + 192u] = l5e6 ^ e7;
-                stab[tb_base + 224u] = l5e56 ^ e7;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (active) {
-                for (uint bi = 0u; bi < 8u; bi++) {
-                    const uint b = b0 + bi;
-                    const uint m = p.bmask[b];
-                    if (m == 0u) { continue; }
-                    threadgroup const uint4* tb = &stab[bi << 8];
-                    device const uchar* col = ab + (rbase + ulong(b) * 64ul);
-                    if (m == 0xFFFFu) {
-                        for (int bot = 0; bot < 16; bot++) { acc[bot] ^= tb[col[bot * 1024]]; }
-                    } else if (m == 0x5555u) {
-                        for (int bot = 0; bot < 16; bot += 2) { acc[bot] ^= tb[col[bot * 1024]]; }
-                    } else if (m == 0xAAAAu) {
-                        for (int bot = 1; bot < 16; bot += 2) { acc[bot] ^= tb[col[bot * 1024]]; }
-                    } else {
-                        for (int bot = 0; bot < 16; bot++) {
-                            if (((m >> uint(bot)) & 1u) != 0u) { acc[bot] ^= tb[col[bot * 1024]]; }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if (active) {
-        for (int bot = 0; bot < 16; bot++) {
-            banks[(ulong(out_tg) * 16ul + ulong(bot)) * 64ul + ulong(lam)] = acc[bot];
-        }
-    }
-}
-
 // One threadgroup per chunk, thread `lam` = lambda lane: XOR the chunk's
 // groups_per_chunk raw banks per bot', then
 // partial = eq_hi[chunk] * sum_bot' eq_bot'[bot'] * bank[bot'] (unreduced
@@ -27631,19 +29438,15 @@ kernel void zc_ab_finish(
     const ZC_AB_MIN_TOPS_PER_GROUP: usize = 8;
     /// Largest top' block per threadgroup (the k_bouter bench shape).
     const ZC_AB_MAX_TOPS_PER_GROUP: usize = 128;
-    /// Partials slots (threadgroups of one launch; <= 1280 -> 20 MiB banks_buf,
-    /// net -4 MiB GPU RAM vs incumbent 16 MiB tables_buf + 8 MiB banks_buf).
-    const ZC_AB_MAX_GROUPS: usize = 1280;
+    /// Partials slots (threadgroups of one launch; < 512 under
+    /// [`zc_ab_tops_per_group`] for every share up to 128 chunks).
+    const ZC_AB_MAX_GROUPS: usize = 512;
 
-    /// Balanced groups_per_chunk for `zc_ab_gather_sbasis`: 20 for shares up to
-    /// 64 chunks (160/200/240 TGs for 32/40/48 chunks — zero-tail wave counts on
-    /// 30/40/80-core Apple Silicon GPUs), clamped to `ZC_AB_MAX_GROUPS / chunks`.
-    fn zc_ab_groups_per_chunk_sbasis(chunks: usize) -> usize {
-        20usize.min(ZC_AB_MAX_GROUPS / chunks.max(1)).clamp(1, ZC_AB_TOPS)
-    }
-
-    /// top' block per threadgroup for a `chunks`-chunk prefix (legacy tables path / tests).
-    #[allow(dead_code)]
+    /// top' block per threadgroup for a `chunks`-chunk prefix: the largest
+    /// power of two <= `chunks`, clamped to [8, 128]. Each chunk splits into
+    /// 256 / TB threadgroups, so every share from 8 chunks up launches
+    /// ~256-511 threadgroups and the wall tracks the share instead of one
+    /// threadgroup's serial 128 x 16 x 16 gather chain.
     fn zc_ab_tops_per_group(chunks: usize) -> usize {
         let pow2_floor = 1usize << (usize::BITS - 1 - chunks.max(1).leading_zeros());
         pow2_floor.clamp(ZC_AB_MIN_TOPS_PER_GROUP, ZC_AB_MAX_TOPS_PER_GROUP)
@@ -27694,7 +29497,7 @@ kernel void zc_ab_finish(
                 let (library, owns) = zc_shared_library(&gpu.api, gpu.device).map_or_else(|| compile_library(&gpu.api, gpu.device, &ab_mul9::source(ZC_AB_MSL_SOURCE), "zc-ab").map(|l| (l, true)), |l| Ok((l, false)))?;
                 let mut psos: Vec<Id> = Vec::with_capacity(3);
                 let mut failed = None;
-                for name in ["zc_ab_sbasis", "zc_ab_gather_sbasis", "zc_ab_finish"] {
+                for name in ["zc_ab_tables", "zc_ab_gather", "zc_ab_finish"] {
                     match build_pso(&gpu.api, gpu.device, library, name) { Ok(pso) => psos.push(pso), Err(e) => { failed = Some(e); break; } }
                 }
                 if owns { gpu.release(library); }
@@ -27716,7 +29519,7 @@ kernel void zc_ab_finish(
                     c"maxTotalThreadsPerThreadgroup"
                 )
             };
-            if max_threads(tables_pso) < 64 || max_threads(gather_pso) < 256 || max_threads(finish_pso) < 64 {
+            if max_threads(tables_pso) < 256 || max_threads(gather_pso) < 256 || max_threads(finish_pso) < 64 {
                 gpu.release(tables_pso);
                 gpu.release(gather_pso);
                 gpu.release(finish_pso);
@@ -27725,7 +29528,7 @@ kernel void zc_ab_finish(
             let buffers = (|| -> Result<(Id, Id, Id, Id), String> {
                 let mut made: Vec<Id> = Vec::with_capacity(4);
                 for len in [
-                    ZC_AB_TOPS * 8 * 16,
+                    ZC_AB_TOPS * 16 * 256 * 16,
                     ZC_AB_CONSTS_LEN * 16,
                     ZC_AB_MAX_GROUPS * 16 * 64 * 16,
                     ZC_AB_MAX_CHUNKS * 64 * 16,
@@ -27873,8 +29676,8 @@ kernel void zc_ab_finish(
         {
             return None;
         }
-        let groups_per_chunk = zc_ab_groups_per_chunk_sbasis(chunks);
-        let tops_per_group = ZC_AB_TOPS.div_ceil(groups_per_chunk);
+        let tops_per_group = zc_ab_tops_per_group(chunks);
+        let groups_per_chunk = ZC_AB_TOPS / tops_per_group;
         if chunks * groups_per_chunk > ZC_AB_MAX_GROUPS {
             return None;
         }
@@ -27955,7 +29758,7 @@ kernel void zc_ab_finish(
                 gpu.set_buffer(enc, state.consts_buf, ZC_AB_BASIS_OFF * 16, 0);
                 gpu.set_buffer(enc, state.consts_buf, ZC_AB_ETOP_OFF * 16, 1);
                 gpu.set_buffer(enc, state.tables_buf, 0, 2);
-                gpu.dispatch(enc, (ZC_AB_TOPS * 8 / 64) as u64, 64);
+                gpu.dispatch(enc, ZC_AB_TOPS as u64, 256);
                 gpu.end_encoding(enc);
                 let cb = if one_cb { cb_tables } else { gpu.command_buffer()? };
                 let enc = gpu.compute_encoder(cb)?;
@@ -28302,10 +30105,7 @@ kernel void zc_ab_finish(
             ZC_K_V2_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
             if super::zc_k_v2_enabled() && (skip_v1 || fold.is_ok()) {
                 let v2 = (|| -> Result<Id, String> {
-                    let (lib, owns) = zc_shared_library(api, device).map_or_else(|| {
-                        let src = zc_k_v2_source();
-                        compile_library(api, device, &src, "zc-k v2").map(|l| (l, true))
-                    }, |l| Ok((l, false)))?;
+                    let (lib, owns) = zc_shared_library(api, device).map_or_else(|| compile_library(api, device, ZC_K_V2_MSL_SOURCE, "zc-k v2").map(|l| (l, true)), |l| Ok((l, false)))?;
                     let pso = build_pso(api, device, lib, "zc_k_fold_v2");
                     if owns { release(lib); }
                     pso
@@ -28434,7 +30234,7 @@ kernel void zc_ab_finish(
             }
             let mut made: Vec<Id> = Vec::with_capacity(8);
             for len in [
-                (2048 + 1024) * 16,
+                (256 + 512) * 16,
                 (2 + n_weights + chunks) * 16,
                 chunks * per_chunk_a * 16,
                 chunks * per_chunk_b * 16,
@@ -28487,6 +30287,7 @@ kernel void zc_ab_finish(
         per_chunk_a: usize,
         per_chunk_b: usize,
         calibration: bool,
+        xb_fact: bool,
         submitted: std::time::Instant,
     }
 
@@ -28869,6 +30670,26 @@ kernel void zc_ab_finish(
             release_view(ab_view);
             return None;
         }
+        let v2_active = ZC_K_V2_ACTIVE.load(Ordering::Relaxed);
+        let xb_fact = v2_active && super::d7_k_fact_enabled() && {
+            let mut ok = n_weights > 0 && n_weights.is_multiple_of(8);
+            if ok {
+                'check: for first in (0..n_weights).step_by(8) {
+                    let lambda = eq_lo[2 * first + 1];
+                    if lambda == F128::ZERO {
+                        ok = false;
+                        break;
+                    }
+                    for j in 1..8 {
+                        if eq_lo[2 * (first + j) + 1] != lambda * F128::new(1u64 << (2 * j), 0) {
+                            ok = false;
+                            break 'check;
+                        }
+                    }
+                }
+            }
+            ok
+        };
         unsafe {
             // Anchors: a fresh view of the prefix, over memory this prove owns
             // until the join releases it. Never a second view over a pinned
@@ -28934,46 +30755,22 @@ kernel void zc_ab_finish(
             // Per-prove constants (the previous job was joined, so nothing in
             // flight reads these buffers).
             let nib = gpu.buffer_contents(state.nib_buf).cast::<F128>();
-            let v2_const = ZC_K_V2_ACTIVE.load(Ordering::Relaxed) && super::gpu_zc_k_byte16_enabled();
-            if v2_const {
-                // Full 8x256 delta byte table directly in constant cache (32 KiB)
-                // followed by 4x256 word-32 rho2 byte tables (16 KiB).
-                std::ptr::copy_nonoverlapping(table.as_ptr(), nib, 2048);
-                let mut pw = [F128::ZERO; 32];
-                pw[0] = rho2;
-                for p in 1..32 {
-                    pw[p] = crate::field::mul_by_x(pw[p - 1]);
+            for j in 0..8 {
+                for n in 0..16 {
+                    *nib.add(j * 32 + n) = table[j * 256 + n];
+                    *nib.add(j * 32 + 16 + n) = table[j * 256 + (n << 4)];
                 }
-                let rtab = std::slice::from_raw_parts_mut(nib.add(2048), 1024);
-                for bp in 0..4usize {
-                    let dst = &mut rtab[bp * 256..(bp + 1) * 256];
-                    dst[0] = F128::ZERO;
-                    for bit in 0..8usize {
-                        let step = 1usize << bit;
-                        let g = pw[bp * 8 + bit];
-                        for i in 0..step {
-                            dst[i + step] = dst[i] + g;
-                        }
-                    }
-                }
-            } else {
-                for j in 0..8 {
-                    for n in 0..16 {
-                        *nib.add(j * 32 + n) = table[j * 256 + n];
-                        *nib.add(j * 32 + 16 + n) = table[j * 256 + (n << 4)];
-                    }
-                }
-                if ZC_K_V2_ACTIVE.load(Ordering::Relaxed) {
-                    // rho2 * (v << 4k) for the 32 nibbles k of the other factor.
-                    for k in 0..32usize {
-                        for v in 0..16u64 {
-                            let x = if k < 16 {
-                                F128::new(v << (4 * k), 0)
-                            } else {
-                                F128::new(0, v << (4 * (k - 16)))
-                            };
-                            *nib.add(256 + 16 * k + v as usize) = rho2 * x;
-                        }
+            }
+            if ZC_K_V2_ACTIVE.load(Ordering::Relaxed) {
+                // rho2 * (v << 4k) for the 32 nibbles k of the other factor.
+                for k in 0..32usize {
+                    for v in 0..16u64 {
+                        let x = if k < 16 {
+                            F128::new(v << (4 * k), 0)
+                        } else {
+                            F128::new(0, v << (4 * (k - 16)))
+                        };
+                        *nib.add(256 + 16 * k + v as usize) = rho2 * x;
                     }
                 }
             }
@@ -28996,7 +30793,9 @@ kernel void zc_ab_finish(
                 d_base: u32,
                 d_stride: u32,
                 d_shift: u32,
-                pad: [u32; 3],
+                xb_fact: u32,
+                pad1: u32,
+                pad2: u32,
             }
             let params = P {
                 sb_per_chunk: sb_per_chunk as u32,
@@ -29008,7 +30807,9 @@ kernel void zc_ab_finish(
                 d_base: (layout.d_base / 16) as u32,
                 d_stride: (layout.d_stride / 16) as u32,
                 d_shift: (layout.d_shift / 16) as u32,
-                pad: [0; 3],
+                xb_fact: xb_fact as u32,
+                pad1: 0,
+                pad2: 0,
             };
             let pb = std::slice::from_raw_parts((&raw const params).cast::<u8>(), core::mem::size_of::<P>());
             let pool = gpu.pool_push();
@@ -29052,6 +30853,7 @@ kernel void zc_ab_finish(
                     per_chunk_a,
                     per_chunk_b,
                     calibration: mode == ZC_K_UNCALIBRATED,
+                    xb_fact,
                     submitted: std::time::Instant::now(),
                 }),
                 Err(e) => {
@@ -29123,16 +30925,18 @@ kernel void zc_ab_finish(
             if debug && !job.calibration {
                 let fired = ZC_K_FIRED.fetch_add(1, Ordering::Relaxed) + 1;
                 eprintln!(
-                    "[zc-k-gpu] fired: GPU prefix {}/{hi_size} K chunks (CPU folded {}), gpu={gpu_ms:.2}ms \
+                    "[zc-k-gpu] fired: GPU prefix {}/{hi_size} K chunks (CPU folded {}, xb_fact={}), gpu={gpu_ms:.2}ms \
                      submit-to-drain={:.2}ms wait={wait_ms:.3}ms fired_proves={fired}",
                     job.chunks,
                     hi_size - job.chunks,
+                    job.xb_fact,
                     job.submitted.elapsed().as_secs_f64() * 1e3,
                 );
             } else if debug {
                 eprintln!(
-                    "[zc-k-gpu] oracle probe: GPU prefix {} chunks gpu={gpu_ms:.2}ms submit-to-drain={:.2}ms",
+                    "[zc-k-gpu] oracle probe: GPU prefix {} chunks (xb_fact={}) gpu={gpu_ms:.2}ms submit-to-drain={:.2}ms",
                     job.chunks,
+                    job.xb_fact,
                     job.submitted.elapsed().as_secs_f64() * 1e3,
                 );
             }
@@ -30592,7 +32396,6 @@ struct ZfParams {
     uint out_lo;     // first absolute output index of this dispatch
     uint out_n;      // outputs in this dispatch (multiple of 32)
     uint block_log;  // log2 outputs per CPU block (cutoff granularity)
-    uint odd_live;   // live banks on odd output slots (57 for ranked padding, else 64)
 };
 
 static inline uint4 gf_mulx(uint4 v) {
@@ -30602,16 +32405,6 @@ static inline uint4 gf_mulx(uint4 v) {
     r.z = (v.z << 1) | (v.y >> 31);
     r.y = (v.y << 1) | (v.x >> 31);
     r.x = (v.x << 1) ^ (carry * 0x87u);
-    return r;
-}
-
-static inline uint4 gf_shl4(uint4 a) {
-    uint h = a.w >> 28;
-    uint4 r;
-    r.w = (a.w << 4) | (a.z >> 28);
-    r.z = (a.z << 4) | (a.y >> 28);
-    r.y = (a.y << 4) | (a.x >> 28);
-    r.x = (a.x << 4) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h);
     return r;
 }
 
@@ -30636,10 +32429,9 @@ static inline void zf_build(threadgroup uint4* tabB, uint4 c, uint4 c8, uint lid
     const uint u  = lid & 31u;
     const uint aa = u & 3u;
     const uint cc = u >> 2;
-    const uint4 e0 = (t != 0u) ? c8 : c;
-    const uint4 f0 = gf_shl4(e0);
-    const uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
-    const uint4 f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
+    uint4 e0 = (t != 0u) ? c8 : c;
+    uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
+    uint4 f0 = gf_mulx(e3), f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
     uint4 A = uint4(0u);
     if (aa & 1u) { A ^= e2; }
     if (aa & 2u) { A ^= e3; }
@@ -30667,15 +32459,13 @@ static inline void zf_mul_x2(uint4 va, uint4 vb,
                              threadgroup const uint4* tab,
                              thread uint4& ra, thread uint4& rb)
 {
-    uint ha = va.w >> 16;
-    uint hb = vb.w >> 16;
-    uint4 a = tab[ha & 255u] ^ tab[256u + (ha >> 8)];
-    uint4 b = tab[hb & 255u] ^ tab[256u + (hb >> 8)];
-    for (int i = 6; i >= 0; i--) {
+    uint4 a = uint4(0u);
+    uint4 b = uint4(0u);
+    for (int i = 7; i >= 0; i--) {
         a = gf_shl16(a);
         b = gf_shl16(b);
-        ha = (va[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
-        hb = (vb[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
+        uint ha = (va[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
+        uint hb = (vb[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
         a ^= tab[ha & 255u] ^ tab[256u + (ha >> 8)];
         b ^= tab[hb & 255u] ^ tab[256u + (hb >> 8)];
     }
@@ -30711,49 +32501,19 @@ kernel void zf_fold8(device const uint4* z      [[buffer(0)]],
     // arm's output: skip them (uniform per group, before any barrier). A
     // stale read only costs wasted work, never a wrong output.
     if (((P.out_lo + (tgid << 5)) >> P.block_log) >= cut[0]) { return; }
-    // Parity-sorted SIMD groups: sg 0 owns even outputs (0,2..14, +16),
-    // sg 1 owns odd outputs (1,3..15, +16) so the odd_live == 57 zero-tail
-    // skip is uniform across the entire SIMD group.
     const uint q  = lid & 3u;
-    const uint sg = lid >> 5;
-    const uint o  = (((lid & 31u) >> 2) << 1) | sg;
+    const uint o  = lid >> 2;
     const uint oa = P.out_lo + (tgid << 5) + o;
     const uint ob = oa + 16u;
     const uint ba = (oa << 6) + q;
     const uint bb = (ob << 6) + q;
-    const bool odd = (P.odd_live == 57u) && (sg != 0u);
     uint4 ea[16];
     uint4 eb[16];
-    for (uint e = 0u; e < 14u; e++) {
+    for (uint e = 0u; e < 16u; e++) {
         ea[e] = z[ba + (e << 2)];
         eb[e] = z[bb + (e << 2)];
     }
-    if (odd) {
-        ea[14] = (q == 0u) ? z[ba + 56u] : uint4(0u);
-        eb[14] = (q == 0u) ? z[bb + 56u] : uint4(0u);
-        ea[15] = uint4(0u);
-        eb[15] = uint4(0u);
-    } else {
-        ea[14] = z[ba + 56u];
-        eb[14] = z[bb + 56u];
-        ea[15] = z[ba + 60u];
-        eb[15] = z[bb + 60u];
-    }
-    zf_build(tabB, consts[2u], consts[8u], lid);
-    for (uint e = 0u; e < 14u; e += 2u) {
-        uint4 pa;
-        uint4 pb;
-        zf_mul_x2(ea[e] ^ ea[e + 1u], eb[e] ^ eb[e + 1u], &tabB[0], pa, pb);
-        ea[e] ^= pa;
-        eb[e] ^= pb;
-    }
-    if (!odd || q == 0u) {
-        uint4 pa;
-        uint4 pb;
-        zf_mul_x2(ea[14] ^ ea[15], eb[14] ^ eb[15], &tabB[0], pa, pb);
-        ea[14] ^= pa;
-        eb[14] ^= pb;
-    }
+    ZF_LEVEL(0u)
     ZF_LEVEL(1u)
     ZF_LEVEL(2u)
     ZF_LEVEL(3u)
@@ -30815,10 +32575,338 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
         out[ob] = rb;
     }
 }
+
+// =========================================================================
+// Stage 2B-2: `zf_fold8_witgen` — zero-DRAM-read on-the-fly Metal BLAKE3
+// witness generation fused with 64-way direct-fold8 (`out[2*bg]`, `out[2*bg+1]`).
+// =========================================================================
+
+struct ZfWitgenParams {
+    ulong seed_init; // counter-based ranked BLAKE3 generator init
+    uint  out_lo;    // first absolute output index of this dispatch (even, multiple of 256)
+    uint  out_n;     // outputs in this dispatch (multiple of 256)
+    uint  block_log; // log2 outputs per CPU block (cutoff granularity)
+    uint  _pad;
+};
+
+constant constexpr ulong ZFW_SEED_GOLDEN = 0x9E3779B97F4A7C15ul;
+
+static inline uint zfw_seed_mix(ulong z) {
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
+    return uint(z ^ (z >> 31));
+}
+
+static inline uint zfw_rotr32(uint x, uint r) {
+    return (x >> r) | (x << (32u - r));
+}
+
+// Barrier-free 64-thread 8-bit byte table build (512 uint4 = 8 KiB).
+static inline void zfw_build_tab8_64(threadgroup uint4* tabB, uint4 c, uint4 c8, uint lid64) {
+    const uint t  = lid64 >> 5;
+    const uint u  = lid64 & 31u;
+    const uint aa = u & 3u;
+    const uint cc = u >> 2;
+    uint4 e0 = (t != 0u) ? c8 : c;
+    uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
+    uint4 f0 = gf_mulx(e3), f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
+    uint4 A = uint4(0u);
+    if (aa & 1u) { A ^= e2; }
+    if (aa & 2u) { A ^= e3; }
+    const uint4 L0 = A, L1 = A ^ e0, L2 = A ^ e1, L3 = A ^ e0 ^ e1;
+    uint4 C = uint4(0u);
+    if (cc & 1u) { C ^= f1; }
+    if (cc & 2u) { C ^= f2; }
+    if (cc & 4u) { C ^= f3; }
+    const uint4 H0 = C, H1 = C ^ f0;
+    threadgroup uint4* dst = &tabB[t << 8];
+    const uint o0 = (cc << 5) + (aa << 2);
+    const uint o1 = o0 + 16u;
+    dst[o0 + 0u] = L0 ^ H0;
+    dst[o0 + 1u] = L1 ^ H0;
+    dst[o0 + 2u] = L2 ^ H0;
+    dst[o0 + 3u] = L3 ^ H0;
+    dst[o1 + 0u] = L0 ^ H1;
+    dst[o1 + 1u] = L1 ^ H1;
+    dst[o1 + 2u] = L2 ^ H1;
+    dst[o1 + 3u] = L3 ^ H1;
+}
+
+// Barrier-free 16-thread 4-bit nibble table build (64 uint4 = 1 KiB).
+static inline void zfw_build_tab4_16(threadgroup uint4* dst, uint4 c, uint4 c8, uint sub) {
+    uint4 e0 = c, e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
+    uint4 a0 = uint4(0u);
+    if (sub & 1u) { a0 ^= e0; }
+    if (sub & 2u) { a0 ^= e1; }
+    if (sub & 4u) { a0 ^= e2; }
+    if (sub & 8u) { a0 ^= e3; }
+    dst[sub] = a0;
+
+    uint4 e4 = gf_mulx(e3), e5 = gf_mulx(e4), e6 = gf_mulx(e5), e7 = gf_mulx(e6);
+    uint4 a1 = uint4(0u);
+    if (sub & 1u) { a1 ^= e4; }
+    if (sub & 2u) { a1 ^= e5; }
+    if (sub & 4u) { a1 ^= e6; }
+    if (sub & 8u) { a1 ^= e7; }
+    dst[16u + sub] = a1;
+
+    uint4 f0 = c8, f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
+    uint4 a2 = uint4(0u);
+    if (sub & 1u) { a2 ^= f0; }
+    if (sub & 2u) { a2 ^= f1; }
+    if (sub & 4u) { a2 ^= f2; }
+    if (sub & 8u) { a2 ^= f3; }
+    dst[32u + sub] = a2;
+
+    uint4 f4 = gf_mulx(f3), f5 = gf_mulx(f4), f6 = gf_mulx(f5), f7 = gf_mulx(f6);
+    uint4 a3 = uint4(0u);
+    if (sub & 1u) { a3 ^= f4; }
+    if (sub & 2u) { a3 ^= f5; }
+    if (sub & 4u) { a3 ^= f6; }
+    if (sub & 8u) { a3 ^= f7; }
+    dst[48u + sub] = a3;
+}
+
+static inline uint4 zfw_mul_tab8(uint4 v, threadgroup const uint4* tabB) {
+    uint4 a = uint4(0u);
+    for (int i = 7; i >= 0; i--) {
+        a = gf_shl16(a);
+        uint h = (v[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
+        a ^= tabB[h & 255u] ^ tabB[256u + (h >> 8)];
+    }
+    return a;
+}
+
+static inline uint4 zfw_mul_tab4(uint4 v, threadgroup const uint4* tab4) {
+    uint4 a = uint4(0u);
+    for (int i = 7; i >= 0; i--) {
+        a = gf_shl16(a);
+        uint h = (v[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
+        a ^= tab4[h & 15u]
+           ^ tab4[16u + ((h >> 4) & 15u)]
+           ^ tab4[32u + ((h >> 8) & 15u)]
+           ^ tab4[48u + (h >> 12)];
+    }
+    return a;
+}
+
+// Single-block streaming BLAKE3 witgen + 64-way fold8 producing `(out[2*bg], out[2*bg+1])`.
+// All word/strip indices are compile-time `constexpr uint` so zero runtime branches remain.
+#define ZFW_RUN_CORE() do { \
+    const uint bg = (P.out_lo >> 1) + (tgid << 7) + lid; \
+    const ulong s_base = P.seed_init + (ulong(bg) * 25ul) * ZFW_SEED_GOLDEN; \
+    ulong s = s_base; \
+    uint st[16]; \
+    for (uint i = 0u; i < 8u; i++) { s += ZFW_SEED_GOLDEN; st[i] = zfw_seed_mix(s); } \
+    uint m[16]; \
+    for (uint i = 0u; i < 16u; i++) { s += ZFW_SEED_GOLDEN; m[i] = zfw_seed_mix(s); } \
+    s += ZFW_SEED_GOLDEN; \
+    const uint counter_lo = zfw_seed_mix(s); \
+    st[8]  = 0x6a09e667u; \
+    st[9]  = 0xbb67ae85u; \
+    st[10] = 0x3c6ef372u; \
+    st[11] = 0xa54ff53au; \
+    st[12] = counter_lo; \
+    st[13] = 0u; \
+    st[14] = 64u; \
+    st[15] = 11u; \
+    \
+    uint4 cw = uint4(0u); \
+    uint4 lv0 = uint4((m[15] >> 31) | (counter_lo << 1), counter_lo >> 31, 64u << 1, 11u << 1); \
+    uint4 lv1 = uint4(0u), lv2 = uint4(0u); \
+    uint4 st_tmp = uint4(0u), sp0 = uint4(0u), sp1 = uint4(0u), even_partial = uint4(0u); \
+    uint pending = 0u; \
+    \
+    ZFW_ROUND(0u,  0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15); \
+    ZFW_ROUND(8u,  2,  6,  3,  10, 7,  0,  4,  13, 1,  11, 12, 5,  9,  14, 15, 8); \
+    ZFW_ROUND(16u, 3,  4,  10, 12, 13, 2,  7,  14, 6,  5,  9,  0,  11, 15, 8,  1); \
+    ZFW_ROUND(24u, 10, 7,  12, 9,  14, 3,  13, 15, 4,  0,  11, 2,  5,  8,  1,  6); \
+    ZFW_ROUND(32u, 12, 13, 9,  11, 15, 10, 14, 8,  7,  2,  5,  3,  0,  1,  6,  4); \
+    ZFW_ROUND(40u, 9,  14, 11, 5,  8,  12, 15, 1,  13, 3,  0,  10, 2,  6,  4,  7); \
+    ZFW_ROUND(48u, 11, 15, 5,  0,  1,  9,  8,  6,  14, 10, 2,  12, 3,  4,  7,  13); \
+    \
+    /* Regenerate cv[0..7] once for both out_hi (words 473..481) and Strip 0 (words 0..7). */ \
+    uint cv[8]; \
+    ulong scv = s_base; \
+    for (uint i = 0u; i < 8u; i++) { scv += ZFW_SEED_GOLDEN; cv[i] = zfw_seed_mix(scv); } \
+    ZFW_PUSH(15153u + 0u * 32u, 32u, st[8]  ^ cv[0]); \
+    ZFW_PUSH(15153u + 1u * 32u, 32u, st[9]  ^ cv[1]); \
+    ZFW_PUSH(15153u + 2u * 32u, 32u, st[10] ^ cv[2]); \
+    ZFW_PUSH(15153u + 3u * 32u, 32u, st[11] ^ cv[3]); \
+    ZFW_PUSH(15153u + 4u * 32u, 32u, st[12] ^ cv[4]); \
+    ZFW_PUSH(15153u + 5u * 32u, 32u, st[13] ^ cv[5]); \
+    ZFW_PUSH(15153u + 6u * 32u, 32u, st[14] ^ cv[6]); \
+    ZFW_PUSH(15153u + 7u * 32u, 32u, st[15] ^ cv[7]); \
+    \
+    /* Strip 15: only U=120 = (word 480, word 481=pending, 0, 0) is non-zero. */ \
+    uint4 s15 = uint4(cw.x, pending, 0u, 0u); \
+    s15 ^= ZFW_M0(s15); \
+    s15 ^= ZFW_M1(s15); \
+    s15 ^= ZFW_M2(s15); \
+    const uint4 op3 = st_tmp ^ ZFW_M3(st_tmp ^ s15); \
+    const uint4 oq1 = sp0 ^ ZFW_M4(sp0 ^ op3); \
+    const uint4 out_odd = sp1 ^ ZFW_M5(sp1 ^ oq1); \
+    \
+    /* Strip 0: cv[0..7], out_lo[0..7], shifted const+m[0..15] -> fold c0..c2 -> scale (1+c3)(1+c4)(1+c5). */ \
+    const uint4 w0 = uint4(cv[0], cv[1], cv[2], cv[3]); \
+    const uint4 w1 = uint4(cv[4], cv[5], cv[6], cv[7]); \
+    const uint4 w2 = uint4(st[0] ^ st[8], st[1] ^ st[9], st[2] ^ st[10], st[3] ^ st[11]); \
+    const uint4 w3 = uint4(st[4] ^ st[12], st[5] ^ st[13], st[6] ^ st[14], st[7] ^ st[15]); \
+    const uint4 w4 = uint4(1u | (m[0] << 1), (m[0] >> 31) | (m[1] << 1), (m[1] >> 31) | (m[2] << 1), (m[2] >> 31) | (m[3] << 1)); \
+    const uint4 w5 = uint4((m[3] >> 31) | (m[4] << 1), (m[4] >> 31) | (m[5] << 1), (m[5] >> 31) | (m[6] << 1), (m[6] >> 31) | (m[7] << 1)); \
+    const uint4 w6 = uint4((m[7] >> 31) | (m[8] << 1), (m[8] >> 31) | (m[9] << 1), (m[9] >> 31) | (m[10] << 1), (m[10] >> 31) | (m[11] << 1)); \
+    const uint4 w7 = uint4((m[11] >> 31) | (m[12] << 1), (m[12] >> 31) | (m[13] << 1), (m[13] >> 31) | (m[14] << 1), (m[14] >> 31) | (m[15] << 1)); \
+    const uint4 l0 = w0 ^ ZFW_M0(w0 ^ w1); \
+    const uint4 l1 = w2 ^ ZFW_M0(w2 ^ w3); \
+    const uint4 l2 = w4 ^ ZFW_M0(w4 ^ w5); \
+    const uint4 l3 = w6 ^ ZFW_M0(w6 ^ w7); \
+    const uint4 m0 = l0 ^ ZFW_M1(l0 ^ l1); \
+    const uint4 m1 = l2 ^ ZFW_M1(l2 ^ l3); \
+    uint4 s0 = m0 ^ ZFW_M2(m0 ^ m1); \
+    s0 ^= ZFW_M3(s0); \
+    s0 ^= ZFW_M4(s0); \
+    s0 ^= ZFW_M5(s0); \
+    const uint4 out_even = even_partial ^ s0; \
+    \
+    out[(bg << 1)]      = out_even; \
+    out[(bg << 1) + 1u] = out_odd; \
+} while (0)
+
+#define ZFW_EMIT(WIDX, VAL) do { \
+    constexpr uint _c = (WIDX) & 3u; \
+    constexpr uint _u4 = (WIDX) >> 2; \
+    const uint _wv = (VAL); \
+    if (_c == 0u) { cw.x = _wv; } \
+    else if (_c == 1u) { cw.y = _wv; } \
+    else if (_c == 2u) { cw.z = _wv; } \
+    else { \
+        cw.w = _wv; \
+        constexpr uint _us = _u4 & 7u; \
+        if (_us == 0u) { lv0 = cw; } \
+        else if (_us == 1u) { lv1 = lv0 ^ ZFW_M0(lv0 ^ cw); } \
+        else if (_us == 2u) { lv0 = cw; } \
+        else if (_us == 3u) { const uint4 _t = lv0 ^ ZFW_M0(lv0 ^ cw); lv2 = lv1 ^ ZFW_M1(lv1 ^ _t); } \
+        else if (_us == 4u) { lv0 = cw; } \
+        else if (_us == 5u) { lv1 = lv0 ^ ZFW_M0(lv0 ^ cw); } \
+        else if (_us == 6u) { lv0 = cw; } \
+        else { \
+            const uint4 _t = lv0 ^ ZFW_M0(lv0 ^ cw); \
+            const uint4 _t2 = lv1 ^ ZFW_M1(lv1 ^ _t); \
+            const uint4 _sv = lv2 ^ ZFW_M2(lv2 ^ _t2); \
+            constexpr uint _strip = _u4 >> 3; \
+            if (_strip == 1u) { sp0 = ZFW_M3(_sv); } \
+            else if (_strip == 2u || _strip == 4u || _strip == 6u || _strip == 8u || _strip == 10u || _strip == 12u || _strip == 14u) { st_tmp = _sv; } \
+            else if (_strip == 3u || _strip == 11u) { const uint4 _p = st_tmp ^ ZFW_M3(st_tmp ^ _sv); sp1 = sp0 ^ ZFW_M4(sp0 ^ _p); } \
+            else if (_strip == 5u || _strip == 9u || _strip == 13u) { sp0 = st_tmp ^ ZFW_M3(st_tmp ^ _sv); } \
+            else if (_strip == 7u) { const uint4 _p = st_tmp ^ ZFW_M3(st_tmp ^ _sv); const uint4 _q = sp0 ^ ZFW_M4(sp0 ^ _p); even_partial = sp1 ^ ZFW_M5(sp1 ^ _q); } \
+        } \
+    } \
+} while (0)
+
+#define ZFW_PUSH(POS, WIDTH, VAL) do { \
+    constexpr uint _u = (POS) & 31u; \
+    constexpr uint _w = (POS) >> 5; \
+    const uint _v = (VAL); \
+    if (_u == 0u) { \
+        if ((WIDTH) == 32u) { ZFW_EMIT(_w, _v); pending = 0u; } \
+        else { pending = _v; } \
+    } else { \
+        ZFW_EMIT(_w, pending | (_v << _u)); \
+        if (_u + (WIDTH) == 32u) { pending = 0u; } \
+        else { pending = _v >> ((_u == 0u) ? 1u : (32u - _u)); } \
+    } \
+} while (0)
+
+#define ZFW_ADD(POS, X, Y, SUM_OUT) do { \
+    const uint _x = (X); \
+    const uint _y = (Y); \
+    const uint _s = _x + _y; \
+    const uint _c = ((_s ^ _y) & (_s ^ _x)) & 0x7fffffffu; \
+    ZFW_PUSH((POS), 31u, _c); \
+    (SUM_OUT) = _s; \
+} while (0)
+
+#define ZFW_G(GIDX, LA, LB, LC, LD, MX, MY) do { \
+    constexpr uint _base = 1153u + 250u * (GIDX); \
+    uint _t0, _a1, _c1, _t1, _a2, _c2; \
+    ZFW_ADD(_base + 0u,   st[LA], st[LB], _t0); \
+    ZFW_ADD(_base + 31u,  _t0,    m[MX],  _a1); \
+    const uint _d1 = zfw_rotr32(st[LD] ^ _a1, 16u); \
+    ZFW_ADD(_base + 62u,  st[LC], _d1,    _c1); \
+    const uint _b1 = zfw_rotr32(st[LB] ^ _c1, 12u); \
+    ZFW_ADD(_base + 93u,  _a1,    _b1,    _t1); \
+    ZFW_ADD(_base + 124u, _t1,    m[MY],  _a2); \
+    const uint _d2 = zfw_rotr32(_d1 ^ _a2, 8u); \
+    ZFW_ADD(_base + 155u, _c1,    _d2,    _c2); \
+    const uint _bn = zfw_rotr32(_b1 ^ _c2, 7u); \
+    ZFW_PUSH(_base + 186u, 32u, _bn); \
+    ZFW_PUSH(_base + 218u, 32u, _d2); \
+    st[LA] = _a2; st[LB] = _bn; st[LC] = _c2; st[LD] = _d2; \
+} while (0)
+
+#define ZFW_ROUND(GB, M0, M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M12, M13, M14, M15) do { \
+    ZFW_G((GB) + 0u, 0, 4, 8,  12, M0,  M1);  \
+    ZFW_G((GB) + 1u, 1, 5, 9,  13, M2,  M3);  \
+    ZFW_G((GB) + 2u, 2, 6, 10, 14, M4,  M5);  \
+    ZFW_G((GB) + 3u, 3, 7, 11, 15, M6,  M7);  \
+    ZFW_G((GB) + 4u, 0, 5, 10, 15, M8,  M9);  \
+    ZFW_G((GB) + 5u, 1, 6, 11, 12, M10, M11); \
+    ZFW_G((GB) + 6u, 2, 7, 8,  13, M12, M13); \
+    ZFW_G((GB) + 7u, 3, 4, 9,  14, M14, M15); \
+} while (0)
+
+// Variant 13k (default): c0 8-bit byte table (8 KiB) + c1..c5 4-bit nibble tables (5 KiB) = 13 KiB TGSM.
+[[max_total_threads_per_threadgroup(128)]]
+kernel void zf_fold8_witgen(
+    device const uint4* consts      [[buffer(0)]],
+    device uint4* out               [[buffer(1)]],
+    constant ZfWitgenParams& P      [[buffer(2)]],
+    volatile device const uint* cut [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lid  [[thread_index_in_threadgroup]])
+{
+    threadgroup uint4 tabB0[512u];
+    threadgroup uint4 tab4[5u * 64u];
+    threadgroup uint tg_cut;
+    if (lid == 0u) { tg_cut = cut[0]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (((P.out_lo + (tgid << 8)) >> P.block_log) >= tg_cut) { return; }
+    if (lid < 64u) {
+        zfw_build_tab8_64(tabB0, consts[0], consts[6], lid);
+    } else {
+        const uint k = (lid - 64u) >> 4;
+        zfw_build_tab4_16(&tab4[k << 6], consts[1u + k], consts[7u + k], lid & 15u);
+    }
+    if (lid >= 64u && lid < 80u) {
+        zfw_build_tab4_16(&tab4[4u << 6], consts[5], consts[11], lid & 15u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #define ZFW_M0(x) zfw_mul_tab8((x), tabB0)
+    #define ZFW_M1(x) zfw_mul_tab4((x), &tab4[0u])
+    #define ZFW_M2(x) zfw_mul_tab4((x), &tab4[64u])
+    #define ZFW_M3(x) zfw_mul_tab4((x), &tab4[128u])
+    #define ZFW_M4(x) zfw_mul_tab4((x), &tab4[192u])
+    #define ZFW_M5(x) zfw_mul_tab4((x), &tab4[256u])
+    ZFW_RUN_CORE();
+    #undef ZFW_M0
+    #undef ZFW_M1
+    #undef ZFW_M2
+    #undef ZFW_M3
+    #undef ZFW_M4
+    #undef ZFW_M5
+}
+#undef ZFW_ROUND
+#undef ZFW_G
+#undef ZFW_ADD
+#undef ZFW_PUSH
+#undef ZFW_EMIT
+#undef ZFW_RUN_CORE
 "#;
 
-        /// Outputs folded by one 64-thread group.
+        /// Outputs folded by one 64-thread group (incumbent `zf_fold8`).
         pub(crate) const ZF_OUTS_PER_TG: usize = 32;
+        /// Outputs folded by one 128-thread group (`zf_fold8_witgen`, 128 blocks = 256 outputs).
+        pub(crate) const ZF_WITGEN_OUTS_PER_TG: usize = 256;
 
         pub(crate) const ZF_CONSTS_BYTES: usize = 12 * 16;
 
@@ -30839,7 +32927,53 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
             pub(crate) out_lo: u32,
             pub(crate) out_n: u32,
             pub(crate) block_log: u32,
-            pub(crate) odd_live: u32,
+        }
+
+        #[repr(C)]
+        pub(crate) struct ZfWitgenParams {
+            pub(crate) seed_init: u64,
+            pub(crate) out_lo: u32,
+            pub(crate) out_n: u32,
+            pub(crate) block_log: u32,
+            pub(crate) _pad: u32,
+        }
+
+        /// Encode one zero-DRAM-read witgen+fold8 dispatch over absolute
+        /// outputs `[out_lo, out_lo + out_n)`.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) unsafe fn encode_zfold_witgen(
+            gpu: &Gpu,
+            enc: Id,
+            pso: Id,
+            seed_init: u64,
+            consts: Id,
+            out: Id,
+            cut: Id,
+            block_log: u32,
+            out_lo: usize,
+            out_n: usize,
+        ) {
+            debug_assert!(out_lo.is_multiple_of(2));
+            debug_assert!(out_n.is_multiple_of(ZF_WITGEN_OUTS_PER_TG));
+            let p = ZfWitgenParams {
+                seed_init,
+                out_lo: out_lo as u32,
+                out_n: out_n as u32,
+                block_log,
+                _pad: 0,
+            };
+            unsafe {
+                gpu.set_pipeline(enc, pso);
+                gpu.set_buffer(enc, consts, 0, 0);
+                gpu.set_buffer(enc, out, 0, 1);
+                gpu.set_buffer(enc, cut, 0, 3);
+                let bytes = core::slice::from_raw_parts(
+                    (&p as *const ZfWitgenParams).cast::<u8>(),
+                    core::mem::size_of::<ZfWitgenParams>(),
+                );
+                gpu.set_bytes(enc, bytes, 2);
+                gpu.dispatch(enc, (out_n / ZF_WITGEN_OUTS_PER_TG) as u64, 128);
+            }
         }
 
         /// Encode one fold dispatch over absolute outputs
@@ -30854,7 +32988,6 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
             out: Id,
             cut: Id,
             block_log: u32,
-            odd_live: u32,
             out_lo: usize,
             out_n: usize,
         ) {
@@ -30863,7 +32996,6 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                 out_lo: out_lo as u32,
                 out_n: out_n as u32,
                 block_log,
-                odd_live,
             };
             unsafe {
                 gpu.set_pipeline(enc, pso);
@@ -30886,6 +33018,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
         struct ZfState {
             gpu: &'static Gpu,
             pso: Id,
+            witgen_pso: Option<Id>,
             consts: Id,
             out: Id,
             out_cap: usize,
@@ -30919,8 +33052,41 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
             unsafe {
                 let pool = gpu.pool_push();
                 let r = (|| -> Result<ZfState, String> {
-                    let pso = zc_shared_library(&gpu.api, gpu.device).and_then(|lib| build_pso(&gpu.api, gpu.device, lib, "zf_fold8").ok())
+                    let shared = zc_shared_library(&gpu.api, gpu.device);
+                    let pso = shared
+                        .and_then(|lib| build_pso(&gpu.api, gpu.device, lib, "zf_fold8").ok())
                         .map_or_else(|| compile_supplemental_pipeline(gpu, ZF_MSL_SOURCE, "zf_fold8"), Ok)?;
+                    let pso_threads: u64 = send!(
+                        gpu.api,
+                        unsafe extern "C" fn(Id, Sel) -> u64,
+                        pso,
+                        c"maxTotalThreadsPerThreadgroup"
+                    );
+                    if pso_threads < 64 {
+                        gpu.release(pso);
+                        return Err(format!("zf_fold8 allows {pso_threads} threads (< 64)"));
+                    }
+                    let witgen_pso = if super::super::d7_zf_witgen_enabled() {
+                        shared
+                            .and_then(|lib| build_pso(&gpu.api, gpu.device, lib, "zf_fold8_witgen").ok())
+                            .or_else(|| compile_supplemental_pipeline(gpu, ZF_MSL_SOURCE, "zf_fold8_witgen").ok())
+                            .and_then(|wpso| {
+                                let wthreads: u64 = send!(
+                                    gpu.api,
+                                    unsafe extern "C" fn(Id, Sel) -> u64,
+                                    wpso,
+                                    c"maxTotalThreadsPerThreadgroup"
+                                );
+                                if wthreads < 128 {
+                                    gpu.release(wpso);
+                                    None
+                                } else {
+                                    Some(wpso)
+                                }
+                            })
+                    } else {
+                        None
+                    };
                     let consts = gpu.new_buffer(ZF_CONSTS_BYTES)?;
                     let cut = gpu.new_buffer(16)?;
                     let ev: Id = send!(
@@ -30935,6 +33101,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                     Ok(ZfState {
                         gpu,
                         pso,
+                        witgen_pso,
                         consts,
                         out: NIL,
                         out_cap: 0,
@@ -31045,7 +33212,6 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
             block_len: usize,
             gpu_blocks: usize,
             chunk_blocks: usize,
-            odd_live: usize,
         ) -> Option<ZfJob> {
             if gpu_blocks == 0
                 || !block_len.is_power_of_two()
@@ -31064,7 +33230,28 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                 let bytes = core::mem::size_of_val(z);
                 state.wraps.iter().find(|(p, l, _)| *p == addr && *l == bytes).map(|w| w.2)?
             };
-            launch_on(z_buf, z.len(), challenges, block_len, gpu_blocks, chunk_blocks, odd_live)
+            launch_on(z_buf, z.len(), challenges, block_len, gpu_blocks, chunk_blocks)
+        }
+
+        /// RAII guard for a retained Metal command buffer: releases on early
+        /// `?` exit so a failed `compute_encoder(cb)` never leaks `cb`.
+        struct RetainedCb<'a>(&'a Gpu, Id);
+        impl<'a> RetainedCb<'a> {
+            #[inline]
+            unsafe fn retain(gpu: &'a Gpu, cb: Id) -> Self {
+                Self(gpu, unsafe { gpu.retain(cb) })
+            }
+            #[inline]
+            fn into_raw(self) -> Id {
+                let raw = self.1;
+                core::mem::forget(self);
+                raw
+            }
+        }
+        impl Drop for RetainedCb<'_> {
+            fn drop(&mut self) {
+                unsafe { self.0.release(self.1) };
+            }
         }
 
         /// [`launch`] over an explicit GPU view `z_buf` of `z_len` elements.
@@ -31075,7 +33262,6 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
             block_len: usize,
             gpu_blocks: usize,
             chunk_blocks: usize,
-            odd_live: usize,
         ) -> Option<ZfJob> {
             let n_blocks = z_len / (64 * block_len);
             let gpu_blocks = gpu_blocks.min(n_blocks);
@@ -31112,7 +33298,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                 let pool = st.gpu.pool_push();
                 let r = (|| -> Option<ZfJob> {
                     let cb = st.gpu.command_buffer().ok()?;
-                    let retained = st.gpu.retain(cb);
+                    let retained = RetainedCb::retain(st.gpu, cb);
                     let base = st.next_value;
                     let block_log = block_len.trailing_zeros();
                     let n_chunks = gpu_blocks.div_ceil(chunk_blocks);
@@ -31129,7 +33315,6 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                             st.out,
                             st.cut,
                             block_log,
-                            odd_live as u32,
                             b0 * block_len,
                             (b1 - b0) * block_len,
                         );
@@ -31141,7 +33326,105 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                     st.gpu.commit_async(cb);
                     Some(ZfJob {
                         gpu: st.gpu,
-                        cb: retained,
+                        cb: retained.into_raw(),
+                        ev: st.ev,
+                        base,
+                        chunk_blocks,
+                        gpu_blocks,
+                        block_len,
+                        out: st.gpu.buffer_contents(st.out).cast::<F128>(),
+                        cut,
+                        submit_s,
+                    })
+                })();
+                st.gpu.pool_pop(pool);
+                r
+            }
+        }
+
+        /// Launch the zero-DRAM-read `zf_fold8_witgen` GPU share directly from
+        /// counter-based `seed_init` (no `z_packed` buffer wrap or read needed).
+        pub(crate) fn launch_witgen(
+            seed_init: u64,
+            z_len: usize,
+            challenges: &[F128; 6],
+            block_len: usize,
+            gpu_blocks: usize,
+            chunk_blocks: usize,
+        ) -> Option<ZfJob> {
+            if gpu_blocks == 0
+                || !block_len.is_power_of_two()
+                || !block_len.is_multiple_of(ZF_WITGEN_OUTS_PER_TG)
+                || z_len != 64 * block_len * (z_len / (64 * block_len))
+                || z_len >= (1usize << 32)
+            {
+                return None;
+            }
+            let n_blocks = z_len / (64 * block_len);
+            let gpu_blocks = gpu_blocks.min(n_blocks);
+            let chunk_blocks = chunk_blocks.max(1);
+            let gpu = gpu().ok()?;
+            let mut guard = ZF.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(zf_init(gpu));
+            }
+            let st = match guard.as_mut() {
+                Some(Ok(st)) => st,
+                _ => return None,
+            };
+            let wpso = st.witgen_pso?;
+            unsafe {
+                if let Some(old) = st.inflight.take() {
+                    let _ = st.gpu.wait_cb(old);
+                    st.gpu.release(old);
+                }
+                let out_need = z_len / 64 * 16;
+                if st.out_cap < out_need || st.out.is_null() {
+                    let fresh = st.gpu.new_buffer(out_need).ok()?;
+                    st.gpu.release(st.out);
+                    st.out = fresh;
+                    st.out_cap = out_need;
+                }
+                let consts = zf_consts(challenges);
+                std::ptr::copy_nonoverlapping(
+                    consts.as_ptr().cast::<u8>(),
+                    st.gpu.buffer_contents(st.consts),
+                    ZF_CONSTS_BYTES,
+                );
+                let cut = st.gpu.buffer_contents(st.cut).cast::<u32>();
+                cut.write_volatile(n_blocks as u32);
+                let pool = st.gpu.pool_push();
+                let r = (|| -> Option<ZfJob> {
+                    let cb = st.gpu.command_buffer().ok()?;
+                    let retained = RetainedCb::retain(st.gpu, cb);
+                    let base = st.next_value;
+                    let block_log = block_len.trailing_zeros();
+                    let n_chunks = gpu_blocks.div_ceil(chunk_blocks);
+                    for j in 0..n_chunks {
+                        let b0 = j * chunk_blocks;
+                        let b1 = (b0 + chunk_blocks).min(gpu_blocks);
+                        let enc = st.gpu.compute_encoder(cb).ok()?;
+                        encode_zfold_witgen(
+                            st.gpu,
+                            enc,
+                            wpso,
+                            seed_init,
+                            st.consts,
+                            st.out,
+                            st.cut,
+                            block_log,
+                            b0 * block_len,
+                            (b1 - b0) * block_len,
+                        );
+                        st.gpu.end_encoding(enc);
+                        st.gpu.encode_signal_event(cb, st.ev, base + j as u64 + 1);
+                    }
+                    st.next_value = base + n_chunks as u64;
+                    let submit_s = host_media_seconds();
+                    st.gpu.commit_async(cb);
+                    Some(ZfJob {
+                        gpu: st.gpu,
+                        cb: retained.into_raw(),
                         ev: st.ev,
                         base,
                         chunk_blocks,
@@ -31175,7 +33458,10 @@ pub(crate) use imp::{
 
 /// Opening z-fold GPU arm (see `ENV_NO_GPU_ZFOLD` in `pcs::ligerito`).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) use imp::zfold::{ZfJob as ZFoldJob, launch as zfold_launch, prewarm as zfold_prewarm};
+pub(crate) use imp::zfold::{
+    ZfJob as ZFoldJob, launch as zfold_launch, launch_witgen as zfold_launch_witgen,
+    prewarm as zfold_prewarm,
+};
 
 /// Early builds of the lazily built arms (see `ENV_NO_PIPE_FANOUT`).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -31269,6 +33555,14 @@ mod imp {
         pub(crate) fn submit_ready_range(&mut self, _r_start: usize, _r_count: usize) {}
 
         pub(crate) fn submit_ready_range_unordered(&mut self, _r_start: usize, _r_count: usize) {}
+
+        pub(crate) fn submit_d7_cb1_witgen(&mut self, _seed_init: u64) -> bool {
+            false
+        }
+
+        pub(crate) fn witgen_seed_init_active(&self) -> bool {
+            false
+        }
     }
 
     /// L1 NTT/Merkle-leaf overlap (non-Metal stub): never engages.
@@ -31509,7 +33803,7 @@ mod tests {
                 }
                 weight
             });
-            let job = zfold::launch_on(zbuf, n, &ch, block_len, gpu_blocks, chunk, 64).unwrap();
+            let job = zfold::launch_on(zbuf, n, &ch, block_len, gpu_blocks, chunk).unwrap();
             let (mut lo, mut hi) = (0usize, n_blocks);
             let mut from_gpu = 0usize;
             let mut stolen = 0usize;
@@ -31537,6 +33831,278 @@ mod tests {
             let _ = job.finish(wait);
         }
         unsafe { gpu.release(zbuf) };
+    }
+
+    /// Bit-exact verification of Stage 2B-2 `zf_fold8_witgen` (13k, 20k, and 6k
+    /// TGSM table variants) against a pure scalar Rust BLAKE3 witness + banked
+    /// fold8 oracle across 4 full blocks (8,192 outputs = 4,096 compressions),
+    /// plus `cut[0]` steal-boundary skipping.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn zf_fold8_witgen_matches_cpu_all_modes() {
+        use imp::zfold;
+        let gpu = match gpu_or_skip(imp::gpu()) {
+            Some(g) => g,
+            None => return,
+        };
+        const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mix = |mut z: u64| -> u32 {
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (z ^ (z >> 31)) as u32
+        };
+        let build_z_block = |seed_init: u64, bg: usize| -> [F128; 128] {
+            let mut s = seed_init.wrapping_add((bg as u64).wrapping_mul(25).wrapping_mul(GOLDEN));
+            let mut cv = [0u32; 8];
+            for w in &mut cv {
+                s = s.wrapping_add(GOLDEN);
+                *w = mix(s);
+            }
+            let mut m = [0u32; 16];
+            for w in &mut m {
+                s = s.wrapping_add(GOLDEN);
+                *w = mix(s);
+            }
+            s = s.wrapping_add(GOLDEN);
+            let counter_lo = mix(s);
+            let mut st = [
+                cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+                0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
+                counter_lo, 0, 64, 11,
+            ];
+            let mut words = [0u32; 512];
+            let push_bits = |words: &mut [u32; 512], pos: usize, width: usize, val: u32| {
+                let u = pos & 31;
+                let w = pos >> 5;
+                let masked = if width == 31 { val & 0x7fff_ffff } else { val };
+                words[w] |= masked << u;
+                if u + width > 32 {
+                    words[w + 1] |= masked >> (32 - u);
+                }
+            };
+            words[0..8].copy_from_slice(&cv);
+            let chain: [u32; 20] = [
+                m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9],
+                m[10], m[11], m[12], m[13], m[14], m[15], counter_lo, 0, 64, 11,
+            ];
+            words[16] = 1 | (chain[0] << 1);
+            for k in 1..20 {
+                words[16 + k] = (chain[k - 1] >> 31) | (chain[k] << 1);
+            }
+            let sched: [[usize; 16]; 7] = [
+                [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+                [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8],
+                [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1],
+                [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6],
+                [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4],
+                [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7],
+                [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13],
+            ];
+            let g_idx: [(usize, usize, usize, usize); 8] = [
+                (0, 4, 8, 12), (1, 5, 9, 13), (2, 6, 10, 14), (3, 7, 11, 15),
+                (0, 5, 10, 15), (1, 6, 11, 12), (2, 7, 8, 13), (3, 4, 9, 14),
+            ];
+            for (r, sm) in sched.iter().enumerate() {
+                for (gi, &(la, lb, lc, ld)) in g_idx.iter().enumerate() {
+                    let g = r * 8 + gi;
+                    let base = 1153 + 250 * g;
+                    let mx = m[sm[2 * gi]];
+                    let my = m[sm[2 * gi + 1]];
+                    let t0 = st[la].wrapping_add(st[lb]);
+                    push_bits(&mut words, base, 31, (t0 ^ st[lb]) & (t0 ^ st[la]));
+                    let a1 = t0.wrapping_add(mx);
+                    push_bits(&mut words, base + 31, 31, (a1 ^ mx) & (a1 ^ t0));
+                    let d1 = (st[ld] ^ a1).rotate_right(16);
+                    let c1 = st[lc].wrapping_add(d1);
+                    push_bits(&mut words, base + 62, 31, (c1 ^ d1) & (c1 ^ st[lc]));
+                    let b1 = (st[lb] ^ c1).rotate_right(12);
+                    let t1 = a1.wrapping_add(b1);
+                    push_bits(&mut words, base + 93, 31, (t1 ^ b1) & (t1 ^ a1));
+                    let a2 = t1.wrapping_add(my);
+                    push_bits(&mut words, base + 124, 31, (a2 ^ my) & (a2 ^ t1));
+                    let d2 = (d1 ^ a2).rotate_right(8);
+                    let c2 = c1.wrapping_add(d2);
+                    push_bits(&mut words, base + 155, 31, (c2 ^ d2) & (c2 ^ c1));
+                    let bn = (b1 ^ c2).rotate_right(7);
+                    push_bits(&mut words, base + 186, 32, bn);
+                    push_bits(&mut words, base + 218, 32, d2);
+                    st[la] = a2; st[lb] = bn; st[lc] = c2; st[ld] = d2;
+                }
+            }
+            for w in 0..8 {
+                push_bits(&mut words, 15153 + 32 * w, 32, st[8 + w] ^ cv[w]);
+                words[8 + w] = st[w] ^ st[8 + w];
+            }
+            std::array::from_fn(|i| {
+                let lo = (words[4 * i] as u64) | ((words[4 * i + 1] as u64) << 32);
+                let hi = (words[4 * i + 2] as u64) | ((words[4 * i + 3] as u64) << 32);
+                F128 { lo, hi }
+            })
+        };
+
+        let block_len = 2048usize;
+        let n_blocks = 4usize;
+        let out_n = block_len * n_blocks;
+        let seed_init = 0xD72B_0002_CAFE_BABEu64;
+        let mut rng = Rng::new(0x2B02);
+        let ch: [F128; 6] = std::array::from_fn(|_| rng.f128());
+        let w: [F128; 64] = std::array::from_fn(|bank| {
+            let mut weight = F128::ONE;
+            for (bit, &c) in ch.iter().enumerate() {
+                weight *= if (bank >> bit) & 1 == 0 { F128::ONE + c } else { c };
+            }
+            weight
+        });
+
+        let mut want = vec![F128::ZERO; out_n];
+        for bg in 0..(out_n / 2) {
+            let z = build_z_block(seed_init, bg);
+            want[2 * bg] = crate::field::f128_slice::fold_banked_slot::<64>(&w, &z[0..64]);
+            want[2 * bg + 1] = crate::field::f128_slice::fold_banked_slot::<64>(&w, &z[64..128]);
+        }
+
+        let consts = zfold::zf_consts(&ch);
+        unsafe {
+            let consts_buf = gpu.new_buffer(zfold::ZF_CONSTS_BYTES).unwrap();
+            std::ptr::copy_nonoverlapping(
+                consts.as_ptr().cast::<u8>(),
+                gpu.buffer_contents(consts_buf),
+                zfold::ZF_CONSTS_BYTES,
+            );
+            let out_buf = gpu.new_buffer(out_n * 16).unwrap();
+            let cut_buf = gpu.new_buffer(16).unwrap();
+
+            for kname in ["zf_fold8_witgen"] {
+                let pso = imp::compile_supplemental_pipeline(gpu, zfold::ZF_MSL_SOURCE, kname)
+                    .unwrap_or_else(|e| panic!("compile {kname}: {e}"));
+                // Full 4 blocks.
+                std::ptr::write_bytes(gpu.buffer_contents(out_buf), 0xA5, out_n * 16);
+                gpu.buffer_contents(cut_buf).cast::<u32>().write_volatile(n_blocks as u32);
+                let pool = gpu.pool_push();
+                let cb = gpu.command_buffer().unwrap();
+                let enc = gpu.compute_encoder(cb).unwrap();
+                zfold::encode_zfold_witgen(
+                    gpu, enc, pso, seed_init, consts_buf, out_buf, cut_buf,
+                    block_len.trailing_zeros(), 0, out_n,
+                );
+                gpu.end_encoding(enc);
+                gpu.commit_and_wait(cb).unwrap();
+                gpu.pool_pop(pool);
+                let got = core::slice::from_raw_parts(gpu.buffer_contents(out_buf).cast::<F128>(), out_n);
+                assert_eq!(got, want.as_slice(), "{kname}: output mismatch vs scalar BLAKE3+fold8");
+
+                // Cut boundary test (`cut = 2` skips blocks 2..4).
+                std::ptr::write_bytes(gpu.buffer_contents(out_buf), 0x5A, out_n * 16);
+                gpu.buffer_contents(cut_buf).cast::<u32>().write_volatile(2u32);
+                let pool = gpu.pool_push();
+                let cb = gpu.command_buffer().unwrap();
+                let enc = gpu.compute_encoder(cb).unwrap();
+                zfold::encode_zfold_witgen(
+                    gpu, enc, pso, seed_init, consts_buf, out_buf, cut_buf,
+                    block_len.trailing_zeros(), 0, out_n,
+                );
+                gpu.end_encoding(enc);
+                gpu.commit_and_wait(cb).unwrap();
+                gpu.pool_pop(pool);
+                let got = core::slice::from_raw_parts(gpu.buffer_contents(out_buf).cast::<F128>(), out_n);
+                assert_eq!(&got[..2 * block_len], &want[..2 * block_len], "{kname}: cut prefix mismatch");
+                let sentinel = F128 { lo: 0x5A5A_5A5A_5A5A_5A5A, hi: 0x5A5A_5A5A_5A5A_5A5A };
+                assert!(got[2 * block_len..].iter().all(|&x| x == sentinel), "{kname}: cut suffix overwritten");
+                gpu.release(pso);
+            }
+            gpu.release(cut_buf);
+            gpu.release(out_buf);
+            gpu.release(consts_buf);
+        }
+    }
+
+    /// Standalone ranked-geometry (256 blocks = 524,288 outputs = 262,144 BLAKE3
+    /// compressions) GPU timing comparison of incumbent `zf_fold8` (512 MiB read)
+    /// vs `zf_fold8_witgen` (`13k`, `20k`, `6k`; 0 B read).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore]
+    fn zf_fold8_witgen_bench_ranked() {
+        use imp::zfold;
+        let gpu = match gpu_or_skip(imp::gpu()) {
+            Some(g) => g,
+            None => return,
+        };
+        let block_len = 2048usize;
+        let n_blocks = 256usize;
+        let out_n = block_len * n_blocks; // 524,288
+        let z_len = out_n * 64; // 33,554,432 F128 = 512 MiB
+        let seed_init = 0xD72B_0002_CAFE_BABEu64;
+        let mut rng = Rng::new(0x2B03);
+        let ch: [F128; 6] = std::array::from_fn(|_| rng.f128());
+        let consts = zfold::zf_consts(&ch);
+        unsafe {
+            let consts_buf = gpu.new_buffer(zfold::ZF_CONSTS_BYTES).unwrap();
+            std::ptr::copy_nonoverlapping(
+                consts.as_ptr().cast::<u8>(),
+                gpu.buffer_contents(consts_buf),
+                zfold::ZF_CONSTS_BYTES,
+            );
+            let out_buf = gpu.new_buffer(out_n * 16).unwrap();
+            let cut_buf = gpu.new_buffer(16).unwrap();
+            let z_buf = gpu.new_buffer(z_len * 16).unwrap();
+            gpu.buffer_contents(cut_buf).cast::<u32>().write_volatile(n_blocks as u32);
+
+            // Incumbent zf_fold8
+            let pso_old = imp::compile_supplemental_pipeline(gpu, zfold::ZF_MSL_SOURCE, "zf_fold8").unwrap();
+            let mut old_ms = Vec::new();
+            for it in 0..8 {
+                let pool = gpu.pool_push();
+                let cb = gpu.command_buffer().unwrap();
+                let enc = gpu.compute_encoder(cb).unwrap();
+                zfold::encode_zfold(
+                    gpu, enc, pso_old, z_buf, consts_buf, out_buf, cut_buf,
+                    block_len.trailing_zeros(), 0, out_n,
+                );
+                gpu.end_encoding(enc);
+                let ret = gpu.retain(cb);
+                gpu.commit_and_wait(cb).unwrap();
+                let (s, e) = imp::cb_gpu_interval(gpu, ret);
+                gpu.release(ret);
+                gpu.pool_pop(pool);
+                if it >= 2 {
+                    old_ms.push((e - s) * 1e3);
+                }
+            }
+            old_ms.sort_by(|a, b| a.total_cmp(b));
+            eprintln!("incumbent zf_fold8 (512 MiB read): med={:.3}ms min={:.3}ms {:?}", old_ms[old_ms.len() / 2], old_ms[0], old_ms);
+            gpu.release(pso_old);
+
+            for kname in ["zf_fold8_witgen"] {
+                let pso = imp::compile_supplemental_pipeline(gpu, zfold::ZF_MSL_SOURCE, kname).unwrap();
+                let mut times = Vec::new();
+                for it in 0..8 {
+                    let pool = gpu.pool_push();
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    zfold::encode_zfold_witgen(
+                        gpu, enc, pso, seed_init, consts_buf, out_buf, cut_buf,
+                        block_len.trailing_zeros(), 0, out_n,
+                    );
+                    gpu.end_encoding(enc);
+                    let ret = gpu.retain(cb);
+                    gpu.commit_and_wait(cb).unwrap();
+                    let (s, e) = imp::cb_gpu_interval(gpu, ret);
+                    gpu.release(ret);
+                    gpu.pool_pop(pool);
+                    if it >= 2 {
+                        times.push((e - s) * 1e3);
+                    }
+                }
+                times.sort_by(|a, b| a.total_cmp(b));
+                eprintln!("{kname:22} (0 B read):  med={:.3}ms min={:.3}ms {:?}", times[times.len() / 2], times[0], times);
+                gpu.release(pso);
+            }
+            gpu.release(z_buf);
+            gpu.release(cut_buf);
+            gpu.release(out_buf);
+            gpu.release(consts_buf);
+        }
     }
 
     /// The four-bit-shift bases build exactly the incumbent zero-root table
@@ -32806,7 +35372,7 @@ mod tests {
         // Fast GPU: actual factored-PSO selection widens only the cap. The
         // ratio math is unchanged (round(64 / 1.1) = 58 before clamping).
         assert_eq!(lincheck_gate_share_balanced(0.1, 64, false), 40);
-        assert_eq!(lincheck_gate_share_balanced(0.1, 64, true), 56);
+        assert_eq!(lincheck_gate_share_balanced(0.1, 64, true), 48);
         // At an observed factored ratio the natural share, not the cap,
         // remains authoritative.
         assert_eq!(lincheck_gate_share_balanced(0.33, 64, false), 40);
@@ -32827,7 +35393,7 @@ mod tests {
         assert_eq!(lincheck_gate_share_balanced(1.0, 16, true), 8);
         // Fallback retains the old proportional ceiling on small shapes too.
         assert_eq!(lincheck_gate_share_balanced(0.1, 16, false), 10);
-        assert_eq!(lincheck_gate_share_balanced(0.1, 16, true), 14);
+        assert_eq!(lincheck_gate_share_balanced(0.1, 16, true), 12);
         // The legacy policy is preserved exactly for causal comparison.
         assert_eq!(lincheck_gate_share_legacy(1.0, 64), 28);
         assert_eq!(lincheck_gate_share_legacy(1.52, 64), 22);

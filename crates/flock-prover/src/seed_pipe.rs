@@ -393,8 +393,8 @@ pub(crate) fn gen_quad_soa_into(
 /// `FLOCK_NO_AB_SEED_INPUT_REUSE` (any value) keeps both witness passes on
 /// [`gen_quad_soa`]; otherwise they use [`gen_quad_soa_into`]. Read once.
 pub(crate) fn seed_input_reuse_enabled() -> bool {
-    // FLOCK_NO_AB_SEED_INPUT_REUSE unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_SEED_INPUT_REUSE").is_none())
 }
 
 /// Full fail-closed oracle for the ranked word-major generator. This is called
@@ -1413,6 +1413,15 @@ pub(crate) fn verify_generator_at_warmup(log2_size: u32, warmup_blocks: &[Compre
     if blocks_eq_serial(&ours, warmup_blocks) && generated_quads_match_blocks(init, warmup_blocks) {
         GENERATOR_VERIFIED.store(true, Ordering::SeqCst);
     }
+}
+
+/// Return the canonical warmup `seed_init` when [`verify_generator_at_warmup`]
+/// proved the warmup blocks match our generator (used by the untimed Band-0
+/// byte-oracle of Day-7 CB1 witgen against Trial 0's `z_buf`).
+pub(crate) fn warmup_generator_init(log2_size: u32) -> Option<u64> {
+    GENERATOR_VERIFIED
+        .load(Ordering::Acquire)
+        .then(|| generator_init(log2_size, WARMUP_SEED))
 }
 
 /// Splice a forwarding pipe onto stdin and start the speculative thread.

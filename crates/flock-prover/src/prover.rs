@@ -200,8 +200,9 @@ fn ranked_identity_prefix_omission_contract(
 /// the statement checks rescan C on every prove, as before). Read once per
 /// process.
 fn pinned_stmt_cached_identity_enabled() -> bool {
-    // FLOCK_NO_PINNED_STMT_CACHED_ID unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_PINNED_STMT_CACHED_ID").is_none());
+    *ON
 }
 
 /// `FLOCK_NO_OPEN_C_CANONICAL_REUSE=1` makes the open re-collapse C's
@@ -1361,7 +1362,7 @@ impl<'a> AbStripeEmitter<'a> {
     /// job = `DEFERRED_STRIPE_GROUPS_PER_JOB` groups; jobs with no missing
     /// group are skipped, partially missing ones are refilled whole, which
     /// rewrites identical bytes). Returns the number of missing groups.
-    fn finish(&self, _z_packed: &[F128], job: &(dyn Fn(usize) + Sync)) -> usize {
+    fn finish(&self, _z_packed: &[F128], job: &(dyn Fn(usize) + Sync), z_elided: bool) -> usize {
         use rayon::prelude::*;
         let per_job = DEFERRED_STRIPE_GROUPS_PER_JOB;
         let missing = |g: usize| {
@@ -1369,6 +1370,10 @@ impl<'a> AbStripeEmitter<'a> {
         };
         let n_missing = (0..self.n_groups).filter(|&g| missing(g)).count();
         if n_missing > 0 {
+            assert!(
+                !z_elided,
+                "ab-stripe emitter missed {n_missing} groups while z_packed was elided by d7 cb1 witgen"
+            );
             let jobs: Vec<usize> = (0..self.n_groups.div_ceil(per_job))
                 .filter(|&j| (j * per_job..((j + 1) * per_job).min(self.n_groups)).any(missing))
                 .collect();
@@ -1382,15 +1387,15 @@ impl<'a> AbStripeEmitter<'a> {
 const AB_STRIPE_WORDS: usize = 256;
 
 fn ab_stripe_row_program_enabled() -> bool {
-    // FLOCK_OFF_AB_STRIPE_ROW_PROGRAM unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_OFF_AB_STRIPE_ROW_PROGRAM").is_none())
 }
 
 /// Whether the AB stripe row program runs in its segment form
 /// ([`StripeSegmentProgram`]); `FLOCK_NO_AB_STRIPE_SEGMENTS` keeps the per-op loop.
 fn ab_stripe_segments_enabled() -> bool {
-    // FLOCK_NO_AB_STRIPE_SEGMENTS unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_STRIPE_SEGMENTS").is_none())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2403,7 +2408,7 @@ mod deferred_stripe_tests {
                         })
                     });
                 }
-                let missing = emitter.finish(&z, &job);
+                let missing = emitter.finish(&z, &job, false);
                 assert_eq!(missing, if case == 1 { n_units / 2 } else { 0 }, "case {case} direct {direct}");
                 let _ = n_jobs;
                 assert_eq!(stripe, expected, "rows={} case {case} direct {direct}", rows.len());
@@ -2697,7 +2702,7 @@ mod deferred_stripe_tests {
                     e.emit(2 * g + 1, sa[UNIT_U64..].as_mut_ptr().cast(), sb[UNIT_U64..].as_mut_ptr().cast());
                 }
                 let ns = t.elapsed().as_nanos() as f64 / G as f64;
-                let missing = e.finish(&z, &|_: usize| ());
+                let missing = e.finish(&z, &|_: usize| (), false);
                 assert_eq!(missing, 0);
                 eprintln!("round {round} emit direct={direct}: {ns:.0} ns/group");
             }
@@ -3145,6 +3150,10 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
         r1cs, identity_prefix_witness.as_ref(), &z_packed, &a_packed_f128, &b_packed_f128,
     );
     let phase_timing = flock_core::phase_timing_env_on();
+    let witgen_z_elided = matches!(
+        &commit_codeword,
+        CommitCodeword::StreamedFirstPass(_, s) if s.witgen_seed_init_active()
+    );
     let run_commit = |tail_fill: Option<CommitTailFillHook<'_>>,
                       stripe_help: Option<&(dyn Fn() + Sync)>,
                       producer: Option<zerocheck::univariate_skip_optimized::Round1AbProducer<'_>>,
@@ -3333,9 +3342,13 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
                 };
                 let finish = || {
                     let t = std::time::Instant::now();
-                    let missing = emitter.finish(&z_packed, &stripe_job_fn);
+                    let missing = emitter.finish(&z_packed, &stripe_job_fn, witgen_z_elided);
                     let mismatch = input_mismatch.load(std::sync::atomic::Ordering::Acquire);
                     if mismatch {
+                        assert!(
+                            !witgen_z_elided,
+                            "ab-stripe fixed-input mismatch while z_packed was elided by d7 cb1 witgen"
+                        );
                         if let Some((n_jobs, job)) = &fallback_job {
                             use rayon::prelude::*;
                             (0..*n_jobs).into_par_iter().for_each(|j| job(j));

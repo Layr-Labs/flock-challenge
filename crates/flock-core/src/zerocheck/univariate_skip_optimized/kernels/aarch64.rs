@@ -785,103 +785,8 @@ unsafe fn load_bank_pair_u8<const OFF: usize>(
 }
 
 fn ab_k7_ldp_enabled() -> bool {
-    // FLOCK_NO_AB_K7_LDP unset under the ranked harness (env_clear): compile-time default
-    true
-}
-
-/// Kill switch: `FLOCK_NO_AB_K7_X7_BRIDGE=1` restores the 3-PMULL `mul_xb`
-/// bridge instead of the 1-PMULL `x^7` shift+`pmull2` bridge (`D6-AB-K7-X7-BRIDGE`).
-fn ab_k7_x7_bridge_enabled() -> bool {
-    // FLOCK_NO_AB_K7_X7_BRIDGE unset under the ranked harness (env_clear): compile-time default
-    true
-}
-
-/// 1-PMULL `((v * x^7) mod (x^128 + x^7 + x^2 + x + 1)) ^ row6` (`STORE=true`):
-/// replaces 3-PMULL `mul_xb_xor1_u8` with `ushr #57` + `shl #7` + 1 `pmull2` +
-/// `zip1` + `eor3` (`-66.7%` PMULLs).
-#[inline(always)]
-unsafe fn mul_x7_xor1_u8(
-    v: core::arch::aarch64::uint8x16_t,
-    k87: core::arch::aarch64::uint64x2_t,
-    row6: core::arch::aarch64::uint8x16_t,
-) -> core::arch::aarch64::uint8x16_t {
-    #[cfg(target_feature = "sha3")]
-    {
-        let out: core::arch::aarch64::uint8x16_t;
-        unsafe {
-            core::arch::asm!(
-                "ushr   {c:v}.2d, {v:v}.2d, #57",
-                "shl    {s:v}.2d, {v:v}.2d, #7",
-                "pmull2 {r:v}.1q, {c:v}.2d, {k:v}.2d",
-                "zip1   {r:v}.2d, {r:v}.2d, {c:v}.2d",
-                "eor3   {o:v}.16b, {s:v}.16b, {r:v}.16b, {w:v}.16b",
-                v = in(vreg) v,
-                k = in(vreg) k87,
-                w = in(vreg) row6,
-                c = out(vreg) _,
-                s = out(vreg) _,
-                r = out(vreg) _,
-                o = lateout(vreg) out,
-                options(pure, nomem, nostack, preserves_flags),
-            );
-        }
-        out
-    }
-    #[cfg(not(target_feature = "sha3"))]
-    unsafe {
-        use core::arch::aarch64::*;
-        let v64 = vreinterpretq_u64_u8(v);
-        let c = vshrq_n_u64::<57>(v64);
-        let s = vshlq_n_u64::<7>(v64);
-        let mut r: uint64x2_t;
-        core::arch::asm!(
-            "pmull2 {r:v}.1q, {c:v}.2d, {k:v}.2d",
-            c = in(vreg) c,
-            k = in(vreg) k87,
-            r = lateout(vreg) r,
-            options(pure, nomem, nostack, preserves_flags),
-        );
-        r = vzip1q_u64(r, c);
-        veorq_u8(vreinterpretq_u8_u64(veorq_u64(s, r)), row6)
-    }
-}
-
-/// 1-PMULL `((v * x^7) mod (x^128 + x^7 + x^2 + x + 1)) ^ bank ^ row6` (`STORE=false`).
-#[inline(always)]
-unsafe fn mul_x7_xor2_u8(
-    v: core::arch::aarch64::uint8x16_t,
-    k87: core::arch::aarch64::uint64x2_t,
-    bank: core::arch::aarch64::uint8x16_t,
-    row6: core::arch::aarch64::uint8x16_t,
-) -> core::arch::aarch64::uint8x16_t {
-    #[cfg(target_feature = "sha3")]
-    {
-        let out: core::arch::aarch64::uint8x16_t;
-        unsafe {
-            core::arch::asm!(
-                "ushr   {c:v}.2d, {v:v}.2d, #57",
-                "shl    {s:v}.2d, {v:v}.2d, #7",
-                "pmull2 {r:v}.1q, {c:v}.2d, {k:v}.2d",
-                "eor3   {s:v}.16b, {s:v}.16b, {b:v}.16b, {w:v}.16b",
-                "zip1   {r:v}.2d, {r:v}.2d, {c:v}.2d",
-                "eor    {o:v}.16b, {s:v}.16b, {r:v}.16b",
-                v = in(vreg) v,
-                k = in(vreg) k87,
-                b = in(vreg) bank,
-                w = in(vreg) row6,
-                c = out(vreg) _,
-                s = out(vreg) _,
-                r = out(vreg) _,
-                o = lateout(vreg) out,
-                options(pure, nomem, nostack, preserves_flags),
-            );
-        }
-        out
-    }
-    #[cfg(not(target_feature = "sha3"))]
-    unsafe {
-        core::arch::aarch64::veorq_u8(mul_x7_xor1_u8(v, k87, row6), bank)
-    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_K7_LDP").is_none())
 }
 
 /// 7-bank (`28 KiB`) folded round-one AB sweep over `w_start..w_end` (each `w`
@@ -906,7 +811,7 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn sweep_one_w<const STORE: bool, const LDP: bool, const X7: bool>(
+    unsafe fn sweep_one_w<const STORE: bool, const LDP: bool>(
         ab_w_base: *const u8,
         tw: *const u8,
         banks_base: *mut u8,
@@ -967,21 +872,13 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
             }
             macro_rules! bridge {
                 ($acc:ident, $slot:expr, $off:literal, $w6:expr, $shift:literal) => {{
+                    let scaled = mul_xb_u8($acc, xb7, k87);
                     let row6 = ab_ld::<true, $shift>(t6, $w6);
-                    if X7 {
-                        $acc = if STORE {
-                            mul_x7_xor1_u8($acc, k87, row6)
-                        } else {
-                            mul_x7_xor2_u8($acc, k87, vld1q_u8($slot.add($off)), row6)
-                        };
+                    $acc = if STORE {
+                        veorq_u8(scaled, row6)
                     } else {
-                        let scaled = mul_xb_u8($acc, xb7, k87);
-                        $acc = if STORE {
-                            veorq_u8(scaled, row6)
-                        } else {
-                            xor3_u8(scaled, vld1q_u8($slot.add($off)), row6)
-                        };
-                    }
+                        xor3_u8(scaled, vld1q_u8($slot.add($off)), row6)
+                    };
                 }};
             }
             macro_rules! bridge_pair_opt {
@@ -989,22 +886,12 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
                     let r0 = ab_ld::<true, $s0>(t6, $w6);
                     let r1 = ab_ld::<true, $s1>(t6, $w6);
                     if STORE {
-                        if X7 {
-                            $acc0 = mul_x7_xor1_u8($acc0, k87, r0);
-                            $acc1 = mul_x7_xor1_u8($acc1, k87, r1);
-                        } else {
-                            $acc0 = mul_xb_xor1_u8($acc0, xb7, k87, r0);
-                            $acc1 = mul_xb_xor1_u8($acc1, xb7, k87, r1);
-                        }
+                        $acc0 = mul_xb_xor1_u8($acc0, xb7, k87, r0);
+                        $acc1 = mul_xb_xor1_u8($acc1, xb7, k87, r1);
                     } else {
                         let (b0, b1) = load_bank_pair_u8::<$off>($slot);
-                        if X7 {
-                            $acc0 = mul_x7_xor2_u8($acc0, k87, b0, r0);
-                            $acc1 = mul_x7_xor2_u8($acc1, k87, b1, r1);
-                        } else {
-                            $acc0 = mul_xb_xor2_u8($acc0, xb7, k87, b0, r0);
-                            $acc1 = mul_xb_xor2_u8($acc1, xb7, k87, b1, r1);
-                        }
+                        $acc0 = mul_xb_xor2_u8($acc0, xb7, k87, b0, r0);
+                        $acc1 = mul_xb_xor2_u8($acc1, xb7, k87, b1, r1);
                     }
                 }};
             }
@@ -1085,26 +972,21 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
         }
     }
 
-    #[inline(never)]
-    #[target_feature(enable = "aes")]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn sweep_w_range<const STORE: bool, const LDP: bool, const X7: bool>(
-        ab_chunk_base: *const u8,
-        tables_base: *const u8,
-        banks_base: *mut u8,
-        w_start: usize,
-        w_end: usize,
-        bank_bits: usize,
-        f0_bytes: usize,
-        f1_bytes: usize,
-    ) {
-        unsafe {
-            let n_banks = 1usize << bank_bits;
-            let xb7 = vdupq_n_u64(1u64 << 7);
-            let k87 = vdupq_n_u64(0x87);
-            let mut w = w_start;
-            if STORE {
-                sweep_one_w::<true, LDP, X7>(
+    unsafe {
+        let n_banks = 1usize << bank_bits;
+        let f0_bytes = f0 * 64;
+        let f1_bytes = f1 * 64;
+        let xb7 = vdupq_n_u64(1u64 << 7);
+        let k87 = vdupq_n_u64(0x87);
+        let banks_base = banks as *mut u8;
+        let tables_base = tables7 as *const u8;
+        if w_start >= w_end {
+            return;
+        }
+        let mut w = w_start;
+        if ab_k7_ldp_enabled() {
+            if STORE_FIRST {
+                sweep_one_w::<true, true>(
                     ab_chunk_base.add((w << bank_bits) * 1024),
                     tables_base.add(w * 7 * 4096),
                     banks_base,
@@ -1117,7 +999,7 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
                 w += 1;
             }
             while w < w_end {
-                sweep_one_w::<false, LDP, X7>(
+                sweep_one_w::<false, true>(
                     ab_chunk_base.add((w << bank_bits) * 1024),
                     tables_base.add(w * 7 * 4096),
                     banks_base,
@@ -1129,30 +1011,33 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
                 );
                 w += 1;
             }
-        }
-    }
-
-    unsafe {
-        if w_start >= w_end {
-            return;
-        }
-        let f0_bytes = f0 * 64;
-        let f1_bytes = f1 * 64;
-        let banks_base = banks as *mut u8;
-        let tables_base = tables7 as *const u8;
-        match (ab_k7_ldp_enabled(), ab_k7_x7_bridge_enabled()) {
-            (true, true) => sweep_w_range::<STORE_FIRST, true, true>(
-                ab_chunk_base, tables_base, banks_base, w_start, w_end, bank_bits, f0_bytes, f1_bytes,
-            ),
-            (true, false) => sweep_w_range::<STORE_FIRST, true, false>(
-                ab_chunk_base, tables_base, banks_base, w_start, w_end, bank_bits, f0_bytes, f1_bytes,
-            ),
-            (false, true) => sweep_w_range::<STORE_FIRST, false, true>(
-                ab_chunk_base, tables_base, banks_base, w_start, w_end, bank_bits, f0_bytes, f1_bytes,
-            ),
-            (false, false) => sweep_w_range::<STORE_FIRST, false, false>(
-                ab_chunk_base, tables_base, banks_base, w_start, w_end, bank_bits, f0_bytes, f1_bytes,
-            ),
+        } else {
+            if STORE_FIRST {
+                sweep_one_w::<true, false>(
+                    ab_chunk_base.add((w << bank_bits) * 1024),
+                    tables_base.add(w * 7 * 4096),
+                    banks_base,
+                    n_banks,
+                    f0_bytes,
+                    f1_bytes,
+                    xb7,
+                    k87,
+                );
+                w += 1;
+            }
+            while w < w_end {
+                sweep_one_w::<false, false>(
+                    ab_chunk_base.add((w << bank_bits) * 1024),
+                    tables_base.add(w * 7 * 4096),
+                    banks_base,
+                    n_banks,
+                    f0_bytes,
+                    f1_bytes,
+                    xb7,
+                    k87,
+                );
+                w += 1;
+            }
         }
     }
 }
@@ -2642,8 +2527,8 @@ pub(crate) const ABV_HORNER2: u32 = 2048;
 /// keeps the per-step carry fold. Read once per process. Same bytes.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_horner2_enabled() -> bool {
-    // FLOCK_NO_ZC_AB_HORNER2 unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_HORNER2").is_none())
 }
 
 /// `tbl` table of [`ABV_HORNER2`]: entry `c` (bit 0 = lane bit 14, bit 1 =
@@ -2726,8 +2611,8 @@ pub(crate) const ABV_FUSE: u32 = 1 << 16;
 /// process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_fuse_enabled() -> bool {
-    // FLOCK_NO_ZC_AB_FUSE unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_FUSE").is_none())
 }
 
 /// Kill switch for [`ABV_FUSE`] in the helper-thread (half-pair z) window
@@ -2735,8 +2620,8 @@ pub(crate) fn ab_fuse_enabled() -> bool {
 /// there. Read once per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_fuse_e_enabled() -> bool {
-    // FLOCK_NO_ZC_AB_FUSE_E unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_FUSE_E").is_none())
 }
 
 /// The operands of one K row in the h4 layout: the four A image registers
@@ -4495,8 +4380,8 @@ pub(crate) const ABV_KARA_SLOT: u32 = 8192;
 /// written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_kara_slot_enabled() -> bool {
-    // FLOCK_NO_ZC_AB_KARA_SLOT unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_KARA_SLOT").is_none())
 }
 
 /// Build-time choice of [`ab_kara_slot_pair`]'s form: `true` = opaque
@@ -5021,8 +4906,8 @@ pub(crate) const ABV_KARA_XOR16: u32 = 512;
 /// same binary. Read once per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_kara_xor16_enabled() -> bool {
-    // FLOCK_NO_ZC_AB_KARA_XOR16 unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_KARA_XOR16").is_none())
 }
 
 /// Row-body variant bit (with [`ABV_Z`] and [`ABV_Z_REC`]): a static-B word
@@ -5037,8 +4922,8 @@ pub(crate) const ABV_BSTATIC_Z: u32 = 4096;
 /// once per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_bstatic_z_enabled() -> bool {
-    // FLOCK_NO_ZC_AB_BSTATIC_Z unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_BSTATIC_Z").is_none())
 }
 
 /// [`apply_word_z`] (record form) of the word `w` restricted to its bytes
@@ -5841,8 +5726,8 @@ pub(crate) const ABV_Z_OUT3: u32 = 16384;
 /// are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_z_out3_enabled() -> bool {
-    // FLOCK_NO_ZC_AB_Z_EOR3 unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_Z_EOR3").is_none())
 }
 
 /// The [`ABV_Z_OUT3`] z-basis apply writes the shared `m ^ k` form's bytes
@@ -5905,8 +5790,8 @@ pub(crate) const ABV_Z_MT: u32 = 1024;
 /// process. Same bytes either way.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_z_mt_enabled() -> bool {
-    // FLOCK_ZC_AB_Z_MT unset under the ranked harness (env_clear): compile-time default
-    false
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_ZC_AB_Z_MT").is_some())
 }
 
 /// Superset transform of the eight bytes of `w`: byte `T` of the result is
@@ -6546,7 +6431,7 @@ pub(crate) fn prepare_static_b_context(
     inv_table: &InvNttTableByteSingleGf8,
     blake3_static_layout: bool,
 ) -> Option<StaticBContext> {
-    if /* FLOCK_ZC_BSTATIC_CONTEXT_LEGACY unset under the ranked harness */ false {
+    if crate::env_once_sweep!(std::env::var_os("FLOCK_ZC_BSTATIC_CONTEXT_LEGACY").is_some()) {
         return blake3_static_layout.then_some(StaticBContext::LegacyPerCall);
     }
     prepare_static_b_context_with_policy(
@@ -7042,8 +6927,8 @@ pub(crate) fn shift_reduce_inner_ab_fused_neon_checked_with_fast_policy<const FA
 /// again. Read once per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_mixed_row_direct_enabled() -> bool {
-    // FLOCK_NO_ZC_AB_MIXED_ROW_DIRECT unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_MIXED_ROW_DIRECT").is_none())
 }
 
 /// Whether the process-wide switches make the dispatcher's mixed const-one
@@ -7698,8 +7583,8 @@ pub(crate) const AB_MIXED_H2_VARIANT: u32 =
 /// per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_mixed_h2_enabled() -> bool {
-    // FLOCK_NO_ZC_AB_MIXED_H2 unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_MIXED_H2").is_none())
 }
 
 /// Kill switch for [`ABV_FUSE`] in the two mixed const-one rows: any value
@@ -7709,8 +7594,8 @@ pub(crate) fn ab_mixed_h2_enabled() -> bool {
 /// process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_mixed_fuse_enabled() -> bool {
-    // FLOCK_NO_ZC_AB_MIXED_FUSE unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_AB_MIXED_FUSE").is_none())
 }
 
 /// Deterministic test words (splitmix64).

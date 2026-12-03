@@ -28,7 +28,6 @@ pub mod univariate_skip_optimized;
 
 use multilinear::{
     UniSkipFoldTable, eval_round3_lookahead, fold_and_compute_round_pair_into,
-    fold_round_pair_serial_kernel,
     fold_compact_and_compute_round_pair, fold_in_place_pair, fold2_in_place_pair, fold2_compact_and_round4_into,
     fold2_plain_and_round6_into, fold2_plain_and_round67_into,
     eq_drop_first, fold_in_place_and_round_pair_with_eq, interpolate_at_z_combined,
@@ -76,7 +75,7 @@ fn lookahead_off() -> bool {
     if ZC_LOOKAHEAD_FORCED_OFF.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    /* FLOCK_NO_ZC_LOOKAHEAD unset under the ranked harness */ false
+    crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_LOOKAHEAD").is_some())
 }
 
 /// Test-only forced-off latch for the second-level cascade (rounds 5+6),
@@ -97,7 +96,7 @@ fn cascade2_off() -> bool {
     if ZC_CASCADE2_FORCED_OFF.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    /* FLOCK_NO_ZC_CASCADE2 unset under the ranked harness */ false
+    crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_CASCADE2").is_some_and(|v| v == *"1"))
 }
 
 /// Test-only forced-off latch for the third-level cascade (rounds 7+8),
@@ -120,8 +119,8 @@ fn cascade3_off() -> bool {
     if ZC_CASCADE3_FORCED_OFF.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    // FLOCK_NO_ZC_CASCADE3 unset under the ranked harness (env_clear): compile-time default
-    false
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_CASCADE3").is_some_and(|v| v == *"1"))
 }
 
 /// Test-only forced-off latch for the fourth-level cascade (rounds 9+10),
@@ -144,8 +143,8 @@ fn cascade4_off() -> bool {
     if ZC_CASCADE4_FORCED_OFF.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    // FLOCK_NO_ZC_CASCADE4 unset under the ranked harness (env_clear): compile-time default
-    false
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_CASCADE4").is_some_and(|v| v == *"1"))
 }
 
 /// Test-only forced-off latch for the fifth-level cascade (rounds 11+12),
@@ -172,8 +171,8 @@ fn cascade5_off() -> bool {
     if ZC_CASCADE5_FORCED_OFF.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    // FLOCK_NO_ZC_CASCADE5 unset under the ranked harness (env_clear): compile-time default
-    false
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_CASCADE5").is_some_and(|v| v == *"1"))
 }
 
 /// Number of variables folded in round 1 via the additive-NTT univariate skip.
@@ -419,8 +418,9 @@ pub fn prove_packed_padded_capture_s_hat_v_c_with_precomputed_ab<C: Challenger>(
 /// ZC entry overlap gate (`FLOCK_NO_ZC_ENTRY_OVERLAP=1` kills; scheduling
 /// only, proofs byte-identical either way).
 fn zc_entry_overlap_enabled() -> bool {
-    // FLOCK_NO_ZC_ENTRY_OVERLAP unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_ENTRY_OVERLAP").is_none());
+    *ON
 }
 
 pub fn prove_packed_padded_capture_s_hat_v_c_with_precomputed_ab_and_lincheck_c<C: Challenger>(
@@ -1628,28 +1628,7 @@ fn prove_packed_padded_inner<C: Challenger>(
             } else {
                 univariate_skip::build_eq(&r_next[1..])
             };
-            let kernel = if zc_tail_fused_fold_enabled() {
-                fold_round_pair_serial_kernel(
-                    &a_mlv,
-                    &b_mlv,
-                    &mut a_nxt,
-                    &mut b_nxt,
-                    rho_prev,
-                    r_next[0],
-                    &tail_eq,
-                )
-            } else {
-                None
-            };
-            if let Some(msg) = kernel {
-                // Folded outputs are in the scratch pair: swap them in.
-                let half = a_mlv.len() / 2;
-                std::mem::swap(&mut a_mlv, &mut a_nxt);
-                std::mem::swap(&mut b_mlv, &mut b_nxt);
-                a_mlv.truncate(half);
-                b_mlv.truncate(half);
-                msg
-            } else if zc_tail_fused_fold_enabled() {
+            if zc_tail_fused_fold_enabled() {
                 fold_in_place_and_round_pair_with_eq(
                     &mut a_mlv,
                     &mut b_mlv,
@@ -1909,8 +1888,8 @@ pub fn verify<C: Challenger>(
 /// (any value) builds every serial round's equality table afresh. Read once
 /// per process.
 fn zc_tail_eq_reuse_enabled() -> bool {
-    // FLOCK_NO_ZC_TAIL_EQ_REUSE unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_TAIL_EQ_REUSE").is_none())
 }
 
 #[cfg(test)]

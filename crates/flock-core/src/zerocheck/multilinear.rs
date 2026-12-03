@@ -52,8 +52,8 @@ mod kernels;
 /// and heap `r_next` vectors).
 #[inline(always)]
 pub(crate) fn zc_serial_opt_enabled() -> bool {
-    // FLOCK_NO_ZC_SERIAL_OPT unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_SERIAL_OPT").is_none())
 }
 
 #[inline]
@@ -228,8 +228,8 @@ fn r2_first_shift_skip_enabled() -> bool {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn r2_prescale_enabled() -> bool {
-    // FLOCK_OFF_R2_PRESCALE unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_OFF_R2_PRESCALE").is_none())
 }
 
 /// Kill switch for the fused cascade K kernel
@@ -242,8 +242,8 @@ fn cascade_k_fused_enabled() -> bool {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn zc_k_one_table_enabled() -> bool {
-    // FLOCK_OFF_ZC_K_ONE_TABLE unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_OFF_ZC_K_ONE_TABLE").is_none())
 }
 
 /// Kill switch for the ranked BLAKE3 periodic-padding schedule in round two:
@@ -278,8 +278,8 @@ fn r2_dead_pair_skip_enabled() -> bool {
 /// fetched by the prefetcher). Same values in the live slots, same K
 /// outputs and messages. Read once per process.
 pub(crate) fn zc_r2_tail_compact_enabled() -> bool {
-    // FLOCK_NO_ZC_TAIL_COMPACT unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_TAIL_COMPACT").is_none())
 }
 
 /// Kill switch for the head-compacted round-two compact state
@@ -291,8 +291,8 @@ pub(crate) fn zc_r2_tail_compact_enabled() -> bool {
 /// whole state in the tail-compacted layout. Same values, same messages.
 /// Read once per process.
 pub(crate) fn zc_r2_head_compact_enabled() -> bool {
-    // FLOCK_NO_ZC_HEAD_COMPACT unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_HEAD_COMPACT").is_none())
 }
 
 /// Kill switch for adopting the round-two GPU arm's odd-parity products as the
@@ -851,58 +851,6 @@ pub fn fold_in_place_and_round_pair_with_eq(
     a.truncate(2 * quarter);
     b.truncate(2 * quarter);
     result
-}
-
-/// `FLOCK_NO_ZC_TAIL_SERIAL_KERNEL` (any value) keeps the scalar serial
-/// tail round ([`fold_in_place_and_round_pair_with_eq`]). Read once.
-#[cfg(target_arch = "aarch64")]
-fn zc_tail_serial_kernel_enabled() -> bool {
-    // FLOCK_NO_ZC_TAIL_SERIAL_KERNEL unset under the ranked harness (env_clear): compile-time default
-    true
-}
-
-/// The serial tail round through the fused NEON fold+message kernel the
-/// parallel rounds use (one chunk, `eq_remaining` = its `eq_lo`): writes the
-/// folded tables into `a_out`/`b_out` (the caller swaps them in) and returns
-/// the same `(r_0 * G(1), G(inf))` as [`fold_and_compute_round_pair_into`]'s
-/// single-chunk case. Same field values per output and same sums (deferred
-/// reduction is F2-linear), so the bytes match the scalar loop. `None` when
-/// the kernel does not apply (non-aarch64, switch set, tiny or mis-sized).
-pub fn fold_round_pair_serial_kernel(
-    a: &[F128],
-    b: &[F128],
-    a_out: &mut [F128],
-    b_out: &mut [F128],
-    r_fold: F128,
-    r_0: F128,
-    eq_remaining: &[F128],
-) -> Option<(F128, F128)> {
-    #[cfg(target_arch = "aarch64")]
-    {
-        let n = a.len();
-        let half = n / 2;
-        if n >= 16
-            && n.is_power_of_two()
-            && b.len() == n
-            && a_out.len() >= half
-            && b_out.len() >= half
-            && eq_remaining.len() == n / 4
-            && zc_tail_serial_kernel_enabled()
-        {
-            let (p1, pinf) = fold_and_message_aarch64(
-                a,
-                b,
-                &mut a_out[..half],
-                &mut b_out[..half],
-                r_fold,
-                eq_remaining,
-                false,
-            );
-            return Some((r_0 * p1, pinf));
-        }
-    }
-    let _ = (a, b, a_out, b_out, r_fold, r_0, eq_remaining);
-    None
 }
 
 /// The equality table of a challenge suffix one shorter: `eq(r[1..])[x] =
@@ -2126,8 +2074,8 @@ fn r2_rebuild_chunk(
 /// Any value restores chunk-wide A/B materialization before round two.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn r2_ab_quad_enabled() -> bool {
-    // FLOCK_NO_R2_AB_QUAD unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_R2_AB_QUAD").is_none())
 }
 
 /// R2 C capture (`univariate_skip_optimized::ENV_NO_R2_C_CAPTURE`): the
@@ -2179,8 +2127,8 @@ fn r2_c_capture_terms(table: &UniSkipFoldTable, rows: &[F128], mlv_challenges: &
 /// are identical between quads, and the chunk is exclusively CPU owned.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn r2_quad_hoist_enabled() -> bool {
-    // FLOCK_NO_R2_QUAD_HOIST unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_R2_QUAD_HOIST").is_none())
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
@@ -3866,8 +3814,8 @@ pub(crate) fn fold2_compact_and_round45_into(
 /// pass reads those 61, taking the three zeros as zero registers. Same
 /// values, same messages. Read once per process.
 pub(crate) fn zc_k_dead_pack_enabled() -> bool {
-    // FLOCK_NO_ZC_K_DEAD_PACK unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_K_DEAD_PACK").is_none())
 }
 
 /// Kill switch for the b-one-packed K b output (`FLOCK_NO_ZC_K_BONE_PACK`,
@@ -3880,8 +3828,8 @@ pub(crate) fn zc_k_dead_pack_enabled() -> bool {
 /// value and reruns the pass unpacked if one is not one. Same values, same
 /// messages. Read once per process.
 pub(crate) fn zc_k_bone_pack_enabled() -> bool {
-    // FLOCK_NO_ZC_K_BONE_PACK unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_K_BONE_PACK").is_none())
 }
 
 /// [`fold2_compact_and_round45_into`] that, with `pack` and when the state
@@ -5425,7 +5373,7 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
     let eq_hi = &eq.hi;
 
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-    let nt_stores = out_n >= (1usize << 20) && /* FLOCK_ZC_NT_LEGACY unset under the ranked harness */ true;
+    let nt_stores = out_n >= (1usize << 20) && crate::env_once_sweep!(std::env::var_os("FLOCK_ZC_NT_LEGACY").is_none());
     let rho_c = if depth == 3 { rhos[2] } else { F128::ZERO };
     // The group weights `eq_lo[4y + 3]` as prepared pairs, one table per
     // pass shared by every chunk.
@@ -5555,21 +5503,17 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
                 }
             };
             // The record's launch and queue: the GPU's share first, the CPU
-            // folds the chunks after it in ascending order. Once the main-pool
-            // P-cores exhaust `cpu_base..hi_size`, they seamlessly steal
-            // downward from the GPU's top via `run_hetero_chunks_then` without
-            // waiting for E-cores or launching a second pool barrier.
+            // folds the chunks after it in ascending order.
             let job = crate::gpu_commit::launch_zc_t56_loop(pa, pb, share, rhos[0], rhos[1], eq_lo);
             let cpu_base = job.as_ref().map_or(0, |j| j.chunks());
-            let claims = std::sync::Mutex::new((cpu_base, false));
-            crate::epool::run_hetero_chunks_then(
-                hi_size - cpu_base,
-                &|i| fold(cpu_base + i),
-                &|| {
-                    let Some(ref job) = job else {
-                        return;
-                    };
-                    loop {
+            crate::epool::run_hetero_chunks(hi_size - cpu_base, |i| fold(cpu_base + i));
+            if let Some(job) = job {
+                let mut lo = cpu_base;
+                let mut gpu_done = job.done();
+                if !gpu_done {
+                    // The GPU is late: steal from the top of its share.
+                    let claims = std::sync::Mutex::new((cpu_base, false));
+                    crate::epool::run_hetero_chunks(cpu_base, |_| {
                         let x_hi = {
                             let mut g = claims.lock().unwrap_or_else(|e| e.into_inner());
                             if g.1 || g.0 == 0 {
@@ -5596,44 +5540,12 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
                             g.0
                         };
                         fold(x_hi);
-                    }
-                },
-            );
-            if let Some(job) = job {
-                let (mut lo, mut gpu_done) = claims.into_inner().unwrap_or_else(|e| e.into_inner());
-                if !gpu_done && lo > 0 {
-                    gpu_done = job.done();
-                    if !gpu_done {
-                        let rem = std::sync::Mutex::new((lo, false));
-                        crate::epool::run_caller_first_chunks(lo, &|_| {
-                            let x_hi = {
-                                let mut g = rem.lock().unwrap_or_else(|e| e.into_inner());
-                                if g.1 || g.0 == 0 {
-                                    return;
-                                }
-                                if job.done() {
-                                    g.1 = true;
-                                    return;
-                                }
-                                if g.0 <= t56_loop_hold() {
-                                    while !job.done() {
-                                        std::hint::spin_loop();
-                                    }
-                                    g.1 = true;
-                                    return;
-                                }
-                                job.set_cut(g.0 - 1);
-                                g.0 -= 1;
-                                g.0
-                            };
-                            fold(x_hi);
-                        });
-                        (lo, gpu_done) = rem.into_inner().unwrap_or_else(|e| e.into_inner());
-                    }
+                    });
+                    (lo, gpu_done) = claims.into_inner().unwrap_or_else(|e| e.into_inner());
+                    // Without the completion seen, the CPU folded every
+                    // chunk and nothing of the GPU's is read.
+                    assert!(gpu_done || lo == 0, "5+6 steal ended early");
                 }
-                // Without the completion seen, the CPU folded every
-                // chunk and nothing of the GPU's is read.
-                assert!(gpu_done || lo == 0, "5+6 steal ended early");
                 // A buffer that signalled and still reports an error is not
                 // trusted (the record's join checks the status too): the CPU
                 // folds what it had left to the GPU; `finish` turns the arm
@@ -5917,8 +5829,8 @@ fn t56_loop_hold() -> usize {
 /// `FLOCK_NO_ZC_TRI_BATCH_INV` (any value) inverts the two challenges
 /// separately, as before. Same inverses. Read once per process.
 fn zc_tri_batch_inv_enabled() -> bool {
-    // FLOCK_NO_ZC_TRI_BATCH_INV unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_ZC_TRI_BATCH_INV").is_none())
 }
 
 /// `(a^-1, b^-1)` with `F128::inv`'s convention (zero maps to zero). With

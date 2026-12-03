@@ -29,7 +29,7 @@
 //! Every step is an exact GF(2^128) product, XOR or table expansion.
 
 use super::*;
-use crate::gpu_commit::zc_t56::{byte32_into, finish_bank_groups};
+use crate::gpu_commit::zc_t56::finish_bank_groups;
 
 /// Outputs per pass-0 chunk and array.
 pub(crate) const T0_OUT: usize = 1024;
@@ -42,9 +42,6 @@ pub(crate) const T0_GROUPS: usize = T0_OUT / 8;
 /// Per-launch constants: three nibble tables (512 entries each, the layout
 /// of `zc_t56::consts_into`) and the group weights.
 pub(crate) const T0_CONSTS: usize = 1536 + T0_GROUPS;
-/// Per-launch constants in the word-32 constant-cache layout: three 4x256 byte
-/// tables (1024 entries each) and the group weights.
-pub(crate) const T0_CONSTS_B32: usize = 3072 + T0_GROUPS;
 /// Raw bank entries per chunk (one threadgroup of eight simdgroups).
 pub(crate) const T0_BANKS: usize = 32;
 /// Chunks per encoder (one completion signal each).
@@ -63,15 +60,16 @@ static inline uint clmul16_m3_u16(ushort a0, ushort a1, ushort a2, ushort b0, us
 }
 
 static inline uint2 clmul32_u16(uint a, uint b) {
-    ushort2 a0 = as_type<ushort2>(a & 0x92499249u);
-    ushort2 a1 = as_type<ushort2>(a & 0x24922492u);
-    ushort2 a2 = as_type<ushort2>(a & 0x49244924u);
-    ushort2 b0 = as_type<ushort2>(b & 0x92499249u);
-    ushort2 b1 = as_type<ushort2>(b & 0x24922492u);
-    ushort2 b2 = as_type<ushort2>(b & 0x49244924u);
-    uint lo = clmul16_m3_u16(a0.x, a1.x, a2.x, b0.x, b1.x, b2.x);
-    uint hi = clmul16_m3_u16(a0.y, a1.y, a2.y, b0.y, b1.y, b2.y);
-    uint mid = clmul16_m3_u16(a0.x ^ a0.y, a1.x ^ a1.y, a2.x ^ a2.y, b0.x ^ b0.y, b1.x ^ b1.y, b2.x ^ b2.y) ^ lo ^ hi;
+    const ushort m0 = 0x9249u, m1 = 0x2492u, m2 = 0x4924u;
+    ushort al = ushort(a), ah = ushort(a >> 16);
+    ushort bl = ushort(b), bh = ushort(b >> 16);
+    ushort al0 = al & m0, al1 = al & m1, al2 = al & m2;
+    ushort ah0 = ah & m0, ah1 = ah & m1, ah2 = ah & m2;
+    ushort bl0 = bl & m0, bl1 = bl & m1, bl2 = bl & m2;
+    ushort bh0 = bh & m0, bh1 = bh & m1, bh2 = bh & m2;
+    uint lo = clmul16_m3_u16(al0, al1, al2, bl0, bl1, bl2);
+    uint hi = clmul16_m3_u16(ah0, ah1, ah2, bh0, bh1, bh2);
+    uint mid = clmul16_m3_u16(al0 ^ ah0, al1 ^ ah1, al2 ^ ah2, bl0 ^ bh0, bl1 ^ bh1, bl2 ^ bh2) ^ lo ^ hi;
     return uint2(lo ^ (mid << 16), hi ^ (mid >> 16));
 }
 
@@ -107,22 +105,6 @@ static inline uint4 gf_reduce(U256k p) {
     return uint4(uint(l0), uint(l0 >> 32), uint(l1), uint(l1 >> 32));
 }
 
-static inline uint4 gf_reduce_u32(uint4 lo, uint4 hi) {
-    uint ov = (hi.w >> 31) ^ (hi.w >> 30) ^ (hi.w >> 25);
-    uint4 t = hi ^ (hi << 1) ^ (hi << 2) ^ (hi << 7);
-    t.yzw ^= (hi.xyz >> 31) ^ (hi.xyz >> 30) ^ (hi.xyz >> 25);
-    t.x ^= ov ^ (ov << 1) ^ (ov << 2) ^ (ov << 7);
-    return lo ^ t;
-}
-
-static inline uint4 gf_mul_u32(uint4 a, uint4 b) {
-    uint4 p0 = clmul64_u16(a.xy, b.xy);
-    uint4 p2 = clmul64_u16(a.zw, b.zw);
-    uint4 pm = clmul64_u16(a.xy ^ a.zw, b.xy ^ b.zw) ^ p0 ^ p2;
-    return gf_reduce_u32(uint4(p0.x, p0.y, p0.z ^ pm.x, p0.w ^ pm.y),
-                         uint4(p2.x ^ pm.z, p2.y ^ pm.w, p2.z, p2.w));
-}
-
 static inline uint4 gf_shl16(uint4 a) {
     uint h = a.w >> 16;
     return uint4(
@@ -139,30 +121,6 @@ static inline uint4 gf_shl32(uint4 a) {
         a.x ^ (h >> 31) ^ (h >> 30) ^ (h >> 25),
         a.y, a.z);
 }
-
-#ifdef T0_CONST32
-static inline uint4 mul_w32_c(uint4 v, constant uint4* tab) {
-    uchar4 b3 = as_type<uchar4>(v.w);
-    uint4 a = tab[b3.x] ^ tab[256u + b3.y] ^ tab[512u + b3.z] ^ tab[768u + b3.w];
-    uchar4 b2 = as_type<uchar4>(v.z);
-    a = gf_shl32(a) ^ tab[b2.x] ^ tab[256u + b2.y] ^ tab[512u + b2.z] ^ tab[768u + b2.w];
-    uchar4 b1 = as_type<uchar4>(v.y);
-    a = gf_shl32(a) ^ tab[b1.x] ^ tab[256u + b1.y] ^ tab[512u + b1.z] ^ tab[768u + b1.w];
-    uchar4 b0 = as_type<uchar4>(v.x);
-    a = gf_shl32(a) ^ tab[b0.x] ^ tab[256u + b0.y] ^ tab[512u + b0.z] ^ tab[768u + b0.w];
-    return a;
-}
-
-static inline uint4 fold8_c(device const uint4* v, constant uint4* tab) {
-    const uint4 c0 = v[0] ^ mul_w32_c(v[0] ^ v[1], tab);
-    const uint4 c1 = v[2] ^ mul_w32_c(v[2] ^ v[3], tab);
-    const uint4 c2 = v[4] ^ mul_w32_c(v[4] ^ v[5], tab);
-    const uint4 c3 = v[6] ^ mul_w32_c(v[6] ^ v[7], tab);
-    const uint4 d0 = c0 ^ mul_w32_c(c0 ^ c1, tab + 1024u);
-    const uint4 d1 = c2 ^ mul_w32_c(c2 ^ c3, tab + 1024u);
-    return d0 ^ mul_w32_c(d0 ^ d1, tab + 2048u);
-}
-#endif
 
 static inline uint4 mul_b16(uint4 v, threadgroup const uint4* tab) {
     uint4 a = tab[extract_bits(v.w, 16u, 8u)] ^ tab[256u + extract_bits(v.w, 24u, 8u)];
@@ -219,37 +177,18 @@ constant uint T0_IN = 8192u;
 constant uint T0_OUT = 1024u;
 
 // ctl[0] = chunks offered, ctl[1] = lowest chunk the CPU has taken.
-#ifdef T0_CONST32
-[[max_total_threads_per_threadgroup(256)]]
-#endif
 kernel void zc_t0_fold(
     device const uint4* a_in   [[buffer(0)]],
     device const uint4* b_in   [[buffer(1)]],
     device uint4*       a_out  [[buffer(2)]],
     device uint4*       b_out  [[buffer(3)]],
-#ifdef T0_CONST32
-    constant uint4*     consts [[buffer(4)]],
-#else
     device const uint4* consts [[buffer(4)]],
-#endif
     device ulong4*      banks  [[buffer(5)]],
     device const uint*  ctl    [[buffer(6)]],
     constant uint&      tg_base [[buffer(7)]],
     uint tg_rel [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]])
 {
-#ifdef T0_CONST32
-    // 8,192 B exact (4 TG/core occupancy, up from 32 KiB / 1 TG/core):
-    // all three challenges use 4x256 word-32 tables in constant cache.
-    threadgroup ulong4 red[256];
-    const uint chunk = tg_base + tg_rel;
-    if (lid == 0u) {
-        const uint lim = min(ctl[0], ctl[1]);
-        red[0] = ulong4(chunk >= lim ? 1ul : 0ul, 0ul, 0ul, 0ul);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (red[0].x != 0ul) { return; }
-#else
     threadgroup uint4 nib[2048];
     threadgroup ulong4* red = reinterpret_cast<threadgroup ulong4*>(nib);
     const uint chunk = tg_base + tg_rel;
@@ -272,7 +211,6 @@ kernel void zc_t0_fold(
         nib[1792u + lid] = consts[1056u + lo] ^ consts[1056u + 16u + hi];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-#endif
 
     const uint l = lid & 7u;
     const bool sel_b = ((l ^ (l >> 1u)) & 1u) != 0u;
@@ -280,26 +218,17 @@ kernel void zc_t0_fold(
     device const uint4* bi = b_in + ulong(chunk) * T0_IN;
     device uint4* ao = a_out + ulong(chunk) * T0_OUT;
     device uint4* bo = b_out + ulong(chunk) * T0_OUT;
-#ifdef T0_CONST32
-    constant uint4* eq_odd = consts + 3072u;
-#else
     device const uint4* eq_odd = consts + 1536u;
-#endif
     ulong4 acc_a = ulong4(0ul), acc_b = ulong4(0ul), acc_c = ulong4(0ul), acc_d = ulong4(0ul);
     uint4 qa = uint4(0u), qb = uint4(0u);
     for (uint j = 0u; j < 4u; j++) {
         const uint o = (j << 8) + lid;
         const uint y = o >> 3;
-#ifdef T0_CONST32
-        const uint4 fa = fold8_c(ai + 8u * o, consts);
-        const uint4 fb = fold8_c(bi + 8u * o, consts);
-#else
         const uint4 fa = fold8(ai + 8u * o, nib);
         const uint4 fb = fold8(bi + 8u * o, nib);
-#endif
         ao[o] = fa;
         bo[o] = fb;
-        const uint4 wa = gf_mul_u32(eq_odd[y], fa);
+        const uint4 wa = gf_reduce(clmul128(eq_odd[y], fa));
         const uint4 pa = xor_lanes(wa, ushort(1)), pb = xor_lanes(fb, ushort(1));
         const uint4 ea = xor_lanes(wa, ushort(2)), eb = xor_lanes(fb, ushort(2));
         const uint4 qsa = xor_lanes(ea, ushort(1)), qsb = xor_lanes(eb, ushort(1));
@@ -341,19 +270,12 @@ kernel void zc_t0_fold(
 "#;
 
 static ZC_T0_PSO: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
-static ZC_T0_CONST32: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 unsafe fn zc_t0_build_pso(gpu: &Gpu) -> Result<Id, String> {
     unsafe {
         let pool = gpu.pool_push();
-        let use_const32 = !super::super::env_is_one("FLOCK_NO_T0_CONST32");
         let built = (|| -> Result<Id, String> {
-            let msl = if use_const32 {
-                std::borrow::Cow::Owned(format!("#define T0_CONST32 1\n{ZC_T0_MSL_SOURCE}"))
-            } else {
-                std::borrow::Cow::Borrowed(ZC_T0_MSL_SOURCE)
-            };
-            let src = gpu.api.nsstring(&msl)?;
+            let src = gpu.api.nsstring(ZC_T0_MSL_SOURCE)?;
             let mut err: Id = NIL;
             let library: Id = send!(
                 gpu.api,
@@ -395,7 +317,6 @@ unsafe fn zc_t0_build_pso(gpu: &Gpu) -> Result<Id, String> {
             gpu.release(pso);
             return Err("zc_t0_fold cannot run 32-wide simdgroups of 256-thread groups".into());
         }
-        ZC_T0_CONST32.store(use_const32, std::sync::atomic::Ordering::Relaxed);
         Ok(pso)
     }
 }
@@ -480,7 +401,7 @@ unsafe fn zc_t0_alloc(gpu: &Gpu, cap: usize) -> Option<ZcT0> {
             return None;
         }
         let mut made: Vec<Id> = Vec::with_capacity(5);
-        for len in [T0_CONSTS_B32 * 16, cap * T0_BANKS * 32, cap * T0_OUT * 16, cap * T0_OUT * 16, 16] {
+        for len in [T0_CONSTS * 16, cap * T0_BANKS * 32, cap * T0_OUT * 16, cap * T0_OUT * 16, 16] {
             match gpu.new_buffer(len) {
                 Ok(b) => made.push(b),
                 Err(_) => {
@@ -812,25 +733,14 @@ pub(crate) fn zc_t0_fire(pre_a: &[F128], pre_b: &[F128], rhos: [F128; 3], eq_lo:
             }
         }
         let (cb, v) = st.parked.take()?;
-        if ZC_T0_CONST32.load(Ordering::Relaxed) {
-            let consts =
-                std::slice::from_raw_parts_mut(gpu.buffer_contents(st.consts_buf).cast::<F128>(), T0_CONSTS_B32);
-            for (k, rho) in rhos.into_iter().enumerate() {
-                byte32_into(&mut consts[1024 * k..1024 * (k + 1)], rho);
-            }
-            for y in 0..T0_GROUPS {
-                consts[3072 + y] = eq_lo[4 * y + 3];
-            }
-        } else {
-            let consts = std::slice::from_raw_parts_mut(gpu.buffer_contents(st.consts_buf).cast::<F128>(), T0_CONSTS);
-            // Three nibble tables (the layout of `zc_t56::consts_into`), then
-            // the weights.
-            for (k, rho) in rhos.into_iter().enumerate() {
-                nib_into(&mut consts[512 * k..512 * (k + 1)], rho);
-            }
-            for y in 0..T0_GROUPS {
-                consts[1536 + y] = eq_lo[4 * y + 3];
-            }
+        let consts = std::slice::from_raw_parts_mut(gpu.buffer_contents(st.consts_buf).cast::<F128>(), T0_CONSTS);
+        // Three nibble tables (the layout of `zc_t56::consts_into`), then
+        // the weights.
+        for (k, rho) in rhos.into_iter().enumerate() {
+            nib_into(&mut consts[512 * k..512 * (k + 1)], rho);
+        }
+        for y in 0..T0_GROUPS {
+            consts[1536 + y] = eq_lo[4 * y + 3];
         }
         let ctl = gpu.buffer_contents(st.ctl_buf).cast::<u32>();
         ctl.write_volatile(offer as u32);

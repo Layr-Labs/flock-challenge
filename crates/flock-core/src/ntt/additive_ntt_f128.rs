@@ -309,8 +309,9 @@ fn deep_l1_group_layer_for(
 /// the single-layer sweep. Same butterflies and twiddles either way.
 #[inline]
 fn deep_subtree_pairs_enabled() -> bool {
-    // FLOCK_NO_DEEP_SUBTREE_PAIRS unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_DEEP_SUBTREE_PAIRS").is_none());
+    *ON
 }
 
 /// Radix-8 lead of an odd deep-layer count in the fused-pair deep subtree
@@ -351,14 +352,14 @@ static DEEP_RADIX8_LEADS: std::sync::atomic::AtomicUsize = std::sync::atomic::At
 
 #[inline]
 fn small_transform_pairs_enabled() -> bool {
-    // FLOCK_OFF_SMALL_NTT_PAIRS unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_OFF_SMALL_NTT_PAIRS").is_none())
 }
 
 #[inline]
 fn low_inner_pairs_enabled() -> bool {
-    // FLOCK_OFF_LOW_INNER_PAIRS unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_OFF_LOW_INNER_PAIRS").is_none())
 }
 
 /// The standard dimension-20 basis has low-limb-only twiddles throughout the
@@ -374,7 +375,7 @@ fn use_ranked_low_twiddle_final_pair(log_d: usize, num_ntts: usize, n_top: usize
     )) && log_d == 20
         && num_ntts == 64
         && n_top == 10
-        && /* FLOCK_NO_NTT_LOW_TWIDDLE_FINAL unset under the ranked harness */ true
+        && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_NTT_LOW_TWIDDLE_FINAL").is_none())
 }
 
 /// The ranked low-twiddle final pair runs each sub-transform's blocks in one
@@ -382,8 +383,8 @@ fn use_ranked_low_twiddle_final_pair(log_d: usize, num_ntts: usize, n_top: usize
 /// `FLOCK_NO_NTT_FINAL_PAIR_TAIL` (any value) keeps the dense per-block call.
 #[inline]
 fn final_pair_tail_enabled() -> bool {
-    // FLOCK_NO_NTT_FINAL_PAIR_TAIL unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_NTT_FINAL_PAIR_TAIL").is_none())
 }
 
 /// The zero-root radix-8 kernel is currently scored only for the ranked L0
@@ -562,7 +563,7 @@ fn l1_tail_split_count(log_d: usize, start_layer: usize, num_subs: usize) -> usi
 /// (block, tile) job writes disjoint destination rows.
 #[inline]
 fn recursive_top_hetero_enabled() -> bool {
-    /* FLOCK_NO_RECURSIVE_TOP_HETERO unset under the ranked harness */ true
+    crate::env_once_sweep!(std::env::var_os("FLOCK_NO_RECURSIVE_TOP_HETERO").is_none())
 }
 
 /// Kill switch for the two-pool claim queue on the ranked L0 CPU suffix
@@ -575,8 +576,8 @@ fn recursive_top_hetero_enabled() -> bool {
 /// byte is identical whichever core ran it.
 #[inline]
 fn ranked_suffix_hetero_enabled() -> bool {
-    // FLOCK_NO_RANKED_SUFFIX_HETERO unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_RANKED_SUFFIX_HETERO").is_none())
 }
 
 // ---------------------------------------------------------------------------
@@ -613,8 +614,9 @@ static ZERO_ODD_TAIL_LANES: std::sync::atomic::AtomicUsize = std::sync::atomic::
 /// binary, so a candidate/control pair differs only in this dispatch.
 #[inline]
 fn zero_lane_skip_disabled() -> bool {
-    // FLOCK_NO_ZERO_LANE_SKIP unset under the ranked harness (env_clear): compile-time default
-    false
+    static OFF: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZERO_LANE_SKIP").is_some());
+    *OFF
 }
 
 /// Rows (of the layer-7 sub-block geometry) per tile of the ranked hybrid
@@ -631,8 +633,9 @@ const RANKED_TOP_TILE_ROWS: usize = 8;
 /// are latency-bound; the hints overlap them with the current row's
 /// arithmetic. Hints only: every value and store is unchanged.
 fn tile_prefetch_enabled() -> bool {
-    // FLOCK_NO_TILE_PREFETCH unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_TILE_PREFETCH").is_none());
+    *ON
 }
 
 /// Hint the eight positions `p + i * step` (i < 8) of one radix-8 row group,
@@ -2022,10 +2025,10 @@ impl AdditiveNttF128 {
                     }
                     tw
                 };
-                if zero_root_fused3 && /* FLOCK_NTT_BLOCK_REGIONS unset under the ranked harness */ true {
+                if zero_root_fused3 && crate::env_once_sweep!(std::env::var_os("FLOCK_NTT_BLOCK_REGIONS").is_none()) {
                     let twiddles: Vec<[F128; 7]> = (0..num_blocks).map(block_twiddles).collect();
                     if is_ranked_top_hetero_fused3_pass(log_d, num_ntts, start_layer, n_top, layer)
-                        && /* FLOCK_NO_NTT_TOP_EPOOL unset under the ranked harness */ true
+                        && crate::env_once_sweep!(std::env::var_os("FLOCK_NO_NTT_TOP_EPOOL").is_none())
                     {
                         butterfly_interleaved_fused_3layer_all_blocks_hetero(
                             data, &twiddles, eighth, num_ntts,

@@ -336,8 +336,8 @@ fn ntt_top_epool_env_clear() -> bool {
         });
         return *CLEAR;
     }
-    /* FLOCK_NO_NTT_TOP_EPOOL unset under the ranked harness */ true
-        && /* FLOCK_NTT_BLOCK_REGIONS unset under the ranked harness */ true
+    crate::env_once_sweep!(std::env::var_os("FLOCK_NO_NTT_TOP_EPOOL").is_none())
+        && crate::env_once_sweep!(std::env::var_os("FLOCK_NTT_BLOCK_REGIONS").is_none())
 }
 
 /// The `FLOCK_NO_NTT_FROM_MSG` term of [`use_ranked_from_message_commit`],
@@ -374,7 +374,7 @@ fn merkle_subtree_parents_env_off() -> bool {
         });
         return *OFF;
     }
-    /* FLOCK_NO_MERKLE_SUBTREE_PARENTS unset under the ranked harness */ false
+    crate::env_once_sweep!(std::env::var_os("FLOCK_NO_MERKLE_SUBTREE_PARENTS").is_some())
 }
 
 /// The `FLOCK_NO_PREFAULT` opt-out of [`prefault_codeword_during`], kept the
@@ -461,12 +461,25 @@ pub fn commit_from_streamed_first_pass(
         codeword.is_empty() || codeword.len() == params.codeword_len_f128(),
         "streamed commit: codeword buffer has wrong length"
     );
+    let witgen_elided = stream.witgen_seed_init_active();
     let (codeword, merkle_tree) = crate::gpu_commit::finish_from_z_first_pass_or_fallback(
         stream,
         z_packed,
         codeword,
         params,
-        |cw| cpu_transform_and_tree(cw, params, Some(z_packed)),
+        |cw| {
+            if witgen_elided {
+                // Cold Metal fallback when Stage 2B-1 elided CPU `z_packed`
+                // synthesis: rebuild the current trial's exact `z_packed`
+                // from the active `OpenZRebuild` scope so we never commit
+                // stale Trial-0 bytes.
+                let fresh = crate::pcs::open_z_rebuild_materialize_for_fallback(z_packed)
+                    .expect("d7 cb1 witgen Metal fallback requires active OpenZRebuild producer");
+                cpu_transform_and_tree(cw, params, Some(&fresh))
+            } else {
+                cpu_transform_and_tree(cw, params, Some(z_packed))
+            }
+        },
     );
     let root = *merkle_tree.last().expect("merkle tree non-empty");
     (

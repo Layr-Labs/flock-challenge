@@ -1213,14 +1213,7 @@ fn multi_proof_from_active(tree: &[Hash], num_leaves: usize, mut active: Vec<usi
         // Write index `w` never passes read index `i` (each step reads at
         // least one entry and writes exactly one), so every entry is read
         // before it can be overwritten. Same parents in the same order.
-        //
-        // Covered-level stop: the frontier is sorted-unique inside
-        // `0..level_len`, so `active.len() == level_len` means every node of
-        // this level is known. No sibling is missing here, and folding keeps
-        // the parent level fully covered, so no level above emits anything
-        // either; the remaining folds are skipped. The pushed sequence is
-        // unchanged (it is empty from this level on).
-        while level_len > 1 && active.len() < level_len {
+        while level_len > 1 {
             let n = active.len();
             let mut i = 0;
             let mut w = 0;
@@ -2001,71 +1994,6 @@ mod tests {
                 &multi,
                 kind
             ));
-        }
-    }
-
-    /// Reference traversal without the covered-level stop.
-    fn multi_proof_reference(tree: &[Hash], n: usize, sorted: &[usize]) -> Vec<Hash> {
-        let mut active = sorted.to_vec();
-        let mut out = Vec::new();
-        let (mut start, mut len) = (0usize, n);
-        while len > 1 {
-            let mut next = Vec::new();
-            let mut i = 0;
-            while i < active.len() {
-                let p = active[i];
-                if i + 1 < active.len() && active[i + 1] == (p ^ 1) {
-                    i += 2;
-                } else {
-                    out.push(tree[start + (p ^ 1)]);
-                    i += 1;
-                }
-                next.push(p >> 1);
-            }
-            active = next;
-            start += len;
-            len >>= 1;
-        }
-        out
-    }
-
-    #[test]
-    fn multi_proof_covered_level_stop_matches_reference() {
-        // Distinct node labels make the exact emitted order observable.
-        let label = |i: usize| {
-            let mut h = [0u8; 32];
-            h[..8].copy_from_slice(&(i as u64).to_le_bytes());
-            h
-        };
-        // Exhaustive over every query subset of an 8-leaf tree.
-        let n = 8usize;
-        let tree: Vec<Hash> = (0..2 * n - 1).map(label).collect();
-        for mask in 1u32..1 << n {
-            let q: Vec<usize> = (0..n).filter(|&i| mask >> i & 1 == 1).collect();
-            let want = multi_proof_reference(&tree, n, &q);
-            assert_eq!(merkle_multi_proof_sorted(&tree, n, &q), want, "mask {mask:#x}");
-            assert_eq!(merkle_multi_proof(&tree, n, &q), want, "mask {mask:#x}");
-        }
-        // Dense random subsets of a 256-leaf tree (lower levels fully covered
-        // only partially, upper levels fully covered).
-        let n = 256usize;
-        let tree: Vec<Hash> = (0..2 * n - 1).map(label).collect();
-        let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        for round in 0..200 {
-            let keep = 1 + round % 255;
-            let mut q: Vec<usize> = (0..n)
-                .filter(|_| {
-                    x ^= x << 13;
-                    x ^= x >> 7;
-                    x ^= x << 17;
-                    (x % 256) < keep as u64
-                })
-                .collect();
-            if q.is_empty() {
-                q.push(round % n);
-            }
-            let want = multi_proof_reference(&tree, n, &q);
-            assert_eq!(merkle_multi_proof_sorted(&tree, n, &q), want, "round {round}");
         }
     }
 

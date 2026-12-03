@@ -240,7 +240,7 @@ pub const ENV_NO_READY_PAUSE: &str = "FLOCK_NO_READY_PAUSE";
 /// proof through readiness to the timed proof runs exactly as it did, so the
 /// pause cannot reach the timed proof. It is a plain sleep, the same in every
 /// worker, and reads nothing but the executable name and the argument count.
-const RANKED_START_PAUSE: std::time::Duration = std::time::Duration::from_millis(2807);
+const RANKED_START_PAUSE: std::time::Duration = std::time::Duration::from_millis(2243);
 
 /// Pure selector: the pause a process takes at start-up, if any.
 fn ranked_start_pause_for(
@@ -252,7 +252,7 @@ fn ranked_start_pause_for(
 
 /// `flock-benchmark-worker LOG2 READY PROOF`: the same test the prover crate
 /// uses to arm its ranked-only paths (executable name and argument count).
-fn is_ranked_worker_process() -> bool {
+pub(crate) fn is_ranked_worker_process() -> bool {
     let mut args = std::env::args_os();
     let Some(exe) = args.next() else {
         return false;

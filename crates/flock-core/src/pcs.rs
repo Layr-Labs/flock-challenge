@@ -333,8 +333,9 @@ fn round0_and_round1_lookahead_ranked(
 /// hatch rather than a correctness condition.
 #[inline]
 pub(crate) fn use_fold_deferred_reduce() -> bool {
-    // FLOCK_NO_FOLD_DEFERRED_REDUCE unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_FOLD_DEFERRED_REDUCE").is_none());
+    *ON
 }
 
 /// Deferred-reduction dispatcher for the direct-fold4 materializer's block
@@ -912,6 +913,9 @@ pub(crate) struct OpenZRebuild {
     /// Optional zero-transpose SOA producer: writes 484 `uint32x4_t` vectors
     /// (`word[w][j]` = u32 word `w` of compression `4q + j`, `w = 0..484`).
     produce_soa: Option<&'static ZProduceFn>,
+    /// Optional counter-based BLAKE3 generator init for `zf_fold8_witgen`
+    /// (Stage 2B-2: on-the-fly GPU witness generation with 0 B `z_packed` read).
+    seed_init: Option<u64>,
     id: u64,
 }
 
@@ -925,6 +929,13 @@ impl OpenZRebuild {
     #[inline(always)]
     pub(crate) fn has_soa(&self) -> bool {
         self.produce_soa.is_some()
+    }
+
+    /// Counter-based ranked BLAKE3 generator init, when available (`None` for
+    /// non-seeded warmup/test inputs).
+    #[inline(always)]
+    pub(crate) fn seed_init(&self) -> Option<u64> {
+        self.seed_init
     }
 
     /// Write quad `q`'s four z rows into `zs` (words `0..122` of each
@@ -1001,7 +1012,7 @@ pub unsafe fn open_z_rebuild_scope<'a>(
         core::mem::transmute::<&'a (dyn Fn(usize, *mut u32) + Sync + 'a), &'static ZProduceFn>(producer)
     };
     let mut list = OPEN_Z_REBUILDS.lock().unwrap_or_else(|e| e.into_inner());
-    list.push(OpenZRebuild { z: z as usize, len, n_quads, produce, produce_soa: None, id });
+    list.push(OpenZRebuild { z: z as usize, len, n_quads, produce, produce_soa: None, seed_init: None, id });
     OpenZRebuildScope { id, _producer: core::marker::PhantomData }
 }
 
@@ -1019,6 +1030,24 @@ pub unsafe fn open_z_rebuild_scope_with_soa<'a>(
     producer: &'a (dyn Fn(usize, *mut u32) + Sync + 'a),
     producer_soa: &'a (dyn Fn(usize, *mut u32) + Sync + 'a),
 ) -> OpenZRebuildScope<'a> {
+    unsafe { open_z_rebuild_scope_with_soa_seed(z, len, n_quads, producer, producer_soa, None) }
+}
+
+/// Register row-major `producer`, zero-transpose SOA `producer_soa`, and
+/// optional counter-based `seed_init` for GPU `zf_fold8_witgen` (Stage 2B-2).
+///
+/// # Safety
+/// Same lifetime and buffer-immutability contract as [`open_z_rebuild_scope_with_soa`];
+/// when `seed_init == Some(init)`, the `n_quads * 4` BLAKE3 compressions match
+/// the canonical ranked counter generator seeded by `init`.
+pub unsafe fn open_z_rebuild_scope_with_soa_seed<'a>(
+    z: *const F128,
+    len: usize,
+    n_quads: usize,
+    producer: &'a (dyn Fn(usize, *mut u32) + Sync + 'a),
+    producer_soa: &'a (dyn Fn(usize, *mut u32) + Sync + 'a),
+    seed_init: Option<u64>,
+) -> OpenZRebuildScope<'a> {
     assert_eq!(len, 128 * 4 * n_quads);
     let id = OPEN_Z_REBUILD_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let produce: &'static ZProduceFn = unsafe {
@@ -1034,6 +1063,7 @@ pub unsafe fn open_z_rebuild_scope_with_soa<'a>(
         n_quads,
         produce,
         produce_soa: Some(produce_soa),
+        seed_init,
         id,
     });
     OpenZRebuildScope { id, _producer: core::marker::PhantomData }
@@ -1049,6 +1079,38 @@ pub(crate) fn open_z_rebuild_take_raw(z: usize, len: usize) -> Option<OpenZRebui
     let mut list = OPEN_Z_REBUILDS.lock().unwrap_or_else(|e| e.into_inner());
     let at = list.iter().position(|r| r.z == z && r.len == len)?;
     Some(list.swap_remove(at))
+}
+
+/// Cold Metal-fallback helper: if a `OpenZRebuild` producer is registered for
+/// `z`, materialize a complete fresh `Vec<F128>` in parallel WITHOUT consuming
+/// the registration (so the opening materializer still uses it). Words past
+/// each 128-F128 row's live prefix remain `F128::ZERO`, matching the driver's
+/// `z_packed` bit-for-bit.
+pub(crate) fn open_z_rebuild_materialize_for_fallback(z: &[F128]) -> Option<Vec<F128>> {
+    use rayon::prelude::*;
+    let (n_quads, produce) = {
+        let list = OPEN_Z_REBUILDS.lock().unwrap_or_else(|e| e.into_inner());
+        let r = list.iter().find(|r| r.z == z.as_ptr() as usize && r.len == z.len())?;
+        (r.n_quads, r.produce)
+    };
+    let mut fresh = vec![F128::ZERO; z.len()];
+    let base = crate::epool::SyncPtr(fresh.as_mut_ptr());
+    (0..n_quads).into_par_iter().for_each(|q| {
+        // SAFETY: `q < n_quads`, each quad owns disjoint 512-F128 slice
+        // `[q * 512 .. (q + 1) * 512)` in `fresh`, and the registering
+        // `OpenZRebuildScope` outlives this call.
+        unsafe {
+            produce(q, base.ptr().add(q * 512).cast::<u32>());
+        }
+    });
+    Some(fresh)
+}
+
+/// Public check for `FLOCK_NO_DIRECT_FOLD8_WHOLE_LOAD=1` so Stage 2B-1 only
+/// elides `z_packed` synthesis when the opening materializer can use
+/// `OpenZRebuild` (`whole_fold64` enabled).
+pub fn direct_fold8_whole_load_enabled() -> bool {
+    ligerito::direct_fold8_whole_load_enabled()
 }
 
 /// Heterogeneous (P+E) drain for the direct-fold8 materializer — the single
@@ -1274,8 +1336,8 @@ fn direct_fold8_all_claim_mix_supported(
 /// disagree.
 #[inline]
 pub fn ranked_direct_fold4_enabled() -> bool {
-    // FLOCK_NO_OPEN_DIRECT_FOLD4 unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_OPEN_DIRECT_FOLD4").is_none())
 }
 
 /// Direct-fold8 enable, latched once per process.
@@ -1304,8 +1366,8 @@ pub fn ranked_direct_fold8_enabled() -> bool {
 /// stays the final authority, so a mismatch degrades instead of panicking.
 #[inline]
 pub fn ranked_direct_c_enabled() -> bool {
-    // FLOCK_NO_OPEN_DIRECT_C unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_OPEN_DIRECT_C").is_none())
 }
 
 /// Runs ring_switch over RS claims, observes packed-direct claim values +

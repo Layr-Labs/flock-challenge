@@ -624,8 +624,9 @@ pub(crate) unsafe fn mul_four_const_sum_prep_xor(
 /// `FLOCK_NO_CONST_VEC2_PREP=1` restores the Karatsuba kernel.
 #[inline]
 pub(crate) fn use_const_vec2_prep() -> bool {
-    // FLOCK_NO_CONST_VEC2_PREP unset under the ranked harness (env_clear): compile-time default
-    true
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_CONST_VEC2_PREP").is_none());
+    *ON
 }
 
 /// [`ghash_mul_const_vec2_neon`] on the prepared fixed-multiplier product:
