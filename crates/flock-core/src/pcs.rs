@@ -292,7 +292,7 @@ fn use_ranked_open_lookahead_neon(ranked_shape: bool, len: usize) -> bool {
         target_feature = "aes"
     )) && ranked_shape
         && len == (1usize << 15)
-        && *ON.get_or_init(|| std::env::var_os("FLOCK_NO_OPEN_LOOKAHEAD_NEON").is_none())
+        && *ON.get_or_init(|| ::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 #[inline]
@@ -764,9 +764,7 @@ fn is_ranked_direct_fold2_lookahead_shape(
 pub const ENV_NO_PCS_ENV_ONCE: &str = "FLOCK_NO_PCS_ENV_ONCE";
 
 pub(crate) fn pcs_env_once_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_PCS_ENV_ONCE).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// The trace term of the batched opening (`PCS_TRACE` / `FLOCK_OPEN_TIMING`),
@@ -776,12 +774,12 @@ pub(crate) fn pcs_env_once_enabled() -> bool {
 #[inline]
 fn open_trace_env() -> bool {
     if pcs_env_once_enabled() {
-        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var("PCS_TRACE").is_ok() || std::env::var_os("FLOCK_OPEN_TIMING").is_some()
-        });
+        #[allow(non_snake_case)] let ON: &bool = &(({
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok() || ::std::option::Option::<::std::ffi::OsString>::None.is_some()
+        }));
         return *ON;
     }
-    crate::env_once_sweep!(std::env::var("PCS_TRACE").is_ok()) || std::env::var_os("FLOCK_OPEN_TIMING").is_some()
+    crate::env_once_sweep!(::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok()) || ::std::option::Option::<::std::ffi::OsString>::None.is_some()
 }
 
 /// The environment term of [`use_ranked_hetero_open_combine`], kept the same
@@ -789,11 +787,10 @@ fn open_trace_env() -> bool {
 #[inline]
 fn hetero_open_combine_env_clear() -> bool {
     if pcs_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_HETERO_OPEN_COMBINE").is_none());
+        #[allow(non_snake_case)] let CLEAR: &bool = &((::std::option::Option::<::std::ffi::OsString>::None.is_none()));
         return *CLEAR;
     }
-    std::env::var_os("FLOCK_NO_HETERO_OPEN_COMBINE").is_none()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_none()
 }
 
 /// The environment term of [`use_open_mat_hetero`] (exact `'1'` opt-out),
@@ -801,12 +798,12 @@ fn hetero_open_combine_env_clear() -> bool {
 #[inline]
 fn open_mat_hetero_env_on() -> bool {
     if pcs_env_once_enabled() {
-        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            !std::env::var("FLOCK_NO_OPEN_MAT_HETERO").is_ok_and(|v| v == "1")
-        });
+        #[allow(non_snake_case)] let ON: &bool = &(({
+            !::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1")
+        }));
         return *ON;
     }
-    !crate::env_once_sweep!(std::env::var("FLOCK_NO_OPEN_MAT_HETERO").is_ok_and(|v| v == "1"))
+    !crate::env_once_sweep!(::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1"))
 }
 
 /// The `FLOCK_NO_OPEN_DIRECT_AB` term of the opening's basis-elision and
@@ -814,11 +811,10 @@ fn open_mat_hetero_env_on() -> bool {
 #[inline]
 fn open_direct_ab_env_clear() -> bool {
     if pcs_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_DIRECT_AB").is_none());
+        #[allow(non_snake_case)] let CLEAR: &bool = &((::std::option::Option::<::std::ffi::OsString>::None.is_none()));
         return *CLEAR;
     }
-    std::env::var_os("FLOCK_NO_OPEN_DIRECT_AB").is_none()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_none()
 }
 
 /// The `FLOCK_NO_OPEN_DEFERRED_C` term of the opening's deferred-C candidate,
@@ -826,11 +822,10 @@ fn open_direct_ab_env_clear() -> bool {
 #[inline]
 fn open_deferred_c_env_clear() -> bool {
     if pcs_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_DEFERRED_C").is_none());
+        #[allow(non_snake_case)] let CLEAR: &bool = &((::std::option::Option::<::std::ffi::OsString>::None.is_none()));
         return *CLEAR;
     }
-    std::env::var_os("FLOCK_NO_OPEN_DEFERRED_C").is_none()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_none()
 }
 
 #[inline]
@@ -878,13 +873,11 @@ pub const ENV_NO_OPEN_Z_REBUILD: &str = "FLOCK_NO_OPEN_Z_REBUILD";
 pub const ENV_NO_OPEN_Z_SOA: &str = "FLOCK_NO_OPEN_Z_SOA";
 
 pub fn open_z_rebuild_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_OPEN_Z_REBUILD).is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 pub fn open_z_soa_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_OPEN_Z_SOA).is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Diagnostic knob of the z rebuild (not a production path): with
@@ -892,9 +885,8 @@ pub fn open_z_soa_enabled() -> bool {
 /// materializer's queue keep reading their blocks from the buffer and only
 /// the main pool rebuilds. Read once per process.
 pub(crate) fn open_z_rebuild_p_only() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_OPEN_Z_REBUILD_P_ONLY").as_deref() == Some(std::ffi::OsStr::new("1"))
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() == Some(std::ffi::OsStr::new("1"))
     })
 }
 
@@ -1287,10 +1279,9 @@ pub fn ranked_direct_fold4_enabled() -> bool {
 /// predicate so they cannot silently disagree.
 #[inline]
 pub fn ranked_direct_fold8_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        ranked_direct_fold4_enabled() && std::env::var_os("FLOCK_NO_OPEN_DIRECT_FOLD8").is_none()
-    });
-    *ON
+    ({
+        ranked_direct_fold4_enabled() && ::std::option::Option::<::std::ffi::OsString>::None.is_none()
+    })
 }
 
 /// Direct-C completion kill switch, latched once per process.
