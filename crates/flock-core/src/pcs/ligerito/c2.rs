@@ -293,9 +293,8 @@ mod neon_c2 {
     /// monomorphized `message_step_const`.
     #[inline]
     pub(super) fn c2_msg_low_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
-            std::env::var_os("FLOCK_NO_C2_MSG_LOW").as_deref()
+                ({
+            ::std::option::Option::<::std::ffi::OsString>::None.as_deref()
                 != Some(std::ffi::OsStr::new("1"))
         })
     }
@@ -2465,12 +2464,11 @@ pub(super) fn terminal_skip_enabled() -> bool {
 #[inline]
 fn op_dual_par_env_on() -> bool {
     if super::ligerito_env_once_enabled() {
-        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var("FLOCK_NO_OP_DUAL_PAR").map_or(true, |v| v != "1")
+                return ({
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map_or(true, |v| v != "1")
         });
-        return *ON;
     }
-    crate::env_once_sweep!(std::env::var("FLOCK_NO_OP_DUAL_PAR").map_or(true, |v| v != "1"))
+    crate::env_once_sweep!(::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map_or(true, |v| v != "1"))
 }
 
 pub(super) fn enabled(lazy_l1_selected: bool, disabled: Option<&std::ffi::OsStr>) -> bool {

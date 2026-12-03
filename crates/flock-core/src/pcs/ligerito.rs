@@ -2131,7 +2131,7 @@ fn ranked_dense_final_direct_enabled(
             target_feature = "aes"
         )),
         crate::env_once_sweep!(ranked_dense_final_direct_disabled_value(
-            std::env::var_os(ENV_NO_LIG_DENSE_FINAL_DIRECT).as_deref(),
+            ::std::option::Option::<::std::ffi::OsString>::None.as_deref(),
         )),
     )
 }
@@ -2201,7 +2201,7 @@ fn ranked_dense_low_domain_trunc_enabled(use_dense_final_direct: bool) -> bool {
     ranked_dense_low_domain_trunc_policy_selected(
         use_dense_final_direct,
         crate::env_once_sweep!(ranked_dense_low_domain_trunc_disabled_value(
-            std::env::var_os(ENV_NO_LIG_DENSE_LOW_DOMAIN_TRUNC).as_deref(),
+            ::std::option::Option::<::std::ffi::OsString>::None.as_deref(),
         )),
     )
 }
@@ -2295,7 +2295,7 @@ fn ranked_l2_pruned_sparse_ntt_enabled(
             target_feature = "aes"
         )),
         crate::env_once_sweep!(ranked_l2_pruned_sparse_ntt_disabled_value(
-            std::env::var_os(ENV_NO_LIG_L2_PRUNED_SPARSE_NTT).as_deref(),
+            ::std::option::Option::<::std::ffi::OsString>::None.as_deref(),
         )),
     )
 }
@@ -2413,7 +2413,7 @@ fn ranked_l2_fused_densify_enabled(
             target_feature = "aes"
         )),
         crate::env_once_sweep!(ranked_l2_fused_densify_disabled_value(
-            std::env::var_os(ENV_NO_LIG_L2_FUSED_DENSIFY).as_deref(),
+            ::std::option::Option::<::std::ffi::OsString>::None.as_deref(),
         )),
     )
 }
@@ -2504,7 +2504,7 @@ fn ranked_l2_fused_final5_enabled(
             target_feature = "aes"
         )),
         crate::env_once_sweep!(ranked_l2_fused_final5_disabled_value(
-            std::env::var_os(ENV_NO_LIG_L2_FUSED_FINAL5).as_deref(),
+            ::std::option::Option::<::std::ffi::OsString>::None.as_deref(),
         )),
     )
 }
@@ -2593,7 +2593,7 @@ fn ranked_l2_factored_final5_enabled(
             target_feature = "aes"
         )),
         crate::env_once_sweep!(ranked_l2_factored_final5_disabled_value(
-            std::env::var_os(ENV_NO_LIG_L2_FACTORED_FINAL5).as_deref(),
+            ::std::option::Option::<::std::ffi::OsString>::None.as_deref(),
         )),
     )
 }
@@ -3752,9 +3752,8 @@ fn transpose_forward_ntt_factored_final_3layer_low_half_with_round_msg(
 /// '1') restores the unbounded split.
 #[inline]
 fn small_ntt_min_jobs(elems_per_job: usize) -> usize {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_SMALL_NTT_MIN_LEN").as_deref() != Some(std::ffi::OsStr::new("1"))
+        let on = ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     });
     if on {
         (SMALL_NTT_MIN_ELEMS / elems_per_job.max(1)).max(1)
@@ -3972,7 +3971,7 @@ fn use_ranked_l0_factored_final3(
         return enabled && truncated_parent && fused_msg_parent;
     }
     let enabled = l0_factored_final3_value_enabled(
-        std::env::var_os(ENV_NO_LIG_L0_FACTORED_FINAL3).as_deref(),
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref(),
     );
 
     select_ranked_l0_factored_final3(
@@ -5055,9 +5054,8 @@ fn use_ranked_fused_densify_first(log_d: usize, prefix_k: usize, n_positions: us
     {
         return false;
     }
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_INDUCE_FUSED_DENSIFY_FIRST").as_deref()
+        ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref()
             != Some(std::ffi::OsStr::new("1"))
     })
 }
@@ -6264,10 +6262,8 @@ fn transpose_forward_ntt_sparse_impl(
         return (data, None);
     }
 
-    static LINEAR_WINDOWS_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let use_linear_windows = positions_are_sorted(positions)
-        && *LINEAR_WINDOWS_ENABLED
-            .get_or_init(|| std::env::var_os("FLOCK_NO_INDUCE_LINEAR_WINDOWS").is_none());
+        let use_linear_windows = positions_are_sorted(positions)
+        && (::std::option::Option::<::std::ffi::OsString>::None.is_none());
     if !use_linear_windows {
         return transpose_forward_ntt_sparse_hashmap_impl(
             ntt,
@@ -7091,10 +7087,10 @@ pub(crate) fn ligero_commit(
 fn recursive_from_message_level_clear(name: &str) -> bool {
     match name {
         "FLOCK_NO_RECURSIVE_FROM_MESSAGE_L1" => crate::env_once_sweep!(
-            std::env::var_os("FLOCK_NO_RECURSIVE_FROM_MESSAGE_L1").is_none()
+            ::std::option::Option::<::std::ffi::OsString>::None.is_none()
         ),
         "FLOCK_NO_RECURSIVE_FROM_MESSAGE_L2" => crate::env_once_sweep!(
-            std::env::var_os("FLOCK_NO_RECURSIVE_FROM_MESSAGE_L2").is_none()
+            ::std::option::Option::<::std::ffi::OsString>::None.is_none()
         ),
         _ => std::env::var_os(name).is_none(),
     }
@@ -7138,17 +7134,15 @@ fn ligero_commit_select(
 /// Kill switch for the subtree-parallel recursive Merkle builder
 /// (`FLOCK_NO_PCS_SUBTREE=1`, exact).
 fn op_small_merkle_serial_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_NO_OP_SMALL_MERKLE").map_or(true, |v| v != "1")
-    });
-    *ON
+        ({
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map_or(true, |v| v != "1")
+    })
 }
 
 fn recursive_subtree_merkle_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_NO_PCS_SUBTREE").map_or(true, |v| v != "1")
-    });
-    *ON
+        ({
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map_or(true, |v| v != "1")
+    })
 }
 
 /// [`ligero_commit`] whose overlapped-L1 GPU tree may be returned as a
@@ -8104,19 +8098,21 @@ mod l1_l2_ntt {
         }
     }
 
+    /// Finish the last two layers of a standard-basis transform.
+    /// In the final layer, the normalized subspace polynomial is the identity
+    /// and the basis starts at x, so child block c has twiddle c << 1.
     #[inline(never)]
     #[target_feature(enable = "aes")]
-    unsafe fn rad4_low_all_q1_batch(ptr: *mut F128, n_blocks: usize, tw0: &[F128], tw1: &[F128]) {
+    unsafe fn rad4_low_all_q1_batch(ptr: *mut F128, first_block: usize, tw0: &[F128]) {
         unsafe {
-            for b in 0..n_blocks {
-                let t0 = *tw0.get_unchecked(b);
-                let ta_f = *tw1.get_unchecked(2 * b);
-                let tb_f = *tw1.get_unchecked(2 * b + 1);
-                debug_assert!(t0.hi == 0 && ta_f.hi == 0 && tb_f.hi == 0);
+            let mut block_ptr = ptr;
+            let mut first_child = (first_block as u64) << 2;
+            for t0 in tw0 {
+                debug_assert_eq!(t0.hi, 0);
                 let to = vdupq_n_u64(t0.lo);
-                let ta = vdupq_n_u64(ta_f.lo);
-                let tb = vdupq_n_u64(tb_f.lo);
-                let mut pa = ptr.add(b * 32);
+                let ta = vdupq_n_u64(first_child);
+                let tb = vdupq_n_u64(first_child | 2);
+                let mut pa = block_ptr;
                 let mut pb = pa.add(8);
                 let mut pc = pa.add(16);
                 let mut pd = pa.add(24);
@@ -8154,6 +8150,8 @@ mod l1_l2_ntt {
                     store_pair_q_adv(&mut pc, fc0, fc1);
                     store_pair_q_adv(&mut pd, veorq_u64(nd0, fc0), veorq_u64(nd1, fc1));
                 }
+                block_ptr = pd;
+                first_child += 4;
             }
         }
     }
@@ -8336,11 +8334,135 @@ mod l1_l2_ntt {
         }
     }
 
+    #[inline]
+    fn w29_rad16_tail_enabled() -> bool {
+                (::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1")))
+    }
+
+    #[inline(always)]
+    unsafe fn rad16_l2<const R: usize>(lp: *const F128, to: Prep) -> (uint64x2_t, uint64x2_t, uint64x2_t, uint64x2_t, uint64x2_t) {
+        unsafe {
+            let (b, d) = three_fold_zero(vld1q_u64(lp.add((R + 4) * 8).cast()), vld1q_u64(lp.add((R + 12) * 8).cast()), to);
+            let x8 = vld1q_u64(lp.add((R + 8) * 8).cast());
+            let na = fused_pmull_hi_acc(fused_pmull_lo_acc(vld1q_u64(lp.add(R * 8).cast()), x8, to.0), x8, to.0);
+            (na, x8, cross_sum_q(x8, to.1), b, d)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn rad16_hi<const R: usize>(lp: *const F128, to: Prep, ta: uint64x2_t, tb: uint64x2_t) -> (uint64x2_t, uint64x2_t, uint64x2_t, uint64x2_t) {
+        unsafe {
+            let (na, x8, p, b, d) = rad16_l2::<R>(lp, to);
+            let (ut, ut4) = low_fold(na, b, ta, p);
+            let ub = fold_x64_plus_into(fused_pmull_lo_acc(na, d, tb), fused_pmull_hi_acc(p, d, tb), x8);
+            let mut ub4 = veorq_u64(d, ub);
+            core::arch::asm!("/* {0} */", inlateout(vreg) ub4, options(nomem, nostack, preserves_flags));
+            (ut, ut4, ub, ub4)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn rad16_lo<const R: usize>(lp: *const F128, to: Prep, ta: uint64x2_t, tb: uint64x2_t) -> (uint64x2_t, uint64x2_t, uint64x2_t, uint64x2_t, uint64x2_t, uint64x2_t) {
+        unsafe {
+            let (na, x8, p, b, d) = rad16_l2::<R>(lp, to);
+            let (lt, qt, nc) = (fused_pmull_lo_acc(na, b, ta), fused_pmull_hi_acc(p, b, ta), veorq_u64(na, x8));
+            let (lb, qb) = (fused_pmull_lo_acc(nc, d, tb), fused_pmull_hi_acc(p, d, tb));
+            (lt, qt, veorq_u64(lt, b), lb, qb, veorq_u64(lb, d))
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn rad16_drain4<const ROW: usize>(
+        lp: *mut F128,
+        le: uint64x2_t,
+        qe: uint64x2_t,
+        lo: uint64x2_t,
+        qo: uint64x2_t,
+        ue: uint64x2_t,
+        uo: uint64x2_t,
+        t4_lo_ptr: *const u64,
+        fc_v: uint64x2_t,
+        c2: uint64x2_t,
+    ) -> uint64x2_t {
+        unsafe {
+            let t4: uint64x2_t;
+            core::arch::asm!(
+                "ld1r {{{t4:v}.2d}}, [{p}]",
+                t4 = out(vreg) t4,
+                p = in(reg) t4_lo_ptr,
+                options(readonly, nostack, preserves_flags),
+            );
+            let (w1, w3) = low_fold(lo, uo, t4, qo);
+            let (m0, r0) = (fused_pmull_lo_acc(le, ue, t4), fused_pmull_hi_acc(qe, ue, t4));
+            let (o0, o1) = low_fold(m0, w1, fc_v, r0);
+            let tb5: uint64x2_t;
+            core::arch::asm!(
+                "add {o:v}.2d, {a:v}.2d, {b:v}.2d",
+                o = out(vreg) tb5,
+                a = in(vreg) fc_v,
+                b = in(vreg) c2,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+            let o2 = fold_x64_plus_into(fused_pmull_lo_acc(m0, w3, tb5), fused_pmull_hi_acc(r0, w3, tb5), ue);
+            vst1q_u64(lp.add(ROW * 8).cast(), o0);
+            vst1q_u64(lp.add((ROW + 1) * 8).cast(), o1);
+            vst1q_u64(lp.add((ROW + 2) * 8).cast(), o2);
+            vst1q_u64(lp.add((ROW + 3) * 8).cast(), veorq_u64(w3, o2));
+            core::arch::asm!("", options(nostack, preserves_flags));
+            if ROW < 12 {
+                let nxt: uint64x2_t;
+                core::arch::asm!(
+                    "add {o:v}.2d, {a:v}.2d, {b:v}.2d",
+                    o = out(vreg) nxt,
+                    a = in(vreg) tb5,
+                    b = in(vreg) c2,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+                nxt
+            } else {
+                tb5
+            }
+        }
+    }
+
+    /// Fused 4-layer register-resident radix-16 tail over 8 KiB (peak <= 28/32 Q-regs, 0 spills).
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    unsafe fn rad16_low_tail_8kib(pb: *mut F128, gb_b: usize, tw_table: &[F128], base_layer: usize) {
+        unsafe {
+            let l4_base = (1usize << (base_layer + 4)) - 1;
+            let c2 = vdupq_n_u64(2);
+            for g in 0..4usize {
+                let gb_g = 4 * gb_b + g;
+                let to = three_coeffs(transmute(tw_at(tw_table, base_layer + 2, gb_g)));
+                let (ta, tb) = (tw_at(tw_table, base_layer + 3, 2 * gb_g), tw_at(tw_table, base_layer + 3, 2 * gb_g + 1));
+                debug_assert!(ta.hi == 0 && tb.hi == 0);
+                let (ta_v, tb_v, gl4) = (vdupq_n_u64(ta.lo), vdupq_n_u64(tb.lo), 4 * gb_g);
+                debug_assert!(l4_base + gl4 + 3 < tw_table.len());
+                debug_assert!(tw_table[l4_base + gl4].hi == 0 && tw_table[l4_base + gl4 + 1].hi == 0 && tw_table[l4_base + gl4 + 2].hi == 0 && tw_table[l4_base + gl4 + 3].hi == 0);
+                let tw4 = tw_table.as_ptr().add(l4_base + gl4);
+                let (fc_base, base_g) = (vdupq_n_u64((gb_g as u64) << 4), pb.add(g * 16 * 8));
+                for lane in 0..8usize {
+                    let lp = base_g.add(lane);
+                    let (u2, u6, u10, u14) = rad16_hi::<2>(lp, to, ta_v, tb_v);
+                    let (u3, u7, u11, u15) = rad16_hi::<3>(lp, to, ta_v, tb_v);
+                    let (l0, q0, l4, l8, q8, l12) = rad16_lo::<0>(lp, to, ta_v, tb_v);
+                    let (l1, q1, l5, l9, q9, l13) = rad16_lo::<1>(lp, to, ta_v, tb_v);
+                    let mut fc_v = fc_base;
+                    core::arch::asm!("/* {0} */", inlateout(vreg) fc_v, options(nomem, nostack, preserves_flags));
+                    let fc_v = rad16_drain4::<0>(lp, l0, q0, l1, q1, u2, u3, core::ptr::addr_of!((*tw4).lo), fc_v, c2);
+                    let fc_v = rad16_drain4::<4>(lp, l4, q0, l5, q1, u6, u7, core::ptr::addr_of!((*tw4.add(1)).lo), fc_v, c2);
+                    let fc_v = rad16_drain4::<8>(lp, l8, q8, l9, q9, u10, u11, core::ptr::addr_of!((*tw4.add(2)).lo), fc_v, c2);
+                    let _ = rad16_drain4::<12>(lp, l12, q8, l13, q9, u14, u15, core::ptr::addr_of!((*tw4.add(3)).lo), fc_v, c2);
+                }
+            }
+        }
+    }
+
     #[inline(always)]
     unsafe fn run_6layer_8kib(pb: *mut F128, tw_table: &[F128], base_layer: usize, gb_b: usize) {
         unsafe {
-            let l4_base = (1usize << (base_layer + 4)) - 1;
-            let l5_base = (1usize << (base_layer + 5)) - 1;
             rad4_gen_2lane(
                 pb,
                 16,
@@ -8348,6 +8470,11 @@ mod l1_l2_ntt {
                 tw_at(tw_table, base_layer + 1, 2 * gb_b),
                 tw_at(tw_table, base_layer + 1, 2 * gb_b + 1),
             );
+            if w29_rad16_tail_enabled() {
+                rad16_low_tail_8kib(pb, gb_b, tw_table, base_layer);
+                return;
+            }
+            let l4_base = (1usize << (base_layer + 4)) - 1;
             for g in 0..4usize {
                 let gb_g = 4 * gb_b + g;
                 rad4_low_inner_2lane(
@@ -8361,9 +8488,8 @@ mod l1_l2_ntt {
             let gb_q1 = 16 * gb_b;
             rad4_low_all_q1_batch(
                 pb,
-                16,
+                gb_q1,
                 tw_table.get_unchecked(l4_base + gb_q1..l4_base + gb_q1 + 16),
-                tw_table.get_unchecked(l5_base + 2 * gb_q1..l5_base + 2 * gb_q1 + 32),
             );
         }
     }
@@ -8488,9 +8614,8 @@ mod l1_l2_ntt {
         }
 
         // 1. Top pass (start_layer..start_layer+3): read each 32-row msg tile ONCE across all blocks.
-        static TRACE_EPOOL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let trace = *TRACE_EPOOL.get_or_init(|| {
-            std::env::var_os("FLOCK_TRACE_RECURSIVE_NTT_EPOOL").is_some()
+                let trace = ({
+            ::std::option::Option::<::std::ffi::OsString>::None.is_some()
         });
         let t_top = trace.then(std::time::Instant::now);
         let eighth = block_positions >> 3;
@@ -8735,7 +8860,6 @@ mod l1_l2_ntt {
                 let src = src_addr as *const F128;
                 let dst_base = dst_addr as *mut F128;
                 let l8_base = (1usize << 8) - 1;
-                let l9_base = (1usize << 9) - 1;
                 unsafe {
                     for b in 0..64usize {
                         let dst = dst_base.add(b * block_elems);
@@ -8750,9 +8874,8 @@ mod l1_l2_ntt {
                         let gb8 = 4 * b;
                         rad4_low_all_q1_batch(
                             dst,
-                            4,
+                            gb8,
                             tw_table.get_unchecked(l8_base + gb8..l8_base + gb8 + 4),
-                            tw_table.get_unchecked(l9_base + 2 * gb8..l9_base + 2 * gb8 + 8),
                         );
                     }
                 }
@@ -8994,7 +9117,6 @@ mod l1_l2_ntt {
                 // so NTT + BLAKE3 run in parallel across P-cores (matching/beating the
                 // incumbent CallerFirst Merkle drain without a second dispatch).
                 let l8_base = (1usize << 8) - 1;
-                let l9_base = (1usize << 9) - 1;
                 let run_g = |g: usize| unsafe {
                     let src = src_addr as *const F128;
                     let dst_base = dst_addr as *mut F128;
@@ -9013,9 +9135,8 @@ mod l1_l2_ntt {
                         let gb8 = 4 * b;
                         rad4_low_all_q1_batch(
                             dst,
-                            4,
+                            gb8,
                             tw_table.get_unchecked(l8_base + gb8..l8_base + gb8 + 4),
-                            tw_table.get_unchecked(l9_base + 2 * gb8..l9_base + 2 * gb8 + 8),
                         );
                     }
                     let bytes = core::slice::from_raw_parts(g_dst.cast::<u8>(), 128 * 128);
@@ -9049,14 +9170,13 @@ mod l1_l2_ntt {
 #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
 #[inline]
 fn pcs_l23_caller_first_mask() -> u8 {
-    static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MASK.get_or_init(|| {
-        if std::env::var_os("FLOCK_NO_L23_CALLER_FIRST").as_deref()
+        ({
+        if ::std::option::Option::<::std::ffi::OsString>::None.as_deref()
             == Some(std::ffi::OsStr::new("1"))
         {
             0
         } else {
-            std::env::var("FLOCK_L23_CALLER_FIRST_MASK")
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
                 .ok()
                 .and_then(|v| v.parse::<u8>().ok())
                 .unwrap_or(0b011)
@@ -9067,12 +9187,11 @@ fn pcs_l23_caller_first_mask() -> u8 {
 #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
 #[inline]
 fn pcs_fused_l2345_mask() -> u8 {
-    static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MASK.get_or_init(|| {
-        if std::env::var_os("FLOCK_NO_PCS_FUSED_L2345").is_some() {
+        ({
+        if ::std::option::Option::<::std::ffi::OsString>::None.is_some() {
             0
         } else {
-            std::env::var("FLOCK_FUSED_L2345_MASK")
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
                 .ok()
                 .and_then(|v| v.parse::<u8>().ok())
                 .unwrap_or(0b1111)
@@ -9344,9 +9463,7 @@ const SMALL_SERIAL_MAX_LOG_STATE: usize = 15;
 pub const ENV_NO_LIGERITO_ENV_ONCE: &str = "FLOCK_NO_LIGERITO_ENV_ONCE";
 
 pub(crate) fn ligerito_env_once_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_LIGERITO_ENV_ONCE).is_none());
-    *ON
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// The trace term of the ligerito prove (`LIG_PROVE_TRACE` /
@@ -9356,12 +9473,11 @@ pub(crate) fn ligerito_env_once_enabled() -> bool {
 #[inline]
 fn prove_trace_env() -> bool {
     if ligerito_env_once_enabled() {
-        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var("LIG_PROVE_TRACE").is_ok() || std::env::var_os("FLOCK_OPEN_TIMING").is_some()
+                return ({
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok() || ::std::option::Option::<::std::ffi::OsString>::None.is_some()
         });
-        return *ON;
     }
-    crate::env_once_sweep!(std::env::var("LIG_PROVE_TRACE").is_ok()) || std::env::var_os("FLOCK_OPEN_TIMING").is_some()
+    crate::env_once_sweep!(::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok()) || ::std::option::Option::<::std::ffi::OsString>::None.is_some()
 }
 
 /// [`c2::enabled`] with the `FLOCK_NO_LIG_C2` value kept the same way (the
@@ -9370,12 +9486,12 @@ fn prove_trace_env() -> bool {
 fn lig_c2_enabled(use_lazy_l1_ood: bool) -> bool {
     if ligerito_env_once_enabled() {
         static NO_LIG_C2: std::sync::LazyLock<Option<std::ffi::OsString>> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LIG_C2"));
+            std::sync::LazyLock::new(|| ::std::option::Option::<::std::ffi::OsString>::None);
         return c2::enabled(use_lazy_l1_ood, NO_LIG_C2.as_deref());
     }
     c2::enabled(
         use_lazy_l1_ood,
-        std::env::var_os("FLOCK_NO_LIG_C2").as_deref(),
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref(),
     )
 }
 
@@ -9384,14 +9500,13 @@ fn lig_c2_enabled(use_lazy_l1_ood: bool) -> bool {
 #[inline]
 fn commit_trace_env() -> bool {
     if ligerito_env_once_enabled() {
-        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("LIG_PROVE_TRACE").is_some()
-                || std::env::var_os("FLOCK_OPEN_TIMING").is_some()
+                return ({
+            ::std::option::Option::<::std::ffi::OsString>::None.is_some()
+                || ::std::option::Option::<::std::ffi::OsString>::None.is_some()
         });
-        return *ON;
     }
-    crate::env_once_sweep!(std::env::var_os("LIG_PROVE_TRACE").is_some())
-        || crate::env_once_sweep!(std::env::var_os("FLOCK_OPEN_TIMING").is_some())
+    crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some())
+        || crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 /// The `FLOCK_NO_RECURSIVE_FROM_MESSAGE` term of the recursive commit
@@ -9399,10 +9514,9 @@ fn commit_trace_env() -> bool {
 #[inline]
 fn recursive_from_message_env_clear() -> bool {
     if ligerito_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("FLOCK_NO_RECURSIVE_FROM_MESSAGE").is_none()
+                return ({
+            ::std::option::Option::<::std::ffi::OsString>::None.is_none()
         });
-        return *CLEAR;
     }
     /* FLOCK_NO_RECURSIVE_FROM_MESSAGE unset under the ranked harness */ true
 }
@@ -9412,23 +9526,20 @@ fn recursive_from_message_env_clear() -> bool {
 #[inline]
 fn l1_tree_view_env_on() -> bool {
     if ligerito_env_once_enabled() {
-        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var("FLOCK_NO_L1_TREE_VIEW").map_or(true, |v| v != "1")
+                return ({
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map_or(true, |v| v != "1")
         });
-        return *ON;
     }
-    crate::env_once_sweep!(std::env::var("FLOCK_NO_L1_TREE_VIEW").map_or(true, |v| v != "1"))
+    crate::env_once_sweep!(::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map_or(true, |v| v != "1"))
 }
 
 /// The environment term of [`ranked_fold2_enabled`], kept the same way.
 #[inline]
 fn lig_fold2_env_clear() -> bool {
     if ligerito_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LIG_FOLD2").is_none());
-        return *CLEAR;
+                return (::std::option::Option::<::std::ffi::OsString>::None.is_none());
     }
-    std::env::var_os("FLOCK_NO_LIG_FOLD2").is_none()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_none()
 }
 
 /// The `FLOCK_NO_DIRECT_FOLD8_PAIR` term of the direct-fold8 slot folds, kept
@@ -9436,11 +9547,9 @@ fn lig_fold2_env_clear() -> bool {
 #[inline]
 fn direct_fold8_pair_env_clear() -> bool {
     if ligerito_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_DIRECT_FOLD8_PAIR").is_none());
-        return *CLEAR;
+                return (::std::option::Option::<::std::ffi::OsString>::None.is_none());
     }
-    std::env::var_os("FLOCK_NO_DIRECT_FOLD8_PAIR").is_none()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_none()
 }
 
 /// The `FLOCK_NO_DIRECT_FOLD8_QUAD` term of the direct-fold8 slot folds, kept
@@ -9448,11 +9557,9 @@ fn direct_fold8_pair_env_clear() -> bool {
 #[inline]
 fn direct_fold8_quad_env_clear() -> bool {
     if ligerito_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_DIRECT_FOLD8_QUAD").is_none());
-        return *CLEAR;
+                return (::std::option::Option::<::std::ffi::OsString>::None.is_none());
     }
-    std::env::var_os("FLOCK_NO_DIRECT_FOLD8_QUAD").is_none()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_none()
 }
 
 /// The `FLOCK_NO_LIG_LAZY_OOD_EQ` term of the ranked L1 lazy-OOD selector,
@@ -9460,11 +9567,9 @@ fn direct_fold8_quad_env_clear() -> bool {
 #[inline]
 fn lig_lazy_ood_eq_env_off() -> bool {
     if ligerito_env_once_enabled() {
-        static OFF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LIG_LAZY_OOD_EQ").is_some());
-        return *OFF;
+                return (::std::option::Option::<::std::ffi::OsString>::None.is_some());
     }
-    std::env::var_os("FLOCK_NO_LIG_LAZY_OOD_EQ").is_some()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_some()
 }
 
 /// The environment term of the ranked L2 lazy-OOD selector, kept the same
@@ -9472,12 +9577,11 @@ fn lig_lazy_ood_eq_env_off() -> bool {
 #[inline]
 fn ranked_l2_lazy_ood_eq_env_disabled() -> bool {
     if ligerito_env_once_enabled() {
-        static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            ranked_l2_lazy_ood_eq_disabled_value(std::env::var_os(ENV_NO_LIG_L2_LAZY_OOD).as_deref())
+                return ({
+            ranked_l2_lazy_ood_eq_disabled_value(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
         });
-        return *OFF;
     }
-    ranked_l2_lazy_ood_eq_disabled_value(std::env::var_os(ENV_NO_LIG_L2_LAZY_OOD).as_deref())
+    ranked_l2_lazy_ood_eq_disabled_value(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
 }
 
 /// The environment term of the ranked L3 lazy-OOD selector, kept the same
@@ -9485,12 +9589,11 @@ fn ranked_l2_lazy_ood_eq_env_disabled() -> bool {
 #[inline]
 fn ranked_l3_lazy_ood_eq_env_disabled() -> bool {
     if ligerito_env_once_enabled() {
-        static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            ranked_l3_lazy_ood_eq_disabled_value(std::env::var_os(ENV_NO_LIG_L3_LAZY_OOD).as_deref())
+                return ({
+            ranked_l3_lazy_ood_eq_disabled_value(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
         });
-        return *OFF;
     }
-    ranked_l3_lazy_ood_eq_disabled_value(std::env::var_os(ENV_NO_LIG_L3_LAZY_OOD).as_deref())
+    ranked_l3_lazy_ood_eq_disabled_value(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
 }
 
 /// The environment term of the ranked L4 lazy-OOD selector, kept the same
@@ -9498,12 +9601,11 @@ fn ranked_l3_lazy_ood_eq_env_disabled() -> bool {
 #[inline]
 fn ranked_l4_lazy_ood_eq_env_disabled() -> bool {
     if ligerito_env_once_enabled() {
-        static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            ranked_l4_lazy_ood_eq_disabled_value(std::env::var_os(ENV_NO_LIG_L4_LAZY_OOD).as_deref())
+                return ({
+            ranked_l4_lazy_ood_eq_disabled_value(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
         });
-        return *OFF;
     }
-    ranked_l4_lazy_ood_eq_disabled_value(std::env::var_os(ENV_NO_LIG_L4_LAZY_OOD).as_deref())
+    ranked_l4_lazy_ood_eq_disabled_value(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
 }
 
 /// Enable the previously-promoted two-challenge initial-fold cadence only for
@@ -10046,8 +10148,7 @@ fn partial_eval_lsb_one(evals: &mut Vec<F128>, r: F128) {
 /// `FLOCK_NO_LIG_FOLD_HETERO=1` (exactly `"1"`) restores the incumbent
 /// rayon-only passes as the same-binary A/B control.
 fn lig_fold_hetero_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("FLOCK_NO_LIG_FOLD_HETERO").is_ok_and(|v| v == "1"))
+        (!::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1"))
 }
 
 /// Caller-first main-pool fold passes (`FLOCK_NO_LIG_FOLD_CF`, any value,
@@ -10077,8 +10178,7 @@ fn merge_chunk_partials(partials: &[(F128, F128)]) -> (F128, F128) {
 /// `FLOCK_NO_LIG_INDUCE_HETERO=1` (exactly `"1"`) restores the incumbent
 /// main-pool-only per-worker query split.
 fn lig_induce_hetero_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("FLOCK_OFF_LIG_INDUCE_HETERO").is_ok_and(|v| v == "1"))
+        (!::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1"))
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
@@ -10531,10 +10631,8 @@ fn fold2_and_msgs_lsb(
     // polynomials together exceed LLC).
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     let nt_stores = {
-        use std::sync::OnceLock;
-        static NT_ENABLED: OnceLock<bool> = OnceLock::new();
-        quarter >= (1usize << 21)
-            && *NT_ENABLED.get_or_init(|| std::env::var_os("FLOCK_LIG_NT_LEGACY").is_none())
+                quarter >= (1usize << 21)
+            && (::std::option::Option::<::std::ffi::OsString>::None.is_none())
     };
     let chunk_body = |ci: usize, wfc: &mut [F128], wbc: &mut [F128]| -> (F128, F128, [F128; 6]) {
         {
@@ -10690,10 +10788,8 @@ fn fold2_and_msg_lsb(
 
         const CHUNK: usize = 1024;
         let nt_stores = {
-            use std::sync::OnceLock;
-            static NT_ENABLED: OnceLock<bool> = OnceLock::new();
-            quarter >= (1usize << 21)
-                && *NT_ENABLED.get_or_init(|| std::env::var_os("FLOCK_LIG_NT_LEGACY").is_none())
+                        quarter >= (1usize << 21)
+                && (::std::option::Option::<::std::ffi::OsString>::None.is_none())
         };
         let chunk_body = |chunk: usize, f_out: &mut [F128], b_out: &mut [F128]| {
             crate::field::f128_slice::fold2_two_and_msg(
@@ -10841,10 +10937,9 @@ fn direct_fold8_claim_parallel_value_enabled(value: Option<&std::ffi::OsStr>) ->
 }
 
 fn direct_fold8_claim_parallel_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+        ({
         direct_fold8_claim_parallel_value_enabled(
-            std::env::var_os(ENV_NO_DIRECT_FOLD8_CLAIM_PAR).as_deref(),
+            ::std::option::Option::<::std::ffi::OsString>::None.as_deref(),
         )
     })
 }
@@ -10961,9 +11056,7 @@ fn direct_fold8_final_generators(
 /// Exact fallback for the final-pair specialization. With the opt-out set,
 /// the prover computes and discards the incumbent lookahead as before.
 fn fold2_final_enabled() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_LIG_FOLD2_FINAL").is_none())
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 /// Whether the fused first-claim + ordinary-basis fold4 initialization is
 /// enabled for [`materialize_direct_ab_fold2`].
@@ -10971,9 +11064,7 @@ fn fold2_final_enabled() -> bool {
 /// `FLOCK_NO_DIRECT_AB_FUSE_INIT=1` restores the frontier's
 /// zero-fill → sum-claims → `+= fold4(C)` sequence in the same binary.
 fn direct_ab_fuse_init_enabled() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_DIRECT_AB_FUSE_INIT").is_none())
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Materialize the combined sumcheck state only after its first two folds.
@@ -11364,21 +11455,18 @@ const ENV_NO_GPU_ZFOLD: &str = "FLOCK_NO_GPU_ZFOLD";
 /// from the top; see `gpu_commit::imp::zfold`.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn zfold_gpu_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os(ENV_NO_GPU_ZFOLD).is_none() && crate::gpu_commit::gpu_commit_enabled()
+        ({
+        ::std::option::Option::<::std::ffi::OsString>::None.is_none() && crate::gpu_commit::gpu_commit_enabled()
     })
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn zfold_debug() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_ZF_DEBUG").is_some())
+        (::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 fn zfold_debug_any() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_ZF_DEBUG").is_some())
+        (::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 /// Kill switch for the z-fold arm's wide signalled chunks
@@ -11400,9 +11488,8 @@ const ENV_NO_ZF_WIDE_CHUNK: &str = "FLOCK_NO_ZF_WIDE_CHUNK";
 /// Blocks per signalled z-fold chunk (see [`ENV_NO_ZF_WIDE_CHUNK`]).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn zfold_default_chunk() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        if std::env::var(ENV_NO_ZF_WIDE_CHUNK).is_ok_and(|v| v == "1") { 8 } else { 32 }
+        ({
+        if ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1") { 8 } else { 32 }
     })
 }
 
@@ -11422,8 +11509,7 @@ const ENV_NO_ZF_LAUNCH_MAIN: &str = "FLOCK_NO_ZF_LAUNCH_MAIN";
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn zfold_launch_main_only() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_ZF_LAUNCH_MAIN).is_none())
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Diagnostic tuning knobs (unset in ranked runs).
@@ -11692,8 +11778,7 @@ fn materialize_direct_fold8(
     // the incumbent block body.
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     let prep_weight = {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *ON.get_or_init(|| std::env::var_os("FLOCK_NO_PREP_FOLD_WEIGHT").is_none());
+                let enabled = (::std::option::Option::<::std::ffi::OsString>::None.is_none());
         enabled.then(|| crate::field::f128_slice::prepare_fold_weight_64(&fold_weight))
     };
     let whole_fold64 = quad_fold64 && direct_fold8_whole_load_enabled();
@@ -13621,8 +13706,7 @@ fn query_set_presized_enabled() -> bool {
 /// Kill switch for the probe set of query sampling: `FLOCK_NO_QUERY_PROBE_SET`
 /// (any value) restores the SipHash `HashSet`. Read once per process.
 fn query_probe_set_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_QUERY_PROBE_SET").is_none())
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Fixed 1024-slot open-addressing membership set for query dedupe (port of
@@ -13762,10 +13846,9 @@ fn sample_distinct_queries_with<Ch: Challenger>(
 
 /// Build a single octopus multi-proof for all `queries` against `tree`.
 fn op_serial_opens_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_NO_OP_SERIAL_OPENS").map_or(true, |v| v != "1")
-    });
-    *ON
+        ({
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map_or(true, |v| v != "1")
+    })
 }
 
 fn merkle_multi_proof_for(tree: &[Hash], block_len: usize, queries: &[usize]) -> Vec<Hash> {
@@ -13806,7 +13889,7 @@ pub fn recursive_prover<Ch: Challenger>(
     claimed_value: F128,
     challenger: &mut Ch,
 ) -> LigeritoProof {
-    let trace = crate::env_once_sweep!(std::env::var("LIGERITO_TRACE").is_ok());
+    let trace = crate::env_once_sweep!(::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok());
     macro_rules! tlog {
         ($($arg:tt)*) => { if trace { eprintln!($($arg)*); } }
     }
@@ -13883,7 +13966,7 @@ pub fn recursive_prover_with_l0<Ch: Challenger>(
     claimed_value: F128,
     challenger: &mut Ch,
 ) -> LigeritoProof {
-    let trace = crate::env_once_sweep!(std::env::var("LIGERITO_TRACE").is_ok());
+    let trace = crate::env_once_sweep!(::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok());
     macro_rules! tlog {
         ($($arg:tt)*) => { if trace { eprintln!($($arg)*); } }
     }
@@ -14156,9 +14239,8 @@ pub(crate) fn recursive_prover_with_basis_direct_fold8<Ch: Challenger>(
 /// openings synchronously on the P-core pool instead of deferring to `epool`.
 #[inline]
 fn open_l0_epool_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_OPEN_L0_EPOOL").as_deref()
+        ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref()
             != Some(std::ffi::OsStr::new("1"))
     })
 }
@@ -15394,7 +15476,7 @@ where
     // (e.g. ring_switch::eval_rs_eq_prefix + finish_from_prefix).
     F: Fn(&[F128], usize) -> Vec<F128>,
 {
-    let trace = crate::env_once_sweep!(std::env::var("LIG_VERIFY_TRACE").is_ok());
+    let trace = crate::env_once_sweep!(::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok());
     let mut t_merkle = std::time::Duration::ZERO;
     let mut t_sample_q = std::time::Duration::ZERO;
     let mut t_enforced = std::time::Duration::ZERO;

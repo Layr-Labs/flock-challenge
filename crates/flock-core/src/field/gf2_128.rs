@@ -72,8 +72,7 @@ impl F128 {
     /// Zero remains zero. The process-cached rollback retains the original
     /// Fermat loop for same-binary comparisons on every target.
     pub fn inv(self) -> Self {
-        static CHAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*CHAIN.get_or_init(|| std::env::var_os("FLOCK_NO_F128_INV_CHAIN").is_none()) {
+                if !(::std::option::Option::<::std::ffi::OsString>::None.is_none()) {
             return self.inv_fermat();
         }
         self.inv_addition_chain()

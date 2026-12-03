@@ -36,6 +36,11 @@ fn blake3_hybrid_opt_enabled() -> bool {
     true
 }
 
+#[inline]
+fn w29_merkle_compact_enabled() -> bool {
+        (::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1")))
+}
+
 /// Hash as many complete groups of 1 KiB leaves as fit in `out`.
 ///
 /// With hybrid NEON+scalar enabled (default), processes 10 leaves per iteration
@@ -126,12 +131,13 @@ unsafe fn rotate7(x: uint32x4_t) -> uint32x4_t {
 #[inline(always)]
 unsafe fn transpose4(vecs: &mut [uint32x4_t; 4]) {
     unsafe {
-        let rows01 = vtrnq_u32(vecs[0], vecs[1]);
-        let rows23 = vtrnq_u32(vecs[2], vecs[3]);
-        vecs[0] = vcombine_u32(vget_low_u32(rows01.0), vget_low_u32(rows23.0));
-        vecs[1] = vcombine_u32(vget_low_u32(rows01.1), vget_low_u32(rows23.1));
-        vecs[2] = vcombine_u32(vget_high_u32(rows01.0), vget_high_u32(rows23.0));
-        vecs[3] = vcombine_u32(vget_high_u32(rows01.1), vget_high_u32(rows23.1));
+        let (rows01, rows23) = (vtrnq_u32(vecs[0], vecs[1]), vtrnq_u32(vecs[2], vecs[3]));
+        let (r01a, r01b) = (vreinterpretq_u64_u32(rows01.0), vreinterpretq_u64_u32(rows01.1));
+        let (r23a, r23b) = (vreinterpretq_u64_u32(rows23.0), vreinterpretq_u64_u32(rows23.1));
+        vecs[0] = vreinterpretq_u32_u64(vzip1q_u64(r01a, r23a));
+        vecs[1] = vreinterpretq_u32_u64(vzip1q_u64(r01b, r23b));
+        vecs[2] = vreinterpretq_u32_u64(vzip2q_u64(r01a, r23a));
+        vecs[3] = vreinterpretq_u32_u64(vzip2q_u64(r01b, r23b));
     }
 }
 
@@ -977,9 +983,8 @@ unsafe fn pow_scan_reg_8n2s_u32(
 /// PoW kernel, falling back to `pow_scan_reg_8n2s_u32` / `pow_scan_reg_inner`.
 #[inline]
 fn grind_hybrid_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_GRIND_HYBRID").as_deref() != Some(std::ffi::OsStr::new("1"))
+        ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }
 
@@ -1652,6 +1657,48 @@ unsafe fn transpose_block4_strided(base: *const u8, stride: usize, out: &mut [ui
     }
 }
 
+#[inline(always)]
+unsafe fn transpose_block4_strided_uninit(base: *const u8, stride: usize, out: &mut [core::mem::MaybeUninit<uint32x4_t>; 16]) {
+    unsafe {
+        let dst = out.as_mut_ptr().cast::<uint32x4_t>();
+        for wv in 0..4 {
+            let off = wv * 16;
+            let mut rows = [
+                vreinterpretq_u32_u8(vld1q_u8(base.add(off))),
+                vreinterpretq_u32_u8(vld1q_u8(base.add(stride + off))),
+                vreinterpretq_u32_u8(vld1q_u8(base.add(2 * stride + off))),
+                vreinterpretq_u32_u8(vld1q_u8(base.add(3 * stride + off))),
+            ];
+            transpose4(&mut rows);
+            let p = dst.add(wv * 4);
+            for i in 0..4 { p.add(i).write(rows[i]); }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn hash_10_compact<const TWO_BLOCKS: bool>(
+    inp: *const u8, stride: usize, flags0: u32, flags1: u32, iv: [uint32x4_t; 8], out_ptr: *mut u8,
+) {
+    unsafe {
+        let mut m0 = [core::mem::MaybeUninit::<uint32x4_t>::uninit(); 16];
+        let mut m1 = [core::mem::MaybeUninit::<uint32x4_t>::uninit(); 16];
+        transpose_block4_strided_uninit(inp, stride, &mut m0);
+        transpose_block4_strided_uninit(inp.add(4 * stride), stride, &mut m1);
+        let (mut cv0, mut cv1, mut cva, mut cvb) = (iv, iv, IV, IV);
+        compress_8n_2s_block_opt(&mut cv0, &mut cv1, m0.as_ptr().cast(), m1.as_ptr().cast(), &mut cva, inp.add(8 * stride), &mut cvb, inp.add(9 * stride), flags0);
+        if TWO_BLOCKS {
+            transpose_block4_strided_uninit(inp.add(64), stride, &mut m0);
+            transpose_block4_strided_uninit(inp.add(4 * stride + 64), stride, &mut m1);
+            compress_8n_2s_block_opt(&mut cv0, &mut cv1, m0.as_ptr().cast(), m1.as_ptr().cast(), &mut cva, inp.add(8 * stride + 64), &mut cvb, inp.add(9 * stride + 64), flags1);
+        }
+        store_cv4_arr(&cv0, out_ptr);
+        store_cv4_arr(&cv1, out_ptr.add(4 * 32));
+        write_cv_scalar(&cva, out_ptr.add(8 * 32));
+        write_cv_scalar(&cvb, out_ptr.add(9 * 32));
+    }
+}
+
 /// Hash complete groups of sixteen contiguous 128-byte Merkle leaves: each
 /// leaf is one two-block BLAKE3 chunk (counter zero, `CHUNK_START` on block
 /// zero, `CHUNK_END` on block one, no `ROOT`), i.e. the same chaining value
@@ -1665,9 +1712,13 @@ pub(super) fn hash_complete_leaf128_groups(data: &[u8], out: &mut [[u8; 32]]) ->
     }
     if blake3_hybrid_enabled() {
         if blake3_hybrid_opt_enabled() {
-            return hash_leaf128_hybrid::<true>(data, out);
+            return if w29_merkle_compact_enabled() {
+                hash_leaf128_hybrid::<true, true>(data, out)
+            } else {
+                hash_leaf128_hybrid::<true, false>(data, out)
+            };
         }
-        return hash_leaf128_hybrid::<false>(data, out);
+        return hash_leaf128_hybrid::<false, false>(data, out);
     }
     let groups = out.len() / 16;
     if groups == 0 {
@@ -1774,9 +1825,13 @@ fn hash_complete_groups_flags(data: &[u8], out: &mut [[u8; 32]], flags: u32) -> 
     }
     if blake3_hybrid_enabled() {
         if blake3_hybrid_opt_enabled() {
-            return hash_block64_hybrid::<true>(data, out, flags);
+            return if w29_merkle_compact_enabled() {
+                hash_block64_hybrid::<true, true>(data, out, flags)
+            } else {
+                hash_block64_hybrid::<true, false>(data, out, flags)
+            };
         }
-        return hash_block64_hybrid::<false>(data, out, flags);
+        return hash_block64_hybrid::<false, false>(data, out, flags);
     }
     let groups = out.len() / 16;
     if groups == 0 {
@@ -2598,7 +2653,7 @@ fn hash_leaf1024_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]]) -> u
 }
 
 #[inline(never)]
-fn hash_leaf128_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]]) -> usize {
+fn hash_leaf128_hybrid<const OPT: bool, const COMPACT: bool>(data: &[u8], out: &mut [[u8; 32]]) -> usize {
     let n = out.len();
     let mut done = 0usize;
     unsafe {
@@ -2617,6 +2672,11 @@ fn hash_leaf128_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]]) -> us
         ];
         while done + 10 <= n {
             let inp = data.as_ptr().add(done * 128);
+            if OPT && COMPACT {
+                hash_10_compact::<true>(inp, 128, 1, 2, iv, out.as_mut_ptr().cast::<u8>().add(done * 32));
+                done += 10;
+                continue;
+            }
             let mut m0 = [zero; 16];
             let mut m1 = [zero; 16];
             transpose_block4_strided(inp, 128, &mut m0);
@@ -2726,7 +2786,7 @@ fn hash_leaf128_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]]) -> us
 }
 
 #[inline(never)]
-fn hash_block64_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]], flags: u32) -> usize {
+fn hash_block64_hybrid<const OPT: bool, const COMPACT: bool>(data: &[u8], out: &mut [[u8; 32]], flags: u32) -> usize {
     let n = out.len();
     let mut done = 0usize;
     unsafe {
@@ -2744,6 +2804,11 @@ fn hash_block64_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]], flags
         ];
         while done + 10 <= n {
             let inp = data.as_ptr().add(done * 64);
+            if OPT && COMPACT {
+                hash_10_compact::<false>(inp, 64, flags, 0, iv, out.as_mut_ptr().cast::<u8>().add(done * 32));
+                done += 10;
+                continue;
+            }
             let mut m0 = [zero; 16];
             let mut m1 = [zero; 16];
             transpose_parent4(inp, &mut m0);

@@ -39,9 +39,8 @@ pub fn build_eq(r: &[F128]) -> Vec<F128> {
     // factors. `FLOCK_NO_X1_EQ_OPT=1` restores the scalar/rayon doubling.
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     {
-        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if r.len() >= 3
-            && !*OFF.get_or_init(|| std::env::var_os("FLOCK_NO_X1_EQ_OPT").is_some())
+                if r.len() >= 3
+            && !(::std::option::Option::<::std::ffi::OsString>::None.is_some())
         {
             return crate::lincheck::build_eq_table_optimized(r);
         }
@@ -73,8 +72,7 @@ pub fn build_eq_scaled(r: &[F128], root: F128) -> Vec<F128> {
     // operations as the closure it replaces, so the table (root seed included)
     // is bit-identical. `FLOCK_NO_EQ_KERNEL_SKIP=1` restores the closure
     // doubling.
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let kernel = !*OFF.get_or_init(|| std::env::var_os("FLOCK_NO_EQ_KERNEL_SKIP").is_some());
+        let kernel = !(::std::option::Option::<::std::ffi::OsString>::None.is_some());
     const PAR_THRESHOLD: usize = 1 << 12;
     const PAR_CHUNK: usize = 1 << 8;
     for i in 0..n {

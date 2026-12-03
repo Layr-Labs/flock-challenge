@@ -299,8 +299,7 @@ fn build_eq_parallel(r: &[F128]) -> Vec<F128> {
     // kernel's `hi[x] = lo[x]·r_i`, `lo[x] = lo[x] + hi[x]` is the same pair
     // of field operations as the closure it replaces, so the table is
     // bit-identical. `FLOCK_NO_EQ_KERNEL_RS=1` restores the closure doubling.
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let kernel = !*OFF.get_or_init(|| std::env::var_os("FLOCK_NO_EQ_KERNEL_RS").is_some());
+        let kernel = !(::std::option::Option::<::std::ffi::OsString>::None.is_some());
     // Threshold below which rayon dispatch overhead beats the parallel work.
     const PAR_THRESHOLD: usize = 1 << 12;
     const PAR_CHUNK: usize = 1 << 8;
@@ -3526,18 +3525,15 @@ pub enum RsEqInd {
 /// Read once per process and outside every fold loop.
 #[inline]
 fn rs_fold8_par_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var("FLOCK_NO_OP_RS_PAR").map_or(true, |v| v != "1"));
-    *ON
+        (::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map_or(true, |v| v != "1"))
 }
 
 /// `FLOCK_NO_RS_FOLD8_DIRECT_STATE=1` restores the collect-then-scatter build
 /// of the direct-fold8 `a_state` / `w_state` factor tables.
 fn rs_fold8_direct_state_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_NO_RS_FOLD8_DIRECT_STATE").map_or(true, |v| v != "1")
-    });
-    *ON
+        ({
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).map_or(true, |v| v != "1")
+    })
 }
 
 fn rs_elide_dead_basis_enabled() -> bool {
@@ -3662,7 +3658,7 @@ pub fn prove<Ch: Challenger>(
     // So packed_witness.len() = 2^(x_outer.len() - 1). Enforce that.
     assert_eq!(l, 1 << (x_outer.len() - 1));
 
-    let trace = crate::env_once_sweep!(std::env::var("PCS_TRACE").is_ok());
+    let trace = crate::env_once_sweep!(::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok());
 
     challenger.observe_label(b"flock-ring-switch-v0");
 
@@ -3818,12 +3814,11 @@ pub fn prove_batched_padded_with_precomputed_elidable<Ch: Challenger>(
 #[inline]
 fn batched_open_trace_env() -> bool {
     if crate::pcs::ligerito::ligerito_env_once_enabled() {
-        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var("PCS_TRACE").is_ok() || std::env::var_os("FLOCK_OPEN_TIMING").is_some()
+                return ({
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok() || ::std::option::Option::<::std::ffi::OsString>::None.is_some()
         });
-        return *ON;
     }
-    crate::env_once_sweep!(std::env::var("PCS_TRACE").is_ok()) || std::env::var_os("FLOCK_OPEN_TIMING").is_some()
+    crate::env_once_sweep!(::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok()) || ::std::option::Option::<::std::ffi::OsString>::None.is_some()
 }
 
 /// The `FLOCK_NO_OPEN_DEFERRED_C` term of the deferred-C precondition, kept
@@ -3831,11 +3826,9 @@ fn batched_open_trace_env() -> bool {
 #[inline]
 fn open_deferred_c_env_clear() -> bool {
     if crate::pcs::ligerito::ligerito_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_DEFERRED_C").is_none());
-        return *CLEAR;
+                return (::std::option::Option::<::std::ffi::OsString>::None.is_none());
     }
-    std::env::var_os("FLOCK_NO_OPEN_DEFERRED_C").is_none()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_none()
 }
 
 /// Move optional canonical statistics into the proof beside unchanged

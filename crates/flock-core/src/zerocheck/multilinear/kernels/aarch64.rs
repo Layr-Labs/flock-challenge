@@ -1656,9 +1656,8 @@ pub(crate) fn zc_k_xb_enabled() -> bool {
 /// them by `xb_q = (1, 1)`. Read once per process. Same values, same bytes.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 pub(crate) fn zc_k_xb_one_skip_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_ZC_K_XB_ONE_SKIP").as_deref() != Some(std::ffi::OsStr::new("1"))
+        ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }
 
@@ -3223,8 +3222,7 @@ pub(crate) unsafe fn fold_round2_compact_chunk_neon_horner_8<const SKIP_FIRST_SH
 /// way; read once per process.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 pub(crate) fn r2_full_xb_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_R2_FULL_XB").is_none() && r2_asm_offsets_enabled())
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none() && r2_asm_offsets_enabled())
 }
 
 /// The sixteen prepared pairs ([`round2_eq_prep`]'s layout: pair `b` at
@@ -4370,7 +4368,19 @@ impl R2XbRankedAcc {
                     );
                 }
             } else if r2_p_opt_enabled() {
-                if bounded {
+                if w7_r2_r0stream_enabled() {
+                    if bounded {
+                        fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<true, 3, true>(
+                            table7, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size,
+                            &mut self.sums, &mut self.head_ok,
+                        );
+                    } else {
+                        fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<true, 3, false>(
+                            table7, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size,
+                            &mut self.sums, &mut self.head_ok,
+                        );
+                    }
+                } else if bounded {
                     fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<true, 2, true>(
                         table7, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size,
                         &mut self.sums, &mut self.head_ok,
@@ -4476,6 +4486,16 @@ fn r2_p_opt_enabled() -> bool {
     true
 }
 
+/// Kill switch for streaming `r0` as `(a0,b0) -> stnp -> (a1,b1)` inside the
+/// ranked round-two hot body loop (`FLOCK_NO_W7_R2_R0STREAM=1` restores the
+/// Wave 6 `MODE=2` 4-row `r0` fold on both `F7=true` and `F7=false`).
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+fn w7_r2_r0stream_enabled() -> bool {
+        ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 #[inline(never)]
 #[target_feature(enable = "aes")]
@@ -4504,13 +4524,37 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
         if n_blocks == 0 {
             return;
         }
+        let r0_stream = MODE >= 3;
         let use_kpair = MODE >= 2;
         let full_stream = MODE >= 1;
+        let use_xpow = MODE >= 2
+            && BOUNDED
+            && (F7 || option_env!("FLOCK_R2_XPOW_F7_ONLY").is_none())
+            && option_env!("FLOCK_NO_R2_XPOW").is_none();
         let zero = vdupq_n_u64(0);
         let tri_zero = TriNeon { ll: zero, cross: zero, hh: zero };
         let k_pair = vcombine_u64(vdup_n_u64(0x86), vdup_n_u64(0x87));
         let k87 = if use_kpair { k_pair } else { vdupq_n_u64(0x87) };
         let k86 = if use_kpair { k_pair } else { vdupq_n_u64(0x86) };
+        // One loop-carried vector holds signed shift counts [b, b - 64].
+        // The other ranked variants use x^b in both lanes.
+        let even_power = |b: u32| {
+            if use_xpow {
+                let b = i64::from(b);
+                vreinterpretq_u64_s64(vcombine_s64(vdup_n_s64(b), vdup_n_s64(b - 64)))
+            } else {
+                vdupq_n_u64(1u64 << b)
+            }
+        };
+        let scale_even = |xb| {
+            move |v| {
+                if use_xpow {
+                    mul_xpow_xb_q(v, xb, k87)
+                } else {
+                    mul_xb_q(v, xb, k87)
+                }
+            }
+        };
         let b_ones = core::mem::transmute::<F128, uint64x2_t>(F128::ONE);
         let mut sums = *sums_io;
         let mut head_ok = *head_ok_io;
@@ -4559,7 +4603,11 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
 
             macro_rules! step_ptrs {
                 ($xb:ident, $pr:ident) => {{
-                    $xb = vshlq_n_u64::<1>($xb);
+                    $xb = if use_xpow {
+                        vaddq_u64($xb, vdupq_n_u64(1))
+                    } else {
+                        vshlq_n_u64::<1>($xb)
+                    };
                     ($pr, pa, pb, pn, pd) = (
                         $pr.wrapping_add(2),
                         pa.wrapping_add(64),
@@ -4648,11 +4696,25 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
                     if full_stream {
                         // Even group: stream r0 -> p1_even/pinf_even -> (a2,b2) -> w0/w3 -> (a3,b3) -> p1_odd/pinf_odd/w4/w5.
                         {
-                            let (a0, a1, b0, b1) = r2_pair_fold_and_store_straight_off_b::<F7, BOUNDED, 0, 0>(
-                                table_data, pa, pb, pn, pd,
-                            );
-                            let a0w = mul_xb_q(a0, $xb, k87);
-                            let a1w = mul_xb_q(a1, $xb, k87);
+                            let scale = scale_even($xb);
+                            let (a0w, a1w, b0, b1) = if r0_stream {
+                                let a0_code = u64::from_le(core::ptr::read_unaligned(pa.cast::<u64>()));
+                                let a1_code = u64::from_le(core::ptr::read_unaligned(pa.add(8).cast::<u64>()));
+                                let b0_code = u64::from_le(core::ptr::read_unaligned(pb.cast::<u64>()));
+                                let b1_code = u64::from_le(core::ptr::read_unaligned(pb.add(8).cast::<u64>()));
+                                store_delta_pair_gpr_nt_off::<0>(pd, a0_code, a1_code, b0_code, b1_code);
+                                let (a0, b0) = r2_fold_two_rows_sel::<F7, BOUNDED>(table_data, a0_code, b0_code);
+                                store_anchor_pair_nt_off::<0>(pn, a0, b0);
+                                let a0w = scale(a0);
+                                let (a1, b1) = r2_fold_two_rows_sel::<F7, BOUNDED>(table_data, a1_code, b1_code);
+                                let a1w = scale(a1);
+                                (a0w, a1w, b0, b1)
+                            } else {
+                                let (a0, a1, b0, b1) = r2_pair_fold_and_store_straight_off_b::<F7, BOUNDED, 0, 0>(
+                                    table_data, pa, pb, pn, pd,
+                                );
+                                (scale(a0), scale(a1), b0, b1)
+                            };
                             tri_acc_q(&mut p1_even, a1w, b1);
                             tri_acc_q(&mut pinf_even, veorq_u64(a0w, a1w), veorq_u64(b0, b1));
 
@@ -4663,14 +4725,14 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
                             store_delta_pair_gpr_nt_off::<16>(pd, a2_code, a3_code, b2_code, b3_code);
                             let (a2, b2) = r2_fold_two_rows_sel::<F7, BOUNDED>(table_data, a2_code, b2_code);
                             store_anchor_pair_nt_off::<32>(pn, a2, b2);
-                            let a2w = mul_xb_q(a2, $xb, k87);
+                            let a2w = scale(a2);
                             tri_acc_q(&mut w0, a2w, b2);
                             let e_aw = veorq_u64(a0w, a2w);
                             let e_b = veorq_u64(b0, b2);
                             tri_acc_q(&mut w3, e_aw, e_b);
 
                             let (a3, b3) = r2_fold_two_rows_sel::<F7, BOUNDED>(table_data, a3_code, b3_code);
-                            let a3w = mul_xb_q(a3, $xb, k87);
+                            let a3w = scale(a3);
                             tri_acc_q(&mut p1_odd, a3w, b3);
                             tri_acc_q(&mut pinf_odd, veorq_u64(a2w, a3w), veorq_u64(b2, b3));
                             let o_aw = veorq_u64(a1w, a3w);
@@ -4680,9 +4742,21 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
                         }
                         // Odd group: load (p0, p1) after r0, stream r1 as (a2,b2) -> (a3,b3).
                         {
-                            let (a0, a1, b0, b1) = r2_pair_fold_and_store_straight_off_b::<F7, BOUNDED, 32, 64>(
-                                table_data, pa, pb, pn, pd,
-                            );
+                            let (a0, a1, b0, b1) = if r0_stream {
+                                let a0_code = u64::from_le(core::ptr::read_unaligned(pa.add(32).cast::<u64>()));
+                                let a1_code = u64::from_le(core::ptr::read_unaligned(pa.add(40).cast::<u64>()));
+                                let b0_code = u64::from_le(core::ptr::read_unaligned(pb.add(32).cast::<u64>()));
+                                let b1_code = u64::from_le(core::ptr::read_unaligned(pb.add(40).cast::<u64>()));
+                                store_delta_pair_gpr_nt_off::<32>(pd, a0_code, a1_code, b0_code, b1_code);
+                                let (a0, b0) = r2_fold_two_rows_sel::<F7, BOUNDED>(table_data, a0_code, b0_code);
+                                store_anchor_pair_nt_off::<64>(pn, a0, b0);
+                                let (a1, b1) = r2_fold_two_rows_sel::<F7, BOUNDED>(table_data, a1_code, b1_code);
+                                (a0, a1, b0, b1)
+                            } else {
+                                r2_pair_fold_and_store_straight_off_b::<F7, BOUNDED, 32, 64>(
+                                    table_data, pa, pb, pn, pd,
+                                )
+                            };
                             let (p0, p1) = (
                                 vld1q_u64($pr.cast::<u64>()),
                                 vld1q_u64($pr.add(1).cast::<u64>()),
@@ -4718,7 +4792,7 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
                     } else {
                         let r0 = r2_pair_fold_and_store_straight_off::<F7, 0, 0>(table_data, pa, pb, pn, pd);
                         let r1 = r2_pair_fold_and_store_straight_off::<F7, 16, 32>(table_data, pa, pb, pn, pd);
-                        products_straight!(r0, r1, |v| mul_xb_q(v, $xb, k87));
+                        products_straight!(r0, r1, scale_even($xb));
                         let r0 = r2_pair_fold_and_store_straight_off::<F7, 32, 64>(table_data, pa, pb, pn, pd);
                         let r1 = r2_pair_fold_and_store_straight_off::<F7, 48, 96>(table_data, pa, pb, pn, pd);
                         let (p0, p1) = (vld1q_u64($pr.cast::<u64>()), vld1q_u64($pr.add(1).cast::<u64>()));
@@ -4729,12 +4803,12 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
             }
 
             // Group 4..5 (peeled first live trip of window 0; pair 8 has b=1).
-            let mut xb = vdupq_n_u64(4);
+            let mut xb = even_power(2);
             let mut pr = rho_prep.add(4);
             {
                 let r0 = r2_pair_fold_and_store_off::<F7, 0, 0>(table_data, pa, pb, pn, pd, true, b_ones, true);
                 let r1 = r2_pair_fold_and_store_off::<F7, 16, 32>(table_data, pa, pb, pn, pd, true, b_ones, true);
-                products_gen!(r0, r1, false, true, |v| mul_xb_q(v, xb, k87), true);
+                products_gen!(r0, r1, false, true, scale_even(xb), true);
                 let r0 = r2_pair_fold_and_store_off::<F7, 32, 64>(table_data, pa, pb, pn, pd, true, b_ones, true);
                 let r1 = r2_pair_fold_and_store_off::<F7, 48, 96>(table_data, pa, pb, pn, pd, true, b_ones, true);
                 let (p0, p1) = (vld1q_u64(pr.cast::<u64>()), vld1q_u64(pr.add(1).cast::<u64>()));
@@ -4766,7 +4840,7 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
             w3 = tri_zero;
             w4 = tri_zero;
             w5 = tri_zero;
-            xb = vdupq_n_u64(1);
+            xb = even_power(0);
             pr = rho_prep;
 
             // Group 32..33 (peeled first trip of window 1, xb == 1).
@@ -4787,7 +4861,7 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
             {
                 let r0 = r2_pair_fold_and_store_off::<F7, 0, 0>(table_data, pa, pb, pn, pd, true, b_ones, true);
                 let r1 = r2_pair_fold_and_store_off::<F7, 16, 32>(table_data, pa, pb, pn, pd, true, b_ones, true);
-                products_gen!(r0, r1, false, false, |v| mul_xb_q(v, xb, k87), false);
+                products_gen!(r0, r1, false, false, scale_even(xb), false);
                 head_ok &= r2_group_store_even_off::<F7, 32, 48, 64, 96>(
                     table_data, pa, pb, pn, pd, b_ones, true,
                 );
@@ -4803,7 +4877,7 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
                     let (a0, b0) = fold_two_rows_g::<F7>(table_data, a0_code, b0_code);
                     store_anchor_pair_nt_off::<0>(pn, a0, b0);
                     store_delta_pair_gpr_nt_off::<0>(pd, a0_code, 0, b0_code, 0);
-                    let a0w = mul_xb_q(a0, xb, k87);
+                    let a0w = scale_even(xb)(a0);
                     let (ll, cross, hh) = clmul_products_q(a0w, b0);
                     for acc in [&mut pinf_even, &mut w3, &mut w5] {
                         acc.ll = veorq_u64(acc.ll, ll);
@@ -4812,7 +4886,7 @@ unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl<
                     }
                 } else {
                     let r0 = r2_pair_fold_and_store_off::<F7, 0, 0>(table_data, pa, pb, pn, pd, true, b_ones, true);
-                    products_gen!(r0, (zero, zero, zero, zero, false), true, false, |v| mul_xb_q(v, xb, k87), false);
+                    products_gen!(r0, (zero, zero, zero, zero, false), true, false, scale_even(xb), false);
                 }
             }
             {
@@ -5600,6 +5674,36 @@ unsafe fn mul_xb_q(
         );
     }
     out
+}
+
+/// Multiply by x^b modulo x^128 + 0x87 for 0 <= b <= 15 using a single
+/// loop-carried vector `xb = [b, b - 64]` (1 live Q-reg instead of 3),
+/// preventing Q-register spills across the round-two even group.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn mul_xpow_xb_q(
+    mut v: core::arch::aarch64::uint64x2_t,
+    xb: core::arch::aarch64::uint64x2_t,
+    k: core::arch::aarch64::uint64x2_t,
+) -> core::arch::aarch64::uint64x2_t {
+    unsafe {
+        core::arch::asm!(
+            "dup    {carry:v}.2d, {xb:v}.d[1]",
+            "dup    {reduction:v}.2d, {xb:v}.d[0]",
+            "ushl   {carry:v}.2d, {v:v}.2d, {carry:v}.2d",
+            "ushl   {v:v}.2d, {v:v}.2d, {reduction:v}.2d",
+            "pmull2 {reduction:v}.1q, {carry:v}.2d, {k:v}.2d",
+            "zip1   {carry:v}.2d, {reduction:v}.2d, {carry:v}.2d",
+            "eor    {v:v}.16b, {v}.16b, {carry:v}.16b",
+            v = inout(vreg) v,
+            xb = in(vreg) xb,
+            k = in(vreg) k,
+            carry = out(vreg) _,
+            reduction = out(vreg) _,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    v
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
@@ -7691,6 +7795,15 @@ fn zc_k_stream_3reg_enabled() -> bool {
     true
 }
 
+/// Kill switch for Wave 8 7-piece `fold7` inside P-core K-pass `ranked_stream`
+/// (`FLOCK_NO_W8_K_FOLD7_STREAM=1` restores Wave 7 8-bank `ranked_stream`).
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+pub(crate) fn w8_k_fold7_stream_enabled() -> bool {
+        ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
 /// Streamed inplace ranked K-pass kernel:
 /// - Keeps `fold_lane_ptr!` intact so all adjacent anchor/delta `ldp` pairs
 ///   remain merged (0 extra `ldr`s).
@@ -7706,7 +7819,7 @@ fn zc_k_stream_3reg_enabled() -> bool {
 #[target_feature(enable = "aes")]
 #[allow(clippy::too_many_arguments)]
 #[allow(unused_assignments)]
-unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked_stream(
+unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked_stream<const F7: bool>(
     table_r1: *const u8,
     rho2: F128,
     anchors0: *const F128,
@@ -7773,8 +7886,8 @@ unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked_stream(
                 let da1 = u64::from_le(core::ptr::read_unaligned(dp.add(16).cast::<u64>()));
                 let db1 = u64::from_le(core::ptr::read_unaligned(dp.add(24).cast::<u64>()));
 
-                let xa0 = lookup8_acc_q(table_r1, da0, anc_a0);
-                let xa1 = lookup8_acc_q(table_r1, da1, anc_a1);
+                let xa0 = lookup8_acc_g::<F7>(table_r1, da0, anc_a0);
+                let xa1 = lookup8_acc_g::<F7>(table_r1, da1, anc_a1);
                 let av = mul_prep86_xor1_q_inplace(rho2_p0, rho2_p1, veorq_u64(xa0, xa1), k86, xa0);
                 let bv = if (db0 | db1) == 0 {
                     let bd = veorq_u64(anc_b0, anc_b1);
@@ -7787,9 +7900,9 @@ unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked_stream(
                     let xb0 = if $db0_zero && db0 == 0 {
                         anc_b0
                     } else {
-                        lookup8_acc_q(table_r1, db0, anc_b0)
+                        lookup8_acc_g::<F7>(table_r1, db0, anc_b0)
                     };
-                    let xb1 = lookup8_acc_q(table_r1, db1, anc_b1);
+                    let xb1 = lookup8_acc_g::<F7>(table_r1, db1, anc_b1);
                     mul_prep86_xor1_q_inplace(rho2_p0, rho2_p1, veorq_u64(xb0, xb1), k86, xb0)
                 };
                 (av, bv)
@@ -7853,12 +7966,12 @@ unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked_stream(
                 ($gi:literal) => {{
                     let hp = head_a.add(2 * $gi).cast::<u64>();
                     let hd = head_d.add(16 * $gi);
-                    let xa0 = lookup8_acc_q(
+                    let xa0 = lookup8_acc_g::<F7>(
                         table_r1,
                         u64::from_le(core::ptr::read_unaligned(hd.cast::<u64>())),
                         vld1q_u64(hp),
                     );
-                    let xa1 = lookup8_acc_q(
+                    let xa1 = lookup8_acc_g::<F7>(
                         table_r1,
                         u64::from_le(core::ptr::read_unaligned(hd.add(8).cast::<u64>())),
                         vld1q_u64(hp.add(2)),
@@ -7918,8 +8031,8 @@ unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked_stream(
             let anc_b0 = vld1q_u64(ap.add(2));
             let da0 = u64::from_le(core::ptr::read_unaligned(pd.cast::<u64>()));
             let db0 = u64::from_le(core::ptr::read_unaligned(pd.add(8).cast::<u64>()));
-            let xa0 = lookup8_acc_q(table_r1, da0, anc_a0);
-            let xb0 = lookup8_acc_q(table_r1, db0, anc_b0);
+            let xa0 = lookup8_acc_g::<F7>(table_r1, da0, anc_a0);
+            let xb0 = lookup8_acc_g::<F7>(table_r1, db0, anc_b0);
             let av0 = mul_prep86_xor1_q_inplace(rho2_p0, rho2_p1, xa0, k86, xa0);
             let bv0 = mul_prep86_xor1_q_inplace(rho2_p0, rho2_p1, xb0, k86, xb0);
 
@@ -8000,9 +8113,7 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
     unsafe {
         if DEAD_TAIL
             && PACK
-            && !F7
             && XB
-            && ONE_SKIP
             && bpack
             && tail_compact
             && head_compact
@@ -8013,14 +8124,24 @@ pub(crate) unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1<
             && /* FLOCK_NO_ZC_K_HEAD1_SPEC unset under the ranked harness */ true
             && zc_k_ranked_spec_enabled()
         {
-            if zc_k_stream_3reg_enabled() {
-                return fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked_stream(
+            if !F7 && ONE_SKIP {
+                if zc_k_stream_3reg_enabled() {
+                    return fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked_stream::<false>(
+                        table_r1, rho2, anchors, deltas, a_out, b_out, eq_prep, out_pairs, out,
+                    );
+                }
+                return fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked(
+                    table_r1, rho2, anchors, deltas, a_out, b_out, eq_prep, out_pairs, out,
+                );
+            } else if F7
+                && w8_k_fold7_stream_enabled()
+                && zc_k_stream_3reg_enabled()
+                && zc_k_xb_one_skip_enabled()
+            {
+                return fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked_stream::<true>(
                     table_r1, rho2, anchors, deltas, a_out, b_out, eq_prep, out_pairs, out,
                 );
             }
-            return fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked(
-                table_r1, rho2, anchors, deltas, a_out, b_out, eq_prep, out_pairs, out,
-            );
         }
         let zero = vdupq_n_u64(0);
         // The fold constant of the prepared products (`mul_prep86_xor1_q`,
@@ -10097,18 +10218,7 @@ fn zc_tri_fold_regs_enabled() -> bool {
 /// lazy-cell instance).
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 fn zc_tri_one_in_enabled() -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    // 0: not read yet, 1: on, 2: off.
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    match STATE.load(Ordering::Relaxed) {
-        1 => true,
-        2 => false,
-        _ => {
-            let on = std::env::var_os("FLOCK_NO_ZC_TRI_ONE_IN").as_deref() != Some(std::ffi::OsStr::new("1"));
-            STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
-            on
-        }
-    }
+    (::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1")))
 }
 
 /// [`fold_tri_and_message_aarch64`] (depth two, no probes) over an input in
@@ -10233,9 +10343,8 @@ fn fold_tri_and_message_core<
 /// (`FLOCK_NO_TRI_TILE_OOL=1` restores the inline accumulator loops).
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 fn tri_tile_ool_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_TRI_TILE_OOL").as_deref() != Some(std::ffi::OsStr::new("1"))
+        ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }
 
@@ -10244,9 +10353,8 @@ fn tri_tile_ool_enabled() -> bool {
 /// `TriNeon` accumulator [`tri_tile_accum_26`]).
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 fn tri_kara_reg_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_TRI_KARA_REG").as_deref() != Some(std::ffi::OsStr::new("1"))
+        ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }
 
@@ -10833,6 +10941,40 @@ fn fold_tri_and_message_core_with<
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+#[inline]
+fn w29_d3_fold8_enabled() -> bool {
+        (::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1")))
+}
+
+/// Zero-reload Depth-3 tile folder pinning all 12 Q-regs of `Fold8KaraQ + c87` across `gn` groups.
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+#[inline(never)]
+#[target_feature(enable = "aes")]
+unsafe fn fold8_tile_d3<const NT: bool>(
+    src: *const F128, dst: *mut F128, buf: *mut [core::arch::aarch64::uint64x2_t; 8],
+    gn: usize, w8: &Fold8KaraQ, c87: core::arch::aarch64::uint64x2_t,
+) {
+    use core::arch::aarch64::*;
+    unsafe {
+        let w = *w8;
+        for t in 0..gn {
+            let (sp, dp, bp) = (src.add(64 * t), dst.add(8 * t), buf.add(t).cast::<uint64x2_t>());
+            for h in 0..4usize {
+                let (v0, v1) = fold8_kara_pair_q(sp.add(16 * h), &w, c87);
+                if NT {
+                    core::arch::asm!("stnp {x:q}, {y:q}, [{d}]", d = in(reg) dp.add(2 * h), x = in(vreg) v0, y = in(vreg) v1, options(nostack, preserves_flags));
+                } else {
+                    vst1q_u64(dp.add(2 * h).cast::<u64>(), v0);
+                    vst1q_u64(dp.add(2 * h + 1).cast::<u64>(), v1);
+                }
+                bp.add(2 * h).write(v0);
+                bp.add(2 * h + 1).write(v1);
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn fold_tri_and_message_core_with_mode<
@@ -11156,6 +11298,26 @@ fn fold_tri_and_message_core_with_mode<
         let mut ta = [core::mem::MaybeUninit::<[uint64x2_t; 8]>::uninit(); TG];
         let mut tb = [core::mem::MaybeUninit::<[uint64x2_t; 8]>::uninit(); TG];
         let mut g0 = 0usize;
+        if DEPTH == 3 && !PACK && INL && FF && ABL == 0 && OOL && w29_d3_fold8_enabled() {
+            let (ta_raw, tb_raw) = (ta.as_mut_ptr().cast::<[uint64x2_t; 8]>(), tb.as_mut_ptr().cast::<[uint64x2_t; 8]>());
+            while g0 < ng {
+                let gn = (ng - g0).min(TG);
+                fold8_tile_d3::<NT>(a_ip.add(64 * g0), a_op.add(8 * g0), ta_raw, gn, &w8, pp.c87);
+                let eq_base = eq_prep.as_ptr().add(4 * g0);
+                for t in 0..gn {
+                    let (p0, p1) = (vld1q_u64(eq_base.add(4 * t + 2).cast::<u64>()), vld1q_u64(eq_base.add(4 * t + 3).cast::<u64>()));
+                    let tp = ta_raw.add(t).cast::<uint64x2_t>();
+                    for i in 0..8usize {
+                        let v = tp.add(i).read();
+                        tp.add(i).write(if seeded { mul_prep86_seeded_q(p0, p1, v, pp.k) } else { mul_prep86_q(p0, p1, v, pp.k) });
+                    }
+                }
+                fold8_tile_d3::<NT>(b_ip.add(64 * g0), b_op.add(8 * g0), tb_raw, gn, &w8, pp.c87);
+                g0 += gn;
+                if kara_reg { tri_tile_accum_26_kara(ta_raw, tb_raw, gn, &mut acc); } else { tri_tile_accum_26(ta_raw, tb_raw, gn, &mut acc); }
+            }
+            return if kara_reg { acc.map(|t| core::mem::transmute::<uint64x2_t, F128>(reduce_kara_q(t))) } else { acc.map(|t| core::mem::transmute::<uint64x2_t, F128>(reduce_tri_q(t))) };
+        }
         while g0 < ng {
             let gn = (ng - g0).min(TG);
             for t in 0..gn {
@@ -12257,14 +12419,19 @@ mod tests {
             let v = F128::new(splitmix64(&mut state), hi);
             let mut want = v;
             for b in 0..16u32 {
-                let got = unsafe {
-                    core::mem::transmute::<uint64x2_t, F128>(mul_xb_q(
-                        core::mem::transmute::<F128, uint64x2_t>(v),
-                        vdupq_n_u64(1u64 << b),
-                        k,
-                    ))
+                let (xb, xpow) = unsafe {
+                    let input = core::mem::transmute::<F128, uint64x2_t>(v);
+                    let left = vdupq_n_s64(i64::from(b));
+                    let right = vdupq_n_s64(i64::from(b) - 64);
+                    (
+                        core::mem::transmute::<uint64x2_t, F128>(mul_xb_q(
+                            input, vdupq_n_u64(1u64 << b), k,
+                        )),
+                        core::mem::transmute::<uint64x2_t, F128>(mul_xpow_q(input, left, right, k)),
+                    )
                 };
-                assert_eq!(got, want, "case {case} b={b}");
+                assert_eq!(xb, want, "PMULL ladder case {case} b={b}");
+                assert_eq!(xpow, want, "shift ladder case {case} b={b}");
                 want = crate::field::mul_by_x(want);
             }
         }

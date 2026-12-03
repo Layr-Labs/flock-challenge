@@ -99,11 +99,10 @@ fn apple_inverse_micro_selected(platform_supported: bool, kill: Option<&str>) ->
 #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes"))]
 #[inline]
 fn lookahead_inverse_reuse_enabled() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        let kill = std::env::var("FLOCK_NO_ZC_LOOKAHEAD_INV_REUSE").ok();
+        ({
+        let kill = ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok();
         apple_inverse_micro_selected(true, kill.as_deref())
-    });
-    *ENABLED
+    })
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes")))]
@@ -213,9 +212,9 @@ fn r2_degen_enabled() -> bool {
     // per-call read. Every other build keeps the first answer (one read per
     // phase, several phases per prove).
     if cfg!(test) {
-        return std::env::var_os("FLOCK_NO_R2_DEGEN").is_none_or(|v| v != *"1");
+        return ::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|v| v != *"1");
     }
-    crate::env_once_sweep!(std::env::var_os("FLOCK_NO_R2_DEGEN").is_none_or(|v| v != *"1"))
+    crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|v| v != *"1"))
 }
 
 /// Kill switch for the peeled first group of the round-two Horner kernel:
@@ -223,7 +222,7 @@ fn r2_degen_enabled() -> bool {
 /// zero accumulators in front of every window's first group. Same outputs.
 #[cfg(target_arch = "aarch64")]
 fn r2_first_shift_skip_enabled() -> bool {
-    crate::env_once_sweep!(std::env::var_os("FLOCK_OFF_R2_FIRST_SHIFT_SKIP").is_none_or(|v| v != *"1"))
+    crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|v| v != *"1"))
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
@@ -237,7 +236,7 @@ fn r2_prescale_enabled() -> bool {
 /// restores the one-body compact kernel. Same stores and slots either way.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn cascade_k_fused_enabled() -> bool {
-    crate::env_once_sweep!(std::env::var_os("FLOCK_OFF_ZC_K_FUSED").is_none_or(|v| v != *"1"))
+    crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|v| v != *"1"))
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
@@ -253,9 +252,9 @@ fn zc_k_one_table_enabled() -> bool {
 #[cfg(target_arch = "aarch64")]
 fn r2_periodic_padding_enabled() -> bool {
     if cfg!(test) {
-        return std::env::var_os("FLOCK_NO_ZC_R2_PERIODIC").is_none_or(|v| v != *"1");
+        return ::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|v| v != *"1");
     }
-    crate::env_once_sweep!(std::env::var_os("FLOCK_NO_ZC_R2_PERIODIC").is_none_or(|v| v != *"1"))
+    crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|v| v != *"1"))
 }
 
 /// Kill switch for the round-two dead-pair skip: `FLOCK_NO_R2_DEADPAIR_SKIP=1`
@@ -265,9 +264,9 @@ fn r2_periodic_padding_enabled() -> bool {
 #[cfg(target_arch = "aarch64")]
 fn r2_dead_pair_skip_enabled() -> bool {
     if cfg!(test) {
-        return std::env::var_os("FLOCK_NO_R2_DEADPAIR_SKIP").is_none_or(|v| v != *"1");
+        return ::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|v| v != *"1");
     }
-    crate::env_once_sweep!(std::env::var_os("FLOCK_NO_R2_DEADPAIR_SKIP").is_none_or(|v| v != *"1"))
+    crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|v| v != *"1"))
 }
 
 /// Kill switch for the tail-compacted round-two compact state
@@ -303,10 +302,9 @@ pub(crate) fn zc_r2_head_compact_enabled() -> bool {
 /// oracle verifies that on the target before the arm is ever admitted.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn zc_r2_odd_offload_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_ZC_R2_ODD_OFFLOAD").is_none_or(|v| v != *"1")
-    });
-    *ON
+        ({
+        ::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|v| v != *"1")
+    })
 }
 
 /// ZC-window GPU idle fill (see `gpu_commit::ENV_NO_ZC_IDLE_FILL`): stage
@@ -372,10 +370,7 @@ static STAGED_R2_EQ: std::sync::Mutex<Option<(Vec<F128>, SplitEqGhash)>> =
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn r2_eq_reuse_enabled() -> bool {
-    use std::sync::LazyLock;
-    static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("FLOCK_NO_R2_EQ_REUSE").is_none());
-    *ENABLED
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -428,10 +423,7 @@ fn round2_pair_skip(padding: &PaddingSpec, k_skip: usize) -> (usize, usize) {
 /// and output ranges are unchanged; only scheduling differs.
 #[cfg(target_arch = "aarch64")]
 fn zc_tail_hetero_enabled() -> bool {
-    use std::sync::LazyLock;
-    static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_TAIL_HETERO").is_none());
-    *ENABLED
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Hetero admission floor for the composed tail folds, decoupled from the
@@ -450,11 +442,9 @@ const ZC_TAIL_HETERO_LOW_FLOOR: usize = 1 << 17;
 
 #[cfg(target_arch = "aarch64")]
 fn zc_tail_hetero_low_floor() -> usize {
-    use std::sync::LazyLock;
-    static LOW: LazyLock<bool> = LazyLock::new(|| {
-        !std::env::var("FLOCK_NO_ZC_TAIL_HETERO_LOW").is_ok_and(|v| v == "1")
-    });
-    if *LOW { ZC_TAIL_HETERO_LOW_FLOOR } else { 1 << 19 }
+        if ({
+        !::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1")
+    }) { ZC_TAIL_HETERO_LOW_FLOOR } else { 1 << 19 }
 }
 
 /// Give the three largest ordinary tail rounds 2,048 independent chunks.
@@ -471,10 +461,7 @@ const LARGE_TAIL_EQ_MIN_HALF: usize = 1 << 22;
 /// Correctness-preserving kill switch for same-binary A/B screening.
 #[cfg(target_arch = "aarch64")]
 fn zc_tail_split11_enabled() -> bool {
-    use std::sync::LazyLock;
-    static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_TAIL_SPLIT11").is_none());
-    *ENABLED
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Exact same-binary rollback for the expanded fold4 pair. The control keeps
@@ -482,11 +469,9 @@ fn zc_tail_split11_enabled() -> bool {
 /// changes. Read once outside the per-chunk closure.
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 fn zc_cascade_fold4_pair_enabled() -> bool {
-    use std::sync::LazyLock;
-    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_ZC_CASCADE_FOLD4_PAIR").is_none_or(|value| value != *"1")
-    });
-    *ENABLED
+        ({
+        ::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|value| value != *"1")
+    })
 }
 
 /// The two ordinary-store lookahead outputs at the ranked `m = 32` shape:
@@ -503,11 +488,9 @@ fn ranked_normal_fold4_pair_output(output_len: usize) -> bool {
 /// leaves the already-screened NT rounds-5/6 specialization enabled.
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 fn zc_cascade_fold4_pair_normal_enabled() -> bool {
-    use std::sync::LazyLock;
-    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_ZC_CASCADE_FOLD4_PAIR_NORMAL").is_none_or(|value| value != *"1")
-    });
-    *ENABLED
+        ({
+        ::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|value| value != *"1")
+    })
 }
 
 /// The final direct composed pass at the ranked `m = 32` shape: rounds 11/12
@@ -523,11 +506,9 @@ fn ranked_direct_fold4_pair_output(output_len: usize) -> bool {
 /// normal-lookahead switches keep controlling E038/E039 independently.
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 fn zc_cascade_fold4_pair_direct_enabled() -> bool {
-    use std::sync::LazyLock;
-    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_ZC_CASCADE_FOLD4_PAIR_DIRECT").is_none_or(|value| value != *"1")
-    });
-    *ENABLED
+        ({
+        ::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|value| value != *"1")
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -574,10 +555,7 @@ fn lagrange_weights_naive_reference(k_skip: usize, z: F128) -> Vec<F128> {
 
 /// Correctness-preserving kill switch for the O(ell) Lagrange fast path.
 fn lagrange_fast_enabled() -> bool {
-    use std::sync::LazyLock;
-    static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("FLOCK_NO_LAGRANGE_FAST").is_none());
-    *ENABLED
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// AES-field encodings of (∏_{t=1}^{2^k-1} t)^(-1), including the empty
@@ -4077,7 +4055,7 @@ fn fold2_compact_and_round45_into_packed_b(
     // window-position-0 a rows by `x^0 = 1` again (the record's instance).
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     let k_one_skip = k_xb && kernels::aarch64::zc_k_xb_one_skip_enabled();
-    if crate::env_once_sweep!(std::env::var_os("FLOCK_ZC_K_XB_DEBUG").is_some()) && one_table {
+    if crate::env_once_sweep!(::std::option::Option::<::std::ffi::OsString>::None.is_some()) && one_table {
         let n_groups = lo_size / 2;
         let armed = k_xb;
         let first_window_ok = (0..n_groups.min(8)).all(|j| {
@@ -4090,11 +4068,14 @@ fn fold2_compact_and_round45_into_packed_b(
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     let eq_prep = if one_table && !k_xb { kernels::aarch64::round2_eq_prep(eq_lo) } else { Vec::new() };
-    // The scaled table in seven pieces (`FLOCK_ZC_K_FOLD7=1`, off by default) for the packed
-    // chunks on the performance-core workers: one lookup fewer per tree, the
-    // same values (none when a byte bank is not linear).
+    // The scaled table in seven pieces (`FLOCK_NO_W8_K_FOLD7_STREAM=1` restores
+    // Wave 7 opt-in `FLOCK_ZC_K_FOLD7=1`) for the packed chunks on P-core
+    // workers: one lookup fewer per delta inside `ranked_stream::<true>`.
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
-    let fold7 = if one_table && pack && kernels::aarch64::zc_k_fold7_enabled() {
+    let fold7 = if one_table
+        && pack
+        && (kernels::aarch64::w8_k_fold7_stream_enabled() || kernels::aarch64::zc_k_fold7_enabled())
+    {
         kernels::aarch64::r2_fold7_table(&table_l1)
     } else {
         None
@@ -4496,10 +4477,8 @@ pub(crate) fn fold2_plain_and_round6_into(
     // the next round's barrier, so `stnp` elides the write-allocate RFOs.
     #[cfg(target_arch = "aarch64")]
     let nt_stores = {
-        use std::sync::OnceLock;
-        static NT_ENABLED: OnceLock<bool> = OnceLock::new();
-        quarter >= (1usize << 19)
-            && *NT_ENABLED.get_or_init(|| std::env::var_os("FLOCK_ZC_NT_LEGACY").is_none())
+                quarter >= (1usize << 19)
+            && (::std::option::Option::<::std::ffi::OsString>::None.is_none())
     };
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     let use_expanded_direct = !nt_stores
@@ -4700,7 +4679,7 @@ pub(crate) fn fold2_plain_and_round67_into(
 
     if quarter >= (1usize << 20) && hi_size >= 8 {
         static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if let Some(d) = std::env::var_os("FLOCK_ZK_DUMP")
+        if let Some(d) = ::std::option::Option::<::std::ffi::OsString>::None
             && !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
             let d = std::path::PathBuf::from(d);
@@ -4721,10 +4700,8 @@ pub(crate) fn fold2_plain_and_round67_into(
     // round's output size (identical stores either way).
     #[cfg(target_arch = "aarch64")]
     let nt_stores = {
-        use std::sync::OnceLock;
-        static NT_ENABLED: OnceLock<bool> = OnceLock::new();
-        quarter >= (1usize << 19)
-            && *NT_ENABLED.get_or_init(|| std::env::var_os("FLOCK_ZC_NT_LEGACY").is_none())
+                quarter >= (1usize << 19)
+            && (::std::option::Option::<::std::ffi::OsString>::None.is_none())
     };
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     let use_expanded_fold4_pair = zc_cascade_fold4_pair_enabled()
@@ -4932,8 +4909,7 @@ pub(crate) fn zc_tri_enabled() -> bool {
     if ZC_TRI_FORCED_OFF.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("FLOCK_NO_ZC_TRI").is_some_and(|v| v == *"1"))
+        (!::std::option::Option::<::std::ffi::OsString>::None.is_some_and(|v| v == *"1"))
 }
 
 #[inline]
@@ -5103,10 +5079,9 @@ fn tri_partial_storage(len: usize) -> Vec<std::mem::MaybeUninit<[F128; 26]>> {
             return vec![MaybeUninit::uninit(); len];
         }
     }
-    static UNCLEARED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_ZC_TRI_PARTIALS_UNINIT").is_none()
-    });
-    if *UNCLEARED {
+        if ({
+        ::std::option::Option::<::std::ffi::OsString>::None.is_none()
+    }) {
         vec![MaybeUninit::uninit(); len]
     } else {
         vec![MaybeUninit::new([F128::ZERO; 26]); len]
@@ -5304,9 +5279,7 @@ fn tri0_gpu_queue(
 /// same terms summed in GF(2^128) (exact, order-free), so the same 26 values.
 /// Calibration launches (raw-row oracles) keep raw rows. Read once per process.
 fn tri_weight_workers_enabled() -> bool {
-    use std::sync::LazyLock;
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("FLOCK_NO_TRI_WEIGHT_WORKERS").is_none());
-    *ON
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// A chunk's 26 tri slots times its `eq_hi` weight (the record's combine's
@@ -5348,9 +5321,7 @@ fn tri_combine(partials: &[[F128; 26]], eq_hi: &[F128], weighted: bool) -> [F128
 
 /// `FLOCK_ZC_TAIL_ROUND_TIMING` (read once): the tri combine's timing line.
 fn tri_combine_timing() -> bool {
-    use std::sync::LazyLock;
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("FLOCK_ZC_TAIL_ROUND_TIMING").is_some());
-    *ON
+        (::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 /// Caller-first main-pool tri passes (`FLOCK_NO_ZC_TRI_CF`, any value,
@@ -5362,9 +5333,7 @@ fn tri_combine_timing() -> bool {
 /// `partials[x_hi]`, combined in index order, so bytes are identical. Read
 /// once per process.
 fn zc_tri_caller_first_enabled() -> bool {
-    use std::sync::LazyLock;
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_TRI_CF").is_none());
-    *ON
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// [`fold_cascade_t_into_packed_prefix`] with the 5+6 GPU prefix arm when
@@ -5904,9 +5873,8 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
 fn t56_loop_hold() -> usize {
     const HOOK: Option<&str> = option_env!("FLOCK_ZC_T56_TEST_HOOK");
     let Some(built) = HOOK else { return 0 };
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("FLOCK_ZC_T56_LOOP_HOLD")
+        ({
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or_else(|| built.parse().unwrap_or(0))
@@ -6375,9 +6343,8 @@ const TAIL_CHUNK_MIN_OUT_LOG: usize = 9;
 /// Kill switch: `FLOCK_NO_ZC_TAIL_ADAPT=1` (exact '1') restores the fixed
 /// `MAX_N_HI` fan-out for these rounds.
 fn zc_tail_adapt_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_ZC_TAIL_ADAPT").as_deref() != Some(std::ffi::OsStr::new("1"))
+        ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     })
 }
 
@@ -6449,10 +6416,8 @@ fn fold_and_compute_round_pair_into_with_n_hi(
     // their outputs stay hot for the next round. 2^22 F128 = 64 MiB per array.
     #[cfg(target_arch = "aarch64")]
     let nt_stores = {
-        use std::sync::OnceLock;
-        static NT_ENABLED: OnceLock<bool> = OnceLock::new();
-        half >= (1usize << 19)
-            && *NT_ENABLED.get_or_init(|| std::env::var_os("FLOCK_ZC_NT_LEGACY").is_none())
+                half >= (1usize << 19)
+            && (::std::option::Option::<::std::ffi::OsString>::None.is_none())
     };
     // Total non-bound multilinear vars is log_n - 1; eq covers log_n - 2 of those.
     assert_eq!(lo_size * hi_size * 2, half);
@@ -6833,9 +6798,7 @@ fn fold_and_compute_round_pair_into_with_n_hi(
 /// phase later). Same chunk grid and chunk closure; the message sums are XORs
 /// of the same per-chunk terms. Read once per process.
 fn zc_tail_caller_first_enabled() -> bool {
-    use std::sync::LazyLock;
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_TAIL_CF").is_none());
-    *ON
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Serial reference — identical I/O contract to

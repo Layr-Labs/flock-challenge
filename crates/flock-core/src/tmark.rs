@@ -14,9 +14,7 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// True when `FLOCK_TMARK` is set (cached).
 pub fn on() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_TMARK").is_some());
-    *ON
+        (::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 /// Monotonic nanoseconds on the clock Python's `CLOCK_UPTIME_RAW` reads.

@@ -999,8 +999,7 @@ fn lincheck_eq_pair_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 /// build beyond `threads == 10`. `FLOCK_NO_LC_BIND_PREP=1` restores plain
 /// `lo + r * (hi + lo)` and the `== 10` eq-pair gate.
 fn lc_bind_prep_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("FLOCK_NO_LC_BIND_PREP").ok().as_deref() != Some("1"))
+        (::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok().as_deref() != Some("1"))
 }
 
 #[derive(Clone, Copy)]
@@ -1062,17 +1061,16 @@ fn ranked_lincheck_eq_pair_enabled(
     useful_bits: usize,
     outer_len: usize,
 ) -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        lincheck_eq_pair_value_enabled(std::env::var_os(ENV_NO_LINCHECK_EQ_PAIR).as_deref())
-    });
-    cfg!(target_feature = "aes")
+        cfg!(target_feature = "aes")
         && m == 32
         && k_log == 14
         && k_skip == 6
         && useful_bits == 15_409
         && outer_len == 18
         && (rayon::current_num_threads() == 10 || lc_bind_prep_enabled())
-        && *ON
+        && ({
+        lincheck_eq_pair_value_enabled(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
+    })
 }
 
 /// The one production shape the lincheck GPU fold arm is tuned and gated
@@ -1378,10 +1376,9 @@ const SUMCHECK_PAR_THRESHOLD: usize = 1usize << 12;
 /// of unreduced products reduces to the same element), so every message and
 /// bound value is bit-identical.
 fn lc_sumcheck_par_min(k: usize) -> usize {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        !std::env::var("FLOCK_NO_LC_SC_SERIAL").is_ok_and(|v| v == "1")
-    });
-    if *ON && k <= (1usize << 14) {
+        if ({
+        !::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1")
+    }) && k <= (1usize << 14) {
         usize::MAX
     } else {
         SUMCHECK_PAR_THRESHOLD
@@ -1700,9 +1697,8 @@ fn sumcheck_bind_both_and_eval_next(
 pub const ENV_NO_LC_SC_CALLER_FIRST: &str = "FLOCK_NO_LC_SC_CALLER_FIRST";
 
 fn lc_sc_caller_first_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var(ENV_NO_LC_SC_CALLER_FIRST).is_ok_and(|v| v == "1")
+        ({
+        !::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1")
     })
 }
 
@@ -2100,7 +2096,7 @@ fn prove_padded_inner<Ch: Challenger>(
     assert_eq!(x_ab.x_outer.len(), n_log);
 
     challenger.observe_label(b"flock-lincheck-v0");
-    let trace = crate::env_once_sweep!(std::env::var("LINCHECK_TRACE").is_ok());
+    let trace = crate::env_once_sweep!(::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok());
 
     // 1. Sample α (matches verifier's order). Used to batch the two scalar
     //    consistency checks v_a, v_b into a single sumcheck.
@@ -2393,7 +2389,7 @@ pub fn verify<Ch: Challenger>(
 
     challenger.observe_label(b"flock-lincheck-v0");
 
-    let trace = crate::env_once_sweep!(std::env::var("VERIFY_TRACE").is_ok());
+    let trace = crate::env_once_sweep!(::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok());
     let fmt = |s: f64| -> String {
         let ms = s * 1000.0;
         if ms < 1.0 {

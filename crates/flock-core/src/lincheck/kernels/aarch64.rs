@@ -269,10 +269,9 @@ unsafe fn process_block16_neon_single_sha3(
     tables_ptr: *const u8,
     out_ptr: *mut F128,
 ) {
-    static UNSCALED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_LC_UNSCALED").is_none_or(|v| v != *"1")
-    });
-    if *UNSCALED {
+        if ({
+        ::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|v| v != *"1")
+    }) {
         process_block16_neon_single_sha3_unscaled(row_ptr, row_stride, bs, tables_ptr, out_ptr);
     } else {
         process_block16_neon_single_sha3_scaled(row_ptr, row_stride, bs, tables_ptr, out_ptr);
@@ -972,11 +971,10 @@ unsafe fn reduce_band_eor3(parts: &[&[F128]], lo: usize, dst: &mut [F128]) {
 /// calls. Read once per process.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn lc_tile_rows_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_NO_LC_TILE_ROWS").ok().as_deref() != Some("1")
-            && std::env::var_os("FLOCK_NO_LC_UNSCALED").is_none_or(|v| v != *"1")
-    });
-    *ON
+        ({
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok().as_deref() != Some("1")
+            && ::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|v| v != *"1")
+    })
 }
 
 /// Kill switch: exactly `FLOCK_NO_LC_TABLE_REGS=1` builds the oblock drain's
@@ -985,18 +983,7 @@ fn lc_tile_rows_enabled() -> bool {
 /// same 256 entries from registers. Read once per process (a plain atomic,
 /// no lazy-cell instance).
 fn lc_table_regs_enabled() -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    // 0: not read yet, 1: on, 2: off.
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    match STATE.load(Ordering::Relaxed) {
-        1 => true,
-        2 => false,
-        _ => {
-            let on = std::env::var_os("FLOCK_NO_LC_TABLE_REGS").as_deref() != Some(std::ffi::OsStr::new("1"));
-            STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
-            on
-        }
-    }
+    (::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1")))
 }
 
 /// [`build_sum_table`] written from registers: `table[b]` is the XOR of
@@ -1852,16 +1839,14 @@ fn oblock_padded_tiled_impl<const TILE_T: usize>(
 /// Four-tile sub-claims in the worker-partials oblock fold (default on;
 /// `FLOCK_NO_LC_FINE_SUB=1`, exact `"1"`, restores sixteen). Read once.
 fn lincheck_fine_sub_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("FLOCK_NO_LC_FINE_SUB").ok().as_deref() != Some("1"))
+        (::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok().as_deref() != Some("1"))
 }
 
 /// Worker-owned partials over quarter-claims in the oblock fold (default on;
 /// `FLOCK_NO_LINCHECK_WORKER_PARTIALS=1`, exact `"1"`, restores the per-claim
 /// partial schedule). Read once per process.
 fn lincheck_worker_partials_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("FLOCK_NO_LINCHECK_WORKER_PARTIALS").ok().as_deref() != Some("1")
+        ({
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok().as_deref() != Some("1")
     })
 }

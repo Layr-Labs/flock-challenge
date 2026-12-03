@@ -373,9 +373,7 @@ fn witgen_hetero_enabled() -> bool {
 /// chunk-claim delta around each witness drain (epool::helper_chunks_claimed
 /// pattern — engagement evidence for hetero claims).
 pub(crate) fn witgen_hetero_trace() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_WITGEN_HETERO_TRACE").is_some());
-    *ON
+        (::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 /// Oracle/debug arm: `FLOCK_WITGEN_HETERO_MAIN_ONLY=1` drains the groups

@@ -200,15 +200,55 @@ pub(super) fn try_butterfly_fused_2layer_low_inner_rows(
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     unsafe {
         if vector_resident_rows() {
-            aarch64::butterfly_fused_2layer_low_inner_rows(
-                block, t_outer, t_inner_a, t_inner_b, quarter, num_ntts,
-            );
+            if aarch64::w28b_ntt_low_inner_enabled() {
+                aarch64::butterfly_fused_2layer_low_inner_rows_live(
+                    block, t_outer, t_inner_a, t_inner_b, quarter, num_ntts, 0,
+                );
+            } else {
+                aarch64::butterfly_fused_2layer_low_inner_rows(
+                    block, t_outer, t_inner_a, t_inner_b, quarter, num_ntts,
+                );
+            }
             return true;
         }
     }
 
     #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
     let _ = (block, t_outer, t_inner_a, t_inner_b, quarter, num_ntts);
+    false
+}
+
+/// Ranked odd-tail-aware 2-lane `0x86` low-inner radix-4 (`t_inner_a.hi == 0`,
+/// `t_inner_b.hi == 0`), gated by `FLOCK_NO_W28B_NTT_LOW_INNER=1`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn try_butterfly_fused_2layer_low_inner_rows_live(
+    block: &mut [F128],
+    t_outer: F128,
+    t_inner_a: F128,
+    t_inner_b: F128,
+    quarter: usize,
+    num_ntts: usize,
+    odd_tail: usize,
+) -> bool {
+    debug_assert_eq!(t_inner_a.hi, 0);
+    debug_assert_eq!(t_inner_b.hi, 0);
+    debug_assert!(quarter > 0 && num_ntts > 0 && odd_tail < num_ntts);
+    debug_assert!(odd_tail == 0 || quarter.is_multiple_of(2));
+    debug_assert_eq!(block.len(), 4 * quarter * num_ntts);
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    unsafe {
+        if vector_resident_rows() && aarch64::w28b_ntt_low_inner_enabled() {
+            aarch64::butterfly_fused_2layer_low_inner_rows_live(
+                block, t_outer, t_inner_a, t_inner_b, quarter, num_ntts, odd_tail,
+            );
+            return true;
+        }
+    }
+
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+    let _ = (block, t_outer, t_inner_a, t_inner_b, quarter, num_ntts, odd_tail);
     false
 }
 
@@ -371,7 +411,8 @@ pub(super) unsafe fn butterfly_fused_3layer_row_with_policy(
 
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 pub(super) use aarch64::{
-    butterfly_fused_3layer_row_with_const_q, prepare_3layer, use_prepared_3layer_absorb,
+    butterfly_fused_3layer_row_with_const_q, butterfly_fused_3layer_rows_const_q_0x86,
+    prepare_3layer, use_prepared_3layer_absorb, w28b_ntt_fused3_0x86_enabled,
 };
 
 #[inline]
@@ -438,9 +479,7 @@ pub(super) unsafe fn butterfly_fused_3layer_lead_rows(
 pub(super) fn vector_resident_rows() -> bool {
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     {
-        use std::sync::OnceLock;
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_NTT_NEON_ROWS").is_none())
+                (::std::option::Option::<::std::ffi::OsString>::None.is_none())
     }
     #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
     {

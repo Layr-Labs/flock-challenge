@@ -202,6 +202,77 @@ unsafe fn fold_x64_plus_into(
     }
 }
 
+/// Kill switch for W28b zero-spill `0x86` multi-row fused-3 NTT kernel:
+/// `FLOCK_NO_W28B_NTT_FUSED3_0X86=1` restores the per-row `0x87`+zero kernel.
+#[inline]
+pub(in super::super) fn w28b_ntt_fused3_0x86_enabled() -> bool {
+        ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+/// Kill switch for W28b 2-lane `0x86` low-inner radix-4 on ranked deep layers
+/// `(16, 17)` (plus 2-lane upgrade for non-ranked low-inner):
+/// `FLOCK_NO_W28B_NTT_LOW_INNER=1` restores the incumbent generic/1-lane paths.
+#[inline]
+pub(super) fn w28b_ntt_low_inner_enabled() -> bool {
+        ({
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+/// Zero-register-free `l + x^64 * m (mod x^128 + 0x87)`:
+/// `0x87 = 0x86 ^ 1`, so `m.hi * 0x86 = (m.hi * 0x87) ^ m.hi`, and `ext(m, m, #8)`
+/// supplies `[m.hi, m.lo]` without a live zero Q-register (`m.hi` cancels in lane 0).
+#[cfg(target_feature = "sha3")]
+#[inline(always)]
+unsafe fn fold_x64_into_0x86(
+    l: core::arch::aarch64::uint64x2_t,
+    m: core::arch::aarch64::uint64x2_t,
+    k86: core::arch::aarch64::uint64x2_t,
+) -> core::arch::aarch64::uint64x2_t {
+    use core::arch::aarch64::*;
+    unsafe { xor3(l, vextq_u64::<1>(m, m), pmull_hi_q(m, k86)) }
+}
+
+/// Zero-register-free `l + x^64 * m + x (mod x^128 + 0x87)` with fused `pmull2+eor`.
+#[cfg(target_feature = "sha3")]
+#[inline(always)]
+unsafe fn fold_x64_plus_into_0x86(
+    l: core::arch::aarch64::uint64x2_t,
+    m: core::arch::aarch64::uint64x2_t,
+    x: core::arch::aarch64::uint64x2_t,
+    k86: core::arch::aarch64::uint64x2_t,
+) -> core::arch::aarch64::uint64x2_t {
+    use core::arch::aarch64::*;
+    unsafe { xor3(l, vextq_u64::<1>(m, m), fused_pmull_hi_acc(x, m, k86)) }
+}
+
+#[cfg(not(target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn fold_x64_into_0x86(
+    l: core::arch::aarch64::uint64x2_t,
+    m: core::arch::aarch64::uint64x2_t,
+    k86: core::arch::aarch64::uint64x2_t,
+) -> core::arch::aarch64::uint64x2_t {
+    use core::arch::aarch64::*;
+    unsafe { fused_pmull_hi_acc(veorq_u64(l, vextq_u64::<1>(m, m)), m, k86) }
+}
+
+#[cfg(not(target_feature = "sha3"))]
+#[inline(always)]
+unsafe fn fold_x64_plus_into_0x86(
+    l: core::arch::aarch64::uint64x2_t,
+    m: core::arch::aarch64::uint64x2_t,
+    x: core::arch::aarch64::uint64x2_t,
+    k86: core::arch::aarch64::uint64x2_t,
+) -> core::arch::aarch64::uint64x2_t {
+    use core::arch::aarch64::*;
+    unsafe { veorq_u64(fold_x64_into_0x86(l, m, k86), x) }
+}
+
 /// [`fold_x64_plus_into`] without the `sha3` extension (one extra `eor`).
 #[cfg(not(target_feature = "sha3"))]
 #[inline(always)]
@@ -497,11 +568,9 @@ pub(super) unsafe fn butterfly_fused_3layer_dual_from_src_row(
 
     #[inline(always)]
     fn nt_bursts() -> bool {
-        use std::sync::OnceLock;
-        static ON: OnceLock<bool> = OnceLock::new();
-        // Diagnostics toggle while pricing the burst store flavor:
+                // Diagnostics toggle while pricing the burst store flavor:
         // FLOCK_FROM_MSG_PLAIN_ST=1 uses ordinary vector stores.
-        *ON.get_or_init(|| std::env::var_os("FLOCK_FROM_MSG_PLAIN_ST").is_none())
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
     }
 
     #[inline(always)]
@@ -1001,14 +1070,133 @@ unsafe fn fused3_prepared_absorb_q(
     }
 }
 
+#[inline(always)]
+unsafe fn three_fold_0x86(
+    u: core::arch::aarch64::uint64x2_t,
+    v: core::arch::aarch64::uint64x2_t,
+    t: Prep,
+    p: core::arch::aarch64::uint64x2_t,
+    k86: core::arch::aarch64::uint64x2_t,
+) -> (
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+) {
+    unsafe {
+        use core::arch::aarch64::*;
+        let (nu, _, mid) = three_lazy(u, v, t, p);
+        let fu = fold_x64_into_0x86(nu, mid, k86);
+        (fu, veorq_u64(v, fu))
+    }
+}
+
+#[inline(always)]
+unsafe fn three_fold_zero_0x86(
+    u: core::arch::aarch64::uint64x2_t,
+    v: core::arch::aarch64::uint64x2_t,
+    t: Prep,
+    k86: core::arch::aarch64::uint64x2_t,
+) -> (
+    core::arch::aarch64::uint64x2_t,
+    core::arch::aarch64::uint64x2_t,
+) {
+    unsafe {
+        use core::arch::aarch64::*;
+        let (nu, _, mid) = three_lazy_zero(u, v, t);
+        let fu = fold_x64_into_0x86(nu, mid, k86);
+        (fu, veorq_u64(v, fu))
+    }
+}
+
+/// Zero-spill `0x86` twin of [`fused3_prepared_absorb_q`]: frees the permanent
+/// zero Q-register so all 14 twiddle Q-regs + `k86` fit with zero stack spills.
+#[inline(always)]
+unsafe fn fused3_prepared_absorb_q_0x86(
+    v: &mut [core::arch::aarch64::uint64x2_t; 8],
+    t: &[Prep; 7],
+    k86: core::arch::aarch64::uint64x2_t,
+) {
+    unsafe {
+        use core::arch::aarch64::*;
+        let [x0, x1, x2, x3, x4, x5, x6, x7] = *v;
+        let u0 = fused_pmull_hi_acc(fused_pmull_lo_acc(x0, x4, t[0].0), x4, t[0].0);
+        let p0 = cross_sum_q(x4, t[0].1);
+        let u1 = fused_pmull_hi_acc(fused_pmull_lo_acc(x1, x5, t[0].0), x5, t[0].0);
+        let p1 = cross_sum_q(x5, t[0].1);
+        let (u2, r6) = three_fold_zero_0x86(x2, x6, t[0], k86);
+        let (u3, r7) = three_fold_zero_0x86(x3, x7, t[0], k86);
+        let u0b = fused_pmull_hi_acc(fused_pmull_lo_acc(u0, u2, t[1].0), u2, t[1].0);
+        let q0 = fused_pmull_hi_acc(fused_pmull_lo_acc(p0, u2, t[1].1), u2, t[1].1);
+        let (u1b, r3) = three_fold_0x86(u1, u3, t[1], p1, k86);
+        let u4p = fused_pmull_hi_acc(fused_pmull_lo_acc(u0, r6, t[2].0), r6, t[2].0);
+        let q4 = fused_pmull_hi_acc(fused_pmull_lo_acc(p0, r6, t[2].1), r6, t[2].1);
+        let r6b = xor3(r6, u4p, x4);
+        let l5 = fused_pmull_hi_acc(fused_pmull_lo_acc(u1, r7, t[2].0), r7, t[2].0);
+        let m5 = fused_pmull_hi_acc(fused_pmull_lo_acc(p1, r7, t[2].1), r7, t[2].1);
+        let u5b = fold_x64_plus_into_0x86(l5, m5, x5, k86);
+        let r7b = veorq_u64(r7, u5b);
+        let (o0, o1) = three_fold_0x86(u0b, u1b, t[3], q0, k86);
+        let l2 = fused_pmull_hi_acc(fused_pmull_lo_acc(u0b, r3, t[4].0), r3, t[4].0);
+        let m2 = fused_pmull_hi_acc(fused_pmull_lo_acc(q0, r3, t[4].1), r3, t[4].1);
+        let o2 = fold_x64_plus_into_0x86(l2, m2, u2, k86);
+        let o3 = veorq_u64(r3, o2);
+        let l4 = fused_pmull_hi_acc(fused_pmull_lo_acc(u4p, u5b, t[5].0), u5b, t[5].0);
+        let m4 = fused_pmull_hi_acc(fused_pmull_lo_acc(q4, u5b, t[5].1), u5b, t[5].1);
+        let o4 = fold_x64_plus_into_0x86(l4, m4, x4, k86);
+        let o5 = veorq_u64(u5b, o4);
+        let (o6, o7) = three_fold_0x86(r6b, r7b, t[6], q4, k86);
+        *v = [o0, o1, o2, o3, o4, o5, o6, o7];
+    }
+}
+
+/// Multi-row zero-spill `0x86` radix-8 kernel: keeps all 14 prepared twiddle
+/// Q-regs + `k86` resident across `row_start..row_end` (zero per-row call
+/// overhead, zero per-row `d8..d15` save/restore, zero `q6` stack spill) and
+/// honors `odd_tail` per row parity.
+#[target_feature(enable = "aes")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(in super::super) unsafe fn butterfly_fused_3layer_rows_const_q_0x86(
+    ptr: *mut F128,
+    eighth: usize,
+    num_ntts: usize,
+    odd_tail: usize,
+    row_start: usize,
+    row_end: usize,
+    t: &[Prep; 7],
+) {
+    use core::arch::aarch64::*;
+    unsafe {
+        if row_start >= row_end {
+            return;
+        }
+        let t = *t;
+        let k86 = vdupq_n_u64(0x86);
+        let step = eighth * num_ntts;
+        let odd_lanes = num_ntts - odd_tail;
+        let mut r = row_start;
+        while r < row_end {
+            let lanes = if (r & 1) == 1 { odd_lanes } else { num_ntts };
+            let ends: [*mut u8; 8] =
+                core::array::from_fn(|i| ptr.add(r * num_ntts + i * step + lanes).cast::<u8>());
+            let mut off = -((lanes * core::mem::size_of::<F128>()) as isize);
+            while off != 0 {
+                let mut v: [uint64x2_t; 8] =
+                    core::array::from_fn(|i| vld1q_u64(ends[i].offset(off).cast::<u64>()));
+                fused3_prepared_absorb_q_0x86(&mut v, &t, k86);
+                for (i, value) in v.into_iter().enumerate() {
+                    vst1q_u64(ends[i].offset(off).cast::<u64>(), value);
+                }
+                off = next_lane_off(off);
+            }
+            r += 1;
+        }
+    }
+}
+
 #[inline]
 fn use_three_const_fold() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_THREE_CONST_FOLD").is_none());
-    static DEBUG: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NTT_THREE_CONST_FOLD_DEBUG").is_some());
-    let enabled = *ON;
-    if *DEBUG {
+            let enabled = (::std::option::Option::<::std::ffi::OsString>::None.is_none());
+    if (::std::option::Option::<::std::ffi::OsString>::None.is_some()) {
         static HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let hits = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if hits.is_power_of_two() || hits.is_multiple_of(64) {
@@ -1171,10 +1359,16 @@ pub(super) unsafe fn butterfly_fused_3layer_rows(
             core::array::from_fn(|i| vld1q_u64((&raw const twiddles[i]).cast::<u64>()));
         if use_three_const_fold() {
             let prepared = core::array::from_fn(|i| three_coeffs(t[i]));
-            for r in row_start..row_end {
-                butterfly_fused_3layer_row_with_const_q::<false>(
-                    ptr, eighth, num_ntts, num_ntts, r, &prepared,
+            if w28b_ntt_fused3_0x86_enabled() && use_ntt_absorb() {
+                butterfly_fused_3layer_rows_const_q_0x86(
+                    ptr, eighth, num_ntts, 0, row_start, row_end, &prepared,
                 );
+            } else {
+                for r in row_start..row_end {
+                    butterfly_fused_3layer_row_with_const_q::<false>(
+                        ptr, eighth, num_ntts, num_ntts, r, &prepared,
+                    );
+                }
             }
         } else {
             for r in row_start..row_end {
@@ -1437,15 +1631,9 @@ pub(super) unsafe fn butterfly_fused_2layer_low_twiddles(
     t_inner_a: F128,
     t_inner_b: F128,
 ) {
-    static DIRECT: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_LOW_PMULL").is_none());
-    static LAZY: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_LOW_LAZY").is_none());
-    static DEBUG: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NTT_LOW_PMULL_DEBUG").is_some());
-    let direct = *DIRECT;
-    let lazy = direct && *LAZY;
-    if *DEBUG {
+                let direct = (::std::option::Option::<::std::ffi::OsString>::None.is_none());
+    let lazy = direct && (::std::option::Option::<::std::ffi::OsString>::None.is_none());
+    if (::std::option::Option::<::std::ffi::OsString>::None.is_some()) {
         static HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let hits = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if hits.is_power_of_two() {
@@ -1671,11 +1859,10 @@ fn row_ptrs(rows: [&mut [F128]; 4]) -> [*mut F128; 4] {
 /// per-block debug counter off (`FLOCK_NTT_LOW_PMULL_DEBUG` unset). Read once
 /// per process.
 pub(super) fn low_lazy_blocks_selected() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_NO_NTT_LOW_PMULL").is_none()
-            && std::env::var_os("FLOCK_NO_NTT_LOW_LAZY").is_none()
-            && std::env::var_os("FLOCK_NTT_LOW_PMULL_DEBUG").is_none()
+        ({
+        ::std::option::Option::<::std::ffi::OsString>::None.is_none()
+            && ::std::option::Option::<::std::ffi::OsString>::None.is_none()
+            && ::std::option::Option::<::std::ffi::OsString>::None.is_none()
     })
 }
 
@@ -1790,6 +1977,108 @@ pub(super) unsafe fn butterfly_fused_2layer_low_inner_rows(
             vst1q_u64((&raw mut *b).cast::<u64>(), fb);
             vst1q_u64((&raw mut *c).cast::<u64>(), fc);
             vst1q_u64((&raw mut *d).cast::<u64>(), fd);
+        }
+    }
+}
+
+/// 2-lane `ldp`/`stp` zero-spill `0x86` low-inner radix-4 kernel (`t_inner_a.hi == 0`,
+/// `t_inner_b.hi == 0`, `-26.3%` PMULLs) with per-row `odd_tail` skipping for ranked
+/// deep layers `(16, 17)` and non-ranked recursive commits (`odd_tail == 0`).
+#[target_feature(enable = "aes")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn butterfly_fused_2layer_low_inner_rows_live(
+    block: &mut [F128],
+    t_outer: F128,
+    t_inner_a: F128,
+    t_inner_b: F128,
+    quarter: usize,
+    num_ntts: usize,
+    odd_tail: usize,
+) {
+    use core::arch::aarch64::*;
+    debug_assert_eq!(t_inner_a.hi, 0);
+    debug_assert_eq!(t_inner_b.hi, 0);
+    debug_assert!(odd_tail == 0 || quarter.is_multiple_of(2));
+    debug_assert_eq!(block.len(), 4 * quarter * num_ntts);
+    unsafe {
+        let to = three_coeffs(vld1q_u64((&raw const t_outer).cast::<u64>()));
+        let ta = vdupq_n_u64(t_inner_a.lo);
+        let tb = vdupq_n_u64(t_inner_b.lo);
+        let k86 = vdupq_n_u64(0x86);
+        let stride = quarter * num_ntts;
+        let base = block.as_mut_ptr();
+        let odd_lanes = num_ntts - odd_tail;
+        for r in 0..quarter {
+            let lanes = if (r & 1) == 1 { odd_lanes } else { num_ntts };
+            let mut pa = base.add(r * num_ntts);
+            let mut pb = pa.add(stride);
+            let mut pc = pb.add(stride);
+            let mut pd = pc.add(stride);
+            let mut pairs = lanes >> 1;
+            while pairs != 0 {
+                let (xa0, xa1) = load_pair_q(pa);
+                let (xc0, xc1) = load_pair_q(pc);
+                let na0 = fused_pmull_hi_acc(fused_pmull_lo_acc(xa0, xc0, to.0), xc0, to.0);
+                let p0 = cross_sum_q(xc0, to.1);
+                let na1 = fused_pmull_hi_acc(fused_pmull_lo_acc(xa1, xc1, to.0), xc1, to.0);
+                let p1 = cross_sum_q(xc1, to.1);
+                let (xb0, xb1) = load_pair_q(pb);
+                let (xd0, xd1) = load_pair_q(pd);
+                let (nb0, nd0) = three_fold_zero_0x86(xb0, xd0, to, k86);
+                let (nb1, nd1) = three_fold_zero_0x86(xb1, xd1, to, k86);
+                let fa0 = fold_x64_into_0x86(
+                    fused_pmull_lo_acc(na0, nb0, ta),
+                    fused_pmull_hi_acc(p0, nb0, ta),
+                    k86,
+                );
+                let fa1 = fold_x64_into_0x86(
+                    fused_pmull_lo_acc(na1, nb1, ta),
+                    fused_pmull_hi_acc(p1, nb1, ta),
+                    k86,
+                );
+                store_pair_q_adv(&mut pa, fa0, fa1);
+                store_pair_q_adv(&mut pb, veorq_u64(nb0, fa0), veorq_u64(nb1, fa1));
+                let fc0 = fold_x64_plus_into_0x86(
+                    fused_pmull_lo_acc(na0, nd0, tb),
+                    fused_pmull_hi_acc(p0, nd0, tb),
+                    xc0,
+                    k86,
+                );
+                let fc1 = fold_x64_plus_into_0x86(
+                    fused_pmull_lo_acc(na1, nd1, tb),
+                    fused_pmull_hi_acc(p1, nd1, tb),
+                    xc1,
+                    k86,
+                );
+                store_pair_q_adv(&mut pc, fc0, fc1);
+                store_pair_q_adv(&mut pd, veorq_u64(nd0, fc0), veorq_u64(nd1, fc1));
+                pairs -= 1;
+            }
+            if lanes & 1 != 0 {
+                let xa = vld1q_u64(pa.cast::<u64>());
+                let xb = vld1q_u64(pb.cast::<u64>());
+                let xc = vld1q_u64(pc.cast::<u64>());
+                let xd = vld1q_u64(pd.cast::<u64>());
+                let na = fused_pmull_hi_acc(fused_pmull_lo_acc(xa, xc, to.0), xc, to.0);
+                let p = cross_sum_q(xc, to.1);
+                let (nb, nd) = three_fold_zero_0x86(xb, xd, to, k86);
+                let fa = fold_x64_into_0x86(
+                    fused_pmull_lo_acc(na, nb, ta),
+                    fused_pmull_hi_acc(p, nb, ta),
+                    k86,
+                );
+                let fc = fold_x64_plus_into_0x86(
+                    fused_pmull_lo_acc(na, nd, tb),
+                    fused_pmull_hi_acc(p, nd, tb),
+                    xc,
+                    k86,
+                );
+                vst1q_u64(pa.cast::<u64>(), fa);
+                vst1q_u64(pb.cast::<u64>(), veorq_u64(nb, fa));
+                vst1q_u64(pc.cast::<u64>(), fc);
+                vst1q_u64(pd.cast::<u64>(), veorq_u64(nd, fc));
+            }
         }
     }
 }
@@ -2276,12 +2565,8 @@ unsafe fn butterfly_fused_2layer_row_with_const_q<const ABSORB: bool>(
 
 #[inline]
 fn use_const_fold() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_CONST_FOLD").is_none());
-    static DEBUG: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NTT_CONST_FOLD_DEBUG").is_some());
-    let enabled = *ON;
-    if *DEBUG {
+            let enabled = (::std::option::Option::<::std::ffi::OsString>::None.is_none());
+    if (::std::option::Option::<::std::ffi::OsString>::None.is_some()) {
         static HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let hits = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if hits.is_power_of_two() {

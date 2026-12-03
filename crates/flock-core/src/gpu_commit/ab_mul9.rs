@@ -7,7 +7,7 @@ mod ab_mul9 {
     // Select once during the existing library build; dispatches use the
     // resulting pipelines directly, without a multiplier selector.
     pub(super) fn source(original: &'static str) -> Cow<'static, str> {
-        source_for(original, std::env::var_os("FLOCK_NO_AB_GPU_MUL9").as_deref())
+        source_for(original, ::std::option::Option::<::std::ffi::OsString>::None.as_deref())
     }
 
     fn source_for(original: &'static str, control: Option<&OsStr>) -> Cow<'static, str> {
