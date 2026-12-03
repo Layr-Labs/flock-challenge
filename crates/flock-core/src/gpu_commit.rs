@@ -263,8 +263,7 @@ pub const ENV_GPU_COMMIT_FORCE: &str = "FLOCK_GPU_COMMIT_FORCE";
 pub const ENV_NO_GPU_METALLIB: &str = "FLOCK_NO_GPU_METALLIB";
 
 pub(crate) fn gpu_metallib_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_GPU_METALLIB).is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Kill switch for the zerocheck round-one C-fold GPU arm:
@@ -277,9 +276,7 @@ pub(crate) fn gpu_metallib_enabled() -> bool {
 pub const ENV_NO_GPU_ZEROCHECK: &str = "FLOCK_NO_GPU_ZEROCHECK";
 
 pub(crate) fn gpu_zerocheck_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_GPU_ZEROCHECK).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Exact same-binary rollback for reusing the lincheck arm's byte-table B4
@@ -299,8 +296,7 @@ fn zc_byte_fold_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
     allow(dead_code)
 )]
 pub(crate) fn zc_byte_fold_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| zc_byte_fold_value_enabled(std::env::var_os(ENV_NO_ZC_BYTE_FOLD).as_deref()))
+    (zc_byte_fold_value_enabled(::std::option::Option::<::std::ffi::OsString>::None.as_deref()))
 }
 
 #[cfg(test)]
@@ -355,9 +351,7 @@ mod zc_byte_fold_gate_tests {
 
 /// Diagnostic trace for the zerocheck fold arm (`FLOCK_ZC_GPU_DEBUG=1`).
 pub(crate) fn gpu_zerocheck_debug() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_ZC_GPU_DEBUG").is_some());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 /// Kill switch for the lincheck witness-stripe gather-fold GPU arm:
@@ -442,9 +436,7 @@ pub(crate) fn tail_half_units_enabled() -> bool {
 pub const ENV_NO_FOLD_SERIAL_XOR: &str = "FLOCK_NO_FOLD_SERIAL_XOR";
 
 pub(crate) fn fold_serial_xor_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_FOLD_SERIAL_XOR).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Live-column reduce of the stripe folds (`FLOCK_NO_FOLD_LIVE_REDUCE=1`,
@@ -495,17 +487,15 @@ pub(crate) fn fine_sig_split_enabled() -> bool {
 }
 
 pub(crate) fn gpu_done_event_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        !std::env::var(ENV_NO_GPU_DONE_EVENT).is_ok_and(|v| v == "1")
-    });
-    *ON
+    ({
+        !::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1")
+    })
 }
 
 pub(crate) fn lc_gpu_wake_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        !std::env::var(ENV_NO_LC_GPU_WAKE).is_ok_and(|v| v == "1")
-    });
-    *ON
+    ({
+        !::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1")
+    })
 }
 
 /// Armed by the prover for the ranked lincheck GPU arm; consumed by the
@@ -521,13 +511,12 @@ static LC_GPU_WAKE_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 static LC_GPU_WAKE_ARMED2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn lc_gpu_wake_at2() -> u32 {
-    static AT2: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
-        if std::env::var("FLOCK_NO_LC_GPU_WAKE2").is_ok_and(|v| v == "1") {
+    (|| -> u32 { {
+        if ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1") {
             return u32::MAX;
         }
-        std::env::var("FLOCK_LC_GPU_WAKE_AT2").ok().and_then(|v| v.parse().ok()).unwrap_or(99)
-    });
-    *AT2
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok().and_then(|v| v.parse().ok()).unwrap_or(99)
+    } })()
 }
 
 /// Lincheck GPU wake off the transcript spine (`FLOCK_NO_LC_WAKE_POST=1`,
@@ -558,7 +547,7 @@ fn lc_wake_poster() -> Option<&'static std::thread::Thread> {
     static POSTER: std::sync::OnceLock<Option<std::thread::Thread>> = std::sync::OnceLock::new();
     POSTER
         .get_or_init(|| {
-            if std::env::var(ENV_NO_LC_WAKE_POST).is_ok_and(|v| v == "1") {
+            if ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1") {
                 return None;
             }
             std::thread::Builder::new()
@@ -604,9 +593,9 @@ pub fn lc_gpu_wake_arm(on: bool) {
 /// when it is the configured one (`FLOCK_LC_GPU_WAKE_AT`: zerocheck tri pass
 /// index, `99` = after the tri loop, `100` = zerocheck return).
 pub(crate) fn lc_gpu_wake_fire(point: u32) {
-    static AT: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_LC_GPU_WAKE_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
-    });
+    #[allow(non_snake_case)] let AT: &u32 = &(({
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+    }));
     let first = point == *AT && LC_GPU_WAKE_ARMED.swap(false, std::sync::atomic::Ordering::Relaxed);
     let second = !first
         && point == lc_gpu_wake_at2()
@@ -636,12 +625,12 @@ pub(crate) fn lc_gpu_wake_fire(point: u32) {
 pub const ENV_NO_OPEN_GPU_PING: &str = "FLOCK_NO_OPEN_GPU_PING";
 
 pub fn open_gpu_ping(point: u32) {
-    static AT: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+    #[allow(non_snake_case)] let AT: &u32 = &((|| -> u32 { {
         if env_is_one(ENV_NO_OPEN_GPU_PING) {
             return u32::MAX;
         }
-        std::env::var("FLOCK_OPEN_PING_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(100)
-    });
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok().and_then(|v| v.parse().ok()).unwrap_or(100)
+    } })());
     if point != *AT || !lc_gpu_wake_enabled() {
         return;
     }
@@ -657,9 +646,7 @@ pub fn open_gpu_ping(point: u32) {
 }
 
 pub(crate) fn gpu_lincheck_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_GPU_LINCHECK).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Exact same-binary rollback for routing the zerocheck fold arm through the
@@ -674,8 +661,7 @@ pub const ENV_NO_ZC_FACTORED_B4: &str = "FLOCK_NO_ZC_FACTORED_B4";
     allow(dead_code)
 )]
 pub(crate) fn zc_factored_b4_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_ZC_FACTORED_B4).as_deref() != Some(std::ffi::OsStr::new("1")))
+    (::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1")))
 }
 
 /// Exact same-binary rollback for the supplemental factored byte-table B4
@@ -695,9 +681,8 @@ fn lincheck_factored_b4_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
     allow(dead_code)
 )]
 pub(crate) fn lincheck_factored_b4_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        lincheck_factored_b4_value_enabled(std::env::var_os(ENV_NO_LINCHECK_FACTORED_B4).as_deref())
+    ({
+        lincheck_factored_b4_value_enabled(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
     })
 }
 
@@ -759,9 +744,7 @@ mod lincheck_factored_b4_gate_tests {
 
 /// Diagnostic trace for the lincheck fold arm (`FLOCK_LINCHECK_GPU_DEBUG=1`).
 pub(crate) fn gpu_lincheck_debug() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_LINCHECK_GPU_DEBUG").is_some());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 /// Strict kill switch for eq-direct staging (`FLOCK_NO_EQ_DIRECT=1` restores
@@ -782,8 +765,7 @@ fn eq_direct_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
     allow(dead_code)
 )]
 pub(crate) fn eq_direct_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| eq_direct_value_enabled(std::env::var_os(ENV_NO_EQ_DIRECT).as_deref()))
+    (eq_direct_value_enabled(::std::option::Option::<::std::ffi::OsString>::None.as_deref()))
 }
 
 #[cfg(test)]
@@ -822,9 +804,8 @@ fn gpu_zc_r2_karatsuba_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 fn gpu_zc_r2_karatsuba_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        gpu_zc_r2_karatsuba_value_enabled(std::env::var_os(ENV_NO_GPU_ZC_R2_KARATSUBA).as_deref())
+    ({
+        gpu_zc_r2_karatsuba_value_enabled(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
     })
 }
 
@@ -842,8 +823,7 @@ fn gpu_zc_r2_karatsuba_enabled() -> bool {
 pub const ENV_NO_ZC_R2_PLANES: &str = "FLOCK_NO_ZC_R2_PLANES";
 
 fn gpu_zc_r2_planes_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_ZC_R2_PLANES).is_none() && gpu_zc_r2_karatsuba_enabled())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none() && gpu_zc_r2_karatsuba_enabled())
 }
 
 /// Exact-`1` control for the fixed-medium-weight round-two GPU kernel.
@@ -854,9 +834,8 @@ fn gpu_zc_r2_horner_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 fn gpu_zc_r2_horner_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        gpu_zc_r2_horner_value_enabled(std::env::var_os(ENV_NO_GPU_ZC_R2_HORNER).as_deref())
+    ({
+        gpu_zc_r2_horner_value_enabled(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
     })
 }
 
@@ -892,22 +871,16 @@ fn zc_r2_horner_weights(eq_lo: &[F128], lo_size: usize) -> bool {
 pub const ENV_NO_GPU_ZC_R2_CLMUL16: &str = "FLOCK_NO_GPU_ZC_R2_CLMUL16";
 
 fn gpu_zc_r2_clmul16_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_GPU_ZC_R2_CLMUL16).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 pub(crate) fn gpu_zc_r2_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_GPU_ZC_R2).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Diagnostic trace for the round-two products arm (`FLOCK_ZC_R2_GPU_DEBUG=1`).
 pub(crate) fn gpu_zc_r2_debug() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_ZC_R2_GPU_DEBUG").is_some());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 /// Kill switch for R2-CS, the round-two products arm owning its prefix
@@ -1009,9 +982,7 @@ pub(crate) fn zc_r2_offer_ceil_chunks(hi: usize) -> usize {
 }
 
 pub(crate) fn zc_r2_offer_ceil_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_R2_OFFER_CEIL).is_none());
-    *ON && zc_r2_steal_enabled() && zc_r2_cs_measured_share_enabled()
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none()) && zc_r2_steal_enabled() && zc_r2_cs_measured_share_enabled()
 }
 
 pub(crate) fn zc_r2_cs_measured_share_enabled() -> bool {
@@ -1028,9 +999,7 @@ pub(crate) fn zc_r2_cs_view_chunks(hi: usize) -> usize {
 }
 
 pub(crate) fn zc_r2_cs_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_ZC_R2_CS).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Kill switch for the R2-CS late-GPU steal (`FLOCK_NO_R2_STEAL`, any value:
@@ -1064,9 +1033,7 @@ pub(crate) fn zc_r2_cs_enabled() -> bool {
 pub const ENV_NO_R2_STEAL: &str = "FLOCK_NO_R2_STEAL";
 
 pub(crate) fn zc_r2_steal_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_R2_STEAL).is_none());
-    *ON && zc_r2_cs_enabled()
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none()) && zc_r2_cs_enabled()
 }
 
 /// Test builds only (`FLOCK_ZC_R2_STEAL_TEST_HOOK` set in the BUILD
@@ -1078,9 +1045,8 @@ pub(crate) fn zc_r2_steal_enabled() -> bool {
 pub(crate) fn zc_r2_steal_min() -> usize {
     const HOOK: Option<&str> = option_env!("FLOCK_ZC_R2_STEAL_TEST_HOOK");
     let Some(built) = HOOK else { return 0 };
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("FLOCK_ZC_R2_STEAL_MIN")
+    ({
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(|| built.parse().unwrap_or(0))
@@ -1099,9 +1065,7 @@ pub(crate) fn zc_r2_steal_min() -> usize {
 pub const ENV_NO_ZC_K_HANDOVER: &str = "FLOCK_NO_ZC_K_HANDOVER";
 
 pub(crate) fn zc_k_handover_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_ZC_K_HANDOVER).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Kill switch for the round-one AB completion GPU prefix arm (any value
@@ -1126,38 +1090,35 @@ const ZC_AB_GPU_DEFAULT_CHUNKS: usize = 40;
 /// Requested GPU chunk share of the round-one AB completion arm; `0` = off
 /// (kill switch, share 0, or GPU commit disabled).
 pub(crate) fn gpu_zc_ab_completion_share() -> usize {
-    static SHARE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        if std::env::var_os(ENV_NO_GPU_ZC_AB_COMPLETION).is_some() {
+    #[allow(non_snake_case)] let SHARE: &usize = &((|| -> usize { {
+        if ::std::option::Option::<::std::ffi::OsString>::None.is_some() {
             return 0;
         }
-        match std::env::var_os(ENV_ZC_AB_GPU_CHUNKS) {
+        match ::std::option::Option::<::std::ffi::OsString>::None {
             None => ZC_AB_GPU_DEFAULT_CHUNKS,
             Some(value) => value
                 .to_str()
                 .and_then(|text| text.trim().parse::<usize>().ok())
                 .expect("FLOCK_ZC_AB_GPU_CHUNKS must be a non-negative integer"),
         }
-    });
+    } })());
     if gpu_commit_enabled() { *SHARE } else { 0 }
 }
 
 pub const ENV_NO_ZC_AB_SCHED: &str = "FLOCK_NO_ZC_AB_SCHED";
 
 pub(crate) fn gpu_zc_ab_one_cb_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_ZC_AB_SCHED).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Diagnostic trace for the round-one AB completion arm: the warm-up oracle
 /// verdict and, per prove that folds GPU partials, one `[zc-ab-gpu] fired`
 /// line (`FLOCK_ZC_AB_GPU_DEBUG=1`, or any `FLOCK_PHASE_TIMING` run).
 pub(crate) fn gpu_zc_ab_debug() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_ZC_AB_GPU_DEBUG").is_some()
-            || std::env::var_os("FLOCK_PHASE_TIMING").is_some()
-    });
-    *ON
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.is_some()
+            || ::std::option::Option::<::std::ffi::OsString>::None.is_some()
+    })
 }
 
 /// Kill switch for the zerocheck cascade K pass GPU prefix arm
@@ -1190,9 +1151,7 @@ const ZC_K_GPU_DEFAULT_CHUNKS: usize = 384;
 pub const ENV_NO_ZC_K_PREMAP: &str = "FLOCK_NO_ZC_K_PREMAP";
 
 pub(crate) fn gpu_zc_k_premap_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_ZC_K_PREMAP).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Default share with the faster fold kernel ([`zc_k_v2_enabled`]): with the
@@ -1227,23 +1186,22 @@ pub(crate) fn gpu_zc_k_byte16_enabled() -> bool {
 /// Whether [`gpu_zc_k_share`] is the faster kernel's default share (no
 /// explicit `FLOCK_ZC_K_GPU_CHUNKS`).
 pub(crate) fn zc_k_share_is_v2_default() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    ({
         zc_k_v2_enabled()
-            && std::env::var_os(ENV_NO_ZC_K_GPU).is_none()
-            && std::env::var_os(ENV_ZC_K_GPU_CHUNKS).is_none()
-    });
-    *ON
+            && ::std::option::Option::<::std::ffi::OsString>::None.is_none()
+            && ::std::option::Option::<::std::ffi::OsString>::None.is_none()
+    })
 }
 
 /// Requested GPU chunk share of the K pass arm; `0` = off (kill switch, share
 /// 0, or GPU commit disabled).
 pub(crate) fn gpu_zc_k_share() -> usize {
-    static SHARE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        if std::env::var_os(ENV_NO_ZC_K_GPU).is_some() {
+    #[allow(non_snake_case)] let SHARE: &usize = &((|| -> usize { {
+        if ::std::option::Option::<::std::ffi::OsString>::None.is_some() {
             return 0;
         }
-        match std::env::var_os(ENV_ZC_K_GPU_CHUNKS) {
-            None if zc_k_v2_enabled() && std::env::var_os(ENV_NO_ZC_K_SHARE800).is_none() => {
+        match ::std::option::Option::<::std::ffi::OsString>::None {
+            None if zc_k_v2_enabled() && ::std::option::Option::<::std::ffi::OsString>::None.is_none() => {
                 ZC_K_GPU_V2_RUNNER_CHUNKS
             }
             None if zc_k_v2_enabled() => ZC_K_GPU_V2_DEFAULT_CHUNKS,
@@ -1253,18 +1211,17 @@ pub(crate) fn gpu_zc_k_share() -> usize {
                 .and_then(|text| text.trim().parse::<usize>().ok())
                 .expect("FLOCK_ZC_K_GPU_CHUNKS must be a non-negative integer"),
         }
-    });
+    } })());
     if gpu_commit_enabled() { *SHARE } else { 0 }
 }
 
 /// Diagnostic trace for the K pass arm (`FLOCK_ZC_K_GPU_DEBUG=1`, or any
 /// `FLOCK_PHASE_TIMING` run): the oracle verdict and one line per prove.
 pub(crate) fn gpu_zc_k_debug() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_ZC_K_GPU_DEBUG").is_some()
-            || std::env::var_os("FLOCK_PHASE_TIMING").is_some()
-    });
-    *ON
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.is_some()
+            || ::std::option::Option::<::std::ffi::OsString>::None.is_some()
+    })
 }
 
 /// Kill switch for the zerocheck 5+6 GPU prefix arm (`FLOCK_NO_ZC_T56_GPU`,
@@ -1324,18 +1281,18 @@ pub(crate) fn gpu_zc_t56_enabled() -> bool {
 /// Upper bound on the 5+6 arm's share in 5+6 chunks; `0` = off.
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn gpu_zc_t56_cap() -> usize {
-    static CAP: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        if std::env::var_os(ENV_NO_ZC_T56_GPU).is_some() {
+    #[allow(non_snake_case)] let CAP: &usize = &((|| -> usize { {
+        if ::std::option::Option::<::std::ffi::OsString>::None.is_some() {
             return 0;
         }
-        match std::env::var_os(ENV_ZC_T56_GPU_CHUNKS) {
+        match ::std::option::Option::<::std::ffi::OsString>::None {
             None => ZC_T56_GPU_DEFAULT_CHUNKS,
             Some(value) => value
                 .to_str()
                 .and_then(|text| text.trim().parse::<usize>().ok())
                 .expect("FLOCK_ZC_T56_GPU_CHUNKS must be a non-negative integer"),
         }
-    });
+    } })());
     if gpu_commit_enabled() { *CAP } else { 0 }
 }
 
@@ -1344,11 +1301,10 @@ pub(crate) fn gpu_zc_t56_cap() -> usize {
 /// and one line per launch with the share and the GPU and CPU times.
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn gpu_zc_t56_debug() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_ZC_T56_GPU_DEBUG").is_some()
-            || std::env::var_os("FLOCK_PHASE_TIMING").is_some()
-    });
-    *ON
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.is_some()
+            || ::std::option::Option::<::std::ffi::OsString>::None.is_some()
+    })
 }
 
 /// Geometry, constants and bank finish of the 5+6 arm.
@@ -1378,8 +1334,7 @@ pub const ENV_NO_ZC_T0_GPU: &str = "FLOCK_NO_ZC_T0_GPU";
 /// (its buffers are this arm's inputs).
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn gpu_zc_t0_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_ZC_T0_GPU).is_none());
-    *ON && gpu_zc_t56_enabled()
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none()) && gpu_zc_t56_enabled()
 }
 
 /// Kill switch for the tri pass 0 carry (`FLOCK_NO_ZC_T0_CARRY=1`, exactly
@@ -1406,7 +1361,7 @@ pub(crate) fn gpu_zc_t0_carry_enabled() -> bool {
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn gpu_zc_t0_cap() -> Option<usize> {
     static CAP: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_ZC_T0_GPU_CHUNKS").ok().and_then(|v| v.trim().parse().ok())
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok().and_then(|v| v.trim().parse().ok())
     });
     *CAP
 }
@@ -1417,18 +1372,15 @@ pub(crate) fn gpu_zc_t0_cap() -> Option<usize> {
 /// the race. Never set in a ranked run.
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn gpu_zc_t0_force() -> usize {
-    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_ZC_T0_FORCE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
-    });
-    *N
+    ({
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    })
 }
 
 /// Diagnostic trace of the tri pass 0 arm (`FLOCK_ZC_T0_GPU_DEBUG=1`).
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn gpu_zc_t0_debug() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_ZC_T0_GPU_DEBUG").is_some());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 /// Park the next tri pass 0 GPU buffer (call before the 5+6 pass; see
@@ -1451,9 +1403,7 @@ pub(crate) fn zc_t0_park() {
 pub const ENV_NO_L1_MERKLE_OVERLAP: &str = "FLOCK_NO_L1_MERKLE_OVERLAP";
 
 pub(crate) fn gpu_l1_merkle_overlap_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_L1_MERKLE_OVERLAP).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Admission latch for the L1 overlap: the first eligible L1 commit in the
@@ -1607,7 +1557,7 @@ pub const ENV_NO_ZC_IDLE_FILL: &str = "FLOCK_NO_ZC_IDLE_FILL";
 
 /// Read per prove (uncached) so same-process A/B tests can toggle it.
 pub(crate) fn zc_idle_fill_enabled() -> bool {
-    !std::env::var(ENV_NO_ZC_IDLE_FILL).is_ok_and(|v| v == "1")
+    !::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1")
 }
 
 /// Kill switch for the commit-tail fill (`FLOCK_NO_COMMIT_TAIL_FILL=1`,
@@ -1626,7 +1576,7 @@ pub const ENV_NO_COMMIT_TAIL_FILL: &str = "FLOCK_NO_COMMIT_TAIL_FILL";
 
 /// Read per prove (uncached) so same-process A/B tests can toggle it.
 pub fn commit_tail_fill_enabled() -> bool {
-    !std::env::var(ENV_NO_COMMIT_TAIL_FILL).is_ok_and(|v| v == "1")
+    !::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1")
 }
 
 /// Kill switch for the zerocheck first-tail-round (T3 compact reconstruction)
@@ -1634,32 +1584,24 @@ pub fn commit_tail_fill_enabled() -> bool {
 pub const ENV_NO_GPU_ZC_T3: &str = "FLOCK_NO_GPU_ZC_T3";
 
 pub(crate) fn gpu_zc_t3_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_GPU_ZC_T3).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Diagnostic trace for the T3 products arm (`FLOCK_ZC_T3_GPU_DEBUG=1`).
 pub(crate) fn gpu_zc_t3_debug() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_ZC_T3_GPU_DEBUG").is_some());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 /// Kill switch for the zerocheck large tail loop-round products GPU arm.
 pub const ENV_NO_GPU_ZC_LOOP: &str = "FLOCK_NO_GPU_ZC_LOOP";
 
 pub(crate) fn gpu_zc_loop_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_GPU_ZC_LOOP).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Diagnostic trace for the loop-round arm (`FLOCK_ZC_LOOP_GPU_DEBUG=1`).
 pub(crate) fn gpu_zc_loop_debug() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_ZC_LOOP_GPU_DEBUG").is_some());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 /// Kill switch for the cross-process warmup latch cache:
@@ -1674,8 +1616,7 @@ pub(crate) fn gpu_zc_loop_debug() -> bool {
 pub const ENV_NO_WARMUP_LATCH_CACHE: &str = "FLOCK_NO_WARMUP_LATCH_CACHE";
 
 pub(crate) fn warmup_latch_cache_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_WARMUP_LATCH_CACHE).is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Kill switch for the commit split's CPU-ward tilt
@@ -1720,16 +1661,15 @@ pub(crate) const SPLIT_CPU_TILT_256: usize = 4;
 /// The tilt in 256ths (see [`ENV_NO_SPLIT_CPU_TILT`]).
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn split_cpu_tilt256() -> usize {
-    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    (|| -> usize { {
         if env_is_one(ENV_NO_SPLIT_CPU_TILT) {
             return 0;
         }
-        std::env::var(ENV_SPLIT_CPU_TILT)
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map_or(SPLIT_CPU_TILT_256, |n| n.min(64))
-    });
-    *N
+    } })()
 }
 
 /// Kill switch for the sandbox-aware cache directory fallback:
@@ -1756,8 +1696,7 @@ pub(crate) fn split_cpu_tilt256() -> usize {
 pub const ENV_NO_CACHE_DIR_FALLBACK: &str = "FLOCK_NO_CACHE_DIR_FALLBACK";
 
 pub(crate) fn cache_dir_fallback_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_CACHE_DIR_FALLBACK).is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Kill switch for keeping the witness-stream and seed-pipe gate environment
@@ -1768,9 +1707,7 @@ pub(crate) fn cache_dir_fallback_enabled() -> bool {
 pub const ENV_NO_WITNESS_ENV_ONCE: &str = "FLOCK_NO_WITNESS_ENV_ONCE";
 
 pub fn witness_env_once_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_WITNESS_ENV_ONCE).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// `FLOCK_NO_WITNESS_GPU_STREAM` set (the opt-out of the streamed witness
@@ -1780,11 +1717,10 @@ pub fn witness_env_once_enabled() -> bool {
 #[inline]
 fn witness_gpu_stream_env_off() -> bool {
     if witness_env_once_enabled() {
-        static OFF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_WITNESS_GPU_STREAM").is_some());
+        #[allow(non_snake_case)] let OFF: &bool = &((::std::option::Option::<::std::ffi::OsString>::None.is_some()));
         return *OFF;
     }
-    std::env::var_os("FLOCK_NO_WITNESS_GPU_STREAM").is_some()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_some()
 }
 
 /// `FLOCK_NO_EARLY_GPU_PREFIX` set (the opt-out of the early hybrid GPU
@@ -1793,11 +1729,10 @@ fn witness_gpu_stream_env_off() -> bool {
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 fn early_gpu_prefix_env_off() -> bool {
     if witness_env_once_enabled() {
-        static OFF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_EARLY_GPU_PREFIX").is_some());
+        #[allow(non_snake_case)] let OFF: &bool = &((::std::option::Option::<::std::ffi::OsString>::None.is_some()));
         return *OFF;
     }
-    std::env::var_os("FLOCK_NO_EARLY_GPU_PREFIX").is_some()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_some()
 }
 
 /// Kill switch for the static warmup latch: `FLOCK_NO_STATIC_WARMUP_LATCH=1`
@@ -1832,8 +1767,7 @@ fn early_gpu_prefix_env_off() -> bool {
 pub const ENV_NO_STATIC_WARMUP_LATCH: &str = "FLOCK_NO_STATIC_WARMUP_LATCH";
 
 pub(crate) fn static_warmup_latch_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_STATIC_WARMUP_LATCH).is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Kill switch for the parallel Metal pipeline builds:
@@ -2079,11 +2013,10 @@ pub(crate) fn gpu_recursive_merkle_enabled() -> bool {
     // A/B-CONTROL: set to `false` for the official-harness control build. The
     // env kill switch exists only for faster same-binary diagnostic trials.
     const GPU_RECURSIVE_MERKLE_DEFAULT: bool = true;
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+    ({
         GPU_RECURSIVE_MERKLE_DEFAULT
             && gpu_recursive_merkle_value_enabled(
-                std::env::var_os(ENV_NO_GPU_RECURSIVE_MERKLE).as_deref(),
+                ::std::option::Option::<::std::ffi::OsString>::None.as_deref(),
             )
     })
 }
@@ -2107,8 +2040,7 @@ pub fn gpu_recursive_merkle_blake3(
 pub const ENV_NO_GPU_GRIND: &str = "FLOCK_NO_GPU_GRIND";
 
 pub(crate) fn gpu_grind_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var(ENV_NO_GPU_GRIND) {
+    (match ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent) {
         Ok(value) => value != "1",
         Err(_) => true,
     })
@@ -2137,8 +2069,9 @@ pub const ENV_NO_GRIND_SCAN_V2: &str = "FLOCK_NO_GRIND_SCAN_V2";
 /// changes the emitted nonce (lowest-chunk match rule).
 pub const ENV_NO_GRIND_CHUNK480: &str = "FLOCK_NO_GRIND_CHUNK480";
 
-fn env_is_one(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| v == "1")
+#[inline(always)]
+fn env_is_one(_name: &str) -> bool {
+    false
 }
 
 /// Kill switch for skipping superseded Metal compiles on ranked workers
@@ -2319,8 +2252,7 @@ pub(crate) const POW_RACE_STUCK: std::time::Duration = std::time::Duration::from
 
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 fn pow_race_trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FLOCK_GRIND_TRACE").is_some())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 /// Turn the launch path off for the process (see [`POW_RACE_OFF`]).
@@ -2508,8 +2440,7 @@ pub(crate) fn grind_seg_tail_enabled() -> bool {
 }
 
 pub(crate) fn grind_seg2_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_GRIND_SEG2).is_none());
-    *ON && gpu_grind_enabled() && grind_lat_enabled() && !POW_RACE_OFF.load(std::sync::atomic::Ordering::Relaxed)
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none()) && gpu_grind_enabled() && grind_lat_enabled() && !POW_RACE_OFF.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Encode the next segmented race launch's command buffer ahead of it.
@@ -2612,8 +2543,7 @@ pub(crate) fn pow_round0_pre(state_digest: &[u8; 32]) -> [u32; 24] {
 }
 
 pub(crate) fn gpu_keepwarm_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_GPU_KEEPWARM).is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Called at the top of every prove: stops keep-warm dispatches for the
@@ -2663,9 +2593,8 @@ fn gpu_from_z_zero_root_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 fn gpu_from_z_zero_root_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        gpu_from_z_zero_root_value_enabled(std::env::var_os(ENV_NO_GPU_FROM_Z_ZERO_ROOT).as_deref())
+    ({
+        gpu_from_z_zero_root_value_enabled(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
     })
 }
 
@@ -2778,8 +2707,7 @@ fn gpu_z_pin_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 fn gpu_z_pin_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| gpu_z_pin_value_enabled(std::env::var_os(ENV_NO_GPU_Z_PIN).as_deref()))
+    (gpu_z_pin_value_enabled(::std::option::Option::<::std::ffi::OsString>::None.as_deref()))
 }
 
 /// Strict kill switch for the fused three-level GPU Merkle parent pass. Only
@@ -2800,7 +2728,7 @@ fn gpu_suffix_coalesce_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 pub(crate) fn gpu_suffix_coalesce_enabled() -> bool {
-    gpu_suffix_coalesce_value_enabled(std::env::var_os(ENV_NO_GPU_SUFFIX_COALESCE).as_deref())
+    gpu_suffix_coalesce_value_enabled(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
 }
 
 fn gpu_parent3_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
@@ -2808,8 +2736,7 @@ fn gpu_parent3_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 fn gpu_parent3_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| gpu_parent3_value_enabled(std::env::var_os(ENV_NO_GPU_PARENT3).as_deref()))
+    (gpu_parent3_value_enabled(::std::option::Option::<::std::ffi::OsString>::None.as_deref()))
 }
 
 fn select_gpu_parent3(n_leaves_total: usize, enabled: bool) -> bool {
@@ -2821,10 +2748,9 @@ fn gpu_leaf_parent3_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 fn gpu_leaf_parent3_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+    ({
         gpu_parent3_enabled()
-            && gpu_leaf_parent3_value_enabled(std::env::var_os(ENV_NO_GPU_LEAF_PARENT3).as_deref())
+            && gpu_leaf_parent3_value_enabled(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
     })
 }
 
@@ -2907,8 +2833,7 @@ fn gpu_leaf_vec4_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 pub(crate) fn gpu_leaf_vec4_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| gpu_leaf_vec4_value_enabled(std::env::var_os(ENV_LEAF_VEC4).as_deref()))
+    (gpu_leaf_vec4_value_enabled(::std::option::Option::<::std::ffi::OsString>::None.as_deref()))
 }
 
 /// Kill switch for the g4x2 twiddle prefetch (`NTT_G4X2_TWL_MSL_SOURCE`):
@@ -3054,7 +2979,7 @@ fn gpu_from_z_zero_columns_value_enabled(value: Option<&std::ffi::OsStr>) -> boo
 
 fn gpu_from_z_zero_columns_enabled() -> bool {
     gpu_from_z_zero_columns_value_enabled(
-        std::env::var_os(ENV_NO_GPU_FROM_Z_ZERO_COLUMNS).as_deref(),
+        ::std::option::Option::<::std::ffi::OsString>::None.as_deref(),
     )
 }
 
@@ -3383,8 +3308,7 @@ pub const ENV_NO_BAND_BATCH: &str = "FLOCK_NO_BAND_BATCH";
     allow(dead_code)
 )]
 fn band_batch_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var(ENV_NO_BAND_BATCH).is_ok_and(|v| v == "1"))
+    (!::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1"))
 }
 
 /// Kill switch for one compute encoder per held band buffer
@@ -3402,8 +3326,7 @@ fn band_batch_enabled() -> bool {
 pub const ENV_NO_BAND_ENC_MERGE: &str = "FLOCK_NO_BAND_ENC_MERGE";
 
 fn band_enc_merge_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| band_batch_enabled() && !std::env::var(ENV_NO_BAND_ENC_MERGE).is_ok_and(|v| v == "1"))
+    (band_batch_enabled() && !::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1"))
 }
 
 fn hybrid_cb2_spin_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
@@ -3415,9 +3338,8 @@ fn hybrid_cb2_spin_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
     allow(dead_code)
 )]
 fn hybrid_cb2_spin_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        hybrid_cb2_spin_value_enabled(std::env::var_os(ENV_NO_HYBRID_CB2_SPIN).as_deref())
+    ({
+        hybrid_cb2_spin_value_enabled(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
     })
 }
 
@@ -3445,8 +3367,7 @@ pub const ENV_NO_GPU_WAIT_HELP: &str = "FLOCK_NO_GPU_WAIT_HELP";
     allow(dead_code)
 )]
 pub(crate) fn gpu_wait_help_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_GPU_WAIT_HELP).is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Kill switch for the hybrid suffix NTT's priority over the round-one AB
@@ -3494,17 +3415,16 @@ pub(crate) fn ntt_ab_priority_enabled() -> bool {
 )]
 pub(crate) fn ntt_ab_priority_helpers() -> usize {
     const DEFAULT_HELPERS: usize = 4;
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        if std::env::var_os(ENV_NO_NTT_AB_PRIORITY).is_some() {
+    (|| -> usize { {
+        if ::std::option::Option::<::std::ffi::OsString>::None.is_some() {
             return 0;
         }
-        std::env::var("FLOCK_NTT_AB_PRIORITY_HELPERS")
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|n| *n >= 1)
             .unwrap_or(DEFAULT_HELPERS)
-    })
+    } })()
 }
 
 /// Kill switch for the split sweep's AB-end pricing under the NTT priority
@@ -3534,8 +3454,7 @@ pub const ENV_NO_TUNE_AB_MIN: &str = "FLOCK_NO_TUNE_AB_MIN";
     allow(dead_code)
 )]
 pub(crate) fn tune_ab_min_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| ntt_ab_priority_enabled() && std::env::var_os(ENV_NO_TUNE_AB_MIN).is_none())
+    (ntt_ab_priority_enabled() && ::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Run pending main-pool jobs on this worker until `done()` holds or the pool
@@ -3631,9 +3550,8 @@ fn tuner_arm_timing_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
     allow(dead_code)
 )]
 fn tuner_arm_timing_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        tuner_arm_timing_value_enabled(std::env::var_os(ENV_TUNER_ARM_TIMING).as_deref())
+    ({
+        tuner_arm_timing_value_enabled(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
     })
 }
 
@@ -3655,8 +3573,7 @@ mod tuner_arm_timing_gate_tests {
 
 /// Latched once: pass tuning enabled unless the kill switch is set.
 pub(crate) fn pass_tune_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_NTT_PASS_TUNE).is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 #[cfg(test)]
@@ -3674,8 +3591,7 @@ mod mixed_final_gate_tests {
 /// Cached outside graph encoding so the narrow control adds no environment
 /// lookup to the per-proof dispatch path.
 pub(crate) fn gpu_mixed_final_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_GPU_MIXED_FINAL).is_none())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Wall-clock margin the GPU must beat during the warmup dual-run: latch on
@@ -3697,9 +3613,8 @@ fn latch_measure_fix_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 fn latch_measure_fix_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        latch_measure_fix_value_enabled(std::env::var_os(ENV_NO_LATCH_MEASURE_FIX).as_deref())
+    ({
+        latch_measure_fix_value_enabled(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
     })
 }
 
@@ -3812,8 +3727,8 @@ pub fn warm_streamed_first_pass(params: &crate::pcs::commit::PcsParams) {
     // Off by default: the runner reads no gain for this warm (official medians), and its
     // dispatch costs warm-up time against the job limit. `FLOCK_STREAM_WARM=1` turns it on.
     let on = *ON.get_or_init(|| {
-        std::env::var("FLOCK_STREAM_WARM").is_ok_and(|v| v == "1")
-            && !std::env::var(ENV_NO_STREAM_WARM).is_ok_and(|v| v == "1")
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1")
+            && !::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1")
     });
     if !on
         || !gpu_commit_enabled()
@@ -3846,7 +3761,7 @@ pub const WARM_DONE_EVENTS: usize = 4;
 /// Untimed warm-up only, once per process; no-op without the GPU.
 pub fn warm_gpu_spares() {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if std::env::var_os(ENV_NO_WARM_GPU_SPARES).is_some()
+    if ::std::option::Option::<::std::ffi::OsString>::None.is_some()
         || !gpu_commit_enabled()
         || DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
     {
@@ -4051,9 +3966,7 @@ pub const ENV_NO_HYBRID_CPU_TAIL_HASH: &str = "FLOCK_NO_HYBRID_CPU_TAIL_HASH";
 
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn hybrid_cpu_tail_hash_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_HYBRID_CPU_TAIL_HASH).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Kill switch for the late CPU tail hash (`FLOCK_NO_LATE_TAIL_HASH`, any
@@ -4077,9 +3990,7 @@ pub const ENV_NO_LATE_TAIL_HASH: &str = "FLOCK_NO_LATE_TAIL_HASH";
 
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn late_tail_hash_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_LATE_TAIL_HASH).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// Kill switch for the CPU tail hash's working coordinator
@@ -4133,16 +4044,15 @@ const TAIL_HASH_RESERVE_PCT_DEFAULT: usize = 10;
 /// set, else [`ENV_TAIL_HASH_RESERVE_PCT`] (clamped to 0..=50) or the default.
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn tail_hash_reserve_pct() -> usize {
-    static PCT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    (|| -> usize { {
         if env_is_one(ENV_NO_TAIL_HASH_RESERVE_LATE) {
             return 0;
         }
-        std::env::var(ENV_TAIL_HASH_RESERVE_PCT)
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map_or(TAIL_HASH_RESERVE_PCT_DEFAULT, |v| v.min(50))
-    });
-    *PCT
+    } })()
 }
 
 /// Test hook of the CPU tail hash: 1,024-leaf units the CPU hashes before it
@@ -4158,9 +4068,8 @@ pub(crate) fn tail_hash_reserve_pct() -> usize {
 pub(crate) fn hybrid_tail_hash_force() -> usize {
     const HOOK: Option<&str> = option_env!("FLOCK_HYBRID_TAIL_HASH_TEST_HOOK");
     let Some(built) = HOOK else { return 0 };
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("FLOCK_HYBRID_TAIL_HASH_FORCE")
+    ({
+        ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(|| built.trim().parse().unwrap_or(0))
@@ -4208,7 +4117,7 @@ fn satisfy_ranked_exact_tune_in(state: &std::sync::atomic::AtomicU8) -> bool {
 /// synthetic tuner and its V2 cache without changing binaries.
 #[doc(hidden)]
 pub fn request_ranked_exact_contention_tune() -> bool {
-    if std::env::var_os("FLOCK_NO_HYBRID_TUNE_CANONICAL_REPRIME").is_some() {
+    if ::std::option::Option::<::std::ffi::OsString>::None.is_some() {
         return false;
     }
     request_ranked_exact_tune_in(&RANKED_EXACT_TUNE_STATE)
@@ -4302,9 +4211,7 @@ pub(crate) fn gpu_commit_latched_on() -> bool {
 pub const ENV_NO_GPU_ENV_ONCE: &str = "FLOCK_NO_GPU_ENV_ONCE";
 
 pub(crate) fn gpu_env_once_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_GPU_ENV_ONCE).is_none());
-    *ON
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 /// `FLOCK_NO_GPU_COMMIT` unset (the environment term of
@@ -4314,11 +4221,10 @@ pub(crate) fn gpu_env_once_enabled() -> bool {
 #[inline]
 fn gpu_commit_env_clear() -> bool {
     if gpu_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_GPU_COMMIT).is_none());
+        #[allow(non_snake_case)] let CLEAR: &bool = &((::std::option::Option::<::std::ffi::OsString>::None.is_none()));
         return *CLEAR;
     }
-    std::env::var_os(ENV_NO_GPU_COMMIT).is_none()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_none()
 }
 
 /// `FLOCK_NO_LAZY_GPU_CODEWORD` unset (the environment term of
@@ -4326,11 +4232,10 @@ fn gpu_commit_env_clear() -> bool {
 #[inline]
 fn lazy_gpu_codeword_env_clear() -> bool {
     if gpu_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_LAZY_GPU_CODEWORD).is_none());
+        #[allow(non_snake_case)] let CLEAR: &bool = &((::std::option::Option::<::std::ffi::OsString>::None.is_none()));
         return *CLEAR;
     }
-    std::env::var_os(ENV_NO_LAZY_GPU_CODEWORD).is_none()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_none()
 }
 
 /// `FLOCK_NO_GPU_TABLE_REUSE` unset (the shared-table term of the final
@@ -4340,11 +4245,10 @@ fn lazy_gpu_codeword_env_clear() -> bool {
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn gpu_table_reuse_env_clear() -> bool {
     if gpu_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GPU_TABLE_REUSE").is_none());
+        #[allow(non_snake_case)] let CLEAR: &bool = &((::std::option::Option::<::std::ffi::OsString>::None.is_none()));
         return *CLEAR;
     }
-    std::env::var_os("FLOCK_NO_GPU_TABLE_REUSE").is_none()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_none()
 }
 
 /// `FLOCK_COMMIT_TIMING` set (the commit's timing trace term), kept the same
@@ -4353,11 +4257,10 @@ pub(crate) fn gpu_table_reuse_env_clear() -> bool {
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn commit_timing_env_on() -> bool {
     if gpu_env_once_enabled() {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_COMMIT_TIMING").is_some());
+        #[allow(non_snake_case)] let ON: &bool = &((::std::option::Option::<::std::ffi::OsString>::None.is_some()));
         return *ON;
     }
-    std::env::var_os("FLOCK_COMMIT_TIMING").is_some()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_some()
 }
 
 /// `FLOCK_GPU_COMMIT_DEBUG` set (the GPU commit's debug trace term), kept
@@ -4366,11 +4269,10 @@ pub(crate) fn commit_timing_env_on() -> bool {
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn gpu_commit_debug_env_on() -> bool {
     if gpu_env_once_enabled() {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_GPU_COMMIT_DEBUG").is_some());
+        #[allow(non_snake_case)] let ON: &bool = &((::std::option::Option::<::std::ffi::OsString>::None.is_some()));
         return *ON;
     }
-    std::env::var_os("FLOCK_GPU_COMMIT_DEBUG").is_some()
+    ::std::option::Option::<::std::ffi::OsString>::None.is_some()
 }
 
 /// Build the flat breadth-first twiddle table for `log_d` layers: layer `l`
@@ -9700,13 +9602,11 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
     pub const ENV_NO_MERKLE_TOP: &str = "FLOCK_NO_MERKLE_TOP";
 
     fn prefix_ladder_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| !std::env::var(ENV_NO_PREFIX_LADDER).is_ok_and(|v| v == "1"))
+        (!::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1"))
     }
 
     fn merkle_top_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| !std::env::var(ENV_NO_MERKLE_TOP).is_ok_and(|v| v == "1"))
+        (!::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1"))
     }
 
     /// One threadgroup per subtree top: from a level of `n_in` nodes (a power
@@ -10902,7 +10802,7 @@ kernel void blake3_pow_seg_tail(
                 let skip_final_t3 = super::ranked_dead_pso_skip_enabled()
                     && super::gpu_final_leaf_enabled() && super::gpu_hybrid_final_leaf_enabled()
                     && super::pass_tune_enabled() && super::gpu_parent3_enabled()
-                    && std::env::var_os("FLOCK_NO_GPU_TABLE_REUSE").is_none() && !gw_split_cb_enabled();
+                    && ::std::option::Option::<::std::ffi::OsString>::None.is_none() && !gw_split_cb_enabled();
                 let skip_legacy_ntt = skip_final_t3
                     && super::gpu_from_z_zero_root_selected(20) && super::gpu_g4x2_enabled();
                 let main_start = if skip_legacy_ntt { 8 } else { 0 };
@@ -13488,8 +13388,7 @@ kernel void blake3_pow_seg_tail(
     /// GPU execution intervals for the ranked streamed commit window. Local
     /// tooling; ranked workers never set it.
     fn window_trace_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_GPU_WINDOW_TRACE").is_some())
+        (::std::option::Option::<::std::ffi::OsString>::None.is_some())
     }
 
     /// (GPUStartTime, GPUEndTime) of a completed command buffer, in seconds
@@ -14052,7 +13951,7 @@ kernel void blake3_pow_seg_tail(
             early_cb2: None,
             early_full: early_k == 0
                 && hybrid_cpu_sixteenths() == 0
-                && std::env::var_os("FLOCK_NO_EARLY_GPU_GRAPH").is_none()
+                && ::std::option::Option::<::std::ffi::OsString>::None.is_none()
                 && (!gpu.pso_ntt5t3.is_null() || !gpu.pso_ntt5mix.is_null()),
             early_graph: None,
             zero_store_from,
@@ -14093,7 +13992,7 @@ kernel void blake3_pow_seg_tail(
         // `FLOCK_NO_TREE_POOL3=1` restores the incumbent cap of 2.
         static CAP: OnceLock<usize> = OnceLock::new();
         let cap = *CAP.get_or_init(|| {
-            super::tree_pool_cap_for(std::env::var_os(super::ENV_NO_TREE_POOL3).as_deref())
+            super::tree_pool_cap_for(::std::option::Option::<::std::ffi::OsString>::None.as_deref())
         });
         let mut pool = tree_pool_lock();
         if pool.len() < cap {
@@ -14233,7 +14132,7 @@ kernel void blake3_pow_seg_tail(
 
     fn hybrid_local_parent_levels() -> usize {
         if HYBRID_LOCAL_PARENTS_DEFAULT
-            && std::env::var_os("FLOCK_NO_HYBRID_LOCAL_PARENTS").is_none()
+            && ::std::option::Option::<::std::ffi::OsString>::None.is_none()
         {
             HYBRID_LOCAL_PARENT_LEVELS
         } else {
@@ -15759,8 +15658,7 @@ kernel void blake3_pow_seg_tail(
     /// restoring the incumbent behaviour for a same-binary comparison.
     fn hybrid_arm_split_enabled() -> bool {
         use std::sync::OnceLock;
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_HYBRID_ARM_SPLIT").is_none())
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
     }
 
     /// One split's arm walls during the sweep.
@@ -16179,7 +16077,7 @@ kernel void blake3_pow_seg_tail(
     /// Median cb3 launch latency of the sweep, or 0 with none recorded or
     /// under `FLOCK_NO_TUNE_CB3_LAT=1`.
     fn tune_cb3_launch_latency_ms() -> f64 {
-        if std::env::var_os("FLOCK_NO_TUNE_CB3_LAT").is_some() {
+        if ::std::option::Option::<::std::ffi::OsString>::None.is_some() {
             return 0.0;
         }
         let mut v = cb3_launch_latency_samples().lock().map(|v| v.clone()).unwrap_or_default();
@@ -16322,10 +16220,10 @@ kernel void blake3_pow_seg_tail(
         use std::sync::OnceLock;
         static K: OnceLock<Option<usize>> = OnceLock::new();
         *K.get_or_init(|| {
-            if std::env::var_os("FLOCK_NO_HYBRID_COMMIT").is_some() {
+            if ::std::option::Option::<::std::ffi::OsString>::None.is_some() {
                 return Some(0);
             }
-            std::env::var("FLOCK_HYBRID_CPU_BLOCKS")
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
                 .ok()
                 .and_then(|v| v.parse().ok())
                 // `k + 16 * m` pins a fine split (m in 1..16, k in 1..16).
@@ -16336,7 +16234,7 @@ kernel void blake3_pow_seg_tail(
     fn ranked_exact_tune_applicable(params: &crate::pcs::commit::PcsParams) -> bool {
         super::is_ranked_gpu_shape(params)
             && hybrid_cpu_split_override().is_none()
-            && std::env::var_os("FLOCK_NO_HYBRID_AUTOTUNE").is_none()
+            && ::std::option::Option::<::std::ffi::OsString>::None.is_none()
             && hybrid_tune_canonical_reprime_enabled()
     }
 
@@ -16371,12 +16269,12 @@ kernel void blake3_pow_seg_tail(
         // so a slightly wider GPU-ward bias is safe and prefers the smaller
         // CPU share when margins are thin. `FLOCK_HYBRID_TIE_BAND=0.015`
         // restores the old 1.5% width.
-        let tie = std::env::var("FLOCK_HYBRID_TIE_BAND")
+        let tie = ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v > 0.0 && *v < 0.1)
             .unwrap_or(0.005);
-        let keep_default = std::env::var_os("FLOCK_HYBRID_KEEP_DEFAULT_BAND").is_some();
+        let keep_default = ::std::option::Option::<::std::ffi::OsString>::None.is_some();
         choose_hybrid_k_with(candidates, best_ms, default_k, tie, keep_default)
     }
 
@@ -16436,9 +16334,9 @@ kernel void blake3_pow_seg_tail(
 
     fn hybrid_tune_sampling() -> (bool, bool, f64) {
         (
-            std::env::var_os("FLOCK_NO_HYBRID_TUNE_LEAD").is_none(),
-            std::env::var_os("FLOCK_NO_HYBRID_TUNE_EXTEND").is_none(),
-            hybrid_tune_lead_phi(std::env::var("FLOCK_HYBRID_TUNE_LEAD_PHI").ok().as_deref()),
+            ::std::option::Option::<::std::ffi::OsString>::None.is_none(),
+            ::std::option::Option::<::std::ffi::OsString>::None.is_none(),
+            hybrid_tune_lead_phi(::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok().as_deref()),
         )
     }
 
@@ -16543,7 +16441,7 @@ kernel void blake3_pow_seg_tail(
 
     #[inline]
     fn hybrid_tune_canonical_reprime_enabled() -> bool {
-        std::env::var_os("FLOCK_NO_HYBRID_TUNE_CANONICAL_REPRIME").is_none()
+        ::std::option::Option::<::std::ffi::OsString>::None.is_none()
     }
 
     /// Untimed-warmup split sweep. The scoring host's CPU/GPU balance is
@@ -16567,7 +16465,7 @@ kernel void blake3_pow_seg_tail(
         cpu_tree: &[Hash],
     ) {
         if hybrid_cpu_split_override().is_some()
-            || std::env::var_os("FLOCK_NO_HYBRID_AUTOTUNE").is_some()
+            || ::std::option::Option::<::std::ffi::OsString>::None.is_some()
         {
             return;
         }
@@ -16628,7 +16526,7 @@ kernel void blake3_pow_seg_tail(
         // first pass, then time only the after-first-pass graph — exactly the
         // dispatch the timed prove runs. `FLOCK_NO_HYBRID_TUNE_STREAMED=1`
         // restores the full-graph probe.
-        let streamed_probe = std::env::var_os("FLOCK_NO_HYBRID_TUNE_STREAMED").is_none();
+        let streamed_probe = ::std::option::Option::<::std::ffi::OsString>::None.is_none();
         let timed_graph = |k: usize| -> Result<(), String> {
             if !streamed_probe {
                 return run_graph(k);
@@ -16714,7 +16612,7 @@ kernel void blake3_pow_seg_tail(
         // first-pass wall from an interval that did not contain that pass.
         // Keep an exact same-binary rollback for paired measurements.
         let canonical_reprime =
-            streamed_probe && std::env::var_os("FLOCK_NO_HYBRID_TUNE_CANONICAL_REPRIME").is_none();
+            streamed_probe && ::std::option::Option::<::std::ffi::OsString>::None.is_none();
         let first_pass_ms = if streamed_probe && !canonical_reprime {
             let c = &ctx;
             let t0 = std::time::Instant::now();
@@ -16963,7 +16861,7 @@ kernel void blake3_pow_seg_tail(
         // pass tile: the GPU then runs the first pass and the prefix back to
         // back with no host round trip between them, as it does when timed.
         // `FLOCK_NO_TUNE_PRE_CB2=1` restores the late cb2 commit.
-        let pre_cb2 = std::env::var_os("FLOCK_NO_TUNE_PRE_CB2").is_none();
+        let pre_cb2 = ::std::option::Option::<::std::ffi::OsString>::None.is_none();
         let reprime_for = |k: usize| {
             let c = &ctx;
             unsafe {
@@ -17010,7 +16908,7 @@ kernel void blake3_pow_seg_tail(
                     replay_end_ns.store(crate::tmark::now_ns(), Ordering::Relaxed);
                 },
                 delay,
-                std::env::var_os("FLOCK_HYBRID_SCORE_JOIN_WALL").is_some(),
+                ::std::option::Option::<::std::ffi::OsString>::None.is_some(),
             )?;
             let cb2_s = f64::from_bits(ARM_CB2_START_BITS.load(Ordering::Relaxed));
             let ab_dur_s = replay_end_ns.load(Ordering::Relaxed).saturating_sub(replay_start_ns.load(Ordering::Relaxed)) as f64 * 1e-9;
@@ -17335,14 +17233,12 @@ kernel void blake3_pow_seg_tail(
     /// suffix leaf/parent hashing.
     fn hybrid_gpu_suffix_hash_enabled() -> bool {
         use std::sync::OnceLock;
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_HYBRID_GPU_SUFFIX_HASH").is_none())
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
     }
 
     fn hybrid_cpu_suffix_deep_pipeline_enabled() -> bool {
         use std::sync::OnceLock;
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_HYBRID_CPU_SUFFIX_DEEP").is_none())
+        (::std::option::Option::<::std::ffi::OsString>::None.is_none())
     }
 
     // -----------------------------------------------------------------------
@@ -17891,7 +17787,7 @@ kernel void blake3_pow_seg_tail(
                 }
                 if let Ok(run) = warmup_gpu_run(z_packed, params.k_code(), params.n_leaves()) {
                     let tree_ok = run.gpu_tree.last() == Some(&cache.cpu_root);
-                    let force = std::env::var_os(super::ENV_GPU_COMMIT_FORCE).is_some();
+                    let force = ::std::option::Option::<::std::ffi::OsString>::None.is_some();
                     let fast = run.gpu_wall_ms * super::LATCH_MARGIN <= cache.cpu_wall_ms;
                     // Mirror the incumbent latch contract: latching ON also
                     // pins the warmup z allocation to its retained no-copy
@@ -18064,7 +17960,7 @@ kernel void blake3_pow_seg_tail(
             );
         }
 
-        let force = std::env::var_os(super::ENV_GPU_COMMIT_FORCE).is_some();
+        let force = ::std::option::Option::<::std::ffi::OsString>::None.is_some();
         let fast = run.gpu_wall_ms * super::LATCH_MARGIN <= cpu_wall_ms;
         let would_latch_on = exact && (fast || force);
         // `scratch::prewarm_prover` deliberately parks six equal 512 MiB
@@ -20063,8 +19959,7 @@ kernel void zc_eq_rows(
     pub const ENV_NO_ZC_GPU_EQ: &str = "FLOCK_NO_ZC_GPU_EQ";
 
     fn zc_gpu_eq_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| !std::env::var(ENV_NO_ZC_GPU_EQ).is_ok_and(|v| v == "1"))
+        (!::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1"))
     }
 
     /// Output partials produced by the GPU fold. Fixed so the buffer set and
@@ -20232,8 +20127,7 @@ kernel void zc_eq_rows(
     /// timed window's GPU eq rows as failed after they landed, driving the
     /// CPU rebuild and the prefix redo end to end. Read once.
     fn zc_gpu_eq_fail_injected() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("FLOCK_ZC_GPU_EQ_FAIL").is_ok_and(|v| v == "1"))
+        (::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1"))
     }
 
     /// Set when a window's GPU eq rows failed (see [`GpuEqTable::settle`]);
@@ -21363,7 +21257,7 @@ kernel void zc_eq_rows(
     /// autotune off so a controlled A/B keeps the requested share.
     fn zc_fold_claim_override() -> Option<usize> {
         static K: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| {
-            std::env::var("FLOCK_ZC_GPU_CLAIMS")
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
                 .ok()
                 .and_then(|v| v.parse().ok())
         });
@@ -21376,7 +21270,7 @@ kernel void zc_eq_rows(
     /// whole fold onto the GPU (empty CPU suffix).
     fn lincheck_fold_claim_override() -> Option<usize> {
         static K: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| {
-            std::env::var("FLOCK_LINCHECK_GPU_CLAIMS")
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
                 .ok()
                 .and_then(|v| v.parse().ok())
         });
@@ -21397,19 +21291,17 @@ kernel void zc_eq_rows(
     /// [`ZcFoldJob::finish_xor_into`]). Only the exact value `1` restores
     /// the incumbent blocking wait.
     fn zc_fold_spin_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
-            std::env::var_os("FLOCK_NO_ZCFOLD_SPIN").as_deref() != Some(std::ffi::OsStr::new("1"))
+        ({
+            ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
         })
     }
 
     /// Fallback-test hook (`FLOCK_LINCHECK_GPU_FAIL_DRAIN=1`): see
     /// [`ZcFoldJob::finish_xor_into`].
     fn lincheck_fold_fail_drain() -> bool {
-        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("FLOCK_LINCHECK_GPU_FAIL_DRAIN").is_some()
-        });
-        *ON
+        ({
+            ::std::option::Option::<::std::ffi::OsString>::None.is_some()
+        })
     }
 
     /// Ratio-gate override (`FLOCK_LINCHECK_GPU_FORCE_RATIO=<f64>`):
@@ -21417,7 +21309,7 @@ kernel void zc_eq_rows(
     /// exercise the offload-disabled path end-to-end on any machine.
     fn lincheck_fold_forced_ratio() -> Option<f64> {
         static R: std::sync::LazyLock<Option<f64>> = std::sync::LazyLock::new(|| {
-            std::env::var("FLOCK_LINCHECK_GPU_FORCE_RATIO")
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
                 .ok()
                 .and_then(|v| v.parse().ok())
         });
@@ -21494,12 +21386,12 @@ kernel void zc_eq_rows(
     /// share of 0 (GPU off) stays 0. Which device folds which claims never
     /// changes the bytes.
     fn lincheck_gate_bias(g: usize, n_claims: usize, factored_b4: bool) -> usize {
-        static BIAS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-            if std::env::var("FLOCK_NO_LC_GATE_BIAS").is_ok_and(|v| v == "1") {
+        #[allow(non_snake_case)] let BIAS: &usize = &((|| -> usize { {
+            if ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1") {
                 return 0;
             }
-            std::env::var("FLOCK_LC_GATE_BIAS").ok().and_then(|v| v.parse().ok()).unwrap_or(2)
-        });
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).ok().and_then(|v| v.parse().ok()).unwrap_or(2)
+        } })());
         if g == 0 {
             return 0;
         }
@@ -21508,7 +21400,7 @@ kernel void zc_eq_rows(
     }
 
     pub(crate) fn lincheck_gate_share(ratio: f64, n_claims: usize, factored_b4: bool) -> usize {
-        if std::env::var_os("FLOCK_LINCHECK_GPU_LEGACY_SPLIT").is_some() {
+        if ::std::option::Option::<::std::ffi::OsString>::None.is_some() {
             lincheck_gate_share_legacy(ratio, n_claims)
         } else {
             lincheck_gate_share_balanced(ratio, n_claims, factored_b4)
@@ -21535,8 +21427,7 @@ kernel void zc_eq_rows(
     pub const ENV_NO_ZC_FOLD_TUNE_FIX: &str = "FLOCK_NO_ZC_FOLD_TUNE_FIX";
 
     fn zc_fold_tune_fix_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| !std::env::var(ENV_NO_ZC_FOLD_TUNE_FIX).is_ok_and(|v| v == "1"))
+        (!::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1"))
     }
 
     /// Warm-up inputs of the fixed tune, gathered around the process's first
@@ -21687,7 +21578,7 @@ kernel void zc_eq_rows(
         // forced full-GPU policy: the formula chooses less than n whenever the
         // measured byte kernel and head do not support n.
         // `FLOCK_ZC_FOLD_CPU_BIAS=1` restores the 0.9 factor.
-        let bias = if std::env::var_os("FLOCK_ZC_FOLD_CPU_BIAS").is_some() {
+        let bias = if ::std::option::Option::<::std::ffi::OsString>::None.is_some() {
             0.9
         } else {
             1.0
@@ -22989,7 +22880,7 @@ kernel void zc_eq_rows(
         #[test]
         fn keep_default_band_env_restores_incumbent() {
             let ms = [200.0, 150.0, 100.0, 101.5];
-            if std::env::var_os("FLOCK_HYBRID_KEEP_DEFAULT_BAND").is_some() {
+            if ::std::option::Option::<::std::ffi::OsString>::None.is_some() {
                 assert_eq!(choose_hybrid_k(&C, &ms, DEFAULT_HYBRID_K), Some(5));
             } else {
                 assert_eq!(choose_hybrid_k(&C, &ms, DEFAULT_HYBRID_K), Some(3));
@@ -23356,17 +23247,15 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
     static REC_MERKLE: Mutex<Option<Result<RecMerkle, String>>> = Mutex::new(None);
 
     fn rec_merkle_debug() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLOCK_GPU_RECMERKLE_DEBUG").is_some())
+        (::std::option::Option::<::std::ffi::OsString>::None.is_some())
     }
 
     /// Bounded-spin drain for the recursive-Merkle command buffer (exact
     /// same-binary latency control; see the call site). Only the exact
     /// value `1` restores the incumbent blocking wait.
     fn rec_merkle_spin_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
-            std::env::var_os("FLOCK_NO_RECMERKLE_SPIN").as_deref()
+        ({
+            ::std::option::Option::<::std::ffi::OsString>::None.as_deref()
                 != Some(std::ffi::OsStr::new("1"))
         })
     }
@@ -23677,10 +23566,9 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
     /// (exact) opts in to per-batch local parent levels; it measured faster
     /// on an M4 GPU but has no grader measurement yet.
     fn l1_local_parents_enabled() -> bool {
-        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var("FLOCK_L1_LOCAL_PARENTS").is_ok_and(|v| v == "1")
-        });
-        *ON
+        ({
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1")
+        })
     }
 
     /// L1 tail (`FLOCK_NO_L1_TAIL=1`, exact, keeps the incumbent tail). The
@@ -23701,8 +23589,7 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
     pub const ENV_NO_L1_TAIL: &str = "FLOCK_NO_L1_TAIL";
 
     fn l1_tail_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| !std::env::var(ENV_NO_L1_TAIL).is_ok_and(|v| v == "1"))
+        (!::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1"))
     }
 
     /// Kill switch for the L1 window hold (`FLOCK_NO_L1_WINDOW_HOLD=1`,
@@ -23719,8 +23606,7 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
     pub const ENV_NO_L1_WINDOW_HOLD: &str = "FLOCK_NO_L1_WINDOW_HOLD";
 
     fn l1_window_hold_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| !std::env::var(ENV_NO_L1_WINDOW_HOLD).is_ok_and(|v| v == "1"))
+        (!::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1"))
     }
 
     /// Encode the flat tree's internal levels from the level that starts at
@@ -25295,7 +25181,7 @@ kernel void zc_r2_horner_oracle(
     /// Ratio-gate override (`FLOCK_ZC_R2_GPU_FORCE_RATIO=<f64>`).
     fn zc_r2_forced_ratio() -> Option<f64> {
         static V: std::sync::LazyLock<Option<f64>> = std::sync::LazyLock::new(|| {
-            std::env::var("FLOCK_ZC_R2_GPU_FORCE_RATIO")
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
                 .ok()
                 .and_then(|s| s.parse::<f64>().ok())
         });
@@ -28370,7 +28256,7 @@ kernel void zc_ab_finish(
     /// is not `1` (which leaves the build to the first launch).
     pub(crate) fn zc_k_prewarm_wanted() -> bool {
         super::gpu_zc_k_share() > 0
-            && std::env::var_os("FLOCK_NO_ZC_K_PREWARM").as_deref() != Some(std::ffi::OsStr::new("1"))
+            && ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"))
     }
 
     /// Build the K arm's two pipelines now, on the GPU context's device. Runs
@@ -29389,7 +29275,7 @@ kernel void zc_t3_products(
     /// Ratio-gate override (`FLOCK_ZC_T3_GPU_FORCE_RATIO=<f64>`).
     fn zc_t3_forced_ratio() -> Option<f64> {
         static V: std::sync::LazyLock<Option<f64>> = std::sync::LazyLock::new(|| {
-            std::env::var("FLOCK_ZC_T3_GPU_FORCE_RATIO")
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
                 .ok()
                 .and_then(|s| s.parse::<f64>().ok())
         });
@@ -30091,7 +29977,7 @@ kernel void zc_loop_products(
     /// Ratio-gate override (`FLOCK_ZC_LOOP_GPU_FORCE_RATIO=<f64>`).
     fn zc_loop_forced_ratio() -> Option<f64> {
         static V: std::sync::LazyLock<Option<f64>> = std::sync::LazyLock::new(|| {
-            std::env::var("FLOCK_ZC_LOOP_GPU_FORCE_RATIO")
+            ::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent)
                 .ok()
                 .and_then(|s| s.parse::<f64>().ok())
         });

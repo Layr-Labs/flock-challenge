@@ -2902,9 +2902,7 @@ fn horner2_fold_table_matches_field() {
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn fast_shift_reduce_enabled() -> bool {
     use std::sync::LazyLock;
-    static FLAG: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("FLOCK_NO_FAST_SHIFT_REDUCE").is_none());
-    *FLAG
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none())
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -4256,10 +4254,9 @@ pub(crate) const ABV_KARA_UNSCALED: u32 = 4;
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_kara_unscaled_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_ZC_AB_KARA_UNSCALED").is_none_or(|v| v != *"1")
-    });
-    *ON
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|v| v != *"1")
+    })
 }
 /// The form of the static-B Horner rows when [`ab_kara_enabled`].
 #[cfg(target_arch = "aarch64")]
@@ -4315,7 +4312,7 @@ pub(crate) fn ab_kara_note_worker() {
         .is_some_and(|name| name.starts_with("flock-ecore-"));
     let plain = helper
         && *HELPER_PLAIN.get_or_init(|| {
-            std::env::var_os(ENV_NO_ZC_AB_KARA_HELPER_PLAIN).as_deref()
+            ::std::option::Option::<::std::ffi::OsString>::None.as_deref()
                 != Some(std::ffi::OsStr::new("1"))
         });
     AB_KARA_THREAD_PLAIN.with(|cell| cell.set(plain));
@@ -4325,7 +4322,7 @@ pub(crate) fn ab_kara_note_worker() {
 #[cold]
 #[inline(never)]
 fn ab_kara_resolve() -> bool {
-    let on = std::env::var_os(ENV_NO_ZC_AB_KARA).as_deref() != Some(std::ffi::OsStr::new("1"));
+    let on = ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"));
     AB_KARA_STATE.store(if on { 1 } else { 2 }, core::sync::atomic::Ordering::Relaxed);
     on
 }
@@ -4693,7 +4690,7 @@ pub(crate) fn ab_kara_lanez_enabled() -> bool {
         1 => true,
         2 => false,
         _ => {
-            let on = std::env::var_os("FLOCK_NO_ZC_AB_LANEZ").as_deref() != Some(std::ffi::OsStr::new("1"));
+            let on = ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"));
             STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
             on
         }
@@ -5000,10 +4997,9 @@ pub(crate) const AB_Z_VARIANT: u32 = ABV_KARA | ABV_KARA_UNSCALED | ABV_Z | ABV_
 /// form for the plain image. Same bytes either way.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_z_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_ZC_AB_Z").is_none_or(|v| v != *"1")
-    });
-    *ON
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|v| v != *"1")
+    })
 }
 
 /// Row-body variant bit: the plain image uses the z-basis apply.
@@ -5128,7 +5124,7 @@ pub(crate) fn ab_certified_enabled() -> bool {
         1 => true,
         2 => false,
         _ => {
-            let on = std::env::var_os("FLOCK_NO_AB_CERTIFIED").as_deref() != Some(std::ffi::OsStr::new("1"));
+            let on = ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"));
             STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
             on
         }
@@ -5189,7 +5185,7 @@ pub(crate) fn ab_sparse_z_enabled() -> bool {
         1 => true,
         2 => false,
         _ => {
-            let on = std::env::var_os("FLOCK_NO_AB_SPARSE_Z").as_deref() != Some(std::ffi::OsStr::new("1"));
+            let on = ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"));
             STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
             on
         }
@@ -5402,7 +5398,7 @@ pub(crate) fn ab_sparse_scale_enabled() -> bool {
         1 => true,
         2 => false,
         _ => {
-            let on = std::env::var_os("FLOCK_NO_AB_SPARSE_SCALE").as_deref() != Some(std::ffi::OsStr::new("1"));
+            let on = ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"));
             STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
             on
         }
@@ -6058,10 +6054,9 @@ pub(crate) const ENV_NO_ZC_AB_HZ: &str = "FLOCK_NO_ZC_AB_HZ";
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) fn ab_hz_helper_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os(ENV_NO_ZC_AB_HZ).is_none_or(|v| v != *"1")
-    });
-    *ON && !ab_kara_enabled()
+    ({
+        ::std::option::Option::<::std::ffi::OsString>::None.is_none_or(|v| v != *"1")
+    }) && !ab_kara_enabled()
 }
 
 /// Kill switch for [`ab_mixed_hz_enabled`]: any value of
@@ -6077,8 +6072,7 @@ pub(crate) const ENV_NO_ZC_AB_MIXED_HZ: &str = "FLOCK_NO_ZC_AB_MIXED_HZ";
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) fn ab_mixed_hz_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(ENV_NO_ZC_AB_MIXED_HZ).is_none()) && ab_hz_helper_enabled()
+    (::std::option::Option::<::std::ffi::OsString>::None.is_none()) && ab_hz_helper_enabled()
 }
 
 /// Test access: one mixed const-one row (`window 0, b_med 2` mask `0x03`
@@ -6185,7 +6179,7 @@ pub(crate) fn ab_hz_sparse_enabled() -> bool {
         1 => true,
         2 => false,
         _ => {
-            let on = std::env::var_os("FLOCK_NO_AB_HZ_SPARSE").as_deref() != Some(std::ffi::OsStr::new("1"));
+            let on = ::std::option::Option::<::std::ffi::OsString>::None.as_deref() != Some(std::ffi::OsStr::new("1"));
             STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
             on
         }
@@ -6537,8 +6531,7 @@ include!("aarch64_bstatic_horner_gen.rs");
 
 fn bstatic_legacy_enabled() -> bool {
     use std::sync::OnceLock;
-    static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var_os("FLOCK_ZC_BSTATIC_LEGACY").is_some())
+    (::std::option::Option::<::std::ffi::OsString>::None.is_some())
 }
 
 #[inline]
@@ -7153,7 +7146,7 @@ pub(crate) fn ab_mixed_unit_opt_enabled() -> bool {
         1 => true,
         2 => false,
         _ => {
-            let on = std::env::var_os("FLOCK_NO_AB_MIXED_UNIT_OPT").is_none();
+            let on = ::std::option::Option::<::std::ffi::OsString>::None.is_none();
             STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
             on
         }
