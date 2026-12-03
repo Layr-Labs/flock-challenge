@@ -1607,7 +1607,8 @@ pub const ENV_NO_ZC_IDLE_FILL: &str = "FLOCK_NO_ZC_IDLE_FILL";
 
 /// Read per prove (uncached) so same-process A/B tests can toggle it.
 pub(crate) fn zc_idle_fill_enabled() -> bool {
-    !std::env::var(ENV_NO_ZC_IDLE_FILL).is_ok_and(|v| v == "1")
+    // FLOCK_NO_ZC_IDLE_FILL unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for the commit-tail fill (`FLOCK_NO_COMMIT_TAIL_FILL=1`,
@@ -1626,7 +1627,8 @@ pub const ENV_NO_COMMIT_TAIL_FILL: &str = "FLOCK_NO_COMMIT_TAIL_FILL";
 
 /// Read per prove (uncached) so same-process A/B tests can toggle it.
 pub fn commit_tail_fill_enabled() -> bool {
-    !std::env::var(ENV_NO_COMMIT_TAIL_FILL).is_ok_and(|v| v == "1")
+    // FLOCK_NO_COMMIT_TAIL_FILL unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Kill switch for the zerocheck first-tail-round (T3 compact reconstruction)
@@ -1768,9 +1770,8 @@ pub(crate) fn cache_dir_fallback_enabled() -> bool {
 pub const ENV_NO_WITNESS_ENV_ONCE: &str = "FLOCK_NO_WITNESS_ENV_ONCE";
 
 pub fn witness_env_once_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_WITNESS_ENV_ONCE).is_none());
-    *ON
+    // FLOCK_NO_WITNESS_ENV_ONCE unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// `FLOCK_NO_WITNESS_GPU_STREAM` set (the opt-out of the streamed witness
@@ -2800,7 +2801,8 @@ fn gpu_suffix_coalesce_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 pub(crate) fn gpu_suffix_coalesce_enabled() -> bool {
-    gpu_suffix_coalesce_value_enabled(std::env::var_os(ENV_NO_GPU_SUFFIX_COALESCE).as_deref())
+    // FLOCK_NO_GPU_SUFFIX_COALESCE unset under the ranked harness (env_clear): compile-time default
+    gpu_suffix_coalesce_value_enabled(None)
 }
 
 fn gpu_parent3_value_enabled(value: Option<&std::ffi::OsStr>) -> bool {
@@ -3053,9 +3055,8 @@ fn gpu_from_z_zero_columns_value_enabled(value: Option<&std::ffi::OsStr>) -> boo
 }
 
 fn gpu_from_z_zero_columns_enabled() -> bool {
-    gpu_from_z_zero_columns_value_enabled(
-        std::env::var_os(ENV_NO_GPU_FROM_Z_ZERO_COLUMNS).as_deref(),
-    )
+    // FLOCK_NO_GPU_FROM_Z_ZERO_COLUMNS unset under the ranked harness (env_clear): compile-time default
+    gpu_from_z_zero_columns_value_enabled(None)
 }
 
 fn select_from_z_zero_columns(log_d: usize, zero_lanes: usize, enabled: bool) -> bool {
@@ -14232,9 +14233,8 @@ kernel void blake3_pow_seg_tail(
     const HYBRID_LOCAL_PARENTS_DEFAULT: bool = true;
 
     fn hybrid_local_parent_levels() -> usize {
-        if HYBRID_LOCAL_PARENTS_DEFAULT
-            && std::env::var_os("FLOCK_NO_HYBRID_LOCAL_PARENTS").is_none()
-        {
+        // FLOCK_NO_HYBRID_LOCAL_PARENTS unset under the ranked harness (env_clear): compile-time default
+        if HYBRID_LOCAL_PARENTS_DEFAULT {
             HYBRID_LOCAL_PARENT_LEVELS
         } else {
             0

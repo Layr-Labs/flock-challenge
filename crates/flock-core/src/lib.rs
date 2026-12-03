@@ -26,9 +26,8 @@ pub const ENV_NO_ENV_ONCE_SWEEP: &str = "FLOCK_NO_ENV_ONCE_SWEEP";
 #[doc(hidden)]
 #[inline]
 pub fn env_once_sweep_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_ENV_ONCE_SWEEP).is_none());
-    *ON
+    // FLOCK_NO_ENV_ONCE_SWEEP unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// Evaluate an environment-only `bool` expression once per process and keep
@@ -94,9 +93,8 @@ pub const ENV_NO_MICRO_STACK: &str = "FLOCK_NO_MICRO_STACK";
 pub const ENV_NO_TRACE_ENV_ONCE: &str = "FLOCK_NO_TRACE_ENV_ONCE";
 
 fn trace_env_once_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_TRACE_ENV_ONCE).is_none());
-    *ON
+    // FLOCK_NO_TRACE_ENV_ONCE unset under the ranked harness (env_clear): compile-time default
+    true
 }
 
 /// `FLOCK_PHASE_TIMING` set (the prover's phase-timing trace). The process

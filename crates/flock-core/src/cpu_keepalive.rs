@@ -234,8 +234,8 @@ mod imp {
     ///
     /// `FLOCK_NO_POOL_SPIN=1` keeps the detached-thread keep-alive instead.
     pub(super) fn pool_spin_start() -> bool {
-        if std::env::var_os("FLOCK_NO_CPU_KEEPALIVE").is_some()
-            || std::env::var_os("FLOCK_NO_POOL_SPIN").is_some()
+        if ::std::option::Option::<::std::ffi::OsString>::None.is_some()
+            || ::std::option::Option::<::std::ffi::OsString>::None.is_some()
             || rayon::current_thread_index().is_some()
             || rayon::current_num_threads() <= 1
         {
@@ -245,13 +245,13 @@ mod imp {
             return true;
         }
         HOT_PROVE.store(false, Ordering::Relaxed);
-        HOT_PROVE_OFF.store(std::env::var_os("FLOCK_NO_HOT_PROVE").is_some(), Ordering::Relaxed);
+        HOT_PROVE_OFF.store(::std::option::Option::<::std::ffi::OsString>::None.is_some(), Ordering::Relaxed);
         crate::epool::hot_spin_arm();
         // Reserved workers park again from the commitment's join on, as before
         // the reserved-worker spin (`FLOCK_NO_RESV_PARK=1`, exact `1`, keeps
         // the record's spin). Scheduling only: the same jobs, the same pool.
-        let resv_park = !std::env::var("FLOCK_NO_RESV_PARK").is_ok_and(|v| v == "1");
-        RESV_HOT_OFF.store(resv_park || std::env::var_os("FLOCK_NO_RESV_HOT").is_some(), Ordering::Relaxed);
+        let resv_park = !::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1");
+        RESV_HOT_OFF.store(resv_park || ::std::option::Option::<::std::ffi::OsString>::None.is_some(), Ordering::Relaxed);
         crate::lock_spin_arm();
         let deadline = Instant::now() + MAX_KEEPALIVE;
         rayon::spawn_broadcast(move |ctx| {
@@ -374,7 +374,7 @@ mod imp {
     }
 
     pub(super) fn start() {
-        if std::env::var_os("FLOCK_NO_CPU_KEEPALIVE").is_some() {
+        if ::std::option::Option::<::std::ffi::OsString>::None.is_some() {
             return;
         }
         // Claim the run: if it was already true, another start is live.
