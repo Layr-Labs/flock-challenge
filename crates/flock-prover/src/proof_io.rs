@@ -324,6 +324,9 @@ fn take_gather_arena_scratch(cap: usize) -> Vec<u8> {
     alloc_prefaulted_bytes(cap)
 }
 
+// Uniform opening rows occupy one descriptor per level. Ragged inputs can grow the Vec.
+const GATHER_SEG_RESERVE: usize = 128;
+
 fn take_gather_segs_scratch<'a>(cap: usize) -> Vec<GatherSeg<'a>> {
     if let Ok(mut guard) = GATHER_SEGS_SCRATCH.lock() && let Some(mut v) = guard.take() {
         v.clear();
@@ -334,7 +337,7 @@ fn take_gather_segs_scratch<'a>(cap: usize) -> Vec<GatherSeg<'a>> {
     Vec::with_capacity(cap)
 }
 fn give_gather_segs_scratch(mut v: Vec<GatherSeg<'_>>) {
-    if v.capacity() < 4096 { return; }
+    if v.capacity() < GATHER_SEG_RESERVE { return; }
     v.clear();
     let mut v = std::mem::ManuallyDrop::new(v);
     let v: Vec<GatherSeg<'static>> = unsafe { Vec::from_raw_parts(v.as_mut_ptr().cast(), 0, v.capacity()) };
@@ -735,6 +738,15 @@ pub(crate) struct GatherBundle<'a> {
 enum GatherSeg<'a> {
     Arena(usize, usize),
     Ext(&'a [u8]),
+    UniformRows { rows: &'a [Vec<F128>], width_le: [u8; 8] },
+}
+
+fn f128_payload(values: &[F128]) -> &[u8] {
+    // SAFETY: F128 is two adjacent u64 limbs without padding. The gather
+    // encoder runs on little-endian targets and borrows these bytes read-only.
+    unsafe {
+        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+    }
 }
 
 impl Drop for GatherBundle<'_> {
@@ -758,11 +770,7 @@ impl<'a> GatherBundle<'a> {
     }
     fn f128s(&mut self, v: &'a [F128]) {
         self.u64(v.len() as u64);
-        // SAFETY: as in `put_f128_vec` — little-endian (gated by the caller),
-        // `F128` is two adjacent u64s with no padding.
-        self.bytes(unsafe {
-            std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v))
-        });
+        self.bytes(f128_payload(v));
     }
     fn hashes(&mut self, v: &'a [MerkleHash]) {
         self.u64(v.len() as u64);
@@ -770,6 +778,17 @@ impl<'a> GatherBundle<'a> {
     }
     fn rows(&mut self, rows: &'a [Vec<F128>]) {
         self.u64(rows.len() as u64);
+        if let Some((first, rest)) = rows.split_first()
+            && !first.is_empty()
+            && !rest.is_empty()
+            && rest.iter().all(|row| row.len() == first.len())
+        {
+            self.segs.push(GatherSeg::UniformRows {
+                rows,
+                width_le: (first.len() as u64).to_le_bytes(),
+            });
+            return;
+        }
         for row in rows {
             self.f128s(row);
         }
@@ -792,23 +811,39 @@ impl<'a> GatherBundle<'a> {
                 .map(|s| match s {
                     GatherSeg::Arena(_, l) => *l,
                     GatherSeg::Ext(b) => b.len(),
+                    GatherSeg::UniformRows { rows, .. } => {
+                        rows.len() * (8 + std::mem::size_of_val(rows[0].as_slice()))
+                    }
                 })
                 .sum::<usize>()
     }
 
     /// The encoded bytes as their source slices, in order (the arena is
     /// complete, so its address is stable from here on).
-    fn parts(&self) -> impl Iterator<Item = &[u8]> {
-        std::iter::once(self.prefix.as_slice()).chain(self.segs.iter().map(|s| match s {
-            GatherSeg::Arena(start, len) => &self.arena[*start..*start + *len],
-            GatherSeg::Ext(b) => *b,
-        }))
+    fn for_each_part<'b>(&'b self, mut emit: impl FnMut(&'b [u8])) {
+        emit(&self.prefix);
+        for seg in &self.segs {
+            match seg {
+                GatherSeg::Arena(start, len) => emit(&self.arena[*start..*start + *len]),
+                GatherSeg::Ext(b) => emit(b),
+                GatherSeg::UniformRows { rows, width_le } => {
+                    for row in *rows {
+                        emit(width_le);
+                        emit(f128_payload(row));
+                    }
+                }
+            }
+        }
     }
 
     /// The I/O slices, in order.
     pub(crate) fn io_slices(&self) -> Vec<std::io::IoSlice<'_>> {
-        let mut out = Vec::with_capacity(self.segs.len() + 1);
-        out.extend(self.parts().map(std::io::IoSlice::new));
+        let count = self.segs.iter().map(|seg| match seg {
+            GatherSeg::UniformRows { rows, .. } => 2 * rows.len(),
+            _ => 1,
+        }).sum::<usize>();
+        let mut out = Vec::with_capacity(1 + count);
+        self.for_each_part(|part| out.push(std::io::IoSlice::new(part)));
         out
     }
 
@@ -818,12 +853,12 @@ impl<'a> GatherBundle<'a> {
     /// front is already memory (a mapped publish file).
     pub(crate) fn copy_split(&self, head: &mut [u8], tail: &mut Vec<u8>) {
         let mut at = 0;
-        for part in self.parts() {
+        self.for_each_part(|part| {
             let n = part.len().min(head.len() - at);
             head[at..at + n].copy_from_slice(&part[..n]);
             at += n;
             tail.extend_from_slice(&part[n..]);
-        }
+        });
         assert_eq!(at, head.len(), "gather shorter than its head");
     }
 
@@ -891,7 +926,7 @@ pub(crate) fn r1cs_parts_gather<'a>(
     let mut g = GatherBundle {
         prefix,
         arena: take_gather_arena_scratch(64 * 1024),
-        segs: take_gather_segs_scratch(4096),
+        segs: take_gather_segs_scratch(GATHER_SEG_RESERVE),
     };
     let BatchOpeningProofLigerito {
         ring_switches,
@@ -976,7 +1011,7 @@ pub(crate) fn warm_gather_publish(
             *slot = Some(arena);
         }
     } else {
-        give_gather_segs_scratch(take_gather_segs_scratch(4096));
+        give_gather_segs_scratch(take_gather_segs_scratch(GATHER_SEG_RESERVE));
         let mut arena = take_gather_arena_scratch(64 * 1024);
         arena.clear();
         if let Ok(mut slot) = GATHER_ARENA_SCRATCH.lock() {
@@ -1527,6 +1562,39 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_endian = "little")]
+    fn uniform_gather_rows_match_bincode_across_split_and_iov_boundaries() {
+        for (count, width) in [(0, 8), (3, 0), (1, 8), (218, 64), (513, 8)] {
+            let rows: Vec<Vec<F128>> = (0..count)
+                .map(|r| (0..width).map(|c| F128::new(r, !c)).collect())
+                .collect();
+            let mut g = GatherBundle { prefix: vec![0xED], arena: Vec::new(), segs: Vec::new() };
+            g.rows(&rows);
+            if count >= 2 && width > 0 {
+                assert_eq!((g.segs.len(), g.arena.len()), (2, 8));
+            }
+            // Another header after the row run must remain after its last payload.
+            g.u64(99);
+            let mut expected = g.prefix.clone();
+            expected.extend(bincode::serialize(&rows).unwrap());
+            expected.extend(99u64.to_le_bytes());
+            assert_eq!(g.len(), expected.len());
+            let mut written = Vec::new();
+            g.write_all_to(&mut written).unwrap();
+            assert_eq!(written, expected);
+            for cut in [0, 9, 12, 19, expected.len() - 1, expected.len()] {
+                if cut > expected.len() { continue; }
+                let mut head = vec![0; cut];
+                let mut tail = vec![0xA5];
+                g.copy_split(&mut head, &mut tail);
+                assert_eq!(head, expected[..cut]);
+                assert_eq!(tail[0], 0xA5);
+                assert_eq!(tail[1..], expected[cut..]);
+            }
+        }
+    }
+
+    #[test]
     fn gather_copy_matches_the_vectored_write() {
         let rows: Vec<Vec<F128>> = (0..37u64)
             .map(|r| {
@@ -1551,6 +1619,15 @@ mod tests {
         gather.write_all_to(&mut written).expect("vectored write");
         assert_eq!(written.len(), gather.len());
         assert_eq!(written, gather.to_vec());
+        #[cfg(target_endian = "little")]
+        {
+            let mut expected = gather.prefix.clone();
+            expected.extend(bincode::serialize(&rows).unwrap());
+            expected.extend(bincode::serialize(&hashes).unwrap());
+            expected.extend(0xDEAD_BEEFu64.to_le_bytes());
+            expected.extend(bincode::serialize(&rows[4]).unwrap());
+            assert_eq!(written, expected);
+        }
 
         // Split inside a part, on a part boundary, at both ends.
         for head_len in [0, 1, 4_320, 4_321, 4_329, 5_000, written.len() - 1, written.len()] {
