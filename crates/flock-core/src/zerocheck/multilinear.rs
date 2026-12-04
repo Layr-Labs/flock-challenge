@@ -4117,7 +4117,7 @@ fn fold2_compact_and_round45_into_packed_b(
     // first launch (oracle probe) `cpu_base == 0` and the queue is exactly the
     // incumbent one.
     #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3"))]
-    let gpu_job = {
+    let (gpu_loop_job, gpu_job) = {
         let share = crate::gpu_commit::gpu_zc_k_share().min(hi_size);
         if gpu && bpack && compact.tail_compact && share > 0 {
             let share = crate::gpu_commit::zc_k_launch_share().min(hi_size);
@@ -4135,21 +4135,39 @@ fn fold2_compact_and_round45_into_packed_b(
                 },
                 d_shift: if hc { kernels::aarch64::HC_DELTA_SHIFT } else { 0 },
             };
-            crate::gpu_commit::launch_zc_k_prefix(
-                &compact.anchors,
-                &compact.deltas,
-                &layout,
-                &table_l1,
-                rho2,
-                compact.head_b,
-                eq_lo,
-                eq_hi,
-                share,
-                out_chunk / 256 * 244,
-                out_chunk / 64 * b_block,
-            )
+            if crate::gpu_commit::zc_k_loop_admitted() && hi_size > share {
+                let lj = crate::gpu_commit::launch_zc_k_loop(
+                    &compact.anchors,
+                    &compact.deltas,
+                    &layout,
+                    &table_l1,
+                    rho2,
+                    compact.head_b,
+                    eq_lo,
+                    eq_hi,
+                    share,
+                    out_chunk / 256 * 244,
+                    out_chunk / 64 * b_block,
+                );
+                (lj, None)
+            } else {
+                let sj = crate::gpu_commit::launch_zc_k_prefix(
+                    &compact.anchors,
+                    &compact.deltas,
+                    &layout,
+                    &table_l1,
+                    rho2,
+                    compact.head_b,
+                    eq_lo,
+                    eq_hi,
+                    share,
+                    out_chunk / 256 * 244,
+                    out_chunk / 64 * b_block,
+                );
+                (None, sj)
+            }
         } else {
-            None
+            (None, None)
         }
     };
     #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3"))]
@@ -4296,56 +4314,146 @@ fn fold2_compact_and_round45_into_packed_b(
             crate::field::f128_slice::scale_slice_into(&mut *partials_base.ptr().add(x_hi), &outv, eq_h);
         }
     };
-    crate::epool::run_hetero_chunks(hi_size - cpu_base, |i| chunk_body(cpu_base + i));
-
-    // Join the GPU prefix (it was submitted first and is normally done).
+    // Join the GPU prefix (closed-loop work-stealing or static prefix).
     #[allow(unused_mut)]
     let mut gpu_prefix: Option<KGpuPrefix> = None;
     #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3"))]
-    if let Some(job) = gpu_job {
-        let calibration = job.calibration();
-        let chunks = job.chunks();
-        match crate::gpu_commit::zc_k_wait(job, hi_size) {
-            crate::gpu_commit::ZcKResult::Prefix { parts, a, b, len_a, len_b, b_ones } => {
-                if !b_ones {
-                    // A b output of the GPU's chunks that the pack skips is
-                    // not one: the pass reruns without the b-one pack, as
-                    // for the CPU's chunks.
-                    b_failed.store(true, std::sync::atomic::Ordering::Relaxed);
-                } else if calibration {
-                    // Oracle probe: the CPU folded every chunk; the GPU's
-                    // outputs and weighted sums must equal the CPU's.
-                    if !b_failed.load(std::sync::atomic::Ordering::Relaxed) {
-                        // SAFETY: the joined job's buffers hold `len_a` / `len_b` entries.
-                        let (ga, gb) = unsafe {
-                            (std::slice::from_raw_parts(a, len_a), std::slice::from_raw_parts(b, len_b))
-                        };
-                        let equal = len_a <= a_out.len()
-                            && len_b <= b_out.len()
-                            && ga == &a_out[..len_a]
-                            && gb == &b_out[..len_b]
-                            && parts.as_slice() == &partials[..chunks];
-                        crate::gpu_commit::zc_k_verdict(equal, chunks, hi_size);
-                        // With the 5+6 GPU arm on, an admitted probe hands its
-                        // buffers (byte-equal to the CPU's outputs above) to
-                        // the 5+6 pass, so that arm's own first launch, its
-                        // oracle, chains on them in this prove too.
-                        if equal && crate::gpu_commit::gpu_zc_t56_enabled() {
-                            gpu_prefix = Some(KGpuPrefix { a, b, len_a, len_b });
+    if let Some(job) = gpu_loop_job {
+        let cap = job.chunks();
+        let claims = std::sync::Mutex::new((cap, false));
+        crate::epool::run_hetero_chunks_then(
+            hi_size - cap,
+            &|i| chunk_body(cap + i),
+            &|| {
+                loop {
+                    let (start, count) = {
+                        let mut g = claims.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.1 || g.0 <= 512 {
+                            return;
                         }
+                        if job.done() {
+                            g.1 = true;
+                            return;
+                        }
+                        let step = (g.0 - 512).min(4);
+                        let next = g.0 - step;
+                        job.set_cut(next);
+                        g.0 = next;
+                        (next, step)
+                    };
+                    for c in start..start + count {
+                        chunk_body(c);
                     }
+                }
+            },
+        );
+        let (mut lo, mut gpu_done) = claims.into_inner().unwrap_or_else(|e| e.into_inner());
+        if !gpu_done && lo > 0 {
+            gpu_done = job.done();
+            if !gpu_done {
+                let rem = std::sync::Mutex::new((lo, false));
+                crate::epool::run_caller_first_chunks(lo.saturating_sub(512).div_ceil(4), &|_| {
+                    let (start, count) = {
+                        let mut g = rem.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.1 || g.0 <= 512 {
+                            return;
+                        }
+                        if job.done() {
+                            g.1 = true;
+                            return;
+                        }
+                        let step = (g.0 - 512).min(4);
+                        let next = g.0 - step;
+                        job.set_cut(next);
+                        g.0 = next;
+                        (next, step)
+                    };
+                    for c in start..start + count {
+                        chunk_body(c);
+                    }
+                });
+                let (rlo, rdone) = rem.into_inner().unwrap_or_else(|e| e.into_inner());
+                lo = rlo;
+                gpu_done = rdone || (lo > 0 && job.done());
+            }
+        }
+        if lo > 0 && !gpu_done {
+            while !job.done() && !job.failed() {
+                std::hint::spin_loop();
+            }
+            gpu_done = job.done();
+        }
+        if job.failed() {
+            job.finish(0, hi_size, false);
+            if lo > 0 {
+                crate::epool::run_hetero_chunks(lo, &chunk_body);
+            }
+        } else {
+            if lo > 0 {
+                if !job.b_ones() {
+                    b_failed.store(true, std::sync::atomic::Ordering::Relaxed);
                 } else {
-                    partials[..chunks].copy_from_slice(&parts);
-                    gpu_prefix = Some(KGpuPrefix { a, b, len_a, len_b });
+                    job.copy_parts_into(&mut partials[..lo]);
+                    let (a, b) = job.outputs();
+                    gpu_prefix = Some(KGpuPrefix {
+                        a,
+                        b,
+                        len_a: lo * job.per_chunk_a(),
+                        len_b: lo * job.per_chunk_b(),
+                    });
                 }
             }
-            crate::gpu_commit::ZcKResult::Failed => {
-                // The GPU failed after admission: the CPU folds the prefix
-                // chunks with the same kernel (the arm is now disabled).
-                crate::epool::run_hetero_chunks(cpu_base, &chunk_body);
+            job.finish(lo, hi_size, gpu_done);
+        }
+    } else {
+        crate::epool::run_hetero_chunks(hi_size - cpu_base, |i| chunk_body(cpu_base + i));
+        if let Some(job) = gpu_job {
+            let calibration = job.calibration();
+            let chunks = job.chunks();
+            match crate::gpu_commit::zc_k_wait(job, hi_size) {
+                crate::gpu_commit::ZcKResult::Prefix { parts, a, b, len_a, len_b, b_ones } => {
+                    if !b_ones {
+                        // A b output of the GPU's chunks that the pack skips is
+                        // not one: the pass reruns without the b-one pack, as
+                        // for the CPU's chunks.
+                        b_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    } else if calibration {
+                        // Oracle probe: the CPU folded every chunk; the GPU's
+                        // outputs and weighted sums must equal the CPU's.
+                        if !b_failed.load(std::sync::atomic::Ordering::Relaxed) {
+                            // SAFETY: the joined job's buffers hold `len_a` / `len_b` entries.
+                            let (ga, gb) = unsafe {
+                                (std::slice::from_raw_parts(a, len_a), std::slice::from_raw_parts(b, len_b))
+                            };
+                            let equal = len_a <= a_out.len()
+                                && len_b <= b_out.len()
+                                && ga == &a_out[..len_a]
+                                && gb == &b_out[..len_b]
+                                && parts.as_slice() == &partials[..chunks];
+                            crate::gpu_commit::zc_k_verdict(equal, chunks, hi_size);
+                            // With the 5+6 GPU arm on, an admitted probe hands its
+                            // buffers (byte-equal to the CPU's outputs above) to
+                            // the 5+6 pass, so that arm's own first launch, its
+                            // oracle, chains on them in this prove too.
+                            if equal && crate::gpu_commit::gpu_zc_t56_enabled() {
+                                gpu_prefix = Some(KGpuPrefix { a, b, len_a, len_b });
+                            }
+                        }
+                    } else {
+                        partials[..chunks].copy_from_slice(&parts);
+                        gpu_prefix = Some(KGpuPrefix { a, b, len_a, len_b });
+                    }
+                }
+                crate::gpu_commit::ZcKResult::Failed => {
+                    // The GPU failed after admission: the CPU folds the prefix
+                    // chunks with the same kernel (the arm is now disabled).
+                    crate::epool::run_hetero_chunks(cpu_base, &chunk_body);
+                }
             }
         }
     }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3")))]
+    crate::epool::run_hetero_chunks(hi_size - cpu_base, |i| chunk_body(cpu_base + i));
     if b_failed.into_inner() {
         return None;
     }
