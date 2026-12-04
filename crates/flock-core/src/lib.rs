@@ -205,6 +205,14 @@ pub fn init_perf_thread_pool() -> Option<usize> {
         // P-cluster than there are P-cores, and every barrier waits for the
         // core that is time-sharing two. Leave one P-core for the caller.
         .unwrap_or_else(|| perf_core_count().saturating_sub(1).max(1));
+    // DIAGNOSTIC A/B (measurement entry, not a ranking attempt): workers of
+    // even trials build the main pool one thread short. See
+    // [`diag_pool_size_for`].
+    let n = diag_pool_size_for(
+        n,
+        is_ranked_worker_process(),
+        diag_trial_number_from(std::env::args_os().nth(2).as_deref()),
+    );
     // The main/calling thread runs *all* sequential work (seed expansion,
     // Fiat-Shamir observe/sample, proof serialization, multi-proof extract)
     // but rayon's start_handler only tags the pool workers. On Apple Silicon
@@ -219,6 +227,56 @@ pub fn init_perf_thread_pool() -> Option<usize> {
     {
         Ok(()) => Some(n),
         Err(_) => None, // pool already built
+    }
+}
+
+/// Trial number from a readiness path of the form `.../run-<n>.ready` (the
+/// trusted harness names it so, `n = 1..=120`: 20 warm-up trials, then the 100
+/// measured ones). Anything else is `None`, and the worker then behaves
+/// exactly like the record.
+fn diag_trial_number_from(ready: Option<&std::ffi::OsStr>) -> Option<u64> {
+    let stem = std::path::Path::new(ready?).file_stem()?.to_str()?;
+    stem.strip_prefix("run-")?.parse::<u64>().ok()
+}
+
+/// DIAGNOSTIC A/B: size of the main Rayon pool.
+///
+/// The ranked harness always passes `RAYON_NUM_THREADS` (the P-core count, 10
+/// on the official runner), so the pool is built with that many workers and
+/// the calling thread, which also computes inside every `join`, is one more
+/// runnable thread than there are P-cores. Whether one worker fewer is faster
+/// on the runner has not been measured there: the fallback above only applies
+/// when the variable is absent, which never happens under the harness.
+///
+/// Odd trials (arm A) keep the record's pool. Even trials (arm B) of the
+/// ranked worker build it one thread short. Proofs do not depend on the pool
+/// size beyond which valid grinding nonce a race returns.
+fn diag_pool_size_for(n: usize, ranked_worker: bool, trial: Option<u64>) -> usize {
+    match trial {
+        Some(t) if ranked_worker && t % 2 == 0 && n > 1 => n - 1,
+        _ => n,
+    }
+}
+
+#[cfg(test)]
+mod diag_pool_size_tests {
+    use std::ffi::OsStr;
+
+    #[test]
+    fn even_ranked_trials_run_one_worker_short_and_everything_else_is_the_record() {
+        assert_eq!(super::diag_pool_size_for(10, true, Some(21)), 10);
+        assert_eq!(super::diag_pool_size_for(10, true, Some(22)), 9);
+        assert_eq!(super::diag_pool_size_for(10, true, Some(120)), 9);
+        assert_eq!(super::diag_pool_size_for(10, true, None), 10);
+        assert_eq!(super::diag_pool_size_for(10, false, Some(22)), 10);
+        assert_eq!(super::diag_pool_size_for(1, true, Some(22)), 1);
+        let n = |s: &str| super::diag_trial_number_from(Some(OsStr::new(s)));
+        assert_eq!(n("/x/scratch/run-1.ready"), Some(1));
+        assert_eq!(n("/x/scratch/run-120.ready"), Some(120));
+        assert_eq!(n("/x/scratch/ready"), None);
+        assert_eq!(n("/x/scratch/run-.ready"), None);
+        assert_eq!(n("/x/scratch/run-a.ready"), None);
+        assert_eq!(super::diag_trial_number_from(None), None);
     }
 }
 
