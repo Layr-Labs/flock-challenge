@@ -974,7 +974,7 @@ pub const ENV_NO_ZC_R2_CS_SHARE: &str = "FLOCK_NO_ZC_R2_CS_SHARE";
 /// faster in a timed prove than the record's), the GPU arm at the ceiling
 /// would end `(880 - 757) * 1.705` CPU chunks late, about 1.4 ms on the
 /// ranked machine; the gain at the ceiling is 123 CPU chunks, about 0.8 ms.
-pub(crate) const ZC_R2_CS_SHARE_CEIL_PCT: usize = 43;
+pub(crate) const ZC_R2_CS_SHARE_CEIL_PCT: usize = 40;
 
 /// Measured prices below this are taken as bad samples: a wall this small
 /// means the oracle dispatch did not run or its timestamps are broken.
