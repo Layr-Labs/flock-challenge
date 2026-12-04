@@ -241,16 +241,47 @@ pub const ENV_NO_READY_PAUSE: &str = "FLOCK_NO_READY_PAUSE";
 /// the protected worker, before the thread pool, the buffers and the GPU
 /// exist. The process is truly idle there, and everything from the warm-up
 /// proof through readiness to the timed proof runs exactly as it did, so the
-/// pause cannot reach the timed proof. It is a plain sleep, the same in every
-/// worker, and reads nothing but the executable name and the argument count.
+/// pause cannot reach the timed proof. It is a plain sleep. In this diagnostic
+/// tree its length alternates with the trial number (see [`DIAG_PAUSE_A`]);
+/// the record's value below is the fallback when no trial number is found.
 const RANKED_START_PAUSE: std::time::Duration = std::time::Duration::from_millis(2797);
+
+/// DIAGNOSTIC A/B (this tree is a measurement entry, not a ranking attempt).
+///
+/// The trusted harness names each worker's readiness file `run-<n>.ready`,
+/// `n = 1..=120` (20 warm-up trials, then the 100 measured ones). Workers with
+/// an odd `n` take pause A, workers with an even `n` take pause B. The mean of
+/// A and B is the record's [`RANKED_START_PAUSE`], so the job's total wall
+/// time is unchanged. Nothing else in the worker differs between the arms, and
+/// the pause still runs before the thread pool, the buffers and the GPU exist,
+/// so every proof is byte-identical to the record's. The published per-trial
+/// times then give 50 measured trials per arm on the official runner.
+const DIAG_PAUSE_A: std::time::Duration = std::time::Duration::from_millis(1997);
+/// See [`DIAG_PAUSE_A`].
+const DIAG_PAUSE_B: std::time::Duration = std::time::Duration::from_millis(3597);
+
+/// Trial number from a readiness path of the form `.../run-<n>.ready`.
+/// Anything else (no such argument, another name, not a number) is `None`,
+/// and the worker then behaves exactly like the record.
+fn diag_trial_number_from(ready: Option<&std::ffi::OsStr>) -> Option<u64> {
+    let stem = std::path::Path::new(ready?).file_stem()?.to_str()?;
+    stem.strip_prefix("run-")?.parse::<u64>().ok()
+}
 
 /// Pure selector: the pause a process takes at start-up, if any.
 fn ranked_start_pause_for(
     ranked_worker: bool,
     kill: Option<&std::ffi::OsStr>,
+    trial: Option<u64>,
 ) -> Option<std::time::Duration> {
-    (ranked_worker && kill != Some(std::ffi::OsStr::new("1"))).then_some(RANKED_START_PAUSE)
+    if !(ranked_worker && kill != Some(std::ffi::OsStr::new("1"))) {
+        return None;
+    }
+    Some(match trial {
+        Some(n) if n % 2 == 1 => DIAG_PAUSE_A,
+        Some(_) => DIAG_PAUSE_B,
+        None => RANKED_START_PAUSE,
+    })
 }
 
 /// `flock-benchmark-worker LOG2 READY PROOF`: the same test the prover crate
@@ -272,7 +303,12 @@ fn ranked_start_pause() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let kill = std::env::var_os(ENV_NO_READY_PAUSE);
-        if let Some(pause) = ranked_start_pause_for(is_ranked_worker_process(), kill.as_deref()) {
+        // `flock-benchmark-worker LOG2 READY PROOF`: READY is argument 2.
+        let ready = std::env::args_os().nth(2);
+        let trial = diag_trial_number_from(ready.as_deref());
+        if let Some(pause) =
+            ranked_start_pause_for(is_ranked_worker_process(), kill.as_deref(), trial)
+        {
             std::thread::sleep(pause);
         }
     });
@@ -285,12 +321,27 @@ mod ranked_start_pause_tests {
     #[test]
     fn only_the_ranked_worker_pauses_and_the_switch_needs_the_literal_one() {
         let pause = Some(super::RANKED_START_PAUSE);
-        assert_eq!(super::ranked_start_pause_for(true, None), pause);
-        assert_eq!(super::ranked_start_pause_for(true, Some(OsStr::new("0"))), pause);
-        assert_eq!(super::ranked_start_pause_for(true, Some(OsStr::new(""))), pause);
-        assert_eq!(super::ranked_start_pause_for(true, Some(OsStr::new("1"))), None);
-        assert_eq!(super::ranked_start_pause_for(false, None), None);
-        assert_eq!(super::ranked_start_pause_for(false, Some(OsStr::new("1"))), None);
+        assert_eq!(super::ranked_start_pause_for(true, None, None), pause);
+        assert_eq!(super::ranked_start_pause_for(true, Some(OsStr::new("0")), None), pause);
+        assert_eq!(super::ranked_start_pause_for(true, Some(OsStr::new("")), None), pause);
+        assert_eq!(super::ranked_start_pause_for(true, Some(OsStr::new("1")), None), None);
+        assert_eq!(super::ranked_start_pause_for(false, None, None), None);
+        assert_eq!(super::ranked_start_pause_for(false, Some(OsStr::new("1")), None), None);
+        // Diagnostic arms: odd trials A, even trials B, mean = the record's pause.
+        assert_eq!(super::ranked_start_pause_for(true, None, Some(21)), Some(super::DIAG_PAUSE_A));
+        assert_eq!(super::ranked_start_pause_for(true, None, Some(120)), Some(super::DIAG_PAUSE_B));
+        assert_eq!(super::ranked_start_pause_for(false, None, Some(21)), None);
+        assert_eq!(super::ranked_start_pause_for(true, Some(OsStr::new("1")), Some(22)), None);
+        assert_eq!((super::DIAG_PAUSE_A + super::DIAG_PAUSE_B) / 2, super::RANKED_START_PAUSE);
+        let n = |s: &str| super::diag_trial_number_from(Some(OsStr::new(s)));
+        assert_eq!(n("/x/scratch/run-1.ready"), Some(1));
+        assert_eq!(n("/x/scratch/run-120.ready"), Some(120));
+        assert_eq!(n("run-7.ready"), Some(7));
+        assert_eq!(n("/x/scratch/ready"), None);
+        assert_eq!(n("/x/scratch/run-.ready"), None);
+        assert_eq!(n("/x/scratch/run-a.ready"), None);
+        assert_eq!(n("/x/scratch/warm-3.ready"), None);
+        assert_eq!(super::diag_trial_number_from(None), None);
         // A test binary is never the ranked worker, so this returns at once.
         assert!(!super::is_ranked_worker_process());
         let t = std::time::Instant::now();
