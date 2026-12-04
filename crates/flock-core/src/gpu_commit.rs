@@ -1205,6 +1205,23 @@ const ZC_K_GPU_V2_DEFAULT_CHUNKS: usize = 1024;
 pub const ENV_NO_ZC_K_SHARE800: &str = "FLOCK_NO_ZC_K_SHARE800";
 const ZC_K_GPU_V2_RUNNER_CHUNKS: usize = 896;
 
+/// Kill switch for the K pass closed-loop work-stealing arm (`FLOCK_NO_ZC_K_LOOP=1`
+/// restores the static `ZC_K_GPU_V2_RUNNER_CHUNKS` prefix). With it on, the GPU
+/// is offered up to `ZC_K_GPU_V2_LOOP_CAP` chunks and P-cores seamlessly steal
+/// downward in 4-chunk steps once `cap..hi_size` drains, adapting automatically
+/// to any GPU core count (30-GPU CI, 40-GPU M3 Max, etc.).
+pub const ENV_NO_ZC_K_LOOP: &str = "FLOCK_NO_ZC_K_LOOP";
+const ZC_K_GPU_V2_LOOP_CAP: usize = 1152;
+
+pub(crate) fn gpu_zc_k_loop_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        !env_is_one(ENV_NO_ZC_K_LOOP)
+            && std::env::var_os(ENV_NO_ZC_K_GPU).is_none()
+            && std::env::var_os(ENV_ZC_K_GPU_CHUNKS).is_none()
+    });
+    *ON && zc_k_v2_enabled() && gpu_commit_enabled()
+}
+
 /// Kill switch for the K arm's faster fold kernel (`FLOCK_NO_ZC_K_V2`, any
 /// value): the embedded `zc_k_fold` and the record's share
 /// ([`ZC_K_GPU_DEFAULT_CHUNKS`]). With it on, `zc_k_fold_v2` (compiled from
@@ -1243,6 +1260,9 @@ pub(crate) fn gpu_zc_k_share() -> usize {
             return 0;
         }
         match std::env::var_os(ENV_ZC_K_GPU_CHUNKS) {
+            None if zc_k_v2_enabled() && !env_is_one(ENV_NO_ZC_K_LOOP) => {
+                ZC_K_GPU_V2_LOOP_CAP
+            }
             None if zc_k_v2_enabled() && std::env::var_os(ENV_NO_ZC_K_SHARE800).is_none() => {
                 ZC_K_GPU_V2_RUNNER_CHUNKS
             }
@@ -1290,7 +1310,9 @@ pub const ENV_ZC_T56_GPU_CHUNKS: &str = "FLOCK_ZC_T56_GPU_CHUNKS";
 
 /// The 5+6 arm's default share, in 5+6 chunks (of 512), when
 /// `FLOCK_ZC_T56_GPU_CHUNKS` is unset.
-pub const ZC_T56_GPU_DEFAULT_CHUNKS: usize = 160;
+/// Upper cap for the closed-loop 5+6 GPU work-stealing arm (`ZcT56Loop`);
+/// dynamically stolen downward by P-cores so GPU never over-allocates.
+pub const ZC_T56_GPU_DEFAULT_CHUNKS: usize = 256;
 
 /// Kill switch for the 5+6 arm's late-GPU steal (`FLOCK_NO_ZC_T56_LOOP=1`:
 /// the record's join, where the CPU queue, having folded the chunks after the
@@ -6024,6 +6046,7 @@ struct ZcKParams {
 // each must be one, and any that is not sets `flag`. `consts[0]` = rho2,
 // `consts[1]` = head_b, `consts[2 + t]` = w_t = eq_lo[2t + 1],
 // `consts[eq_hi_off + c]` = eq_hi[c].
+#pragma METAL internals : enable
 [[max_total_threads_per_threadgroup(256)]]
 kernel void zc_k_fold_v2(
     device const uint4* anchors [[buffer(0)]],
@@ -6039,12 +6062,19 @@ kernel void zc_k_fold_v2(
     device uint4*       tg_part [[buffer(6)]],
     constant ZcKParams& p       [[buffer(7)]],
     device atomic_uint* flag    [[buffer(8)]],
+    volatile coherent(system) device const uint* cut [[buffer(9)]],
     uint tg  [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]],
     ushort sl [[thread_index_in_simdgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]])
 {
     threadgroup uint4 sred[8][8];
+    threadgroup uint cut_tg;
+    if ((tg >> p.pad0) >= 512u) {
+        if (lid == 0u) { cut_tg = cut[0]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if ((tg >> p.pad0) >= cut_tg) { return; }
+    }
 #ifdef ZCK_BYTE16
     constant uint4* tab8 = nib_dev;
     constant uint4* rtab = nib_dev + 2048u;
@@ -28168,6 +28198,11 @@ kernel void zc_ab_finish(
         flag_buf: Id,
         /// Scratch output of the round-two premap touch dispatch.
         touch_buf: Id,
+        /// System-coherent steal boundary (`cut[0]`): GPU skips chunks `>= cut[0]`.
+        cut_buf: Id,
+        /// Shared event signalled after `zc_k_finish` in closed-loop launches.
+        ev: Id,
+        next_value: u64,
         chunks: usize,
         per_chunk_a: usize,
         per_chunk_b: usize,
@@ -28432,7 +28467,7 @@ kernel void zc_ab_finish(
             if super::gpu_zc_k_debug() {
                 eprintln!("[zc-k-gpu] pipelines: {how} (joined after {wait_ms:.2} ms)");
             }
-            let mut made: Vec<Id> = Vec::with_capacity(8);
+            let mut made: Vec<Id> = Vec::with_capacity(9);
             for len in [
                 (2048 + 1024) * 16,
                 (2 + n_weights + chunks) * 16,
@@ -28442,6 +28477,7 @@ kernel void zc_ab_finish(
                 chunks * 8 * 16,
                 16,
                 8 * 16,
+                16,
             ] {
                 match gpu.new_buffer(len) {
                     Ok(b) => made.push(b),
@@ -28455,6 +28491,15 @@ kernel void zc_ab_finish(
                     }
                 }
             }
+            let ev: Id = send!(gpu.api, unsafe extern "C" fn(Id, Sel) -> Id, gpu.device, c"newSharedEvent");
+            if ev.is_null() {
+                for b in made {
+                    gpu.release(b);
+                }
+                gpu.release(fold_pso);
+                gpu.release(finish_pso);
+                return Err("newSharedEvent failed".into());
+            }
             Ok(ZcK {
                 fold_pso,
                 finish_pso,
@@ -28466,6 +28511,9 @@ kernel void zc_ab_finish(
                 part_buf: made[5],
                 flag_buf: made[6],
                 touch_buf: made[7],
+                cut_buf: made[8],
+                ev,
+                next_value: 0,
                 chunks,
                 per_chunk_a,
                 per_chunk_b,
@@ -28985,6 +29033,7 @@ kernel void zc_ab_finish(
             }
             std::ptr::copy_nonoverlapping(eq_hi.as_ptr(), consts.add(2 + n_weights), chunks);
             *gpu.buffer_contents(state.flag_buf).cast::<u32>() = 0;
+            gpu.buffer_contents(state.cut_buf).cast::<u32>().write_volatile(u32::MAX);
             #[repr(C)]
             struct P {
                 sb_per_chunk: u32,
@@ -29008,7 +29057,7 @@ kernel void zc_ab_finish(
                 d_base: (layout.d_base / 16) as u32,
                 d_stride: (layout.d_stride / 16) as u32,
                 d_shift: (layout.d_shift / 16) as u32,
-                pad: [0; 3],
+                pad: [sb_per_chunk.trailing_zeros(), 0, 0],
             };
             let pb = std::slice::from_raw_parts((&raw const params).cast::<u8>(), core::mem::size_of::<P>());
             let pool = gpu.pool_push();
@@ -29025,6 +29074,9 @@ kernel void zc_ab_finish(
                 gpu.set_buffer(enc, state.tgp_buf, 0, 6);
                 gpu.set_bytes(enc, pb, 7);
                 gpu.set_buffer(enc, state.flag_buf, 0, 8);
+                if ZC_K_V2_ACTIVE.load(Ordering::Relaxed) {
+                    gpu.set_buffer(enc, state.cut_buf, 0, 9);
+                }
                 gpu.dispatch(enc, (chunks * sb_per_chunk) as u64, 256);
                 // Serial dispatches of one encoder: the finish reads the
                 // superblock sums the fold wrote.
@@ -29143,6 +29195,389 @@ kernel void zc_ab_finish(
                 len_a: job.chunks * job.per_chunk_a,
                 len_b: job.chunks * job.per_chunk_b,
                 b_ones,
+            }
+        }
+    }
+
+    /// Whether timed proves may run the closed-loop K work-stealing arm:
+    /// `FLOCK_NO_ZC_K_LOOP` is off, the oracle probe admitted the K arm, and
+    /// `zc_k_fold_v2` (with the `cut` buffer parameter) is the active kernel.
+    pub(crate) fn zc_k_loop_admitted() -> bool {
+        use std::sync::atomic::Ordering;
+        super::gpu_zc_k_loop_enabled()
+            && ZC_K_MODE.load(Ordering::Relaxed) == ZC_K_ADMITTED
+            && ZC_K_V2_ACTIVE.load(Ordering::Relaxed)
+    }
+
+    /// An in-flight closed-loop K pass GPU prefix (see `ENV_NO_ZC_K_LOOP`):
+    /// dispatches `zc_k_fold_v2` + `zc_k_finish` over chunks `0..chunks`,
+    /// followed by one shared-event signal. P-cores steal downward from
+    /// `chunks` in 4-chunk steps, lowering `cut[0]` as they go, and stop the
+    /// instant `done()` observes the signal.
+    pub(crate) struct ZcKLoop {
+        gpu: &'static Gpu,
+        cb: Id,
+        ev: Id,
+        base: u64,
+        views: [Id; 2],
+        chunks: usize,
+        per_chunk_a: usize,
+        per_chunk_b: usize,
+        out_a: *const F128,
+        out_b: *const F128,
+        parts: *const [F128; 8],
+        flag: *const u32,
+        cut: *mut u32,
+        submitted: std::time::Instant,
+    }
+
+    // SAFETY: pointers name the K arm's process-lifetime shared buffers (not
+    // rewritten until the next K launch); Metal shared-event reads are thread-safe.
+    unsafe impl Send for ZcKLoop {}
+    unsafe impl Sync for ZcKLoop {}
+
+    impl ZcKLoop {
+        pub(crate) fn chunks(&self) -> usize {
+            self.chunks
+        }
+
+        pub(crate) fn per_chunk_a(&self) -> usize {
+            self.per_chunk_a
+        }
+
+        pub(crate) fn per_chunk_b(&self) -> usize {
+            self.per_chunk_b
+        }
+
+        pub(crate) fn done(&self) -> bool {
+            let done = unsafe { self.gpu.event_signaled_value(self.ev) } > self.base;
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            done
+        }
+
+        pub(crate) fn set_cut(&self, hi: usize) {
+            unsafe { self.cut.write_volatile(hi as u32) };
+        }
+
+        pub(crate) fn failed(&self) -> bool {
+            unsafe { self.gpu.cb_status(self.cb) == 5 }
+        }
+
+        pub(crate) fn b_ones(&self) -> bool {
+            unsafe { self.flag.read_volatile() == 0 }
+        }
+
+        pub(crate) fn copy_parts_into(&self, dst: &mut [[F128; 8]]) {
+            debug_assert!(dst.len() <= self.chunks);
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.parts, dst.as_mut_ptr(), dst.len());
+            }
+        }
+
+        pub(crate) fn outputs(&self) -> (*const F128, *const F128) {
+            (self.out_a, self.out_b)
+        }
+
+        /// Retire the closed-loop command buffer and release its input views.
+        /// When `gpu_done` is true, the GPU already completed both dispatches
+        /// and signaled `ev`, so release is immediate (zero wait). Otherwise
+        /// set `cut = 0` and wait before releasing the input views (since the
+        /// caller is about to recycle `compact.anchors`/`compact.deltas`).
+        pub(crate) fn finish(self, taken: usize, hi_size: usize, gpu_done: bool) {
+            self.set_cut(0);
+            if !gpu_done {
+                let _ = unsafe { self.gpu.wait_cb(self.cb) };
+            }
+            if self.failed() {
+                ZC_K_MODE.store(ZC_K_DISABLED, std::sync::atomic::Ordering::Relaxed);
+                if super::gpu_zc_k_debug() {
+                    eprintln!("[zc-k-gpu] loop command buffer failed; arm disabled");
+                }
+            }
+            if super::gpu_zc_k_debug() {
+                let fired = ZC_K_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                eprintln!(
+                    "[zc-k-gpu] loop (proves {fired}): {taken}/{hi_size} K chunks left to the GPU (offered {}), {:.2} ms after submit",
+                    self.chunks,
+                    self.submitted.elapsed().as_secs_f64() * 1e3,
+                );
+            }
+            unsafe {
+                self.gpu.release(self.cb);
+                for v in self.views {
+                    self.gpu.release(v);
+                }
+            }
+        }
+    }
+
+    /// Launch a closed-loop K pass GPU prefix over `0..chunks` (admitted v2 arm only).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch_zc_k_loop(
+        anchors: &[F128],
+        deltas: &[u8],
+        layout: &ZcKLayout,
+        table: &[F128],
+        rho2: F128,
+        head_b: F128,
+        eq_lo: &[F128],
+        eq_hi: &[F128],
+        chunks: usize,
+        per_chunk_a: usize,
+        per_chunk_b: usize,
+    ) -> Option<ZcKLoop> {
+        let debug = super::gpu_zc_k_debug();
+        if !zc_k_loop_admitted() {
+            return None;
+        }
+        zc_t56_retire();
+        let ab_view = zc_k_view_take();
+        let mut premap = ZcKPremap(zc_k_premap_take());
+        let release_view = |v: Option<(usize, usize, Id)>| {
+            if let (Some((_, _, b)), Ok(g)) = (v, gpu()) {
+                unsafe { g.release(b) };
+            }
+        };
+        let n_weights = eq_lo.len() / 2;
+        let out_chunk = 4 * n_weights;
+        let blocks = chunks * (out_chunk / 64);
+        let a_end = (layout.a_base + layout.a_stride * blocks.max(1) + 4 * 60 + 2)
+            .saturating_sub(layout.a_stride + layout.a_shift);
+        let d_end = (layout.d_base + layout.d_stride * blocks.max(1) + 32 * 60 + 16)
+            .saturating_sub(layout.d_stride + layout.d_shift);
+        let page = 16384usize;
+        let a_bytes = (a_end * 16).div_ceil(page) * page;
+        let d_bytes = d_end.div_ceil(page) * page;
+        if chunks == 0
+            || eq_hi.len() < chunks
+            || table.len() != 8 * 256
+            || out_chunk == 0
+            || !out_chunk.is_multiple_of(256)
+            || per_chunk_a != out_chunk / 256 * 244
+            || per_chunk_b != out_chunk / 64 * 56
+            || !layout.d_base.is_multiple_of(16)
+            || !layout.d_stride.is_multiple_of(16)
+            || !layout.d_shift.is_multiple_of(16)
+            || a_bytes > anchors.len() * 16
+            || d_bytes > deltas.len()
+            || layout.a_base + layout.a_stride * blocks > u32::MAX as usize
+            || layout.d_base / 16 + layout.d_stride / 16 * blocks > u32::MAX as usize
+        {
+            release_view(ab_view);
+            return None;
+        }
+        let sb_per_chunk = out_chunk / 256;
+        let Ok(gpu) = gpu() else {
+            release_view(ab_view);
+            return None;
+        };
+        let Some(state_mutex) = ZC_K_STATE.get().and_then(|s| s.as_ref()) else {
+            release_view(ab_view);
+            return None;
+        };
+        let mut state = match state_mutex.lock() {
+            Ok(s) => s,
+            Err(_) => {
+                note_poisoned_lock("zc-k loop launch", false);
+                release_view(ab_view);
+                return None;
+            }
+        };
+        if state.chunks < chunks
+            || state.per_chunk_a != per_chunk_a
+            || state.per_chunk_b != per_chunk_b
+            || state.sb_per_chunk != sb_per_chunk
+            || state.n_weights != n_weights
+        {
+            release_view(ab_view);
+            return None;
+        }
+        unsafe {
+            let a_ptr = anchors.as_ptr() as usize;
+            if crate::scratch::f128_range_overlaps_pin(a_ptr, a_bytes) {
+                release_view(ab_view);
+                return None;
+            }
+            let premapped = match premap.0.take() {
+                Some((p, l, v)) if p == a_ptr && l >= a_bytes => Some(v),
+                other => {
+                    premap.0 = other;
+                    None
+                }
+            };
+            let a_view = match premapped {
+                Some(v) => v,
+                None => match gpu.wrap_buffer(anchors.as_ptr().cast::<u8>().cast_mut(), a_bytes) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        release_view(ab_view);
+                        return None;
+                    }
+                },
+            };
+            let d_ptr = deltas.as_ptr() as usize;
+            let d_view = match ab_view {
+                Some((p, l, b)) if p == d_ptr && l >= d_bytes => Some(b),
+                other => {
+                    release_view(other);
+                    let viewed = crate::scratch::f128_range_overlaps_pin(d_ptr, d_bytes)
+                        || ZC_AB_STATE.get().and_then(|s| s.as_ref()).is_some_and(|m| match m.lock() {
+                            Ok(s) => s
+                                .wrap
+                                .is_some_and(|(p, l, _)| p < d_ptr + deltas.len() && d_ptr < p + l),
+                            Err(_) => true,
+                        });
+                    if viewed { None } else { gpu.wrap_buffer(deltas.as_ptr().cast_mut(), d_bytes).ok() }
+                }
+            };
+            let Some(d_view) = d_view else {
+                gpu.release(a_view);
+                return None;
+            };
+            let nib = gpu.buffer_contents(state.nib_buf).cast::<F128>();
+            if super::gpu_zc_k_byte16_enabled() {
+                std::ptr::copy_nonoverlapping(table.as_ptr(), nib, 2048);
+                let mut pw = [F128::ZERO; 32];
+                pw[0] = rho2;
+                for p in 1..32 {
+                    pw[p] = crate::field::mul_by_x(pw[p - 1]);
+                }
+                let rtab = std::slice::from_raw_parts_mut(nib.add(2048), 1024);
+                for bp in 0..4usize {
+                    let dst = &mut rtab[bp * 256..(bp + 1) * 256];
+                    dst[0] = F128::ZERO;
+                    for bit in 0..8usize {
+                        let step = 1usize << bit;
+                        let g = pw[bp * 8 + bit];
+                        for i in 0..step {
+                            dst[i + step] = dst[i] + g;
+                        }
+                    }
+                }
+            } else {
+                for j in 0..8 {
+                    for n in 0..16 {
+                        *nib.add(j * 32 + n) = table[j * 256 + n];
+                        *nib.add(j * 32 + 16 + n) = table[j * 256 + (n << 4)];
+                    }
+                }
+                for k in 0..32usize {
+                    for v in 0..16u64 {
+                        let x = if k < 16 {
+                            F128::new(v << (4 * k), 0)
+                        } else {
+                            F128::new(0, v << (4 * (k - 16)))
+                        };
+                        *nib.add(256 + 16 * k + v as usize) = rho2 * x;
+                    }
+                }
+            }
+            let consts = gpu.buffer_contents(state.consts_buf).cast::<F128>();
+            *consts = rho2;
+            *consts.add(1) = head_b;
+            for t in 0..n_weights {
+                *consts.add(2 + t) = eq_lo[2 * t + 1];
+            }
+            std::ptr::copy_nonoverlapping(eq_hi.as_ptr(), consts.add(2 + n_weights), chunks);
+            let flag_ptr = gpu.buffer_contents(state.flag_buf).cast::<u32>();
+            flag_ptr.write_volatile(0);
+            let cut_ptr = gpu.buffer_contents(state.cut_buf).cast::<u32>();
+            cut_ptr.write_volatile(chunks as u32);
+            let base = state.next_value;
+            state.next_value = base + 1;
+            let (ev, fold_pso, finish_pso, nib_buf, consts_buf, out_a, out_b, tgp_buf, part_buf, flag_buf, cut_buf) = (
+                state.ev,
+                state.fold_pso,
+                state.finish_pso,
+                state.nib_buf,
+                state.consts_buf,
+                state.out_a,
+                state.out_b,
+                state.tgp_buf,
+                state.part_buf,
+                state.flag_buf,
+                state.cut_buf,
+            );
+            #[repr(C)]
+            struct P {
+                sb_per_chunk: u32,
+                eq_hi_off: u32,
+                hc: u32,
+                a_base: u32,
+                a_stride: u32,
+                a_shift: u32,
+                d_base: u32,
+                d_stride: u32,
+                d_shift: u32,
+                pad: [u32; 3],
+            }
+            let params = P {
+                sb_per_chunk: sb_per_chunk as u32,
+                eq_hi_off: (2 + n_weights) as u32,
+                hc: layout.hc as u32,
+                a_base: layout.a_base as u32,
+                a_stride: layout.a_stride as u32,
+                a_shift: layout.a_shift as u32,
+                d_base: (layout.d_base / 16) as u32,
+                d_stride: (layout.d_stride / 16) as u32,
+                d_shift: (layout.d_shift / 16) as u32,
+                pad: [sb_per_chunk.trailing_zeros(), 0, 0],
+            };
+            let pb = std::slice::from_raw_parts((&raw const params).cast::<u8>(), core::mem::size_of::<P>());
+            let pool = gpu.pool_push();
+            let submitted = (|| -> Result<Id, String> {
+                let cb = gpu.command_buffer()?;
+                let enc = gpu.compute_encoder(cb)?;
+                gpu.set_pipeline(enc, fold_pso);
+                gpu.set_buffer(enc, a_view, 0, 0);
+                gpu.set_buffer(enc, d_view, 0, 1);
+                gpu.set_buffer(enc, nib_buf, 0, 2);
+                gpu.set_buffer(enc, consts_buf, 0, 3);
+                gpu.set_buffer(enc, out_a, 0, 4);
+                gpu.set_buffer(enc, out_b, 0, 5);
+                gpu.set_buffer(enc, tgp_buf, 0, 6);
+                gpu.set_bytes(enc, pb, 7);
+                gpu.set_buffer(enc, flag_buf, 0, 8);
+                gpu.set_buffer(enc, cut_buf, 0, 9);
+                gpu.dispatch(enc, (chunks * sb_per_chunk) as u64, 256);
+                gpu.set_pipeline(enc, finish_pso);
+                gpu.set_buffer(enc, tgp_buf, 0, 0);
+                gpu.set_buffer(enc, consts_buf, 0, 1);
+                gpu.set_buffer(enc, part_buf, 0, 2);
+                gpu.set_bytes(enc, pb, 3);
+                gpu.dispatch(enc, chunks as u64, 8);
+                gpu.end_encoding(enc);
+                gpu.encode_signal_event(cb, ev, base + 1);
+                let cb = gpu.retain(cb);
+                gpu.commit_async(cb);
+                Ok(cb)
+            })();
+            gpu.pool_pop(pool);
+            match submitted {
+                Ok(cb) => Some(ZcKLoop {
+                    gpu,
+                    cb,
+                    ev,
+                    base,
+                    views: [a_view, d_view],
+                    chunks,
+                    per_chunk_a,
+                    per_chunk_b,
+                    out_a: gpu.buffer_contents(out_a).cast::<F128>().cast_const(),
+                    out_b: gpu.buffer_contents(out_b).cast::<F128>().cast_const(),
+                    parts: gpu.buffer_contents(part_buf).cast::<[F128; 8]>().cast_const(),
+                    flag: flag_ptr.cast_const(),
+                    cut: cut_ptr,
+                    submitted: std::time::Instant::now(),
+                }),
+                Err(e) => {
+                    if debug {
+                        eprintln!("[zc-k-gpu] loop submit failed ({e}); arm skipped");
+                    }
+                    gpu.release(a_view);
+                    gpu.release(d_view);
+                    None
+                }
             }
         }
     }
@@ -30789,6 +31224,81 @@ kernel void zf_fold8(device const uint4* z      [[buffer(0)]],
     }
 }
 
+static inline uint4 zf_mul_tab2_d(uint4 v, device const uint4* tab) {
+    uint h = v.w >> 16;
+    uint4 a = tab[h & 255u] ^ tab[256u + (h >> 8)];
+    for (int i = 6; i >= 0; i--) {
+        a = gf_shl16(a);
+        h = (v[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
+        a ^= tab[h & 255u] ^ tab[256u + (h >> 8)];
+    }
+    return a;
+}
+
+// High-occupancy z-fold kernel: 128 threads/TG (1 output per 4 threads -> 32
+// outputs/TG), streamed ea[8] (32 scalar regs vs 128 in zf_fold8), zero
+// threadgroup memory, zero barriers, host-precomputed tight-packed 6 x 2x256
+// byte tables (48 KiB total, 8 KiB/level in device L1D/L2), system-coherent
+// steal-boundary cut read, and masked t0/t1 multiplies.
+#pragma METAL internals : enable
+[[max_total_threads_per_threadgroup(128)]]
+kernel void zf_fold8_pretab2(device const uint4* z      [[buffer(0)]],
+                             device const uint4* tabs   [[buffer(1)]],
+                             device uint4* out          [[buffer(2)]],
+                             constant ZfParams& P       [[buffer(3)]],
+                             volatile coherent(system) device const uint* cut [[buffer(4)]],
+                             uint tgid [[threadgroup_position_in_grid]],
+                             uint lid  [[thread_index_in_threadgroup]])
+{
+    if (((P.out_lo + (tgid << 5)) >> P.block_log) >= cut[0]) { return; }
+    const uint q = lid & 3u;
+    const uint sg = lid >> 5;
+    const uint o = ((sg & 2u) << 3) | (((lid & 31u) >> 2) << 1) | (sg & 1u);
+    const uint oa = P.out_lo + (tgid << 5) + o;
+    const uint ba = (oa << 6) + q;
+    const bool odd = (P.odd_live == 57u) && ((sg & 1u) != 0u);
+    device const uint4* t2 = tabs + 2u * 512u;
+    uint4 ea[8];
+    for (uint e = 0u; e < 7u; e++) {
+        uint4 a0 = z[ba + (e << 3)];
+        uint4 a1 = z[ba + (e << 3) + 4u];
+        ea[e] = a0 ^ zf_mul_tab2_d(a0 ^ a1, t2);
+    }
+    if (odd) {
+        if (q == 0u) {
+            uint4 a0 = z[ba + 56u];
+            ea[7] = a0 ^ zf_mul_tab2_d(a0, t2);
+        } else {
+            ea[7] = uint4(0u);
+        }
+    } else {
+        uint4 a0 = z[ba + 56u];
+        uint4 a1 = z[ba + 60u];
+        ea[7] = a0 ^ zf_mul_tab2_d(a0 ^ a1, t2);
+    }
+    device const uint4* t3 = tabs + 3u * 512u;
+    for (uint e = 0u; e < 4u; e++) {
+        ea[e] = ea[2u * e] ^ zf_mul_tab2_d(ea[2u * e] ^ ea[2u * e + 1u], t3);
+    }
+    device const uint4* t4 = tabs + 4u * 512u;
+    ea[0] = ea[0] ^ zf_mul_tab2_d(ea[0] ^ ea[1], t4);
+    ea[1] = ea[2] ^ zf_mul_tab2_d(ea[2] ^ ea[3], t4);
+    device const uint4* t5 = tabs + 5u * 512u;
+    uint4 ra = ea[0] ^ zf_mul_tab2_d(ea[0] ^ ea[1], t5);
+    {
+        uint4 sa = simd_shuffle_xor(ra, ushort(1));
+        if ((q & 1u) == 0u) {
+            ra = ra ^ zf_mul_tab2_d(ra ^ sa, tabs);
+        }
+    }
+    {
+        uint4 sa = simd_shuffle_xor(ra, ushort(2));
+        if (q == 0u) {
+            out[oa] = ra ^ zf_mul_tab2_d(ra ^ sa, tabs + 512u);
+        }
+    }
+}
+
 // Memory floor of the same access pattern: loads, XOR, one store per output.
 [[max_total_threads_per_threadgroup(64)]]
 kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
@@ -30817,11 +31327,34 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
 }
 "#;
 
-        /// Outputs folded by one 64-thread group.
+        /// Outputs folded by one threadgroup (`zf_fold8_pretab2`, 128 threads/TG).
         pub(crate) const ZF_OUTS_PER_TG: usize = 32;
 
+        #[cfg_attr(not(test), allow(dead_code))]
         pub(crate) const ZF_CONSTS_BYTES: usize = 12 * 16;
+        pub(crate) const ZF_TABS2_BYTES: usize = 6 * 512 * 16;
 
+        pub(crate) fn zf_fill_tabs2(challenges: &[F128; 6], dst: &mut [F128]) {
+            debug_assert!(dst.len() >= 6 * 512);
+            for (ci, &c0) in challenges.iter().enumerate() {
+                let mut base = c0;
+                for byte_pos in 0..2usize {
+                    let tab = &mut dst[ci * 512 + byte_pos * 256..][..256];
+                    tab[0] = F128::ZERO;
+                    let mut p = base;
+                    for bit in 0..8usize {
+                        let step = 1usize << bit;
+                        for j in 0..step {
+                            tab[step + j] = tab[j] + p;
+                        }
+                        p = crate::field::mul_by_x(p);
+                    }
+                    base = p;
+                }
+            }
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
         pub(crate) fn zf_consts(challenges: &[F128; 6]) -> [F128; 12] {
             std::array::from_fn(|i| {
                 let mut v = challenges[i % 6];
@@ -30876,7 +31409,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                     core::mem::size_of::<ZfParams>(),
                 );
                 gpu.set_bytes(enc, bytes, 3);
-                gpu.dispatch(enc, (out_n / ZF_OUTS_PER_TG) as u64, 64);
+                gpu.dispatch(enc, (out_n / ZF_OUTS_PER_TG) as u64, 128);
             }
         }
 
@@ -30919,9 +31452,13 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
             unsafe {
                 let pool = gpu.pool_push();
                 let r = (|| -> Result<ZfState, String> {
-                    let pso = zc_shared_library(&gpu.api, gpu.device).and_then(|lib| build_pso(&gpu.api, gpu.device, lib, "zf_fold8").ok())
-                        .map_or_else(|| compile_supplemental_pipeline(gpu, ZF_MSL_SOURCE, "zf_fold8"), Ok)?;
-                    let consts = gpu.new_buffer(ZF_CONSTS_BYTES)?;
+                    let pso = zc_shared_library(&gpu.api, gpu.device)
+                        .and_then(|lib| build_pso(&gpu.api, gpu.device, lib, "zf_fold8_pretab2").ok())
+                        .map_or_else(
+                            || compile_supplemental_pipeline(gpu, ZF_MSL_SOURCE, "zf_fold8_pretab2"),
+                            Ok,
+                        )?;
+                    let consts = gpu.new_buffer(ZF_TABS2_BYTES)?;
                     let cut = gpu.new_buffer(16)?;
                     let ev: Id = send!(
                         gpu.api,
@@ -31101,12 +31638,11 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                     st.out = fresh;
                     st.out_cap = out_need;
                 }
-                let consts = zf_consts(challenges);
-                std::ptr::copy_nonoverlapping(
-                    consts.as_ptr().cast::<u8>(),
-                    st.gpu.buffer_contents(st.consts),
-                    ZF_CONSTS_BYTES,
+                let tabs = core::slice::from_raw_parts_mut(
+                    st.gpu.buffer_contents(st.consts).cast::<F128>(),
+                    6 * 512,
                 );
+                zf_fill_tabs2(challenges, tabs);
                 let cut = st.gpu.buffer_contents(st.cut).cast::<u32>();
                 cut.write_volatile(n_blocks as u32);
                 let pool = st.gpu.pool_push();
@@ -31222,8 +31758,8 @@ pub(crate) use imp::{ZcAbJob, ZcAbResult, launch_zc_ab_completion, zc_ab_prewarm
 /// Zerocheck cascade K pass GPU prefix arm (see `ENV_NO_ZC_K_GPU`).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use imp::{
-    ZcKJob, ZcKLayout, ZcKResult, launch_zc_k_prefix, zc_k_launch_share, zc_k_premap, zc_k_prewarm,
-    zc_k_prewarm_wanted, zc_k_verdict, zc_k_wait,
+    ZcKJob, ZcKLayout, ZcKResult, launch_zc_k_loop, launch_zc_k_prefix, zc_k_launch_share,
+    zc_k_loop_admitted, zc_k_premap, zc_k_prewarm, zc_k_prewarm_wanted, zc_k_verdict, zc_k_wait,
 };
 
 /// Tri pass 0 GPU arm (see `ENV_NO_ZC_T0_GPU`).
