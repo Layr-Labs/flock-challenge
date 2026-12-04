@@ -3182,6 +3182,7 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if let Some(steal) = steal {
         crate::epool::run_hetero_chunks_then(hi_size - gpu_prefix, &|i| chunk_body(gpu_prefix + i, false), &|| {
+            crate::tmark::diag::r2_cpu_end();
             while let Some(x_hi) = steal.claim() {
                 chunk_body(x_hi, true);
             }
@@ -4297,6 +4298,7 @@ fn fold2_compact_and_round45_into_packed_b(
         }
     };
     crate::epool::run_hetero_chunks(hi_size - cpu_base, |i| chunk_body(cpu_base + i));
+    crate::tmark::diag::k_cpu_end();
 
     // Join the GPU prefix (it was submitted first and is normally done).
     #[allow(unused_mut)]
@@ -5672,6 +5674,7 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
                     let (a, b) = job.outputs();
                     gpu_prefix = Some(KGpuPrefix { a, b, len_a: taken * chunk_out, len_b: taken * chunk_out });
                 }
+                crate::tmark::diag::t56_join(job.chunks() - taken);
                 job.finish(taken, hi_size);
             }
             return {
