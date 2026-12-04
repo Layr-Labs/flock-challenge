@@ -872,6 +872,17 @@ pub(crate) fn r1cs_parts_gather<'a>(
     commitment: &Commitment,
     proof: &'a flock_core::proof::R1csProofLigerito,
 ) -> Option<GatherBundle<'a>> {
+    r1cs_open_gather(commitment, &proof.pcs_open)
+}
+
+/// [`r1cs_parts_gather`] from the opening proof alone. The gather form is
+/// the stashed prefix (commitment, zerocheck and lincheck, already encoded)
+/// followed by the flat `pcs_open`, so the opening proof and the commitment
+/// root that selects the stash are all it reads.
+pub(crate) fn r1cs_open_gather<'a>(
+    commitment: &Commitment,
+    p: &'a BatchOpeningProofLigerito,
+) -> Option<GatherBundle<'a>> {
     if !gather_publish_enabled()
         || !fast_pcs_open_encode_enabled()
         || !flat_rows_bulk_enabled()
@@ -887,7 +898,6 @@ pub(crate) fn r1cs_parts_gather<'a>(
         }
         slot.take()?.bytes
     };
-    let p = &proof.pcs_open;
     let mut g = GatherBundle {
         prefix,
         arena: take_gather_arena_scratch(64 * 1024),

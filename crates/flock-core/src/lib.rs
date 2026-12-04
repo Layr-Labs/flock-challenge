@@ -212,14 +212,38 @@ pub fn init_perf_thread_pool() -> Option<usize> {
     // that serial work on efficiency cores while the P-cluster's DVFS domain
     // still participates in the QoS decision. Pin the caller first so the
     set_prover_thread_qos();
-    match rayon::ThreadPoolBuilder::new()
+    // The ranked worker's pool workers get the seed-pipe thread's stack: its
+    // whole timed prove runs on one of them (`flock-prover`'s seed pipe
+    // enters the pool before the seed). Virtual reservation only.
+    let ranked = is_ranked_worker_process();
+    let mut builder = rayon::ThreadPoolBuilder::new()
         .num_threads(n)
-        .start_handler(|_| set_prover_thread_qos())
-        .build_global()
-    {
-        Ok(()) => Some(n),
+        .start_handler(|_| set_prover_thread_qos());
+    if ranked {
+        builder = builder.stack_size(RANKED_WORKER_STACK);
+    }
+    match builder.build_global() {
+        Ok(()) => {
+            if ranked {
+                RANKED_POOL_BUILT.store(true, std::sync::atomic::Ordering::Release);
+            }
+            Some(n)
+        }
         Err(_) => None, // pool already built
     }
+}
+
+/// Stack size of the ranked worker's pool workers: the seed-pipe thread's
+/// 32 MiB, so that a whole prove may run on a worker (the main thread that
+/// runs the untimed warm-up has 8 MiB). Lazily committed.
+pub const RANKED_WORKER_STACK: usize = 32 << 20;
+
+static RANKED_POOL_BUILT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True once [`init_perf_thread_pool`] has built the global pool for the
+/// ranked worker, with [`RANKED_WORKER_STACK`] stacks.
+pub fn ranked_pool_built() -> bool {
+    RANKED_POOL_BUILT.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Kill switch for the ranked worker's start-up pause: `FLOCK_NO_READY_PAUSE=1`
