@@ -7388,7 +7388,13 @@ fn ligero_commit_impl_view(
                     tree_view = Some(view);
                     Some(Vec::new())
                 }
-                None => crate::gpu_commit::gpu_recursive_merkle_blake3(data_bytes, block_len),
+                None => match crate::gpu_commit::gpu_recursive_merkle_blake3_view(data_bytes, block_len) {
+                    Some(view) => {
+                        tree_view = Some(view);
+                        Some(Vec::new())
+                    }
+                    None => crate::gpu_commit::gpu_recursive_merkle_blake3(data_bytes, block_len),
+                },
             }
         } else {
             session
@@ -7396,7 +7402,17 @@ fn ligero_commit_impl_view(
                 .or_else(|| crate::gpu_commit::gpu_recursive_merkle_blake3(data_bytes, block_len))
         }
     } else if matches!(kind, HashKind::Blake3) && leaf_size_bytes == 128 {
-        crate::gpu_commit::gpu_recursive_merkle_blake3(data_bytes, block_len)
+        if allow_tree_view {
+            match crate::gpu_commit::gpu_recursive_merkle_blake3_view(data_bytes, block_len) {
+                Some(view) => {
+                    tree_view = Some(view);
+                    Some(Vec::new())
+                }
+                None => crate::gpu_commit::gpu_recursive_merkle_blake3(data_bytes, block_len),
+            }
+        } else {
+            crate::gpu_commit::gpu_recursive_merkle_blake3(data_bytes, block_len)
+        }
     } else {
         None
     };
@@ -9193,8 +9209,7 @@ fn l1_overlap_warmup_race(
     ntt: &AdditiveNttF128,
     block_len: usize,
 ) -> Option<Vec<Hash>> {
-    let run_incumbent = |mat: &mut [F128]| -> (Option<Vec<Hash>>, f64) {
-        let t = std::time::Instant::now();
+    let run_ntt = |mat: &mut [F128]| {
         if !recursive_l1_l2_ntt_from_message_and_then(
             ntt,
             poly,
@@ -9210,37 +9225,40 @@ fn l1_overlap_warmup_race(
                 log_inv_rate,
             );
         }
+    };
+    let run_incumbent = |mat: &mut [F128]| -> (Option<Vec<Hash>>, f64) {
+        let t = std::time::Instant::now();
+        run_ntt(mat);
         let data_bytes: &[u8] = unsafe {
             core::slice::from_raw_parts(mat.as_ptr().cast::<u8>(), core::mem::size_of_val(mat))
         };
         let tree = crate::gpu_commit::gpu_recursive_merkle_blake3(data_bytes, block_len);
         (tree, t.elapsed().as_secs_f64() * 1e3)
     };
+    let run_incumbent_view = |mat: &mut [F128]| -> (Option<(usize, usize)>, f64) {
+        let t = std::time::Instant::now();
+        run_ntt(mat);
+        let data_bytes: &[u8] = unsafe {
+            core::slice::from_raw_parts(mat.as_ptr().cast::<u8>(), core::mem::size_of_val(mat))
+        };
+        let view = crate::gpu_commit::gpu_recursive_merkle_blake3_view(data_bytes, block_len);
+        (view, t.elapsed().as_secs_f64() * 1e3)
+    };
 
     // Primer (untimed).
     let (primer_tree, _) = run_incumbent(mat);
-    let Some(mut incumbent_tree) = primer_tree else {
+    let Some(incumbent_tree) = primer_tree else {
         // No incumbent GPU tree — nothing to overlap with; latch Off.
         crate::gpu_commit::l1_overlap_report(f64::INFINITY, 0.0, None);
         return None;
     };
 
-    // In the timed prove the L1 commit follows 10+ ms of CPU-only sumcheck
-    // folds, so its GPU dispatches run on idle-decayed clocks — the exact
-    // regime the overlap hides under the NTT. Racing the arms back-to-back
-    // instead lets the second arm reap the first arm's clock ramp (measured:
-    // the incumbent's whole-tree pass drops from its steady ~1.4 ms timed
-    // wall to ~0.6 ms in-race, flip-flopping the latch). Re-create the timed
-    // approach with a short GPU-idle settle before each timed arm.
     let settle = || std::thread::sleep(std::time::Duration::from_millis(12));
 
     let mut next_session = Some(session);
     let mut wall_a = f64::INFINITY;
     let mut wall_b = f64::INFINITY;
     let mut equal = true;
-    // Three samples per arm, racing the minima: single warmup-prove samples
-    // of either arm swing by >1.5 ms with pcs-open context noise (measured),
-    // and the latch must not go Off on one unlucky overlapped sample.
     for _round in 0..3 {
         // Overlapped arm.
         let Some(s) = next_session.take().or_else(|| {
@@ -9277,21 +9295,19 @@ fn l1_overlap_warmup_race(
             crate::gpu_commit::l1_overlap_report(f64::INFINITY, wall_b, None);
             return Some(incumbent_tree);
         };
-        // SAFETY: `finish_view` drained every L1 Merkle command buffer on the
-        // persistent shared tree storage; the view remains valid until the next
-        // L1 recursive Merkle dispatch in the incumbent arm below.
         let tree_a = unsafe { core::slice::from_raw_parts(ptr as *const Hash, len) };
         equal &= tree_a == incumbent_tree.as_slice();
 
-        // Incumbent arm.
+        // Incumbent arm (zero-copy fused P8 view).
         settle();
-        let (tree_b, round_wall_b) = run_incumbent(mat);
-        let Some(tree_b) = tree_b else {
+        let (view_b, round_wall_b) = run_incumbent_view(mat);
+        let Some((ptr_b, len_b)) = view_b else {
             crate::gpu_commit::l1_overlap_report(wall_a, f64::INFINITY, None);
             return Some(incumbent_tree);
         };
         wall_b = wall_b.min(round_wall_b);
-        crate::scratch::give_hash_tree(std::mem::replace(&mut incumbent_tree, tree_b));
+        let tree_b = unsafe { core::slice::from_raw_parts(ptr_b as *const Hash, len_b) };
+        equal &= tree_b == incumbent_tree.as_slice();
     }
     crate::gpu_commit::l1_overlap_report(wall_a, wall_b, Some(equal));
     Some(incumbent_tree)
