@@ -3261,15 +3261,15 @@ pub(crate) mod witgen_simd {
                     )
                 }
                 QuadInput::Seeded(inputs) => {
-                    let cv_v = std::array::from_fn(|w| vld1q_u32(inputs.cv[w].as_ptr()));
-                    let m = std::array::from_fn(|w| vld1q_u32(inputs.message[w].as_ptr()));
+                    let cv_v = std::array::from_fn(|w| vld1q_u32(inputs.cv()[w].as_ptr()));
+                    let m = std::array::from_fn(|w| vld1q_u32(inputs.message()[w].as_ptr()));
                     (
                         cv_v,
                         m,
-                        vld1q_u32(inputs.counter_lo.as_ptr()),
-                        vld1q_u32(inputs.counter_hi.as_ptr()),
-                        vld1q_u32(inputs.block_len.as_ptr()),
-                        vld1q_u32(inputs.flags.as_ptr()),
+                        vld1q_u32(inputs.counter_lo().as_ptr()),
+                        vdupq_n_u32(0),
+                        vdupq_n_u32(CompressionQuadSoa::BLOCK_LEN),
+                        vdupq_n_u32(CompressionQuadSoa::FLAGS),
                     )
                 }
             };
@@ -4105,21 +4105,21 @@ pub(crate) mod witgen_simd {
         z: *mut u32,
     ) {
         unsafe {
-            let cv_mem = inputs.cv.as_ptr().cast::<u32>();
-            let m_mem = inputs.message.as_ptr().cast::<u32>();
-            let tlo = vld1q_u32(inputs.counter_lo.as_ptr());
-            let thi = vld1q_u32(inputs.counter_hi.as_ptr());
-            let blen = vld1q_u32(inputs.block_len.as_ptr());
-            let flags = vld1q_u32(inputs.flags.as_ptr());
+            let cv_mem = inputs.cv().as_ptr().cast::<u32>();
+            let m_mem = inputs.message().as_ptr().cast::<u32>();
+            let tlo = vld1q_u32(inputs.counter_lo().as_ptr());
+            let thi = vdupq_n_u32(0);
+            let blen = vdupq_n_u32(CompressionQuadSoa::BLOCK_LEN);
+            let flags = vdupq_n_u32(CompressionQuadSoa::FLAGS);
             let mut state: [V4; 16] = [
-                vld1q_u32(inputs.cv[0].as_ptr()),
-                vld1q_u32(inputs.cv[1].as_ptr()),
-                vld1q_u32(inputs.cv[2].as_ptr()),
-                vld1q_u32(inputs.cv[3].as_ptr()),
-                vld1q_u32(inputs.cv[4].as_ptr()),
-                vld1q_u32(inputs.cv[5].as_ptr()),
-                vld1q_u32(inputs.cv[6].as_ptr()),
-                vld1q_u32(inputs.cv[7].as_ptr()),
+                vld1q_u32(inputs.cv()[0].as_ptr()),
+                vld1q_u32(inputs.cv()[1].as_ptr()),
+                vld1q_u32(inputs.cv()[2].as_ptr()),
+                vld1q_u32(inputs.cv()[3].as_ptr()),
+                vld1q_u32(inputs.cv()[4].as_ptr()),
+                vld1q_u32(inputs.cv()[5].as_ptr()),
+                vld1q_u32(inputs.cv()[6].as_ptr()),
+                vld1q_u32(inputs.cv()[7].as_ptr()),
                 vdupq_n_u32(BLAKE3_IV[0]),
                 vdupq_n_u32(BLAKE3_IV[1]),
                 vdupq_n_u32(BLAKE3_IV[2]),
@@ -4820,7 +4820,7 @@ pub(crate) mod witgen_simd {
             let mut local_words = core::mem::MaybeUninit::<[V4; 24]>::uninit();
             let seeded_words: Option<(*const u32, *const u32)> = match &inputs {
                 QuadInput::Seeded(q) => {
-                    Some((q.cv.as_ptr().cast::<u32>(), q.message.as_ptr().cast::<u32>()))
+                    Some((q.cv().as_ptr().cast::<u32>(), q.message().as_ptr().cast::<u32>()))
                 }
                 QuadInput::Blocks(_) => None,
             };
@@ -4884,15 +4884,15 @@ pub(crate) mod witgen_simd {
                     )
                 }
                 QuadInput::Seeded(inputs) => {
-                    let cv_v = std::array::from_fn(|w| vld1q_u32(inputs.cv[w].as_ptr()));
-                    let m = std::array::from_fn(|w| vld1q_u32(inputs.message[w].as_ptr()));
+                    let cv_v = std::array::from_fn(|w| vld1q_u32(inputs.cv()[w].as_ptr()));
+                    let m = std::array::from_fn(|w| vld1q_u32(inputs.message()[w].as_ptr()));
                     (
                         cv_v,
                         m,
-                        vld1q_u32(inputs.counter_lo.as_ptr()),
-                        vld1q_u32(inputs.counter_hi.as_ptr()),
-                        vld1q_u32(inputs.block_len.as_ptr()),
-                        vld1q_u32(inputs.flags.as_ptr()),
+                        vld1q_u32(inputs.counter_lo().as_ptr()),
+                        vdupq_n_u32(0),
+                        vdupq_n_u32(CompressionQuadSoa::BLOCK_LEN),
+                        vdupq_n_u32(CompressionQuadSoa::FLAGS),
                     )
                 }
             };
@@ -8374,10 +8374,7 @@ mod tests {
                 block_inputs[2][lane].1[0] ^= 2;
             }
             let blocks_before = block_inputs;
-            let seeded_before: [_; 3] = std::array::from_fn(|i| {
-                let s = &seeded[i];
-                (s.cv, s.message, s.counter_lo, s.counter_hi, s.block_len, s.flags)
-            });
+            let seeded_before = seeded.clone();
             let stale_a: Vec<u32> = (0..U32S).map(|_| rng.next_u32()).collect();
             let stale_b: Vec<u32> = (0..U32S).map(|_| rng.next_u32()).collect();
             for seeded_path in [true, false] {
@@ -8446,11 +8443,7 @@ mod tests {
                 checked += 3;
             }
             assert_eq!(block_inputs, blocks_before, "block inputs changed");
-            for i in 0..3 {
-                let s = &seeded[i];
-                assert_eq!((s.cv, s.message, s.counter_lo, s.counter_hi, s.block_len, s.flags),
-                    seeded_before[i], "seeded inputs changed");
-            }
+            assert_eq!(seeded, seeded_before, "seeded inputs changed");
         }
         assert_eq!(checked, 96 * 2 * 3);
     }
