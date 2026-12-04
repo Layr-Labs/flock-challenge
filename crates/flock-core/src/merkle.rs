@@ -1209,6 +1209,27 @@ fn multi_proof_from_active(tree: &[Hash], num_leaves: usize, mut active: Vec<usi
     let mut level_len = num_leaves;
 
     if frontier_cap {
+        // Two sorted leaves first share a node one level above the highest
+        // bit where they differ. Each subtree occupies a contiguous interval,
+        // so an adjacent pair witnesses the earliest merge of any pair.
+        let q = active.len();
+        if q > 1 && q.saturating_mul(q) <= level_len {
+            let closest_xor = active.windows(2).map(|w| w[0] ^ w[1]).min().unwrap();
+            let separate_levels = closest_xor.checked_ilog2().unwrap_or(0);
+            if separate_levels > 0 {
+                for shift in 0..separate_levels {
+                    let nodes = &tree[level_start..level_start + level_len];
+                    proof.extend(active.iter().map(|&leaf| nodes[(leaf >> shift) ^ 1]));
+                    level_start += level_len;
+                    level_len >>= 1;
+                }
+                // The first merging level needs the frontier only once.
+                for leaf in &mut active {
+                    *leaf >>= separate_levels;
+                }
+            }
+        }
+
         // In-place frontier: the parent list is written over the child list.
         // Write index `w` never passes read index `i` (each step reads at
         // least one entry and writes exactly one), so every entry is read
