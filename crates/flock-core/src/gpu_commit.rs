@@ -30803,14 +30803,15 @@ static inline uint4 zf_mul_tab2_d(uint4 v, device const uint4* tab) {
 // High-occupancy z-fold kernel: 128 threads/TG (1 output per 4 threads -> 32
 // outputs/TG), streamed ea[8] (32 scalar regs vs 128 in zf_fold8), zero
 // threadgroup memory, zero barriers, host-precomputed tight-packed 6 x 2x256
-// byte tables (48 KiB total, 8 KiB/level in device L1D/L2), and masked t0/t1
-// multiplies so inactive lanes skip redundant table loads.
+// byte tables (48 KiB total, 8 KiB/level in device L1D/L2), system-coherent
+// steal-boundary cut read, and masked t0/t1 multiplies.
+#pragma METAL internals : enable
 [[max_total_threads_per_threadgroup(128)]]
 kernel void zf_fold8_pretab2(device const uint4* z      [[buffer(0)]],
                              device const uint4* tabs   [[buffer(1)]],
                              device uint4* out          [[buffer(2)]],
                              constant ZfParams& P       [[buffer(3)]],
-                             volatile device const uint* cut [[buffer(4)]],
+                             volatile coherent(system) device const uint* cut [[buffer(4)]],
                              uint tgid [[threadgroup_position_in_grid]],
                              uint lid  [[thread_index_in_threadgroup]])
 {
