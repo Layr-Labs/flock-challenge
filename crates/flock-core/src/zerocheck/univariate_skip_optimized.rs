@@ -4887,6 +4887,7 @@ where
                     // The oracle probe compares against the CPU's complete
                     // per-chunk partials, so reassemble before joining.
                     reassemble(&mut partials);
+                    crate::tmark::diag::ab_cpu_end();
                     if !prefix.finish(&mut partials) {
                         // GPU failed after admission: CPU computes its chunks
                         // with the same kernel (the arm is now disabled).

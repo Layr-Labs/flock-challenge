@@ -1130,6 +1130,9 @@ pub(crate) fn gpu_zc_ab_completion_share() -> usize {
         if std::env::var_os(ENV_NO_GPU_ZC_AB_COMPLETION).is_some() {
             return 0;
         }
+        if let Some(share) = crate::tmark::diag::ab_share() {
+            return share;
+        }
         match std::env::var_os(ENV_ZC_AB_GPU_CHUNKS) {
             None => ZC_AB_GPU_DEFAULT_CHUNKS,
             Some(value) => value
@@ -1242,6 +1245,9 @@ pub(crate) fn gpu_zc_k_share() -> usize {
         if std::env::var_os(ENV_NO_ZC_K_GPU).is_some() {
             return 0;
         }
+        if let Some(share) = crate::tmark::diag::k_share() {
+            return share;
+        }
         match std::env::var_os(ENV_ZC_K_GPU_CHUNKS) {
             None if zc_k_v2_enabled() && std::env::var_os(ENV_NO_ZC_K_SHARE800).is_none() => {
                 ZC_K_GPU_V2_RUNNER_CHUNKS
@@ -1327,6 +1333,9 @@ pub(crate) fn gpu_zc_t56_cap() -> usize {
     static CAP: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
         if std::env::var_os(ENV_NO_ZC_T56_GPU).is_some() {
             return 0;
+        }
+        if let Some(cap) = crate::tmark::diag::t56_cap() {
+            return cap;
         }
         match std::env::var_os(ENV_ZC_T56_GPU_CHUNKS) {
             None => ZC_T56_GPU_DEFAULT_CHUNKS,
@@ -28035,6 +28044,12 @@ kernel void zc_ab_finish(
             }
             .and_then(|()| if job.cb_tables.is_null() { Ok(()) } else { gpu.wait_cb(job.cb_tables) });
             if ok.is_ok() {
+                if !job.calibration {
+                    // Diagnostic: the main buffer's own end time (it reads the
+                    // tables buffer, so it completes last).
+                    let _ = gpu.wait_cb(job.cb);
+                    crate::tmark::diag::ab_gpu_end(cb_gpu_interval(gpu, job.cb).1);
+                }
                 Gpu::recycle_done(job.sig);
             }
             let wait_ms = waited.elapsed().as_secs_f64() * 1e3;
@@ -29087,6 +29102,12 @@ kernel void zc_ab_finish(
                 gpu.join_cb_sig(job.cb, job.sig.as_ref(), 2.0)
             };
             if ok.is_ok() {
+                if !job.calibration {
+                    // Diagnostic: the buffer's own end time needs its
+                    // completed status, which the signal join does not wait for.
+                    let _ = gpu.wait_cb(job.cb);
+                    crate::tmark::diag::k_gpu_end(cb_gpu_interval(gpu, job.cb).1);
+                }
                 Gpu::recycle_done(job.sig);
             }
             let wait_ms = waited.elapsed().as_secs_f64() * 1e3;

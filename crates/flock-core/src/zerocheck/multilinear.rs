@@ -4297,6 +4297,7 @@ fn fold2_compact_and_round45_into_packed_b(
         }
     };
     crate::epool::run_hetero_chunks(hi_size - cpu_base, |i| chunk_body(cpu_base + i));
+    crate::tmark::diag::k_cpu_end();
 
     // Join the GPU prefix (it was submitted first and is normally done).
     #[allow(unused_mut)]
@@ -5569,6 +5570,7 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
                     let Some(ref job) = job else {
                         return;
                     };
+                    crate::tmark::diag::t56_drain();
                     loop {
                         let x_hi = {
                             let mut g = claims.lock().unwrap_or_else(|e| e.into_inner());
