@@ -1121,7 +1121,7 @@ pub const ENV_NO_GPU_ZC_AB_COMPLETION: &str = "FLOCK_NO_GPU_ZC_AB_COMPLETION";
 /// `FLOCK_ZC_AB_GPU_CHUNKS=<n>`, `0` = arm off, clamped to the chunk count.
 /// Unset = [`ZC_AB_GPU_DEFAULT_CHUNKS`]. A non-integer value fails loudly.
 pub const ENV_ZC_AB_GPU_CHUNKS: &str = "FLOCK_ZC_AB_GPU_CHUNKS";
-const ZC_AB_GPU_DEFAULT_CHUNKS: usize = 40;
+const ZC_AB_GPU_DEFAULT_CHUNKS: usize = 48;
 
 /// Requested GPU chunk share of the round-one AB completion arm; `0` = off
 /// (kill switch, share 0, or GPU commit disabled).
@@ -1203,7 +1203,7 @@ pub(crate) fn gpu_zc_k_premap_enabled() -> bool {
 const ZC_K_GPU_V2_DEFAULT_CHUNKS: usize = 1024;
 
 pub const ENV_NO_ZC_K_SHARE800: &str = "FLOCK_NO_ZC_K_SHARE800";
-const ZC_K_GPU_V2_RUNNER_CHUNKS: usize = 1024;
+const ZC_K_GPU_V2_RUNNER_CHUNKS: usize = 1056;
 
 /// Kill switch for the K arm's faster fold kernel (`FLOCK_NO_ZC_K_V2`, any
 /// value): the embedded `zc_k_fold` and the record's share
@@ -2101,6 +2101,15 @@ pub fn gpu_recursive_merkle_blake3(
     imp::gpu_recursive_merkle_blake3(data, num_leaves)
 }
 
+/// Zero-copy view variant of [`gpu_recursive_merkle_blake3`] returning
+/// `(ptr, total_nodes)` directly into the persistent shared Metal tree buffer.
+pub(crate) fn gpu_recursive_merkle_blake3_view(
+    data: &[u8],
+    num_leaves: usize,
+) -> Option<(usize, usize)> {
+    imp::gpu_recursive_merkle_blake3_view(data, num_leaves)
+}
+
 /// Exact rollback for the PCS Fiat--Shamir BLAKE3 grind scanner.  The first
 /// untimed ranked grind still has to prove that Metal returns the same
 /// globally-smallest nonce and clears the target-side timing gate before the
@@ -2936,6 +2945,12 @@ pub(crate) fn gpu_first_pass_s8_enabled() -> bool {
     // FLOCK_NO_FIRST_PASS_S8 unset under the ranked harness (env_clear): compile-time default
     true
 }
+
+/// Kill switch for the 128-thread 1-col double-buffered 16-bit two-byte-table zero-root pass.
+#[inline(always)]
+pub(crate) const fn gpu_zero_root_x1_enabled() -> bool { true }
+#[inline(always)]
+pub(crate) const fn gpu_cb3_top128_enabled() -> bool { true }
 
 /// Kill switch for the two-tiles-per-thread g4 NTT pass
 /// (`ntt_fused_reg4g4x2`): `FLOCK_NO_GPU_G4X2` (any value) keeps
@@ -5923,6 +5938,18 @@ static inline uint4 zck_mul(uint4 a, uint4 b) {
     );
 }
 
+static inline uint4 zck_shl_even(uint4 a, uint s) {
+    if (s == 0u) return a;
+    uint rs = 32u - s;
+    uint h = a.w >> rs;
+    return uint4(
+        (a.x << s) ^ h ^ (h << 1) ^ (h << 2) ^ (h << 7),
+        (a.y << s) | (a.x >> rs),
+        (a.z << s) | (a.y >> rs),
+        (a.w << s) | (a.z >> rs)
+    );
+}
+
 #ifdef ZCK_BYTE16
 static inline uint4 zck_shl32(uint4 a) {
     uint h = a.w;
@@ -6106,7 +6133,12 @@ kernel void zc_k_fold_v2(
     #undef ZCK_MULC
     #undef ZCK_FOLD
     uint t = ((tg % p.sb_per_chunk) * 256u + lid) >> 2u;
-    uint4 aw = (i <= 60u) ? zck_mul(consts[2u + t], a) : uint4(0u);
+    uint4 aw;
+    if (p.pad0 != 0u) {
+        aw = (i <= 60u) ? zck_shl_even(a, uint(sl >> 2) << 1u) : uint4(0u);
+    } else {
+        aw = (i <= 60u) ? zck_mul(consts[2u + t], a) : uint4(0u);
+    }
     ushort qb = sl & ushort(0xFFFC);
     uint4 aw0 = simd_shuffle(aw, qb);
     uint4 aw1 = simd_shuffle(aw, ushort(qb + 1));
@@ -6140,6 +6172,15 @@ kernel void zc_k_fold_v2(
         sred[sg][2u * uint(sl) + 1u] = r1;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (p.pad0 != 0u) {
+        if (lid < 64u) {
+            uint w = lid >> 3u;
+            uint slot = lid & 7u;
+            uint w_base = (tg % p.sb_per_chunk) * 64u + (w << 3u);
+            sred[w][slot] = zck_mul(consts[2u + w_base], sred[w][slot]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     if (lid < 8u) {
         uint4 s = uint4(0u);
         for (uint j = 0u; j < 8u; j++) { s ^= sred[j][lid]; }
@@ -6342,6 +6383,109 @@ kernel void leaf_parent3(device const uint* codeword [[buffer(0)]],
         b3_compress(cv, block, 64u, B3_PARENT);
         const uint id = tgid * 32u + lid;
         for (uint i = 0u; i < 8u; i++) parents3[id * 8u + i] = cv[i];
+    }
+}
+
+static __attribute__((noinline)) void b3_compress_lp_noin(
+    thread uint* cv, thread const uint* m, uint block_len, uint flags)
+{
+    b3_compress(cv, m, block_len, flags);
+}
+
+// Fused 7-level suffix-unit finisher: collapses 128 level-3 nodes/unit -> 1 unit root
+// in ONE 64-thread indirect dispatch, replacing 7 serial pso_parent dispatches.
+[[max_total_threads_per_threadgroup(64)]]
+kernel void parent_top128_unit(device const uint4* in0 [[buffer(0)]],
+                               device uint4* out1      [[buffer(1)]],
+                               device uint4* out2      [[buffer(2)]],
+                               device uint4* out3      [[buffer(3)]],
+                               device uint4* out4      [[buffer(4)]],
+                               device uint4* out5      [[buffer(5)]],
+                               device uint4* out6      [[buffer(6)]],
+                               device uint4* out7      [[buffer(7)]],
+                               uint tgid [[threadgroup_position_in_grid]],
+                               uint lid  [[thread_index_in_threadgroup]],
+                               uint sl   [[thread_index_in_simdgroup]],
+                               uint sg   [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup uint4 tg[4u];
+    const uint idx0 = tgid * 128u + 2u * lid;
+    const uint4 a0 = in0[idx0 * 2u + 0u];
+    const uint4 a1 = in0[idx0 * 2u + 1u];
+    const uint4 b0 = in0[(idx0 + 1u) * 2u + 0u];
+    const uint4 b1 = in0[(idx0 + 1u) * 2u + 1u];
+    uint block[16] = {
+        a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w,
+        b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w
+    };
+    uint cv[8];
+    for (uint i = 0u; i < 8u; i++) cv[i] = B3_IV[i];
+    b3_compress_lp_noin(cv, block, 64u, B3_PARENT);
+    const uint i1 = tgid * 64u + lid;
+    out1[i1 * 2u + 0u] = uint4(cv[0], cv[1], cv[2], cv[3]);
+    out1[i1 * 2u + 1u] = uint4(cv[4], cv[5], cv[6], cv[7]);
+
+    uint r[8];
+    for (uint i = 0u; i < 8u; i++) r[i] = simd_shuffle_xor(cv[i], 1u);
+    if ((sl & 1u) == 0u) {
+        for (uint i = 0u; i < 8u; i++) { block[i] = cv[i]; block[8u + i] = r[i]; }
+        for (uint i = 0u; i < 8u; i++) cv[i] = B3_IV[i];
+        b3_compress_lp_noin(cv, block, 64u, B3_PARENT);
+        const uint i2 = tgid * 32u + (lid >> 1u);
+        out2[i2 * 2u + 0u] = uint4(cv[0], cv[1], cv[2], cv[3]);
+        out2[i2 * 2u + 1u] = uint4(cv[4], cv[5], cv[6], cv[7]);
+    }
+    for (uint i = 0u; i < 8u; i++) r[i] = simd_shuffle_xor(cv[i], 2u);
+    if ((sl & 3u) == 0u) {
+        for (uint i = 0u; i < 8u; i++) { block[i] = cv[i]; block[8u + i] = r[i]; }
+        for (uint i = 0u; i < 8u; i++) cv[i] = B3_IV[i];
+        b3_compress_lp_noin(cv, block, 64u, B3_PARENT);
+        const uint i3 = tgid * 16u + (lid >> 2u);
+        out3[i3 * 2u + 0u] = uint4(cv[0], cv[1], cv[2], cv[3]);
+        out3[i3 * 2u + 1u] = uint4(cv[4], cv[5], cv[6], cv[7]);
+    }
+    for (uint i = 0u; i < 8u; i++) r[i] = simd_shuffle_xor(cv[i], 4u);
+    if ((sl & 7u) == 0u) {
+        for (uint i = 0u; i < 8u; i++) { block[i] = cv[i]; block[8u + i] = r[i]; }
+        for (uint i = 0u; i < 8u; i++) cv[i] = B3_IV[i];
+        b3_compress_lp_noin(cv, block, 64u, B3_PARENT);
+        const uint i4 = tgid * 8u + (lid >> 3u);
+        out4[i4 * 2u + 0u] = uint4(cv[0], cv[1], cv[2], cv[3]);
+        out4[i4 * 2u + 1u] = uint4(cv[4], cv[5], cv[6], cv[7]);
+    }
+    for (uint i = 0u; i < 8u; i++) r[i] = simd_shuffle_xor(cv[i], 8u);
+    if ((sl & 15u) == 0u) {
+        for (uint i = 0u; i < 8u; i++) { block[i] = cv[i]; block[8u + i] = r[i]; }
+        for (uint i = 0u; i < 8u; i++) cv[i] = B3_IV[i];
+        b3_compress_lp_noin(cv, block, 64u, B3_PARENT);
+        const uint i5 = tgid * 4u + (lid >> 4u);
+        out5[i5 * 2u + 0u] = uint4(cv[0], cv[1], cv[2], cv[3]);
+        out5[i5 * 2u + 1u] = uint4(cv[4], cv[5], cv[6], cv[7]);
+    }
+    for (uint i = 0u; i < 8u; i++) r[i] = simd_shuffle_xor(cv[i], 16u);
+    if (sl == 0u) {
+        for (uint i = 0u; i < 8u; i++) { block[i] = cv[i]; block[8u + i] = r[i]; }
+        for (uint i = 0u; i < 8u; i++) cv[i] = B3_IV[i];
+        b3_compress_lp_noin(cv, block, 64u, B3_PARENT);
+        const uint i6 = tgid * 2u + sg;
+        const uint4 v0 = uint4(cv[0], cv[1], cv[2], cv[3]);
+        const uint4 v1 = uint4(cv[4], cv[5], cv[6], cv[7]);
+        out6[i6 * 2u + 0u] = v0;
+        out6[i6 * 2u + 1u] = v1;
+        tg[sg * 2u + 0u] = v0;
+        tg[sg * 2u + 1u] = v1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) {
+        const uint4 x0 = tg[0u], x1 = tg[1u], y0 = tg[2u], y1 = tg[3u];
+        uint b7[16] = {
+            x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w,
+            y0.x, y0.y, y0.z, y0.w, y1.x, y1.y, y1.z, y1.w
+        };
+        for (uint i = 0u; i < 8u; i++) cv[i] = B3_IV[i];
+        b3_compress_lp_noin(cv, b7, 64u, B3_PARENT);
+        out7[tgid * 2u + 0u] = uint4(cv[0], cv[1], cv[2], cv[3]);
+        out7[tgid * 2u + 1u] = uint4(cv[4], cv[5], cv[6], cv[7]);
     }
 }
 "#;
@@ -6791,6 +6935,9 @@ kernel void export_from_z_zero_root_tabs(
     /// Unless `FLOCK_NO_FIRST_PASS_S8` is set, the chosen text then goes
     /// through [`first_pass_s8_source`].
     pub(crate) fn zero_root_msl_source() -> &'static str {
+        if super::gpu_zero_root_x1_enabled() {
+            return FROM_Z_ZERO_ROOT_X1_128_MSL_SOURCE;
+        }
         let base = zero_root_base_msl_source();
         if super::gpu_first_pass_s8_enabled() {
             static S8: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -6799,6 +6946,212 @@ kernel void export_from_z_zero_root_tabs(
             base
         }
     }
+
+    const FROM_Z_ZERO_ROOT_X1_128_MSL_SOURCE: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct NttParams {
+    uint log_d;
+    uint l;
+    uint f;
+    uint s;
+};
+
+static inline uint4 gf_mulx_zero_root(uint4 v) {
+    uint carry = v.w >> 31;
+    uint4 r;
+    r.w = (v.w << 1) | (v.z >> 31);
+    r.z = (v.z << 1) | (v.y >> 31);
+    r.y = (v.y << 1) | (v.x >> 31);
+    r.x = (v.x << 1) ^ (carry * 0x87u);
+    return r;
+}
+
+static inline uint4 gf_shl4_zero_root(uint4 a) {
+    uint h = a.w >> 28;
+    uint4 r;
+    r.w = (a.w << 4) | (a.z >> 28);
+    r.z = (a.z << 4) | (a.y >> 28);
+    r.y = (a.y << 4) | (a.x >> 28);
+    r.x = (a.x << 4) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h);
+    return r;
+}
+
+static inline uint4 gf_shl8_zero_root(uint4 a) {
+    uint h = a.w >> 24;
+    uint4 r;
+    r.w = (a.w << 8) | (a.z >> 24);
+    r.z = (a.z << 8) | (a.y >> 24);
+    r.y = (a.y << 8) | (a.x >> 24);
+    r.x = (a.x << 8) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h);
+    return r;
+}
+
+static inline uint4 gf_shl16_zero_root(uint4 a) {
+    uint h = a.w >> 16;
+    uint4 r;
+    r.w = (a.w << 16) | (a.z >> 16);
+    r.z = (a.z << 16) | (a.y >> 16);
+    r.y = (a.y << 16) | (a.x >> 16);
+    r.x = (a.x << 16) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h);
+    return r;
+}
+
+static inline uint zero_root_raw_twiddle(uint compact) {
+    return compact == 0u ? 2u : (compact < 4u ? compact + 3u : compact + 4u);
+}
+
+static inline uint4 gf_mul_byte16_x1_zr(uint4 v, threadgroup const uint4* tab) {
+    uint4 a = uint4(0u);
+    for (int i = 7; i >= 0; i--) {
+        a = gf_shl16_zero_root(a);
+        uint h = (v[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
+        a ^= tab[h & 255u] ^ tab[256u + (h >> 8)];
+    }
+    return a;
+}
+
+static inline void gf_mul_byte16_x2_zr(uint4 va, uint4 vb,
+                                       threadgroup const uint4* tab,
+                                       thread uint4& ra, thread uint4& rb)
+{
+    uint4 a = uint4(0u);
+    uint4 b = uint4(0u);
+    for (int i = 7; i >= 0; i--) {
+        a = gf_shl16_zero_root(a);
+        b = gf_shl16_zero_root(b);
+        uint ha = (va[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
+        uint hb = (vb[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
+        a ^= tab[ha & 255u] ^ tab[256u + (ha >> 8)];
+        b ^= tab[hb & 255u] ^ tab[256u + (hb >> 8)];
+    }
+    ra = a;
+    rb = b;
+}
+
+static inline void gf_build_byte16_zr128(
+    threadgroup uint4* tabB, threadgroup const uint4* twl, uint k, uint lid)
+{
+    const uint t = lid >> 6;
+    const uint u = lid & 63u;
+    const uint4 e0 = twl[t * 11u + k];
+    const uint4 f0 = gf_shl4_zero_root(e0);
+    const uint4 e1 = gf_mulx_zero_root(e0), e2 = gf_mulx_zero_root(e1), e3 = gf_mulx_zero_root(e2);
+    const uint4 f1 = gf_mulx_zero_root(f0), f2 = gf_mulx_zero_root(f1), f3 = gf_mulx_zero_root(f2);
+    uint4 A = uint4(0u);
+    if (u & 1u) { A ^= e0; }
+    if (u & 2u) { A ^= e1; }
+    if (u & 4u) { A ^= e2; }
+    if (u & 8u) { A ^= e3; }
+    if (u & 16u) { A ^= f0; }
+    if (u & 32u) { A ^= f1; }
+    const uint4 A2 = A ^ f2;
+    threadgroup uint4* dst = &tabB[((k & 1u) << 9) + (t << 8) + u];
+    dst[0u]   = A;
+    dst[64u]  = A2;
+    dst[128u] = A ^ f3;
+    dst[192u] = A2 ^ f3;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void ntt_fused_reg4_from_zg4_zero_root(
+    device uint4* data             [[buffer(0)]],
+    device const uint4* twiddles   [[buffer(1)]],
+    constant NttParams& P          [[buffer(2)]],
+    device const uint4* z          [[buffer(3)]],
+    constant uint& compact         [[buffer(4)]],
+    uint grid [[threadgroups_per_grid]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lid  [[thread_index_in_threadgroup]])
+{
+    constexpr uint NF = 16u;
+    threadgroup uint4 twl[22u];
+    threadgroup uint4 tabB[1024u];
+
+    const uint live_groups = (grid >> 7) * 121u;
+    if (compact && tgid >= live_groups) {
+        const uint col = (tgid - live_groups) * 128u + lid;
+        const uint pair = col / 7u;
+        const uint lane = 57u + col - pair * 7u;
+        const uint r = pair * 2u + 1u;
+        for (uint e = compact >> 8; e < NF; e++) {
+            data[((r + (e << P.s)) << 6) + lane] = uint4(0u);
+        }
+        return;
+    }
+
+    if (lid < 11u) {
+        const uint4 g = twiddles[zero_root_raw_twiddle(lid)];
+        twl[lid] = g;
+        twl[11u + lid] = gf_shl8_zero_root(g);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint col = (tgid << 7) + lid;
+    const uint pair = col / 121u;
+    const uint m = col - pair * 121u;
+    const uint odd = uint(m >= 64u);
+    const uint r = compact ? pair * 2u + odd : (col >> 6);
+    const uint lane = compact ? m - odd * 64u : (col & 63u);
+
+    uint4 e[NF];
+    for (uint i = 0u; i < NF / 2u; i++) {
+        e[i] = z[(((i << P.s) + r) << 6) + lane];
+        e[i + NF / 2u] = e[i];
+    }
+
+    #define ZERO_BFLY(EU, EV) e[EV] ^= e[EU];
+    #define TAB_BFLY_X2(EU0, EV0, EU1, EV1, CT) { \
+        uint4 p0, p1; \
+        gf_mul_byte16_x2_zr(e[EV0], e[EV1], &tabB[((CT) & 1u) << 9], p0, p1); \
+        const uint4 nu0 = e[EU0] ^ p0; e[EU0] = nu0; e[EV0] ^= nu0; \
+        const uint4 nu1 = e[EU1] ^ p1; e[EU1] = nu1; e[EV1] ^= nu1; \
+    }
+    #define TAB_BFLY_X1(EU, EV, CT) { \
+        const uint4 nu = e[EU] ^ gf_mul_byte16_x1_zr(e[EV], &tabB[((CT) & 1u) << 9]); \
+        e[EU] = nu; e[EV] ^= nu; \
+    }
+
+    ZERO_BFLY(0, 4) ZERO_BFLY(1, 5) ZERO_BFLY(2, 6) ZERO_BFLY(3, 7)
+    gf_build_byte16_zr128(tabB, twl, 0u, lid);
+    TAB_BFLY_X2(8, 12, 9, 13, 0u)
+    TAB_BFLY_X2(10, 14, 11, 15, 0u)
+
+    ZERO_BFLY(0, 2) ZERO_BFLY(1, 3)
+    gf_build_byte16_zr128(tabB, twl, 1u, lid);
+    TAB_BFLY_X2(4, 6, 5, 7, 1u)
+    gf_build_byte16_zr128(tabB, twl, 2u, lid);
+    TAB_BFLY_X2(8, 10, 9, 11, 2u)
+    gf_build_byte16_zr128(tabB, twl, 3u, lid);
+    TAB_BFLY_X2(12, 14, 13, 15, 3u)
+
+    ZERO_BFLY(0, 1)
+    gf_build_byte16_zr128(tabB, twl, 4u, lid);
+    TAB_BFLY_X1(2, 3, 4u)
+    gf_build_byte16_zr128(tabB, twl, 5u, lid);
+    TAB_BFLY_X1(4, 5, 5u)
+    gf_build_byte16_zr128(tabB, twl, 6u, lid);
+    TAB_BFLY_X1(6, 7, 6u)
+    gf_build_byte16_zr128(tabB, twl, 7u, lid);
+    TAB_BFLY_X1(8, 9, 7u)
+    gf_build_byte16_zr128(tabB, twl, 8u, lid);
+    TAB_BFLY_X1(10, 11, 8u)
+    gf_build_byte16_zr128(tabB, twl, 9u, lid);
+    TAB_BFLY_X1(12, 13, 9u)
+    gf_build_byte16_zr128(tabB, twl, 10u, lid);
+    TAB_BFLY_X1(14, 15, 10u)
+
+    #undef TAB_BFLY_X1
+    #undef TAB_BFLY_X2
+    #undef ZERO_BFLY
+
+    for (uint i = 0u; i < NF; i++) {
+        data[((r + (i << P.s)) << 6) + lane] = e[i];
+    }
+}
+"#;
 
     pub(crate) fn zero_root_base_msl_source() -> &'static str {
         if super::gpu_zero_root_shl4_bases_enabled() {
@@ -10584,6 +10937,7 @@ kernel void blake3_pow_seg_tail(
         /// kill switch / non-ranked gate keeps it off — encode falls back to
         /// the exact leaf_hash + parent_hash3 sequence.
         pub(crate) pso_leaf_parent3: Id,
+        pub(crate) pso_parent_top128_unit: Id,
         /// Vectorized (uint4) supplemental variants of `pso_leaf` /
         /// `pso_parent3`. `NIL` unless `FLOCK_LEAF_VEC4=1` opts in or when their
         /// supplemental compile failed — the Merkle encoders then keep the
@@ -10975,7 +11329,7 @@ kernel void blake3_pow_seg_tail(
                 let main_serial = if prebuilt_jobs.is_none() { Some(main_psos(psos, main_start, 11)?) } else { None };
                 let (pow_v2, want_zr, want_lp3, want_pow) = (super::grind_scan_v2_enabled(), cfg!(test) || super::gpu_from_z_zero_root_selected(20), super::gpu_leaf_parent3_enabled(), super::gpu_grind_enabled());
                 let bundle_core = super::consolidated_msl_enabled() && (usize::from(want_zr) + usize::from(want_lp3) + usize::from(want_pow)) >= 2;
-                let core_job = bundle_core.then(|| BuildJob::start(&api, fan, move || -> Option<(Result<(Id, Id), String>, Id, (Id, Id))> {
+                let core_job = bundle_core.then(|| BuildJob::start(&api, fan, move || -> Option<(Result<(Id, Id), String>, (Id, Id), (Id, Id))> {
                     let mut src = String::from("#include <metal_stdlib>\nusing namespace metal;\n");
                     if want_zr { src.push_str(&strip_msl_preamble(zero_root_msl_source())); }
                     if want_lp3 { src.push_str(&strip_msl_preamble(&leaf_parent3_msl_source())); }
@@ -10983,7 +11337,7 @@ kernel void blake3_pow_seg_tail(
                     if want_pow { src.push_str(&strip_msl_preamble(&pow_msl_source())); if let Some(ref f) = tail_frag { src.push_str(f); } }
                     let lib = compile_library(&api, device, &src, "commit-core").ok()?;
                     let zr = if want_zr { build_pso(&api, device, lib, "ntt_fused_reg4_from_zg4_zero_root").and_then(|c| if !cfg!(test) { Ok((c, NIL)) } else { build_pso(&api, device, lib, "export_from_z_zero_root_tabs").map(|e| (c, e)).inspect_err(|_| { send!(api, unsafe extern "C" fn(Id, Sel) -> Id, c, c"release"); }) }) } else { Ok((NIL, NIL)) };
-                    let lp3 = if want_lp3 { build_pso(&api, device, lib, "leaf_parent3").unwrap_or(NIL) } else { NIL };
+                    let lp3 = if want_lp3 { (build_pso(&api, device, lib, "leaf_parent3").unwrap_or(NIL), build_pso(&api, device, lib, "parent_top128_unit").unwrap_or(NIL)) } else { (NIL, NIL) };
                     let pow = if want_pow {
                         build_pso(&api, device, lib, if pow_v2 { "blake3_pow_scan_v2" } else { "blake3_pow_scan" }).ok().and_then(|pso| {
                             let out: Id = send!(api, unsafe extern "C" fn(Id, Sel, u64, u64) -> Id, device, c"newBufferWithLength:options:", 4u64, 0u64);
@@ -11079,7 +11433,7 @@ kernel void blake3_pow_seg_tail(
                 // incumbent leaf + parent3 path. Compile only when the ranked
                 // gate is open so non-ranked processes skip the MSL frontend.
                 let build_leaf_parent3 = move || if super::gpu_leaf_parent3_enabled() {
-                    (|| -> Result<Id, String> {
+                    (|| -> Result<(Id, Id), String> {
                         // `super::ENV_NO_LEAF_STRAIGHT`: the straight-line compression.
                         let src = api.nsstring(&leaf_parent3_msl_source())?;
                         let mut err: Id = NIL;
@@ -11130,6 +11484,7 @@ kernel void blake3_pow_seg_tail(
                             function,
                             c"release"
                         );
+                        let pso_top = build_pso(&api, device, library, "parent_top128_unit").unwrap_or(NIL);
                         send!(
                             api,
                             unsafe extern "C" fn(Id, Sel) -> Id,
@@ -11137,18 +11492,21 @@ kernel void blake3_pow_seg_tail(
                             c"release"
                         );
                         if pso.is_null() {
+                            if !pso_top.is_null() {
+                                send!(api, unsafe extern "C" fn(Id, Sel) -> Id, pso_top, c"release");
+                            }
                             return Err(format!(
                                 "leaf_parent3 pipeline: {}",
                                 api.error_string(pso_err)
                             ));
                         }
-                        Ok(pso)
+                        Ok((pso, pso_top))
                     })()
-                    .unwrap_or(NIL)
+                    .unwrap_or((NIL, NIL))
                 } else {
-                    NIL
+                    (NIL, NIL)
                 };
-                let leaf_parent3_job = if bundle_core { BuildJob::Ready(NIL) } else { BuildJob::start(&api, fan, build_leaf_parent3) };
+                let leaf_parent3_job = if bundle_core { BuildJob::Ready((NIL, NIL)) } else { BuildJob::start(&api, fan, build_leaf_parent3) };
 
                 // Supplemental vectorized Merkle kernels (uint4 loads/stores),
                 // kept out of the embedded metallib so the incumbent library
@@ -11680,7 +12038,7 @@ kernel void blake3_pow_seg_tail(
                         main_psos(psos, main_start, 11)?
                     }
                 };
-                let (zero_root, pso_leaf_parent3, (pso_pow, pow_out)) = match core_job.and_then(BuildJob::get) {
+                let (zero_root, (pso_leaf_parent3, pso_parent_top128_unit), (pso_pow, pow_out)) = match core_job.and_then(BuildJob::get) {
                     Some(v) => v,
                     None if bundle_core => (build_zero_root(), build_leaf_parent3(), build_pow()),
                     None => (zero_root_job.get(), leaf_parent3_job.get(), pow_job.get()),
@@ -11740,6 +12098,7 @@ kernel void blake3_pow_seg_tail(
                     pso_parent,
                     pso_parent3,
                     pso_leaf_parent3,
+                    pso_parent_top128_unit,
                     pso_leaf_v4,
                     pso_parent3_v4,
                     pso_ntt4g4x2,
@@ -12525,11 +12884,12 @@ kernel void blake3_pow_seg_tail(
                     #[cfg(test)]
                     TEST_FROM_Z_ZERO_COLUMN_BINDS.with(|n| n.set(n.get() + compact as usize));
                 }
-                gpu.dispatch(
-                    enc,
-                    (r_count >> if self.grouped { 2 } else { 0 }) as u64,
-                    64,
-                );
+                let (groups, tpg) = if self.zero_root && super::gpu_zero_root_x1_enabled() {
+                    ((r_count >> 1) as u64, 128u64)
+                } else {
+                    ((r_count >> if self.grouped { 2 } else { 0 }) as u64, 64u64)
+                };
+                gpu.dispatch(enc, groups, tpg);
             }
         }
     }
@@ -13210,6 +13570,23 @@ kernel void blake3_pow_seg_tail(
                 gpu.set_buffer(enc, tree_buf, suffix_start * 32, 1);
                 let off = next_arg((unit / 256) as u32, &mut per_unit);
                 gpu.dispatch_indirect(enc, args, off, 256);
+            }
+            if done == 3
+                && unit_levels == 10
+                && !gpu.pso_parent_top128_unit.is_null()
+                && super::gpu_cb3_top128_enabled()
+            {
+                gpu.set_pipeline(enc, gpu.pso_parent_top128_unit);
+                gpu.set_buffer(enc, tree_buf, (level_start + local_start) * 32, 0);
+                for slot in 1usize..=7usize {
+                    level_start += level_len;
+                    level_len /= 2;
+                    local_start /= 2;
+                    gpu.set_buffer(enc, tree_buf, (level_start + local_start) * 32, slot);
+                }
+                let off = next_arg(1u32, &mut per_unit);
+                gpu.dispatch_indirect(enc, args, off, 64);
+                done = 10;
             }
             while done < unit_levels {
                 // Per unit: `unit >> (done + 1)` parents at the next level.
@@ -23329,6 +23706,91 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
     parents[id * 2u + 0u] = uint4(cv[0], cv[1], cv[2], cv[3]);
     parents[id * 2u + 1u] = uint4(cv[4], cv[5], cv[6], cv[7]);
 }
+
+static __attribute__((noinline)) void b3_compress_noin(
+    thread uint* cv, thread const uint* m, uint block_len, uint flags)
+{
+    b3_compress(cv, m, block_len, flags);
+}
+
+// Single-threadgroup finisher for 1024 nodes -> root (10 levels in 1 dispatch).
+[[max_total_threads_per_threadgroup(512)]]
+kernel void parent_top1024(device uint4* tree       [[buffer(0)]],
+                           constant uint& start_off [[buffer(1)]],
+                           uint lid [[thread_index_in_threadgroup]],
+                           uint sl  [[thread_index_in_simdgroup]],
+                           uint sg  [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup uint4 sg_out[16u * 2u];
+    const uint4 a0 = tree[(start_off + 2u * lid) * 2u + 0u];
+    const uint4 a1 = tree[(start_off + 2u * lid) * 2u + 1u];
+    const uint4 b0 = tree[(start_off + 2u * lid + 1u) * 2u + 0u];
+    const uint4 b1 = tree[(start_off + 2u * lid + 1u) * 2u + 1u];
+    uint block[16] = {
+        a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w,
+        b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w
+    };
+    uint cv[8];
+    for (uint i = 0u; i < 8u; i++) cv[i] = B3_IV[i];
+    b3_compress_noin(cv, block, 64u, B3_PARENT);
+    uint off = start_off + 1024u;
+    tree[(off + lid) * 2u + 0u] = uint4(cv[0], cv[1], cv[2], cv[3]);
+    tree[(off + lid) * 2u + 1u] = uint4(cv[4], cv[5], cv[6], cv[7]);
+    uint cur_n = 512u;
+    off += cur_n; cur_n >>= 1u;
+    for (uint lv = 0u; lv < 5u; lv++) {
+        const uint step = 1u << lv;
+        const uint mask = (step << 1u) - 1u;
+        uint r[8];
+        for (uint i = 0u; i < 8u; i++) r[i] = simd_shuffle_xor(cv[i], step);
+        if ((sl & mask) == 0u) {
+            for (uint i = 0u; i < 8u; i++) { block[i] = cv[i]; block[8u + i] = r[i]; }
+            for (uint i = 0u; i < 8u; i++) cv[i] = B3_IV[i];
+            b3_compress_noin(cv, block, 64u, B3_PARENT);
+            const uint idx = off + (lid >> (lv + 1u));
+            tree[idx * 2u + 0u] = uint4(cv[0], cv[1], cv[2], cv[3]);
+            tree[idx * 2u + 1u] = uint4(cv[4], cv[5], cv[6], cv[7]);
+            if (lv == 4u) {
+                sg_out[sg * 2u + 0u] = uint4(cv[0], cv[1], cv[2], cv[3]);
+                sg_out[sg * 2u + 1u] = uint4(cv[4], cv[5], cv[6], cv[7]);
+            }
+        }
+        off += cur_n; cur_n >>= 1u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        if (sl < 8u) {
+            const uint4 x0 = sg_out[(2u * sl) * 2u + 0u];
+            const uint4 x1 = sg_out[(2u * sl) * 2u + 1u];
+            const uint4 y0 = sg_out[(2u * sl + 1u) * 2u + 0u];
+            const uint4 y1 = sg_out[(2u * sl + 1u) * 2u + 1u];
+            block[0]=x0.x; block[1]=x0.y; block[2]=x0.z; block[3]=x0.w;
+            block[4]=x1.x; block[5]=x1.y; block[6]=x1.z; block[7]=x1.w;
+            block[8]=y0.x; block[9]=y0.y; block[10]=y0.z; block[11]=y0.w;
+            block[12]=y1.x; block[13]=y1.y; block[14]=y1.z; block[15]=y1.w;
+            for (uint i = 0u; i < 8u; i++) cv[i] = B3_IV[i];
+            b3_compress_noin(cv, block, 64u, B3_PARENT);
+            tree[(off + sl) * 2u + 0u] = uint4(cv[0], cv[1], cv[2], cv[3]);
+            tree[(off + sl) * 2u + 1u] = uint4(cv[4], cv[5], cv[6], cv[7]);
+        }
+        off += cur_n; cur_n >>= 1u;
+        for (uint lv = 0u; lv < 3u; lv++) {
+            const uint step = 1u << lv;
+            const uint mask = (step << 1u) - 1u;
+            uint r[8];
+            for (uint i = 0u; i < 8u; i++) r[i] = simd_shuffle_xor(cv[i], step);
+            if (sl < 8u && (sl & mask) == 0u) {
+                for (uint i = 0u; i < 8u; i++) { block[i] = cv[i]; block[8u + i] = r[i]; }
+                for (uint i = 0u; i < 8u; i++) cv[i] = B3_IV[i];
+                b3_compress_noin(cv, block, 64u, B3_PARENT);
+                const uint idx = off + (sl >> (lv + 1u));
+                tree[idx * 2u + 0u] = uint4(cv[0], cv[1], cv[2], cv[3]);
+                tree[idx * 2u + 1u] = uint4(cv[4], cv[5], cv[6], cv[7]);
+            }
+            off += cur_n; cur_n >>= 1u;
+        }
+    }
+}
 "#;
 
     /// The exact recursive shapes worth offloading. L1 (2^18 leaves) wins
@@ -23341,6 +23803,8 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
     struct RecMerkle {
         pso_leaf128: Id,
         pso_parent: Id,
+        pso_top1024: Id,
+        retired_cbs: Vec<(Id, Option<DoneSig>)>,
         /// Persistent flat-tree output buffers, one per supported shape
         /// (`2 * n - 1` nodes each); allocated once, untimed.
         tree_bufs: [(usize, Id); REC_MERKLE_SHAPES.len()],
@@ -23352,6 +23816,18 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
     // SAFETY: Metal objects are thread-safe; every access is serialized by
     // the REC_MERKLE mutex.
     unsafe impl Send for RecMerkle {}
+
+    impl RecMerkle {
+        unsafe fn drain_retired(&mut self, gpu: &Gpu) {
+            for (cb, sig) in self.retired_cbs.drain(..) {
+                let waited = unsafe { gpu.wait_cb(cb) };
+                if waited.is_ok() {
+                    Gpu::recycle_done(sig);
+                }
+                unsafe { gpu.release(cb) };
+            }
+        }
+    }
 
     static REC_MERKLE: Mutex<Option<Result<RecMerkle, String>>> = Mutex::new(None);
 
@@ -23378,6 +23854,19 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
                 let (library, owns) = merkle_shared_library(&gpu.api, gpu.device).map_or_else(|| compile_library(&gpu.api, gpu.device, REC_MERKLE_MSL_SOURCE, "supplemental").map(|l| (l, true)), |l| Ok((l, false)))?;
                 let pso_leaf128 = build_pso(&gpu.api, gpu.device, library, "leaf_hash128").inspect_err(|_| if owns { gpu.release(library); })?;
                 let pso_parent = build_pso(&gpu.api, gpu.device, library, "rec_parent_hash").inspect_err(|_| { gpu.release(pso_leaf128); if owns { gpu.release(library); } })?;
+                let pso_top1024 = match build_pso(&gpu.api, gpu.device, library, "parent_top1024") {
+                    Ok(top) => {
+                        let max_top: u64 = send!(gpu.api, unsafe extern "C" fn(Id, Sel) -> u64, top, c"maxTotalThreadsPerThreadgroup");
+                        let sw_top: u64 = send!(gpu.api, unsafe extern "C" fn(Id, Sel) -> u64, top, c"threadExecutionWidth");
+                        if max_top >= 512 && sw_top == 32 {
+                            top
+                        } else {
+                            gpu.release(top);
+                            NIL
+                        }
+                    }
+                    Err(_) => NIL,
+                };
                 if owns { gpu.release(library); }
                 let mut tree_bufs = [(0usize, NIL); REC_MERKLE_SHAPES.len()];
                 for (slot, &n) in tree_bufs.iter_mut().zip(REC_MERKLE_SHAPES.iter()) {
@@ -23386,6 +23875,7 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
                         Err(e) => {
                             gpu.release(pso_leaf128);
                             gpu.release(pso_parent);
+                            if !pso_top1024.is_null() { gpu.release(pso_top1024); }
                             for &(_, b) in tree_bufs.iter() {
                                 if !b.is_null() {
                                     gpu.release(b);
@@ -23398,6 +23888,8 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
                 let mut state = RecMerkle {
                     pso_leaf128,
                     pso_parent,
+                    pso_top1024,
+                    retired_cbs: Vec::new(),
                     tree_bufs,
                     wraps: Vec::new(),
                     hits: 0,
@@ -23466,6 +23958,21 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
     }
 
     pub(crate) fn gpu_recursive_merkle_blake3(data: &[u8], num_leaves: usize) -> Option<Vec<Hash>> {
+        gpu_recursive_merkle_blake3_inner(data, num_leaves, true).map(|(tree, _)| tree)
+    }
+
+    pub(crate) fn gpu_recursive_merkle_blake3_view(
+        data: &[u8],
+        num_leaves: usize,
+    ) -> Option<(usize, usize)> {
+        gpu_recursive_merkle_blake3_inner(data, num_leaves, false).map(|(_, view)| view)
+    }
+
+    fn gpu_recursive_merkle_blake3_inner(
+        data: &[u8],
+        num_leaves: usize,
+        copy_out: bool,
+    ) -> Option<(Vec<Hash>, (usize, usize))> {
         if !super::gpu_recursive_merkle_enabled()
             || !REC_MERKLE_SHAPES.contains(&num_leaves)
             || data.len() != num_leaves * 128
@@ -23503,6 +24010,7 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
             None => unreachable!("initialized above"),
         };
 
+        unsafe { state.drain_retired(gpu) };
         let data_addr = data.as_ptr() as usize;
         if rec_merkle_debug() {
             eprintln!(
@@ -23543,9 +24051,10 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
             .expect("shape checked above");
 
         let total_nodes = 2 * num_leaves - 1;
+        let use_sig = !copy_out && rec_merkle_spin_enabled() && super::join_signal_enabled();
         let run = unsafe {
             let pool = gpu.pool_push();
-            let run = (|| -> Result<(), String> {
+            let run = (|| -> Result<Option<(Id, Option<DoneSig>)>, String> {
                 let cb = gpu.command_buffer()?;
                 let enc = gpu.compute_encoder(cb)?;
                 gpu.set_pipeline(enc, state.pso_leaf128);
@@ -23563,55 +24072,78 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
                     l1_tail_enabled(),
                 );
                 gpu.end_encoding(enc);
-                // This dispatch sits on the opening's FS-serial spine with
-                // every CPU thread otherwise idle, the exact shape
-                // `commit_and_spin` exists for: the blocking wait pays a
-                // thread park + completion-handler wake per call (measured
-                // ~0.3–0.5 ms at the grind sites). The spin consumes the
-                // same completed buffer with the same status check and past
-                // its budget degrades to the exact blocking wait — proof
-                // bytes untouched. A/B-CONTROL: FLOCK_NO_RECMERKLE_SPIN=1
-                // (exact '1') restores the incumbent blocking wait.
-                if rec_merkle_spin_enabled() {
-                    gpu.commit_and_spin(cb, 4.0)
+                if use_sig {
+                    let sig = gpu.arm_done(cb);
+                    let retained = gpu.retain(cb);
+                    gpu.commit_async(retained);
+                    if let Err(e) = gpu.join_cb_sig(retained, sig.as_ref(), 4.0) {
+                        let _ = gpu.wait_cb(retained);
+                        gpu.release(retained);
+                        return Err(e);
+                    }
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                    Ok(Some((retained, sig)))
+                } else if rec_merkle_spin_enabled() {
+                    gpu.commit_and_spin(cb, 4.0)?;
+                    Ok(None)
                 } else {
-                    gpu.commit_and_wait(cb)
+                    gpu.commit_and_wait(cb)?;
+                    Ok(None)
                 }
             })();
             gpu.pool_pop(pool);
             run
         };
-        if let Err(e) = run {
-            // Poison the state: a mid-prove Metal failure is not a shape to
-            // retry against; every later call falls back to the CPU builder.
-            let msg = format!("submit failed ({e})");
-            if rec_merkle_debug() {
-                eprintln!("[gpu-recmerkle] {msg}");
+        let retained_cb = match run {
+            Ok(cb) => cb,
+            Err(e) => {
+                // Poison the state: a mid-prove Metal failure is not a shape to
+                // retry against; every later call falls back to the CPU builder.
+                let msg = format!("submit failed ({e})");
+                if rec_merkle_debug() {
+                    eprintln!("[gpu-recmerkle] {msg}");
+                }
+                *guard = Some(Err(msg));
+                return None;
             }
-            *guard = Some(Err(msg));
-            return None;
+        };
+        if let Some(cb) = retained_cb {
+            state.retired_cbs.push(cb);
         }
 
-        // Pooled destination: a fresh 16 MiB uninit Vec pays ~4k first-touch
-        // page faults inside this FS-serial copy and a single-threaded munmap
-        // on the following drop; the recycled buffer's pages stay resident
-        // across proves (write-before-read: the copy below writes all of it).
-        let mut tree: Vec<Hash> = crate::scratch::take_hash_tree(total_nodes);
-        unsafe {
-            let dst =
-                core::slice::from_raw_parts_mut(tree.as_mut_ptr().cast::<u8>(), total_nodes * 32);
-            copy_bytes_parallel(gpu.buffer_contents(tree_buf), dst);
-        }
+        let view = (
+            unsafe { gpu.buffer_contents(tree_buf) } as usize,
+            total_nodes,
+        );
+        let tree = if copy_out {
+            // Pooled destination: a fresh 16 MiB uninit Vec pays ~4k first-touch
+            // page faults inside this FS-serial copy and a single-threaded munmap
+            // on the following drop; the recycled buffer's pages stay resident
+            // across proves (write-before-read: the copy below writes all of it).
+            let mut tree: Vec<Hash> = crate::scratch::take_hash_tree(total_nodes);
+            unsafe {
+                let dst = core::slice::from_raw_parts_mut(
+                    tree.as_mut_ptr().cast::<u8>(),
+                    total_nodes * 32,
+                );
+                copy_bytes_parallel(view.0 as *const u8, dst);
+            }
+            tree
+        } else {
+            Vec::new()
+        };
         if let Some(t) = started {
             eprintln!(
-                "[gpu-recmerkle] n_leaves=2^{} wall {:.2} ms (wrap hits {} misses {})",
+                "[gpu-recmerkle] n_leaves=2^{} view={} sig={} wall {:.2} ms (wrap hits {} misses {})",
                 num_leaves.trailing_zeros(),
+                !copy_out,
+                use_sig,
                 t.elapsed().as_secs_f64() * 1e3,
                 state.hits,
                 state.misses,
             );
         }
-        Some(tree)
+        Some((tree, view))
     }
 
     // -----------------------------------------------------------------------
@@ -23638,6 +24170,7 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
         gpu: &'static Gpu,
         pso_leaf128: Id,
         pso_parent: Id,
+        pso_top1024: Id,
         data_buf: Id,
         tree_buf: Id,
         num_leaves: usize,
@@ -23822,8 +24355,9 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
         if guard.is_none() {
             *guard = Some(rec_merkle_init(gpu));
         }
-        let (pso_leaf128, pso_parent, data_buf, tree_buf) = match guard.as_mut() {
+        let (pso_leaf128, pso_parent, pso_top1024, data_buf, tree_buf) = match guard.as_mut() {
             Some(Ok(state)) => {
+                unsafe { state.drain_retired(gpu); }
                 let data_addr = data_ptr as usize;
                 let cached = state
                     .wraps
@@ -23856,7 +24390,7 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
                     .iter()
                     .find(|(n, _)| *n == num_leaves)
                     .expect("shape checked above");
-                (state.pso_leaf128, state.pso_parent, data_buf, tree_buf)
+                (state.pso_leaf128, state.pso_parent, state.pso_top1024, data_buf, tree_buf)
             }
             Some(Err(e)) => {
                 if super::gpu_zc_r2_debug() {
@@ -23871,6 +24405,7 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
             gpu,
             pso_leaf128,
             pso_parent,
+            pso_top1024,
             data_buf,
             tree_buf,
             num_leaves,
@@ -24043,15 +24578,24 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
                             read_start += read_len;
                             read_len >>= 1;
                         }
-                        encode_l1_parent_chain(
-                            self.gpu,
-                            enc,
-                            self.tree_buf,
-                            self.pso_parent,
-                            read_start,
-                            read_len,
-                            l1_tail_enabled(),
-                        );
+                        if read_len == 1024 && !self.pso_top1024.is_null() {
+                            let start_off: u32 = read_start as u32;
+                            let sb = std::slice::from_raw_parts((&raw const start_off).cast::<u8>(), 4);
+                            self.gpu.set_pipeline(enc, self.pso_top1024);
+                            self.gpu.set_buffer(enc, self.tree_buf, 0, 0);
+                            self.gpu.set_bytes(enc, sb, 1);
+                            self.gpu.dispatch(enc, 1, 512);
+                        } else {
+                            encode_l1_parent_chain(
+                                self.gpu,
+                                enc,
+                                self.tree_buf,
+                                self.pso_parent,
+                                read_start,
+                                read_len,
+                                l1_tail_enabled(),
+                            );
+                        }
                     }
                     self.gpu.end_encoding(enc);
                     let sig = self.gpu.arm_done(cb);
@@ -28985,6 +29529,26 @@ kernel void zc_ab_finish(
             }
             std::ptr::copy_nonoverlapping(eq_hi.as_ptr(), consts.add(2 + n_weights), chunks);
             *gpu.buffer_contents(state.flag_buf).cast::<u32>() = 0;
+            let v2_active = ZC_K_V2_ACTIVE.load(Ordering::Relaxed);
+            let xb_fact = v2_active && {
+                let mut ok = n_weights > 0 && n_weights.is_multiple_of(8);
+                if ok {
+                    'check: for first in (0..n_weights).step_by(8) {
+                        let lambda = eq_lo[2 * first + 1];
+                        if lambda == F128::ZERO {
+                            ok = false;
+                            break;
+                        }
+                        for j in 1..8 {
+                            if eq_lo[2 * (first + j) + 1] != lambda * F128::new(1u64 << (2 * j), 0) {
+                                ok = false;
+                                break 'check;
+                            }
+                        }
+                    }
+                }
+                ok
+            };
             #[repr(C)]
             struct P {
                 sb_per_chunk: u32,
@@ -29008,7 +29572,7 @@ kernel void zc_ab_finish(
                 d_base: (layout.d_base / 16) as u32,
                 d_stride: (layout.d_stride / 16) as u32,
                 d_shift: (layout.d_shift / 16) as u32,
-                pad: [0; 3],
+                pad: [u32::from(xb_fact), 0, 0],
             };
             let pb = std::slice::from_raw_parts((&raw const params).cast::<u8>(), core::mem::size_of::<P>());
             let pool = gpu.pool_push();
@@ -31360,6 +31924,13 @@ mod imp {
         _data: &[u8],
         _num_leaves: usize,
     ) -> Option<Vec<crate::merkle::Hash>> {
+        None
+    }
+
+    pub(crate) fn gpu_recursive_merkle_blake3_view(
+        _data: &[u8],
+        _num_leaves: usize,
+    ) -> Option<(usize, usize)> {
         None
     }
 
