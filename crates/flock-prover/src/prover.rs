@@ -668,6 +668,51 @@ fn prove_fast_ligerito_from_witness_with_commit_codeword<Ch: Challenger>(
     ab_producer: Option<zerocheck::univariate_skip_optimized::Round1AbProducer<'_>>,
     challenger: &mut Ch,
 ) -> (R1csProofLigerito, Commitment, R1csClaim) {
+    // One pool entry for the whole proof after witness generation
+    // (`FLOCK_NO_IN_POOL=1` makes it a direct call, as for every `in_pool`).
+    // The commitment's join, zerocheck, lincheck and the open were four
+    // separate entries from the proving thread: each injected one job,
+    // parked the proving thread on that job's latch and woke it again at the
+    // end, only for it to run a few short serial steps and inject the next
+    // job. Entered once here, the worker that takes the job runs those steps
+    // itself and starts each phase as a plain nested call (`in_pool` on a
+    // pool worker is a direct call), and the open's worker publishes the
+    // proof before this entry returns. Same calls in the same order on the
+    // same pool, same transcript and bytes; only the thread that runs the
+    // steps between the phases changes, and the proving thread is woken once,
+    // after the publication, instead of four times before it.
+    flock_core::in_pool(move || {
+        prove_fast_ligerito_from_witness_in_pool(
+            r1cs,
+            pcs_params,
+            z_packed,
+            a_packed_f128,
+            b_packed_f128,
+            z_packed_lincheck,
+            lincheck_circuit,
+            commit_codeword,
+            identity_prefix_witness,
+            ab_producer,
+            challenger,
+        )
+    })
+}
+
+/// Body of [`prove_fast_ligerito_from_witness_with_commit_codeword`].
+#[allow(clippy::too_many_arguments)]
+fn prove_fast_ligerito_from_witness_in_pool<Ch: Challenger>(
+    r1cs: &BlockR1cs,
+    pcs_params: &PcsParams,
+    z_packed: Vec<F128>,
+    a_packed_f128: Vec<F128>,
+    b_packed_f128: Vec<F128>,
+    z_packed_lincheck: LincheckStripeInput,
+    lincheck_circuit: &dyn lincheck::LincheckCircuit,
+    commit_codeword: CommitCodeword,
+    identity_prefix_witness: Option<Blake3IdentityPrefixWitness>,
+    ab_producer: Option<zerocheck::univariate_skip_optimized::Round1AbProducer<'_>>,
+    challenger: &mut Ch,
+) -> (R1csProofLigerito, Commitment, R1csClaim) {
     let lig_config = pcs_params
         .ligerito_prover_config()
         .expect("Ligerito default config; bump m for tiny instances");
@@ -745,7 +790,7 @@ fn prove_fast_ligerito_from_witness_with_commit_codeword<Ch: Challenger>(
             // and its spawned prefix encode are unchanged.
             flock_core::in_pool(|| {
                 flock_core::tmark::mark("open body start");
-                open_claims_with_owned_canonical_fold8_ligerito(
+                let pcs_open = open_claims_with_owned_canonical_fold8_ligerito(
                     z_packed,
                     &prover_data,
                     &commitment,
@@ -755,7 +800,13 @@ fn prove_fast_ligerito_from_witness_with_commit_codeword<Ch: Challenger>(
                     &padding,
                     &lig_config,
                     challenger,
-                )
+                );
+                // The proof is complete here, on the worker that finished
+                // the open: publish it before the proving thread is woken
+                // (`seed_pipe::publish_open_from_worker`; a no-op outside
+                // the ranked worker's timed prove).
+                crate::seed_pipe::publish_open_from_worker(&commitment, &pcs_open);
+                pcs_open
             })
         }),
         None => flock_core::in_pool(|| {
