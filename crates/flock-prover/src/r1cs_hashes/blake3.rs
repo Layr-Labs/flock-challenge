@@ -4219,73 +4219,50 @@ pub(crate) mod witgen_simd {
             store_nt_pair(tx.2, zero, z.add(2 * U32_PER_BLOCK + RANKED_SPARSE_TAIL_WORD));
             store_nt_pair(tx.3, zero, z.add(3 * U32_PER_BLOCK + RANKED_SPARSE_TAIL_WORD));
 
-            // Line 0 (`words 0..32`): `cv[0..8]`, `out_lo[0..8]`, `chain[0..16]`.
-            store_v4_pair::<0>(ring, load_word_opaque::<0>(cv_mem), load_word_opaque::<16>(cv_mem));
-            store_v4_pair::<2>(ring, load_word_opaque::<32>(cv_mem), load_word_opaque::<48>(cv_mem));
-            store_v4_pair::<4>(ring, load_word_opaque::<64>(cv_mem), load_word_opaque::<80>(cv_mem));
-            store_v4_pair::<6>(ring, load_word_opaque::<96>(cv_mem), load_word_opaque::<112>(cv_mem));
-            store_v4_pair::<8>(ring, veorq_u32(state[0], state[8]), veorq_u32(state[1], state[9]));
-            store_v4_pair::<10>(ring, veorq_u32(state[2], state[10]), veorq_u32(state[3], state[11]));
-            store_v4_pair::<12>(ring, veorq_u32(state[4], state[12]), veorq_u32(state[5], state[13]));
-            store_v4_pair::<14>(ring, veorq_u32(state[6], state[14]), veorq_u32(state[7], state[15]));
-            let one = vdupq_n_u32(1);
-            let m0 = load_word_opaque::<0>(m_mem);
-            let m1 = load_word_opaque::<16>(m_mem);
-            let m2 = load_word_opaque::<32>(m_mem);
-            let m3 = load_word_opaque::<48>(m_mem);
-            store_v4_pair::<16>(
-                ring,
-                vorrq_u32(one, vshlq_n_u32::<1>(m0)),
-                vorrq_u32(vshrq_n_u32::<31>(m0), vshlq_n_u32::<1>(m1)),
+            // Build the first line directly in block order. Each LD4 gathers
+            // four consecutive words for each of the four compressions.
+            macro_rules! store8 {
+                ($word:literal, $lo:ident, $hi:ident) => {{
+                    store_nt_pair_off::<{ 4 * $word }>($lo.0, $hi.0, z);
+                    store_nt_pair_off::<{ 4 * $word }>($lo.1, $hi.1, z.add(U32_PER_BLOCK));
+                    store_nt_pair_off::<{ 4 * $word }>($lo.2, $hi.2, z.add(2 * U32_PER_BLOCK));
+                    store_nt_pair_off::<{ 4 * $word }>($lo.3, $hi.3, z.add(3 * U32_PER_BLOCK));
+                }};
+            }
+            let cv_lo = vld4q_u32(cv_mem);
+            let cv_hi = vld4q_u32(cv_mem.add(16));
+            store8!(0, cv_lo, cv_hi);
+            let out_lo = tr4(
+                veorq_u32(state[0], state[8]), veorq_u32(state[1], state[9]),
+                veorq_u32(state[2], state[10]), veorq_u32(state[3], state[11]),
             );
-            store_v4_pair::<18>(
-                ring,
-                vorrq_u32(vshrq_n_u32::<31>(m1), vshlq_n_u32::<1>(m2)),
-                vorrq_u32(vshrq_n_u32::<31>(m2), vshlq_n_u32::<1>(m3)),
+            let out_hi = tr4(
+                veorq_u32(state[4], state[12]), veorq_u32(state[5], state[13]),
+                veorq_u32(state[6], state[14]), veorq_u32(state[7], state[15]),
             );
-            let m4 = load_word_opaque::<64>(m_mem);
-            let m5 = load_word_opaque::<80>(m_mem);
-            let m6 = load_word_opaque::<96>(m_mem);
-            let m7 = load_word_opaque::<112>(m_mem);
-            store_v4_pair::<20>(
-                ring,
-                vorrq_u32(vshrq_n_u32::<31>(m3), vshlq_n_u32::<1>(m4)),
-                vorrq_u32(vshrq_n_u32::<31>(m4), vshlq_n_u32::<1>(m5)),
+            store8!(8, out_lo, out_hi);
+
+            // In block order, each carry comes from the preceding lane,
+            // except lane zero which takes the preceding group's last bit.
+            let chain = |prev: V4, words: V4| {
+                let carries = vshrq_n_u32::<31>(vextq_u32::<3>(prev, words));
+                vsliq_n_u32::<1>(carries, words)
+            };
+            let pack = |prev: uint32x4x4_t, cur: uint32x4x4_t| (
+                chain(prev.0, cur.0), chain(prev.1, cur.1),
+                chain(prev.2, cur.2), chain(prev.3, cur.3),
             );
-            store_v4_pair::<22>(
-                ring,
-                vorrq_u32(vshrq_n_u32::<31>(m5), vshlq_n_u32::<1>(m6)),
-                vorrq_u32(vshrq_n_u32::<31>(m6), vshlq_n_u32::<1>(m7)),
-            );
-            let m8 = load_word_opaque::<128>(m_mem);
-            let m9 = load_word_opaque::<144>(m_mem);
-            let m10 = load_word_opaque::<160>(m_mem);
-            let m11 = load_word_opaque::<176>(m_mem);
-            store_v4_pair::<24>(
-                ring,
-                vorrq_u32(vshrq_n_u32::<31>(m7), vshlq_n_u32::<1>(m8)),
-                vorrq_u32(vshrq_n_u32::<31>(m8), vshlq_n_u32::<1>(m9)),
-            );
-            store_v4_pair::<26>(
-                ring,
-                vorrq_u32(vshrq_n_u32::<31>(m9), vshlq_n_u32::<1>(m10)),
-                vorrq_u32(vshrq_n_u32::<31>(m10), vshlq_n_u32::<1>(m11)),
-            );
-            let m12 = load_word_opaque::<192>(m_mem);
-            let m13 = load_word_opaque::<208>(m_mem);
-            let m14 = load_word_opaque::<224>(m_mem);
-            let m15_e = load_word_opaque::<240>(m_mem);
-            store_v4_pair::<28>(
-                ring,
-                vorrq_u32(vshrq_n_u32::<31>(m11), vshlq_n_u32::<1>(m12)),
-                vorrq_u32(vshrq_n_u32::<31>(m12), vshlq_n_u32::<1>(m13)),
-            );
-            store_v4_pair::<30>(
-                ring,
-                vorrq_u32(vshrq_n_u32::<31>(m13), vshlq_n_u32::<1>(m14)),
-                vorrq_u32(vshrq_n_u32::<31>(m14), vshlq_n_u32::<1>(m15_e)),
-            );
-            flush_line128_nt(ring, z, 0);
+            let marker = vdupq_n_u32(u32::MAX);
+            let m0 = vld4q_u32(m_mem);
+            let m1 = vld4q_u32(m_mem.add(16));
+            let c0 = pack(uint32x4x4_t(marker, marker, marker, marker), m0);
+            let c1 = pack(m0, m1);
+            store8!(16, c0, c1);
+            let m2 = vld4q_u32(m_mem.add(32));
+            let m3 = vld4q_u32(m_mem.add(48));
+            let c2 = pack(m1, m2);
+            let c3 = pack(m2, m3);
+            store8!(24, c2, c3);
         }
     }
 
