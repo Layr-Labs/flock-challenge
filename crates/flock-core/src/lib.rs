@@ -204,7 +204,7 @@ pub fn init_perf_thread_pool() -> Option<usize> {
         // P-core count therefore puts one more runnable thread on the
         // P-cluster than there are P-cores, and every barrier waits for the
         // core that is time-sharing two. Leave one P-core for the caller.
-        .unwrap_or_else(|| perf_core_count().saturating_sub(1).max(1));
+        .unwrap_or_else(perf_core_count);
     // The main/calling thread runs *all* sequential work (seed expansion,
     // Fiat-Shamir observe/sample, proof serialization, multi-proof extract)
     // but rayon's start_handler only tags the pool workers. On Apple Silicon
