@@ -374,36 +374,16 @@ mod neon_c2 {
     #[inline(always)]
     pub(super) unsafe fn reduce_kara_pair(first: Kara, second: Kara) -> [uint64x2_t; 2] {
         unsafe {
-            let zero = vdupq_n_u64(0);
-            let c0 = xor3(first.mm, first.ll, first.hh);
-            let c1 = xor3(second.mm, second.ll, second.hh);
-            let fl = veorq_u64(first.ll, vextq_u64::<1>(zero, c0));
-            let fh = veorq_u64(first.hh, vextq_u64::<1>(c0, zero));
-            let sl = veorq_u64(second.ll, vextq_u64::<1>(zero, c1));
-            let sh = veorq_u64(second.hh, vextq_u64::<1>(c1, zero));
-
-            let r0 = vzip1q_u64(fl, sl);
-            let r1 = vzip2q_u64(fl, sl);
-            let r2 = vzip1q_u64(fh, sh);
-            let r3 = vzip2q_u64(fh, sh);
-
-            let ov = xor3(
-                vshrq_n_u64::<63>(r3),
-                vshrq_n_u64::<62>(r3),
-                vshrq_n_u64::<57>(r3),
-            );
-            let r2 = veorq_u64(r2, ov);
-            let s1_lo = vshlq_n_u64::<1>(r2);
-            let s1_hi = veorq_u64(vshlq_n_u64::<1>(r3), vshrq_n_u64::<63>(r2));
-            let s2_lo = vshlq_n_u64::<2>(r2);
-            let s2_hi = veorq_u64(vshlq_n_u64::<2>(r3), vshrq_n_u64::<62>(r2));
-            let s7_lo = vshlq_n_u64::<7>(r2);
-            let s7_hi = veorq_u64(vshlq_n_u64::<7>(r3), vshrq_n_u64::<57>(r2));
-            let t_lo = xor3(r2, s1_lo, veorq_u64(s2_lo, s7_lo));
-            let t_hi = xor3(r3, s1_hi, veorq_u64(s2_hi, s7_hi));
-            let out_lo = veorq_u64(r0, t_lo);
-            let out_hi = veorq_u64(r1, t_hi);
-            [vzip1q_u64(out_lo, out_hi), vzip2q_u64(out_lo, out_hi)]
+            let modulus_tail = vdupq_n_u64(0x87);
+            let reduce = |p: Kara| {
+                let cross = xor3(p.mm, p.ll, p.hh);
+                let middle = veorq_u64(cross, vextq_u64::<1>(p.ll, p.hh));
+                // Fold the highest limb into the middle two, then fold the
+                // corrected third limb into the low two: x^128 equals 0x87.
+                let middle = fused_pmull_hi_acc(middle, p.hh, modulus_tail);
+                fused_pmull_hi_acc(vzip1q_u64(p.ll, middle), middle, modulus_tail)
+            };
+            [reduce(first), reduce(second)]
         }
     }
 
