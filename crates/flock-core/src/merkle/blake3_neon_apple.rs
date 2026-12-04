@@ -319,6 +319,19 @@ struct PowFixed {
     p05: u32,
 }
 
+impl PowFixed {
+    /// The first round's nonce G overwrites only words 0, 5, 10 and 15.
+    /// Advance the independent prefixes of round two before broadcasting.
+    fn hybrid_neon_seed(&self) -> [u32; 16] {
+        let mut c = self.c;
+        c[1] = c[1].wrapping_add(self.dw[3]);
+        c[2] = c[2].wrapping_add(c[6]).wrapping_add(self.dw[7]);
+        c[14] = (c[14] ^ c[2]).rotate_right(16);
+        c[3] = c[3].wrapping_add(c[7]).wrapping_add(self.dw[4]);
+        c
+    }
+}
+
 /// Precomputed grind-invariant state + leading-zero mask for one PoW grind.
 #[derive(Clone, Copy)]
 pub(crate) struct PowPrepared {
@@ -438,9 +451,29 @@ unsafe fn g3s(
         v0[a] = vaddq_u32(v0[a], v0[b]);
         v1[a] = vaddq_u32(v1[a], v1[b]);
         v2[a] = vaddq_u32(v2[a], v2[b]);
-        v0[d] = rotate16(veorq_u32(v0[d], v0[a]));
-        v1[d] = rotate16(veorq_u32(v1[d], v1[a]));
-        v2[d] = rotate16(veorq_u32(v2[d], v2[a]));
+        g3s_after_a::<false>(v0, v1, v2, a, b, c, d, my);
+    }
+}
+
+/// Continue after the first a update. In the seeded third column the first
+/// d update is also independent of the nonce and already present in the seed.
+#[inline(always)]
+unsafe fn g3s_after_a<const D_READY: bool>(
+    v0: &mut [uint32x4_t; 16],
+    v1: &mut [uint32x4_t; 16],
+    v2: &mut [uint32x4_t; 16],
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    my: Msg3,
+) {
+    unsafe {
+        if !D_READY {
+            v0[d] = rotate16(veorq_u32(v0[d], v0[a]));
+            v1[d] = rotate16(veorq_u32(v1[d], v1[a]));
+            v2[d] = rotate16(veorq_u32(v2[d], v2[a]));
+        }
         v0[c] = vaddq_u32(v0[c], v0[d]);
         v1[c] = vaddq_u32(v1[c], v1[d]);
         v2[c] = vaddq_u32(v2[c], v2[d]);
@@ -1142,13 +1175,13 @@ unsafe fn pow_12n3s_step_u32(
         g3s(v0, v1, v2, 0, 4, 8, 12, Msg3::S(dv[2]), Msg3::S(dv[6]));
         s_col!(&mut s, na, 2, 6, 3, Z, 7, 0, 4, Z);
         hybrid_fence(&mut v0[0], &mut s[0]);
-        g3s(v0, v1, v2, 1, 5, 9, 13, Msg3::S(dv[3]), Msg3::Z);
+        g3s(v0, v1, v2, 1, 5, 9, 13, Msg3::Z, Msg3::Z);
         s_diag!(&mut s, na, 1, Z, Z, 5, Z, Z, Z, N);
         hybrid_fence(&mut v1[1], &mut s[1]);
-        g3s(v0, v1, v2, 2, 6, 10, 14, Msg3::S(dv[7]), Msg3::S(dv[0]));
+        g3s_after_a::<true>(v0, v1, v2, 2, 6, 10, 14, Msg3::S(dv[0]));
         s_col!(&mut s, na, 3, 4, Z, Z, Z, 2, 7, Z);
         hybrid_fence(&mut v2[2], &mut s[2]);
-        g3s(v0, v1, v2, 3, 7, 11, 15, Msg3::S(dv[4]), Msg3::Z);
+        g3s_after_a::<false>(v0, v1, v2, 3, 7, 11, 15, Msg3::Z);
         g3s(v0, v1, v2, 0, 5, 10, 15, Msg3::S(dv[1]), Msg3::Z);
         s_diag!(&mut s, na, 6, 5, Z, 0, Z, Z, N, 1);
         hybrid_fence(&mut v0[0], &mut s[0]);
@@ -1299,7 +1332,7 @@ unsafe fn pow_scan_reg_12n3s_u32(
     const N: usize = 8;
     unsafe {
         let dv: [uint32x4_t; 8] = core::array::from_fn(|j| vdupq_n_u32(fx.dw[j]));
-        let cb: [uint32x4_t; 16] = core::array::from_fn(|i| vdupq_n_u32(fx.c[i]));
+        let cb: [uint32x4_t; 16] = fx.hybrid_neon_seed().map(|word| vdupq_n_u32(word));
         let p05 = vdupq_n_u32(fx.p05);
         let maskv = vdupq_n_u32(mask);
         let step15 = vdupq_n_u32(15);
@@ -1389,7 +1422,7 @@ pub(crate) fn pow_scan_reg_stream(
         let fx = &prep.fx;
         let mask = prep.mask;
         let dv: [uint32x4_t; 8] = core::array::from_fn(|j| vdupq_n_u32(fx.dw[j]));
-        let cb: [uint32x4_t; 16] = core::array::from_fn(|i| vdupq_n_u32(fx.c[i]));
+        let cb: [uint32x4_t; 16] = fx.hybrid_neon_seed().map(|word| vdupq_n_u32(word));
         let p05 = vdupq_n_u32(fx.p05);
         let maskv = vdupq_n_u32(mask);
         let step15 = vdupq_n_u32(15);
