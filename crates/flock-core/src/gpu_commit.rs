@@ -30789,6 +30789,81 @@ kernel void zf_fold8(device const uint4* z      [[buffer(0)]],
     }
 }
 
+static inline uint4 zf_mul_tab2_d(uint4 v, device const uint4* tab) {
+    uint h = v.w >> 16;
+    uint4 a = tab[h & 255u] ^ tab[256u + (h >> 8)];
+    for (int i = 6; i >= 0; i--) {
+        a = gf_shl16(a);
+        h = (v[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
+        a ^= tab[h & 255u] ^ tab[256u + (h >> 8)];
+    }
+    return a;
+}
+
+// High-occupancy z-fold kernel: 128 threads/TG (1 output per 4 threads -> 32
+// outputs/TG), streamed ea[8] (32 scalar regs vs 128 in zf_fold8), zero
+// threadgroup memory, zero barriers, host-precomputed tight-packed 6 x 2x256
+// byte tables (48 KiB total, 8 KiB/level in device L1D/L2), system-coherent
+// steal-boundary cut read, and masked t0/t1 multiplies.
+#pragma METAL internals : enable
+[[max_total_threads_per_threadgroup(128)]]
+kernel void zf_fold8_pretab2(device const uint4* z      [[buffer(0)]],
+                             device const uint4* tabs   [[buffer(1)]],
+                             device uint4* out          [[buffer(2)]],
+                             constant ZfParams& P       [[buffer(3)]],
+                             volatile coherent(system) device const uint* cut [[buffer(4)]],
+                             uint tgid [[threadgroup_position_in_grid]],
+                             uint lid  [[thread_index_in_threadgroup]])
+{
+    if (((P.out_lo + (tgid << 5)) >> P.block_log) >= cut[0]) { return; }
+    const uint q = lid & 3u;
+    const uint sg = lid >> 5;
+    const uint o = ((sg & 2u) << 3) | (((lid & 31u) >> 2) << 1) | (sg & 1u);
+    const uint oa = P.out_lo + (tgid << 5) + o;
+    const uint ba = (oa << 6) + q;
+    const bool odd = (P.odd_live == 57u) && ((sg & 1u) != 0u);
+    device const uint4* t2 = tabs + 2u * 512u;
+    uint4 ea[8];
+    for (uint e = 0u; e < 7u; e++) {
+        uint4 a0 = z[ba + (e << 3)];
+        uint4 a1 = z[ba + (e << 3) + 4u];
+        ea[e] = a0 ^ zf_mul_tab2_d(a0 ^ a1, t2);
+    }
+    if (odd) {
+        if (q == 0u) {
+            uint4 a0 = z[ba + 56u];
+            ea[7] = a0 ^ zf_mul_tab2_d(a0, t2);
+        } else {
+            ea[7] = uint4(0u);
+        }
+    } else {
+        uint4 a0 = z[ba + 56u];
+        uint4 a1 = z[ba + 60u];
+        ea[7] = a0 ^ zf_mul_tab2_d(a0 ^ a1, t2);
+    }
+    device const uint4* t3 = tabs + 3u * 512u;
+    for (uint e = 0u; e < 4u; e++) {
+        ea[e] = ea[2u * e] ^ zf_mul_tab2_d(ea[2u * e] ^ ea[2u * e + 1u], t3);
+    }
+    device const uint4* t4 = tabs + 4u * 512u;
+    ea[0] = ea[0] ^ zf_mul_tab2_d(ea[0] ^ ea[1], t4);
+    ea[1] = ea[2] ^ zf_mul_tab2_d(ea[2] ^ ea[3], t4);
+    device const uint4* t5 = tabs + 5u * 512u;
+    uint4 ra = ea[0] ^ zf_mul_tab2_d(ea[0] ^ ea[1], t5);
+    {
+        uint4 sa = simd_shuffle_xor(ra, ushort(1));
+        if ((q & 1u) == 0u) {
+            ra = ra ^ zf_mul_tab2_d(ra ^ sa, tabs);
+        }
+    }
+    {
+        uint4 sa = simd_shuffle_xor(ra, ushort(2));
+        if (q == 0u) {
+            out[oa] = ra ^ zf_mul_tab2_d(ra ^ sa, tabs + 512u);
+        }
+    }
+}
+
 // Memory floor of the same access pattern: loads, XOR, one store per output.
 [[max_total_threads_per_threadgroup(64)]]
 kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
@@ -30817,11 +30892,34 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
 }
 "#;
 
-        /// Outputs folded by one 64-thread group.
+        /// Outputs folded by one threadgroup (`zf_fold8_pretab2`, 128 threads/TG).
         pub(crate) const ZF_OUTS_PER_TG: usize = 32;
 
+        #[cfg_attr(not(test), allow(dead_code))]
         pub(crate) const ZF_CONSTS_BYTES: usize = 12 * 16;
+        pub(crate) const ZF_TABS2_BYTES: usize = 6 * 512 * 16;
 
+        pub(crate) fn zf_fill_tabs2(challenges: &[F128; 6], dst: &mut [F128]) {
+            debug_assert!(dst.len() >= 6 * 512);
+            for (ci, &c0) in challenges.iter().enumerate() {
+                let mut base = c0;
+                for byte_pos in 0..2usize {
+                    let tab = &mut dst[ci * 512 + byte_pos * 256..][..256];
+                    tab[0] = F128::ZERO;
+                    let mut p = base;
+                    for bit in 0..8usize {
+                        let step = 1usize << bit;
+                        for j in 0..step {
+                            tab[step + j] = tab[j] + p;
+                        }
+                        p = crate::field::mul_by_x(p);
+                    }
+                    base = p;
+                }
+            }
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
         pub(crate) fn zf_consts(challenges: &[F128; 6]) -> [F128; 12] {
             std::array::from_fn(|i| {
                 let mut v = challenges[i % 6];
@@ -30876,7 +30974,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                     core::mem::size_of::<ZfParams>(),
                 );
                 gpu.set_bytes(enc, bytes, 3);
-                gpu.dispatch(enc, (out_n / ZF_OUTS_PER_TG) as u64, 64);
+                gpu.dispatch(enc, (out_n / ZF_OUTS_PER_TG) as u64, 128);
             }
         }
 
@@ -30919,9 +31017,13 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
             unsafe {
                 let pool = gpu.pool_push();
                 let r = (|| -> Result<ZfState, String> {
-                    let pso = zc_shared_library(&gpu.api, gpu.device).and_then(|lib| build_pso(&gpu.api, gpu.device, lib, "zf_fold8").ok())
-                        .map_or_else(|| compile_supplemental_pipeline(gpu, ZF_MSL_SOURCE, "zf_fold8"), Ok)?;
-                    let consts = gpu.new_buffer(ZF_CONSTS_BYTES)?;
+                    let pso = zc_shared_library(&gpu.api, gpu.device)
+                        .and_then(|lib| build_pso(&gpu.api, gpu.device, lib, "zf_fold8_pretab2").ok())
+                        .map_or_else(
+                            || compile_supplemental_pipeline(gpu, ZF_MSL_SOURCE, "zf_fold8_pretab2"),
+                            Ok,
+                        )?;
+                    let consts = gpu.new_buffer(ZF_TABS2_BYTES)?;
                     let cut = gpu.new_buffer(16)?;
                     let ev: Id = send!(
                         gpu.api,
@@ -31101,12 +31203,11 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                     st.out = fresh;
                     st.out_cap = out_need;
                 }
-                let consts = zf_consts(challenges);
-                std::ptr::copy_nonoverlapping(
-                    consts.as_ptr().cast::<u8>(),
-                    st.gpu.buffer_contents(st.consts),
-                    ZF_CONSTS_BYTES,
+                let tabs = core::slice::from_raw_parts_mut(
+                    st.gpu.buffer_contents(st.consts).cast::<F128>(),
+                    6 * 512,
                 );
+                zf_fill_tabs2(challenges, tabs);
                 let cut = st.gpu.buffer_contents(st.cut).cast::<u32>();
                 cut.write_volatile(n_blocks as u32);
                 let pool = st.gpu.pool_push();
