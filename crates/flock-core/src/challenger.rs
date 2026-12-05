@@ -267,6 +267,17 @@ impl Blake3Transcript {
         &mut self.inner
     }
 
+    fn observe_scalar_frame(&mut self, observation: &[u8; 18]) {
+        if let Some(previous) = self.pending_scalar.take() {
+            let mut frame = [0u8; 34];
+            frame[..16].copy_from_slice(&previous);
+            frame[16..].copy_from_slice(observation);
+            self.inner.update(&frame);
+        } else {
+            self.inner.update(observation);
+        }
+    }
+
     fn sample_scalar(&mut self) -> [u8; 16] {
         let tag = [OP_SQUEEZE, KIND_SCALAR];
         if let Some(last) = self.pending_scalar {
@@ -450,7 +461,12 @@ impl Challenger for FsChallenger {
         buf[1] = KIND_SCALAR;
         buf[2..10].copy_from_slice(&value.lo.to_le_bytes());
         buf[10..].copy_from_slice(&value.hi.to_le_bytes());
-        self.absorb(&buf);
+        match &mut self.state {
+            FsState::Sha256(h) => h.update(&buf),
+            FsState::Blake3(h) => h.observe_scalar_frame(&buf),
+        }
+        // The pending output was counted when its challenge was sampled.
+        self.n_absorbed = self.n_absorbed.wrapping_add(buf.len() as u64);
     }
 
     fn observe_f128_slice(&mut self, values: &[F128]) {
@@ -2694,6 +2710,32 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn pending_scalar_observation_preserves_forks_and_byte_counts() {
+        for n in [0, 29, 45, 46, 47, 63, 64, 989, 1005, 1006, 1007, 1023, 1024] {
+            let mut actual = FsChallenger::with_hash(&vec![0x5a; n], HashKind::Blake3);
+            let mut expected = actual.clone();
+            for i in 0..4 {
+                assert_eq!(actual.sample_f128(), expected.sample_f128());
+                let mut fork = actual.fork().unwrap();
+                let mut expected_fork = expected.clone();
+                for (ch, reference, offset) in [
+                    (&mut actual, &mut expected, 1), (&mut fork, &mut expected_fork, 7)
+                ] {
+                    for j in 0..2 {
+                        let v = F128::new(i + offset, u64::MAX - j);
+                        ch.observe_f128(v);
+                        reference.absorb(&[OP_OBSERVE, KIND_SCALAR]);
+                        reference.absorb(&v.lo.to_le_bytes());
+                        reference.absorb(&v.hi.to_le_bytes());
+                    }
+                    assert_eq!(ch.state_digest(), reference.state_digest());
+                    assert_eq!(ch.n_absorbed, reference.n_absorbed);
+                }
+            }
+        }
+    }
 
     fn challenger_with_test_prestate(kind: HashKind) -> FsChallenger {
         let mut challenger = FsChallenger::with_hash(b"legacy-equivalence", kind);
