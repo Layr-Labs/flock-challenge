@@ -113,6 +113,40 @@ pub(crate) fn expand_eq_table_level(lo: &mut [F128], hi: &mut [F128], r: F128) {
     portable::expand_eq_table_level(lo, hi, r)
 }
 
+/// Expand the last two coordinates of a table directly into its four quarters.
+/// The upper quarters have coefficients (1+r)*s and r*s. Their siblings
+/// recover the corresponding first-level weight by addition in characteristic two.
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+pub(crate) fn expand_eq_table_last_two(table: &mut [F128], r: F128, s: F128) {
+    use crate::field::gf2_128::aarch64::{const_prep, mul_const_prep};
+    use core::{arch::aarch64::uint64x2_t, mem::transmute};
+
+    assert_eq!(table.len() % 4, 0);
+    let n = table.len() / 4;
+    let (low, high) = table.split_at_mut(2 * n);
+    let (q0, q1) = low.split_at_mut(n);
+    let (q2, q3) = high.split_at_mut(n);
+    let rs = r * s;
+    // SAFETY: the cfg gate supplies PMULL. F128 and uint64x2_t are both
+    // 128-bit values and use the existing field kernel's lane ordering.
+    unsafe {
+        let pr = const_prep(transmute::<F128, uint64x2_t>(r));
+        let p2 = const_prep(transmute::<F128, uint64x2_t>(s + rs));
+        let p3 = const_prep(transmute::<F128, uint64x2_t>(rs));
+        for i in 0..n {
+            let a = q0[i];
+            let v = transmute::<F128, uint64x2_t>(a);
+            let right = transmute::<uint64x2_t, F128>(mul_const_prep(pr, v));
+            let upper_left = transmute::<uint64x2_t, F128>(mul_const_prep(p2, v));
+            let upper_right = transmute::<uint64x2_t, F128>(mul_const_prep(p3, v));
+            q0[i] = a + right + upper_left;
+            q1[i] = right + upper_right;
+            q2[i] = upper_left;
+            q3[i] = upper_right;
+        }
+    }
+}
+
 /// Fold one banked output slot with deferred reduction:
 /// `Σ_{k<BANKS} weight[k] · input[k]`, reduced once instead of `BANKS` times.
 ///

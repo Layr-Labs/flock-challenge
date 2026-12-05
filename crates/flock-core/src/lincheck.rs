@@ -1357,10 +1357,22 @@ pub fn build_quirky_eq_table(z_skip: F128, x_inner_rest: &[F128], k_skip: usize)
     let mut out = crate::scratch::take_lincheck_eq(total);
     // Layout: index = i_skip + i_inner_rest · 2^k_skip  ⇒  i_skip is low bits.
     out[..ell_skip].copy_from_slice(&lambda_skip);
-    for (j, &r_j) in x_inner_rest.iter().enumerate() {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    let (levels, last_two) = if x_inner_rest.len() >= 2 && total >= 256 {
+        x_inner_rest.split_at(x_inner_rest.len() - 2)
+    } else {
+        (x_inner_rest, &[][..])
+    };
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+    let levels = x_inner_rest;
+    for (j, &r_j) in levels.iter().enumerate() {
         let len = ell_skip << j;
         let (lo, rest) = out.split_at_mut(len);
         crate::field::f128_slice::expand_eq_table_level(lo, &mut rest[..len], r_j);
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    if let &[r, s] = last_two {
+        crate::field::f128_slice::expand_eq_table_last_two(&mut out, r, s);
     }
     debug_assert_eq!(out.len(), total);
     out
