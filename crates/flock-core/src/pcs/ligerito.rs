@@ -13803,6 +13803,16 @@ fn merkle_multi_proof_for(tree: &[Hash], block_len: usize, queries: &[usize]) ->
     }
 }
 
+// Deferred opening tasks own their query list. Keep the general traversal
+// available under the same switch as the borrowed opening path.
+fn merkle_multi_proof_for_owned(tree: &[Hash], block_len: usize, queries: Vec<usize>) -> Vec<Hash> {
+    if multiproof_sorted_entry_enabled() {
+        merkle::merkle_multi_proof_sorted_owned(tree, block_len, queries)
+    } else {
+        merkle::merkle_multi_proof(tree, block_len, &queries)
+    }
+}
+
 /// Kill switch for the sorted multi-proof entry:
 /// `FLOCK_NO_MP_SORTED_ENTRY` (any value) restores the general
 /// entry's sort and dedup. Same hashes. Read once per process.
@@ -14731,7 +14741,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             let pending_merkle = PendingEpoolValue::spawn(ep, move || {
                 // SAFETY: `PendingEpoolValue` borrows `l0_tree` and joins before return.
                 let tree = unsafe { core::slice::from_raw_parts(tree_ptr as *const Hash, tree_len) };
-                merkle_multi_proof_for(tree, l0_block_len, &q_bg)
+                merkle_multi_proof_for_owned(tree, l0_block_len, q_bg)
             });
             let (dual, enforced, opened_rows) = c2::Dual::new_sync_with_opened_rows(
                 l0_depth,
@@ -14761,7 +14771,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                 // SAFETY: `PendingEpoolValue` borrows `l0_tree`/`l0_codeword` and joins before return.
                 let tree = unsafe { core::slice::from_raw_parts(tree_ptr as *const Hash, tree_len) };
                 let cw = unsafe { core::slice::from_raw_parts(cw_ptr as *const F128, cw_len) };
-                let merkle_proof = merkle_multi_proof_for(tree, l0_block_len, &q_bg);
                 let opened_rows = q_bg
                     .iter()
                     .map(|&q| {
@@ -14769,6 +14778,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                         cw[start..start + l0_num_interleaved].to_vec()
                     })
                     .collect();
+                let merkle_proof = merkle_multi_proof_for_owned(tree, l0_block_len, q_bg);
                 RecursiveProof {
                     opened_rows,
                     merkle_proof,
@@ -15205,12 +15215,12 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             let ep = crate::epool::epool().unwrap();
             let pool_full = crate::scratch::tree_pool_full_enabled();
             let pending = PendingEpoolValue::spawn(ep, move || {
-                let merkle_proof =
-                    merkle_multi_proof_for(old_wtns.nodes(), old_wtns.block_len, &queries_i);
                 let opened_rows = queries_i
                     .iter()
                     .map(|&q| old_wtns.row(q).to_vec())
                     .collect::<Vec<Vec<F128>>>();
+                let merkle_proof =
+                    merkle_multi_proof_for_owned(old_wtns.nodes(), old_wtns.block_len, queries_i);
                 crate::scratch::give_f128(std::mem::take(&mut old_wtns.mat));
                 if pool_full {
                     crate::scratch::give_hash_tree(std::mem::take(&mut old_wtns.tree));
