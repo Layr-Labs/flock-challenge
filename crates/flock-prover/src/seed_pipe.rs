@@ -1590,6 +1590,7 @@ fn speculative_main(
     hot_wait_readable(real_stdin);
     let line = read_line_fd(real_stdin);
     flock_core::tmark::reset();
+    flock_core::tmark::diag::seed_read();
     flock_core::tmark::mark("seed read");
 
     // The seed's first byte has arrived: this thread is about to forward it and
@@ -1699,6 +1700,7 @@ fn speculative_main(
                 // released. Error or panic is fail-closed: `out` is still made
                 // adoptable below and the wrapper can publish it through its
                 // incumbent `{proof}.tmp` path.
+                flock_core::tmark::diag::hold();
                 let _ = catch_speculative_publish(|| publish_speculative_result(&out, preopened));
             }
             {
