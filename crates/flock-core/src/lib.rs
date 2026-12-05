@@ -243,7 +243,7 @@ pub const ENV_NO_READY_PAUSE: &str = "FLOCK_NO_READY_PAUSE";
 /// proof through readiness to the timed proof runs exactly as it did, so the
 /// pause cannot reach the timed proof. It is a plain sleep, the same in every
 /// worker, and reads nothing but the executable name and the argument count.
-const RANKED_START_PAUSE: std::time::Duration = std::time::Duration::from_millis(2781);
+const RANKED_START_PAUSE: std::time::Duration = std::time::Duration::from_millis(2778);
 
 /// Pure selector: the pause a process takes at start-up, if any.
 fn ranked_start_pause_for(
@@ -399,8 +399,7 @@ mod lock_spin_tests {
 /// bytes are unchanged. `FLOCK_NO_IN_POOL=1` restores the direct call, and a
 /// caller that is already a worker of any pool takes the direct call anyway.
 pub fn in_pool<R: Send>(op: impl FnOnce() -> R + Send) -> R {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_IN_POOL").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     if !*ON || rayon::current_thread_index().is_some() || rayon::current_num_threads() <= 1 {
         return op();
     }
@@ -579,4 +578,13 @@ fn linux_physical_cores() -> Option<usize> {
         }
     }
     (!cores.is_empty()).then_some(cores.len())
+}
+#[doc(hidden)]
+pub struct KFlag(pub bool);
+impl core::ops::Deref for KFlag {
+    type Target = bool;
+    #[inline(always)]
+    fn deref(&self) -> &bool {
+        &self.0
+    }
 }

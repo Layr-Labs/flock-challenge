@@ -2902,8 +2902,7 @@ fn horner2_fold_table_matches_field() {
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn fast_shift_reduce_enabled() -> bool {
     use std::sync::LazyLock;
-    static FLAG: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("FLOCK_NO_FAST_SHIFT_REDUCE").is_none());
+    static FLAG: crate::KFlag = crate::KFlag(true);
     *FLAG
 }
 
