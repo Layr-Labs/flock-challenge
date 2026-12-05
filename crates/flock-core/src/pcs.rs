@@ -789,8 +789,7 @@ fn open_trace_env() -> bool {
 #[inline]
 fn hetero_open_combine_env_clear() -> bool {
     if pcs_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_HETERO_OPEN_COMBINE").is_none());
+        static CLEAR: crate::KFlag = crate::KFlag(true);
         return *CLEAR;
     }
     std::env::var_os("FLOCK_NO_HETERO_OPEN_COMBINE").is_none()
@@ -814,8 +813,7 @@ fn open_mat_hetero_env_on() -> bool {
 #[inline]
 fn open_direct_ab_env_clear() -> bool {
     if pcs_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_DIRECT_AB").is_none());
+        static CLEAR: crate::KFlag = crate::KFlag(true);
         return *CLEAR;
     }
     std::env::var_os("FLOCK_NO_OPEN_DIRECT_AB").is_none()
@@ -826,8 +824,7 @@ fn open_direct_ab_env_clear() -> bool {
 #[inline]
 fn open_deferred_c_env_clear() -> bool {
     if pcs_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_DEFERRED_C").is_none());
+        static CLEAR: crate::KFlag = crate::KFlag(true);
         return *CLEAR;
     }
     std::env::var_os("FLOCK_NO_OPEN_DEFERRED_C").is_none()

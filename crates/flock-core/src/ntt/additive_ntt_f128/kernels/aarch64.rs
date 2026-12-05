@@ -1003,8 +1003,7 @@ unsafe fn fused3_prepared_absorb_q(
 
 #[inline]
 fn use_three_const_fold() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_THREE_CONST_FOLD").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     static DEBUG: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NTT_THREE_CONST_FOLD_DEBUG").is_some());
     let enabled = *ON;
@@ -1437,10 +1436,8 @@ pub(super) unsafe fn butterfly_fused_2layer_low_twiddles(
     t_inner_a: F128,
     t_inner_b: F128,
 ) {
-    static DIRECT: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_LOW_PMULL").is_none());
-    static LAZY: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_LOW_LAZY").is_none());
+    static DIRECT: crate::KFlag = crate::KFlag(true);
+    static LAZY: crate::KFlag = crate::KFlag(true);
     static DEBUG: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NTT_LOW_PMULL_DEBUG").is_some());
     let direct = *DIRECT;
@@ -2276,8 +2273,7 @@ unsafe fn butterfly_fused_2layer_row_with_const_q<const ABSORB: bool>(
 
 #[inline]
 fn use_const_fold() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_CONST_FOLD").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     static DEBUG: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NTT_CONST_FOLD_DEBUG").is_some());
     let enabled = *ON;

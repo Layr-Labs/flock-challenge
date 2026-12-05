@@ -3831,8 +3831,7 @@ fn batched_open_trace_env() -> bool {
 #[inline]
 fn open_deferred_c_env_clear() -> bool {
     if crate::pcs::ligerito::ligerito_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_DEFERRED_C").is_none());
+        static CLEAR: crate::KFlag = crate::KFlag(true);
         return *CLEAR;
     }
     std::env::var_os("FLOCK_NO_OPEN_DEFERRED_C").is_none()

@@ -288,13 +288,26 @@ pub(crate) fn gen_block_ilp(init: u64, block: usize) -> Compression {
 /// this small value carries generated inputs rather than the lazy backing
 /// vector's valid sentinel values.
 #[repr(align(16))]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
 pub(crate) struct CompressionQuadSoa {
-    pub(crate) cv: [[u32; 4]; 8],
-    pub(crate) message: [[u32; 4]; 16],
-    pub(crate) counter_lo: [u32; 4],
-    pub(crate) counter_hi: [u32; 4],
-    pub(crate) block_len: [u32; 4],
-    pub(crate) flags: [u32; 4],
+    draws: [[u32; 4]; DRAWS_PER_BLOCK],
+}
+
+impl CompressionQuadSoa {
+    pub(crate) const BLOCK_LEN: u32 = 64;
+    pub(crate) const FLAGS: u32 = 11;
+
+    pub(crate) fn cv(&self) -> &[[u32; 4]; 8] {
+        self.draws.first_chunk().unwrap()
+    }
+
+    pub(crate) fn message(&self) -> &[[u32; 4]; 16] {
+        self.draws[8..24].try_into().unwrap()
+    }
+
+    pub(crate) fn counter_lo(&self) -> &[u32; 4] {
+        &self.draws[24]
+    }
 }
 
 /// Generate blocks `first_block..first_block + 4` directly in word-major
@@ -328,24 +341,13 @@ pub(crate) fn gen_quad_soa(init: u64, first_block: usize) -> CompressionQuadSoa 
         ]
     }
 
-    let cv = std::array::from_fn(|_| draw_row(&mut states));
-    let message = std::array::from_fn(|_| draw_row(&mut states));
-    let counter_lo = draw_row(&mut states);
     CompressionQuadSoa {
-        cv,
-        message,
-        counter_lo,
-        counter_hi: [0; 4],
-        block_len: [64; 4],
-        flags: [11; 4],
+        draws: std::array::from_fn(|_| draw_row(&mut states)),
     }
 }
 
-/// [`gen_quad_soa`] written in place: the chaining, message and counter rows
-/// are drawn straight into their fields of `out` and the three constant rows
-/// are stored as values, so there is no out-of-line row helper, no
-/// whole-struct copy and no pattern fill call. Same states, same draw order,
-/// same 448 bytes.
+/// Fill the 25 variable rows in generator order. A protected block draws
+/// its counter as a single u32, and its length and flags are fixed.
 #[inline(always)]
 pub(crate) fn gen_quad_soa_into(
     init: u64,
@@ -366,29 +368,22 @@ pub(crate) fn gen_quad_soa_into(
         s3 = s3.wrapping_add(GOLDEN);
         [mix(s0), mix(s1), mix(s2), mix(s3)]
     };
-    let p = out.as_mut_ptr();
-    // The count is 8; read through `black_box` so the loop stays rolled like
-    // the message loop (fully unrolled, its state steps turn into one 64-bit
-    // constant per draw).
-    let cv_rows = std::hint::black_box(8usize);
-    debug_assert_eq!(cv_rows, 8);
-    // SAFETY: `black_box` returns its argument, so the first loop writes the
-    // 8 rows of `cv`; the other fields are written by name, so all 448 bytes
-    // are written before the shared reference is formed.
-    unsafe {
-        let cv = std::ptr::addr_of_mut!((*p).cv).cast::<[u32; 4]>();
-        for w in 0..cv_rows {
-            cv.add(w).write(draw_row());
-        }
-        for w in 0..16 {
-            std::ptr::addr_of_mut!((*p).message[w]).write(draw_row());
-        }
-        std::ptr::addr_of_mut!((*p).counter_lo).write(draw_row());
-        std::ptr::addr_of_mut!((*p).counter_hi).write([0, 0, 0, 0]);
-        std::ptr::addr_of_mut!((*p).block_len).write([64, 64, 64, 64]);
-        std::ptr::addr_of_mut!((*p).flags).write([11, 11, 11, 11]);
-        out.assume_init_ref()
+    // MaybeUninit has the layout of its payload. Project the rows without
+    // making a reference to any uninitialized u32.
+    let rows = unsafe {
+        &mut *std::ptr::addr_of_mut!((*out.as_mut_ptr()).draws)
+            .cast::<[std::mem::MaybeUninit<[u32; 4]>; DRAWS_PER_BLOCK]>()
+    };
+    let (pairs, tail) = rows.as_chunks_mut::<2>();
+    for [even, odd] in pairs {
+        even.write(draw_row());
+        odd.write(draw_row());
     }
+    for last in tail {
+        last.write(draw_row());
+    }
+    // SAFETY: the pairs and tail cover all rows, the only field of the quad.
+    unsafe { out.assume_init_ref() }
 }
 
 /// `FLOCK_NO_AB_SEED_INPUT_REUSE` (any value) keeps both witness passes on
@@ -410,19 +405,18 @@ fn generated_quads_match_blocks(init: u64, blocks: &[Compression]) -> bool {
         let quad = gen_quad_soa(init, first);
         (0..4).all(|lane| {
             let (cv, message, counter, block_len, flags) = &blocks[first + lane];
-            quad.cv
+            quad.cv()
                 .iter()
                 .zip(cv)
                 .all(|(words, expected)| words[lane] == *expected)
                 && quad
-                    .message
+                    .message()
                     .iter()
                     .zip(message)
                     .all(|(words, expected)| words[lane] == *expected)
-                && (u64::from(quad.counter_lo[lane]) | (u64::from(quad.counter_hi[lane]) << 32))
-                    == *counter
-                && quad.block_len[lane] == *block_len
-                && quad.flags[lane] == *flags
+                && u64::from(quad.counter_lo()[lane]) == *counter
+                && CompressionQuadSoa::BLOCK_LEN == *block_len
+                && CompressionQuadSoa::FLAGS == *flags
         })
     })
 }
@@ -468,8 +462,7 @@ static SPEC_INIT: AtomicU64 = AtomicU64::new(0);
 /// restores the per-call lookup.
 pub(crate) fn stream_taper_env_off() -> bool {
     if flock_core::gpu_commit::witness_env_once_enabled() {
-        static OFF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_STREAM_TAPER").is_some());
+        static OFF: crate::KFlag = crate::KFlag(false);
         return *OFF;
     }
     std::env::var_os("FLOCK_NO_STREAM_TAPER").is_some()
@@ -479,8 +472,7 @@ pub(crate) fn stream_taper_env_off() -> bool {
 /// same way.
 pub(crate) fn band_any_order_env_off() -> bool {
     if flock_core::gpu_commit::witness_env_once_enabled() {
-        static OFF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_BAND_ANY_ORDER").is_some());
+        static OFF: crate::KFlag = crate::KFlag(false);
         return *OFF;
     }
     std::env::var_os("FLOCK_NO_BAND_ANY_ORDER").is_some()
@@ -490,8 +482,7 @@ pub(crate) fn band_any_order_env_off() -> bool {
 /// the same way.
 pub(crate) fn hot_codeword_env_off() -> bool {
     if flock_core::gpu_commit::witness_env_once_enabled() {
-        static OFF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_HOT_CODEWORD").is_some());
+        static OFF: crate::KFlag = crate::KFlag(false);
         return *OFF;
     }
     std::env::var_os("FLOCK_NO_HOT_CODEWORD").is_some()
@@ -2013,7 +2004,10 @@ mod tests {
 
     #[test]
     fn gen_quad_soa_matches_four_reference_blocks() {
-        assert_eq!(std::mem::size_of::<CompressionQuadSoa>(), 4 * 112);
+        assert_eq!(
+            size_of::<CompressionQuadSoa>(),
+            DRAWS_PER_BLOCK * size_of::<[u32; 4]>()
+        );
         assert_eq!(std::mem::align_of::<CompressionQuadSoa>(), 16);
         for &(log2, seed) in &[
             (8u32, 0u64),
@@ -2029,21 +2023,20 @@ mod tests {
                     std::array::from_fn(|lane| gen_block_scalar(init, first + lane));
                 for lane in 0..4 {
                     assert_eq!(
-                        std::array::from_fn::<_, 8, _>(|word| quad.cv[word][lane]),
+                        std::array::from_fn::<_, 8, _>(|word| quad.cv()[word][lane]),
                         blocks[lane].0,
                         "cv log2={log2} seed={seed:#x} block={}",
                         first + lane
                     );
                     assert_eq!(
-                        std::array::from_fn::<_, 16, _>(|word| quad.message[word][lane]),
+                        std::array::from_fn::<_, 16, _>(|word| quad.message()[word][lane]),
                         blocks[lane].1,
                         "message log2={log2} seed={seed:#x} block={}",
                         first + lane
                     );
-                    assert_eq!(u64::from(quad.counter_lo[lane]), blocks[lane].2);
-                    assert_eq!(quad.counter_hi[lane], 0);
-                    assert_eq!(quad.block_len[lane], blocks[lane].3);
-                    assert_eq!(quad.flags[lane], blocks[lane].4);
+                    assert_eq!(u64::from(quad.counter_lo()[lane]), blocks[lane].2);
+                    assert_eq!(CompressionQuadSoa::BLOCK_LEN, blocks[lane].3);
+                    assert_eq!(CompressionQuadSoa::FLAGS, blocks[lane].4);
                 }
             }
         }
@@ -2052,6 +2045,14 @@ mod tests {
         let init = generator_init(log2, seed);
         let mut protected = reference(log2, seed);
         assert!(generated_quads_match_blocks(init, &protected));
+        let original = protected[77];
+        for (counter_mask, length_mask, flag_mask) in [(1u64 << 32, 0, 0), (0, 1, 0), (0, 0, 1)] {
+            protected[77].2 ^= counter_mask;
+            protected[77].3 ^= length_mask;
+            protected[77].4 ^= flag_mask;
+            assert!(!generated_quads_match_blocks(init, &protected));
+            protected[77] = original;
+        }
         protected[77].1[5] ^= 1;
         assert!(!generated_quads_match_blocks(init, &protected));
         assert!(!generated_quads_match_blocks(init, &protected[..255]));
@@ -2069,15 +2070,7 @@ mod tests {
             // SAFETY: plain u32 rows, every byte pattern is a valid value.
             unsafe { std::ptr::write_bytes(slot.as_mut_ptr(), 0xA5, 1) };
             let got = gen_quad_soa_into(init, first, &mut slot);
-            assert!(
-                got.cv == want.cv
-                    && got.message == want.message
-                    && got.counter_lo == want.counter_lo
-                    && got.counter_hi == want.counter_hi
-                    && got.block_len == want.block_len
-                    && got.flags == want.flags,
-                "init={init:#x} first={first}"
-            );
+            assert_eq!(got, &want, "init={init:#x} first={first}");
         };
         for &(log2, seed) in &[
             (18u32, 0u64),
