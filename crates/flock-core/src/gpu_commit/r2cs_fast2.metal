@@ -22,12 +22,30 @@
 // whose pairs are all padded (the lean form's skip) as a b == 1 step with no
 // live pair.
 
+#ifdef R2CS_CONST32
+// 8-byte fold out of a 32 KiB constant-cached 8x256 byte table (zero TG SRAM;
+// branchless so uniform zero bytes hit the constant cache in 1 cycle without
+// SIMD control-flow overhead).
+static inline uint4 zc_r2_cs_fold8_const(uint lo, uint hi, constant uint4* tab8) {
+    uchar4 b0 = as_type<uchar4>(lo);
+    uchar4 b1 = as_type<uchar4>(hi);
+    uint4 r = tab8[b0.x] ^ tab8[256u + b0.y] ^ tab8[512u + b0.z] ^ tab8[768u + b0.w];
+    r ^= tab8[1024u + b1.x] ^ tab8[1280u + b1.y] ^ tab8[1536u + b1.z] ^ tab8[1792u + b1.w];
+    return r;
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+#endif
 kernel void zc_r2_products_horner_cs(
     device const uint4* a_in  [[buffer(0)]],
     device const uint4* b_in  [[buffer(1)]],
     device const uint4* eq_lo [[buffer(2)]],
     device const uint4* eq_hi [[buffer(3)]],
+#ifdef R2CS_CONST32
+    constant uint4*     tab8        [[buffer(4)]],
+#else
     device const uint4* nib_tab_dev [[buffer(4)]],
+#endif
     device uint4*       partials    [[buffer(5)]],
     constant ZcR2Params& p          [[buffer(6)]],
     device uint4*       cs_anchors  [[buffer(7)]],
@@ -40,6 +58,11 @@ kernel void zc_r2_products_horner_cs(
     ushort simd_group [[simdgroup_index_in_threadgroup]],
     ushort simd_lane  [[thread_index_in_simdgroup]])
 {
+#ifdef R2CS_CONST32
+    // R2CS_STEAL_HEAD
+    threadgroup uint4 red[64];
+    #define R2CS_FOLD(lo, hi) zc_r2_cs_fold8_const((lo), (hi), tab8)
+#else
     threadgroup uint4 tab8[1824];
     threadgroup ulong4* red = reinterpret_cast<threadgroup ulong4*>(tab8);
     threadgroup uint4* nib = tab8;
@@ -59,9 +82,11 @@ kernel void zc_r2_products_horner_cs(
         tab8[lid] = b0;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    #define R2CS_FOLD(lo, hi) zc_r2_cs_fold7b_1n((lo), (hi), tab8)
+#endif
     // Whether the all-ones row folds to exactly ONE (the table is a
     // partition of unity): the premise of the b == 1 step for live pairs.
-    bool c_one = all(zc_r2_cs_fold7b_1n(0xffffffffu, 0xffffffffu, tab8) == uint4(1u, 0u, 0u, 0u));
+    bool c_one = all(R2CS_FOLD(0xffffffffu, 0xffffffffu) == uint4(1u, 0u, 0u, 0u));
 
     uint hi_chunk = tgid >> 2;
     // lid bits -> window bit 0 = bit 5, window bits 1..4 = bits 1..4,
@@ -105,7 +130,7 @@ kernel void zc_r2_products_horner_cs(
             uint pib = pair_idx & 127u;
             if (cl.pad0 != 0u && (pib < 8u || pib == 118u || pib == 119u)) {
                 if (!pad) {
-                    a0 = zc_r2_cs_fold7b_1n(ar.x, ar.y, tab8);
+                    a0 = R2CS_FOLD(ar.x, ar.y);
                     zc_r2_cs_store(pair_idx, ar, br, a0, uint4(1u, 0u, 0u, 0u), cs_anchors, cs_deltas, cl);
                 }
                 zc_r2_cs_horner_shift_u8(h1);
@@ -115,8 +140,8 @@ kernel void zc_r2_products_horner_cs(
                 continue;
             }
             if (!pad) {
-                a0 = zc_r2_cs_fold7b_1n(ar.x, ar.y, tab8);
-                a1 = zc_r2_cs_fold7b_1n(ar.z, ar.w, tab8);
+                a0 = R2CS_FOLD(ar.x, ar.y);
+                a1 = R2CS_FOLD(ar.z, ar.w);
                 zc_r2_cs_store(pair_idx, ar, br, a0, uint4(1u, 0u, 0u, 0u), cs_anchors, cs_deltas, cl);
             }
             // Group partners are lanes lid and lid ^ 1, pairs pair_idx and
@@ -136,10 +161,10 @@ kernel void zc_r2_products_horner_cs(
             continue;
         }
         if (!pad) {
-            a0 = zc_r2_cs_fold7b_1n(ar.x, ar.y, tab8);
-            a1 = zc_r2_cs_fold7b_1n(ar.z, ar.w, tab8);
-            b0 = zc_r2_cs_fold7b_1n(br.x, br.y, tab8);
-            b1 = zc_r2_cs_fold7b_1n(br.z, br.w, tab8);
+            a0 = R2CS_FOLD(ar.x, ar.y);
+            a1 = R2CS_FOLD(ar.z, ar.w);
+            b0 = R2CS_FOLD(br.x, br.y);
+            b1 = R2CS_FOLD(br.z, br.w);
             zc_r2_cs_store(pair_idx, ar, br, a0, b0, cs_anchors, cs_deltas, cl);
             // Head-compacted state: a head pair's b rows must be all ones.
             if (cl.hc != 0u && (pair_idx & 127u) < 8u) {
@@ -194,8 +219,10 @@ kernel void zc_r2_products_horner_cs(
     }
     uint4 e = eq_lo[window * 4u + small_class];
     uint4 lam = eq_lo[window * 4u + (small_class | 1u)];
+#ifndef R2CS_CONST32
     // Retire every table reader before the sums reuse the storage.
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
     // [p1_even, pinf_even, p1_odd, pinf_odd, W0, W3, W4, W5] per physical
     // group, as the original kernel: each accumulator reduced, weighed by
     // its eq_lo weight (e for h1 and hi, lam for wa and wb), summed per lane
@@ -212,7 +239,11 @@ kernel void zc_r2_products_horner_cs(
             U256k t = zc_r2_cs_simd_parity_xor(zc_r2_cs_u8_to_k(zc_r2_cs_clmul128_u16(k < 2u ? e : lam, r0)), simd_width);
             uint4 tr = r0; r0 = r1; r1 = r2; r2 = r3; r3 = tr;
             if (simd_lane < 2u) {
+#ifdef R2CS_CONST32
+                red[(uint(simd_group) * 4u + k) * 2u + uint(simd_lane)] = gf_reduce(t);
+#else
                 red[(uint(simd_group) * 4u + k) * 2u + uint(simd_lane)] = ulong4(t.r0, t.r1, t.r2, t.r3);
+#endif
             }
         }
     }
@@ -223,10 +254,19 @@ kernel void zc_r2_products_horner_cs(
         // W3 (wa, 0), W4 (wb, 0), W5 (wb, 1).
         uint acc = (0x33221010u >> (4u * lid)) & 0xfu;
         uint par = (0x10011100u >> (4u * lid)) & 0xfu;
+#ifdef R2CS_CONST32
+        uint4 s = uint4(0u);
+        for (uint g = 0u; g < 256u / uint(simd_width); g++) {
+            s ^= red[(g * 4u + acc) * 2u + par];
+        }
+        partials[tgid * 8u + lid] = gf_reduce(clmul128(eq_hi[hi_chunk], s));
+#else
         ulong4 s = ulong4(0ul);
         for (uint g = 0u; g < 256u / uint(simd_width); g++) {
             s ^= red[(g * 4u + acc) * 2u + par];
         }
         partials[tgid * 8u + lid] = zc_r2_cs_weigh(eq_hi[hi_chunk], s);
+#endif
     }
+    #undef R2CS_FOLD
 }

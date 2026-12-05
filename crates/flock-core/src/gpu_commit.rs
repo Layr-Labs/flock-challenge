@@ -1033,6 +1033,28 @@ pub(crate) fn zc_r2_cs_enabled() -> bool {
     *ON
 }
 
+/// Kill switch for the R2-CS constant-cache 8-bit table kernel
+/// (`FLOCK_NO_R2CS_CONST32=1`: keeps the TG-SRAM nibble-to-byte build in
+/// `r2cs_fast2.metal`). Read once per process.
+pub const ENV_NO_R2CS_CONST32: &str = "FLOCK_NO_R2CS_CONST32";
+
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) fn r2cs_const32_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !env_is_one(ENV_NO_R2CS_CONST32))
+}
+
+/// Kill switch for the `zf_fold8_pretab2` constant-staged 8 KiB TG-SRAM
+/// 256-thread kernel (`FLOCK_NO_ZF_CONST32=1`: restores 128-thread `device
+/// const uint4*` byte-16 lookups). Read once per process.
+pub const ENV_NO_ZF_CONST32: &str = "FLOCK_NO_ZF_CONST32";
+
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) fn zf_const32_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !env_is_one(ENV_NO_ZF_CONST32))
+}
+
 /// Kill switch for the R2-CS late-GPU steal (`FLOCK_NO_R2_STEAL`, any value:
 /// the record's join, where the CPU sweep, having walked the chunks after the
 /// arm's prefix, waits for the GPU; the R2-CS library is then the record's
@@ -10836,7 +10858,7 @@ kernel void blake3_pow_seg_tail(
         }
     }
 
-    fn zc_shared_library(api: &Api, device: Id) -> Option<Id> { shared_library(&ZC_SHARED_LIB, api, device, "zc-shared", || format!("{}\n{}\n{}", ab_mul9::source(ZC_AB_MSL_SOURCE), strip_msl_preamble(&zc_k_v2_source()), strip_msl_preamble(zfold::ZF_MSL_SOURCE))) }
+    fn zc_shared_library(api: &Api, device: Id) -> Option<Id> { shared_library(&ZC_SHARED_LIB, api, device, "zc-shared", || format!("{}\n{}\n{}", ab_mul9::source(ZC_AB_MSL_SOURCE), strip_msl_preamble(&zc_k_v2_source()), strip_msl_preamble(&zfold::zf_msl_source()))) }
     fn pow_race_tail_fragment() -> Option<String> {
         let s = strip_msl_preamble(POW_RACE_TAIL_MSL_SOURCE);
         let a = s.find("struct PowParams {")?;
@@ -25198,6 +25220,9 @@ kernel void zc_r2_horner_oracle(
         cs_d_buf: Id,
         cs_d_cap: usize,
         cs_flag_buf: Id,
+        /// 32 KiB 8x256 constant-cache byte table for `R2CS_CONST32` (`NIL`
+        /// when `FLOCK_NO_R2CS_CONST32=1`).
+        cs_tab8_buf: Id,
         /// R2-CS steal (`super::ENV_NO_R2_STEAL`): the kernel's claim word
         /// (one u32; `NIL` = no steal kernel), the shared event a timed
         /// prefix signals after its dispatch, and that event's next value.
@@ -25555,6 +25580,7 @@ kernel void zc_r2_horner_oracle(
                 cs_d_buf: NIL,
                 cs_d_cap: 0,
                 cs_flag_buf: NIL,
+                cs_tab8_buf: NIL,
                 steal_cut_buf: NIL,
                 steal_ev: NIL,
                 steal_next: 0,
@@ -25630,12 +25656,19 @@ kernel void zc_r2_horner_oracle(
     /// Whether the R2-CS pipeline was built from the steal source
     /// (`super::ENV_NO_R2_STEAL`): its kernel reads the claim word.
     static ZC_R2_STEAL_KERNEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Whether the R2-CS pipeline was built with `R2CS_CONST32`
+    /// (`super::ENV_NO_R2CS_CONST32`): buffer 4 is a 32 KiB 8x256 `constant uint4*` table.
+    static ZC_R2_CS_CONST32: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// Compile the R2-CS library on `gpu`'s device and make its pipeline;
     /// with the steal on, from the steal source first (the record's source
     /// if that one does not build).
     fn zc_r2_cs_build_pso(gpu: &Gpu, flags: ZcR2SourceFlags) -> Result<(Id, Id), String> {
         let mut source = zc_r2_source_with_flags(flags).into_owned();
+        let use_const32 = super::r2cs_const32_enabled() && r2cs_fast::fast2_selected();
+        if use_const32 {
+            source.push_str("#define R2CS_CONST32 1\n");
+        }
         source.push_str(&r2cs_fast::source(ZC_R2_CS_MSL_SOURCE));
         if super::zc_r2_steal_enabled()
             && let Some(steal) = r2steal::source(&source)
@@ -25643,6 +25676,7 @@ kernel void zc_r2_horner_oracle(
             match zc_r2_cs_compile(gpu, &steal) {
                 Ok(built) => {
                     ZC_R2_STEAL_KERNEL.store(true, std::sync::atomic::Ordering::Relaxed);
+                    ZC_R2_CS_CONST32.store(use_const32, std::sync::atomic::Ordering::Relaxed);
                     return Ok(built);
                 }
                 Err(e) => {
@@ -25652,7 +25686,9 @@ kernel void zc_r2_horner_oracle(
                 }
             }
         }
-        zc_r2_cs_compile(gpu, &source)
+        let built = zc_r2_cs_compile(gpu, &source)?;
+        ZC_R2_CS_CONST32.store(use_const32, std::sync::atomic::Ordering::Relaxed);
+        Ok(built)
     }
 
     fn zc_r2_cs_compile(gpu: &Gpu, source: &str) -> Result<(Id, Id), String> {
@@ -25763,7 +25799,9 @@ kernel void zc_r2_horner_oracle(
             let width: u64 = send!(gpu.api, unsafe extern "C" fn(Id, Sel) -> u64, pso, c"threadExecutionWidth");
             let threads: u64 =
                 send!(gpu.api, unsafe extern "C" fn(Id, Sel) -> u64, pso, c"maxTotalThreadsPerThreadgroup");
-            if width != state.horner_resources.1 || width < 8 || threads < 256 {
+            let use_const32 = ZC_R2_CS_CONST32.load(std::sync::atomic::Ordering::Relaxed);
+            let min_width = if use_const32 { 32 } else { 8 };
+            if width != state.horner_resources.1 || width < min_width || threads < 256 {
                 if super::gpu_zc_r2_debug() {
                     eprintln!("[zc-r2] R2-CS PSO width={width} threads={threads} (R2-CS off)");
                 }
@@ -25772,6 +25810,12 @@ kernel void zc_r2_horner_oracle(
             if state.cs_flag_buf.is_null() {
                 state.cs_flag_buf = gpu.new_buffer(16).unwrap_or(NIL);
                 if state.cs_flag_buf.is_null() {
+                    return false;
+                }
+            }
+            if use_const32 && state.cs_tab8_buf.is_null() {
+                state.cs_tab8_buf = gpu.new_buffer(8 * 256 * 16).unwrap_or(NIL);
+                if state.cs_tab8_buf.is_null() {
                     return false;
                 }
             }
@@ -26065,7 +26109,12 @@ kernel void zc_r2_horner_oracle(
             gpu.set_buffer(enc, b_buf, 0, 1);
             gpu.set_buffer(enc, state.eq_lo_buf, 0, 2);
             gpu.set_buffer(enc, state.eq_hi_buf, 0, 3);
-            gpu.set_buffer(enc, state.nib_buf, 0, 4);
+            let tab_buf = if cs.is_some() && !state.cs_tab8_buf.is_null() {
+                state.cs_tab8_buf
+            } else {
+                state.nib_buf
+            };
+            gpu.set_buffer(enc, tab_buf, 0, 4);
             gpu.set_buffer(enc, if cs.is_some() { state.cs_part_buf } else { state.part_buf }, 0, 5);
             gpu.set_bytes(enc, pb, 6);
             if let Some(bind) = cs {
@@ -26515,6 +26564,14 @@ kernel void zc_r2_horner_oracle(
                     *nib.add(j * 32 + n) = table_data[j * 256 + n];
                     *nib.add(j * 32 + 16 + n) = table_data[j * 256 + (n << 4)];
                 }
+            }
+            if !state.cs_tab8_buf.is_null() {
+                debug_assert!((0..8).all(|j| table_data[j * 256] == F128::ZERO));
+                std::ptr::copy_nonoverlapping(
+                    table_data.as_ptr(),
+                    gpu.buffer_contents(state.cs_tab8_buf).cast::<F128>(),
+                    8 * 256,
+                );
             }
             // eq_lo / eq_hi / partials buffers (grown once, reused).
             zc_r2_upload_eq_lo(gpu, &mut state, eq_lo, horner).ok()?;
@@ -30587,6 +30644,7 @@ kernel void zc_loop_products(
         pub(crate) const ZF_MSL_SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
+// ZF_CONST32_HOOK
 
 struct ZfParams {
     uint out_lo;     // first absolute output index of this dispatch
@@ -30789,6 +30847,19 @@ kernel void zf_fold8(device const uint4* z      [[buffer(0)]],
     }
 }
 
+#ifdef ZF_CONST32
+static inline uint4 zf_mul_tab2_tg(uint4 v, threadgroup const uint4* tab) {
+    uint h = v.w >> 16;
+    uint4 a = tab[h & 255u] ^ tab[256u + (h >> 8)];
+    for (int i = 6; i >= 0; i--) {
+        a = gf_shl16(a);
+        h = (v[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
+        a ^= tab[h & 255u] ^ tab[256u + (h >> 8)];
+    }
+    return a;
+}
+#endif
+
 static inline uint4 zf_mul_tab2_d(uint4 v, device const uint4* tab) {
     uint h = v.w >> 16;
     uint4 a = tab[h & 255u] ^ tab[256u + (h >> 8)];
@@ -30800,20 +30871,99 @@ static inline uint4 zf_mul_tab2_d(uint4 v, device const uint4* tab) {
     return a;
 }
 
-// High-occupancy z-fold kernel: 128 threads/TG (1 output per 4 threads -> 32
-// outputs/TG), streamed ea[8] (32 scalar regs vs 128 in zf_fold8), zero
-// threadgroup memory, zero barriers, host-precomputed tight-packed 6 x 2x256
-// byte tables (48 KiB total, 8 KiB/level in device L1D/L2), and masked t0/t1
-// multiplies so inactive lanes skip redundant table loads.
+// High-occupancy z-fold kernel: under ZF_CONST32, 256 threads/TG (64 outs/TG)
+// stage each 8 KiB 2x256 level table from the 48 KiB constant buffer into
+// exact 8,192 B TG SRAM (4 TGs/core, 2 coalesced loads/thread) so the 260 MiB
+// z stream never contends with table lookups in L1D.
+#ifdef ZF_CONST32
+[[max_total_threads_per_threadgroup(256)]]
+#else
 [[max_total_threads_per_threadgroup(128)]]
+#endif
 kernel void zf_fold8_pretab2(device const uint4* z      [[buffer(0)]],
+#ifdef ZF_CONST32
+                             constant uint4* tabs       [[buffer(1)]],
+#else
                              device const uint4* tabs   [[buffer(1)]],
+#endif
                              device uint4* out          [[buffer(2)]],
                              constant ZfParams& P       [[buffer(3)]],
                              volatile device const uint* cut [[buffer(4)]],
                              uint tgid [[threadgroup_position_in_grid]],
                              uint lid  [[thread_index_in_threadgroup]])
 {
+#ifdef ZF_CONST32
+    threadgroup uint4 tab[512];
+    if (lid == 0u) { tab[0].x = cut[0]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (((P.out_lo + (tgid << 6)) >> P.block_log) >= tab[0].x) { return; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tab[lid] = tabs[1024u + lid];
+    tab[256u + lid] = tabs[1280u + lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint q = lid & 3u;
+    const uint sg = lid >> 5;
+    const uint o = ((sg & 6u) << 3) | (((lid & 31u) >> 2) << 1) | (sg & 1u);
+    const uint oa = P.out_lo + (tgid << 6) + o;
+    const uint ba = (oa << 6) + q;
+    const bool odd = (P.odd_live == 57u) && ((sg & 1u) != 0u);
+    uint4 ea[8];
+    for (uint e = 0u; e < 7u; e++) {
+        uint4 a0 = z[ba + (e << 3)];
+        uint4 a1 = z[ba + (e << 3) + 4u];
+        ea[e] = a0 ^ zf_mul_tab2_tg(a0 ^ a1, tab);
+    }
+    if (odd) {
+        if (q == 0u) {
+            uint4 a0 = z[ba + 56u];
+            ea[7] = a0 ^ zf_mul_tab2_tg(a0, tab);
+        } else {
+            ea[7] = uint4(0u);
+        }
+    } else {
+        uint4 a0 = z[ba + 56u];
+        uint4 a1 = z[ba + 60u];
+        ea[7] = a0 ^ zf_mul_tab2_tg(a0 ^ a1, tab);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tab[lid] = tabs[1536u + lid];
+    tab[256u + lid] = tabs[1792u + lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = 0u; e < 4u; e++) {
+        ea[e] = ea[2u * e] ^ zf_mul_tab2_tg(ea[2u * e] ^ ea[2u * e + 1u], tab);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tab[lid] = tabs[2048u + lid];
+    tab[256u + lid] = tabs[2304u + lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ea[0] = ea[0] ^ zf_mul_tab2_tg(ea[0] ^ ea[1], tab);
+    ea[1] = ea[2] ^ zf_mul_tab2_tg(ea[2] ^ ea[3], tab);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tab[lid] = tabs[2560u + lid];
+    tab[256u + lid] = tabs[2816u + lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint4 ra = ea[0] ^ zf_mul_tab2_tg(ea[0] ^ ea[1], tab);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tab[lid] = tabs[lid];
+    tab[256u + lid] = tabs[256u + lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        uint4 sa = simd_shuffle_xor(ra, ushort(1));
+        if ((q & 1u) == 0u) {
+            ra = ra ^ zf_mul_tab2_tg(ra ^ sa, tab);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tab[lid] = tabs[512u + lid];
+    tab[256u + lid] = tabs[768u + lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        uint4 sa = simd_shuffle_xor(ra, ushort(2));
+        if (q == 0u) {
+            out[oa] = ra ^ zf_mul_tab2_tg(ra ^ sa, tab);
+        }
+    }
+#else
     if (((P.out_lo + (tgid << 5)) >> P.block_log) >= cut[0]) { return; }
     const uint q = lid & 3u;
     const uint sg = lid >> 5;
@@ -30861,6 +31011,7 @@ kernel void zf_fold8_pretab2(device const uint4* z      [[buffer(0)]],
             out[oa] = ra ^ zf_mul_tab2_d(ra ^ sa, tabs + 512u);
         }
     }
+#endif
 }
 
 // Memory floor of the same access pattern: loads, XOR, one store per output.
@@ -30891,12 +31042,25 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
 }
 "#;
 
-        /// Outputs folded by one threadgroup (`zf_fold8_pretab2`, 128 threads/TG).
-        pub(crate) const ZF_OUTS_PER_TG: usize = 32;
+        /// Outputs folded by one threadgroup (`zf_fold8_pretab2`).
+        pub(crate) const ZF_OUTS_PER_TG_LEGACY: usize = 32;
+        pub(crate) const ZF_OUTS_PER_TG_CONST32: usize = 64;
+
+        pub(crate) fn zf_outs_per_tg() -> usize {
+            if super::super::zf_const32_enabled() { ZF_OUTS_PER_TG_CONST32 } else { ZF_OUTS_PER_TG_LEGACY }
+        }
 
         #[cfg_attr(not(test), allow(dead_code))]
         pub(crate) const ZF_CONSTS_BYTES: usize = 12 * 16;
         pub(crate) const ZF_TABS2_BYTES: usize = 6 * 512 * 16;
+
+        pub(crate) fn zf_msl_source() -> std::borrow::Cow<'static, str> {
+            if super::super::zf_const32_enabled() {
+                std::borrow::Cow::Owned(ZF_MSL_SOURCE.replace("// ZF_CONST32_HOOK", "#define ZF_CONST32 1"))
+            } else {
+                std::borrow::Cow::Borrowed(ZF_MSL_SOURCE)
+            }
+        }
 
         pub(crate) fn zf_fill_tabs2(challenges: &[F128; 6], dst: &mut [F128]) {
             debug_assert!(dst.len() >= 6 * 512);
@@ -30954,8 +31118,14 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
             odd_live: u32,
             out_lo: usize,
             out_n: usize,
+            const32: bool,
         ) {
-            debug_assert!(out_n.is_multiple_of(ZF_OUTS_PER_TG));
+            let (outs_per_tg, threads) = if const32 {
+                (ZF_OUTS_PER_TG_CONST32, 256u64)
+            } else {
+                (ZF_OUTS_PER_TG_LEGACY, 128u64)
+            };
+            debug_assert!(out_n.is_multiple_of(outs_per_tg));
             let p = ZfParams {
                 out_lo: out_lo as u32,
                 out_n: out_n as u32,
@@ -30973,7 +31143,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                     core::mem::size_of::<ZfParams>(),
                 );
                 gpu.set_bytes(enc, bytes, 3);
-                gpu.dispatch(enc, (out_n / ZF_OUTS_PER_TG) as u64, 128);
+                gpu.dispatch(enc, (out_n / outs_per_tg) as u64, threads);
             }
         }
 
@@ -30983,6 +31153,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
         struct ZfState {
             gpu: &'static Gpu,
             pso: Id,
+            const32: bool,
             consts: Id,
             out: Id,
             out_cap: usize,
@@ -31016,10 +31187,11 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
             unsafe {
                 let pool = gpu.pool_push();
                 let r = (|| -> Result<ZfState, String> {
+                    let const32 = super::super::zf_const32_enabled();
                     let pso = zc_shared_library(&gpu.api, gpu.device)
                         .and_then(|lib| build_pso(&gpu.api, gpu.device, lib, "zf_fold8_pretab2").ok())
                         .map_or_else(
-                            || compile_supplemental_pipeline(gpu, ZF_MSL_SOURCE, "zf_fold8_pretab2"),
+                            || compile_supplemental_pipeline(gpu, &zf_msl_source(), "zf_fold8_pretab2"),
                             Ok,
                         )?;
                     let consts = gpu.new_buffer(ZF_TABS2_BYTES)?;
@@ -31036,6 +31208,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                     Ok(ZfState {
                         gpu,
                         pso,
+                        const32,
                         consts,
                         out: NIL,
                         out_cap: 0,
@@ -31150,7 +31323,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
         ) -> Option<ZfJob> {
             if gpu_blocks == 0
                 || !block_len.is_power_of_two()
-                || !block_len.is_multiple_of(ZF_OUTS_PER_TG)
+                || !block_len.is_multiple_of(zf_outs_per_tg())
                 || z.len() != 64 * block_len * (z.len() / (64 * block_len))
                 || z.len() >= (1usize << 32)
             {
@@ -31232,6 +31405,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                             odd_live as u32,
                             b0 * block_len,
                             (b1 - b0) * block_len,
+                            st.const32,
                         );
                         st.gpu.end_encoding(enc);
                         st.gpu.encode_signal_event(cb, st.ev, base + j as u64 + 1);
@@ -31637,6 +31811,95 @@ mod tests {
             let _ = job.finish(wait);
         }
         unsafe { gpu.release(zbuf) };
+    }
+
+    /// `ZF_CONST32` (256-thread, exact 8,192 B TG SRAM staged from 48 KiB
+    /// `constant uint4*` tables) matches the original 128-thread
+    /// `zf_fold8_pretab2` kernel and CPU `fold_banked_slot::<64>` bit-for-bit
+    /// across `odd_live=64`, `odd_live=57` with `a0.zw == 0` (ranked lo-tail),
+    /// and `odd_live=57` with nonzero high 64 bits.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn zf_const32_matches_original_kernel() {
+        use imp::zfold;
+        let gpu = match gpu_or_skip(imp::gpu()) {
+            Some(g) => g,
+            None => return,
+        };
+        let outs = 256usize;
+        let n = 64 * outs;
+        let mut rng = Rng::new(0x2F32);
+        let base_z = rng.vec(n);
+        let c32_src = zfold::ZF_MSL_SOURCE.replace("// ZF_CONST32_HOOK", "#define ZF_CONST32 1");
+        unsafe {
+            let pool = gpu.pool_push();
+            let pso_orig = imp::compile_supplemental_pipeline(gpu, zfold::ZF_MSL_SOURCE, "zf_fold8_pretab2").unwrap();
+            let pso_c32 = imp::compile_supplemental_pipeline(gpu, &c32_src, "zf_fold8_pretab2").unwrap();
+            let (tg_mem, width, max_thr) = gpu.pipeline_resources(pso_c32);
+            assert_eq!(tg_mem, 8192, "ZF_CONST32 must use exact 8,192 B TG SRAM");
+            assert_eq!(width, 32);
+            assert!(max_thr >= 256);
+            let tbuf = gpu.new_buffer(zfold::ZF_TABS2_BYTES).unwrap();
+            let out_orig = gpu.new_buffer(outs * 16).unwrap();
+            let out_c32 = gpu.new_buffer(outs * 16).unwrap();
+            let cut = gpu.new_buffer(16).unwrap();
+            gpu.buffer_contents(cut).cast::<u32>().write_volatile(u32::MAX);
+            for (case_idx, &(odd_live, lo_tail)) in [(64u32, false), (57, true), (57, false)].iter().enumerate() {
+                let mut z = base_z.clone();
+                if odd_live == 57 {
+                    for s in (1..outs).step_by(2) {
+                        for bank in 57..64 {
+                            z[s * 64 + bank] = F128::ZERO;
+                        }
+                        if lo_tail {
+                            z[s * 64 + 56].hi = 0;
+                        } else {
+                            z[s * 64 + 56].hi |= 1;
+                        }
+                    }
+                }
+                let zbuf = gpu.new_buffer(n * 16).unwrap();
+                std::ptr::copy_nonoverlapping(z.as_ptr().cast::<u8>(), gpu.buffer_contents(zbuf), n * 16);
+                for round in 0..3usize {
+                    let ch: [F128; 6] = match round {
+                        0 => [F128::ZERO; 6],
+                        1 => [F128::ONE; 6],
+                        _ => std::array::from_fn(|_| rng.f128()),
+                    };
+                    let w: [F128; 64] = std::array::from_fn(|bank| {
+                        let mut weight = F128::ONE;
+                        for (bit, &c) in ch.iter().enumerate() {
+                            weight *= if (bank >> bit) & 1 == 0 { F128::ONE + c } else { c };
+                        }
+                        weight
+                    });
+                    zfold::zf_fill_tabs2(
+                        &ch,
+                        core::slice::from_raw_parts_mut(gpu.buffer_contents(tbuf).cast::<F128>(), 6 * 512),
+                    );
+                    for (pso, obuf, c32) in [(pso_orig, out_orig, false), (pso_c32, out_c32, true)] {
+                        let cb = gpu.command_buffer().unwrap();
+                        let enc = gpu.compute_encoder(cb).unwrap();
+                        zfold::encode_zfold(gpu, enc, pso, zbuf, tbuf, obuf, cut, 8, odd_live, 0, outs, c32);
+                        gpu.end_encoding(enc);
+                        gpu.commit_and_wait(cb).unwrap();
+                    }
+                    let got_orig = core::slice::from_raw_parts(gpu.buffer_contents(out_orig).cast::<F128>(), outs);
+                    let got_c32 = core::slice::from_raw_parts(gpu.buffer_contents(out_c32).cast::<F128>(), outs);
+                    let want: Vec<F128> = (0..outs)
+                        .map(|s| crate::field::f128_slice::fold_banked_slot::<64>(&w, &z[s * 64..s * 64 + 64]))
+                        .collect();
+                    assert_eq!(got_orig, &want[..], "orig case {case_idx} round {round}");
+                    assert_eq!(got_c32, &want[..], "const32 case {case_idx} round {round}");
+                    assert_eq!(got_c32, got_orig, "const32 vs orig case {case_idx} round {round}");
+                }
+                gpu.release(zbuf);
+            }
+            for b in [tbuf, out_orig, out_c32, cut, pso_orig, pso_c32] {
+                gpu.release(b);
+            }
+            gpu.pool_pop(pool);
+        }
     }
 
     /// The four-bit-shift bases build exactly the incumbent zero-root table
