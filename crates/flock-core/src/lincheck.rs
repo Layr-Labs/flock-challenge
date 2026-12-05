@@ -712,17 +712,45 @@ pub(crate) fn build_eq_table_optimized_into(point: &[F128], out: &mut [F128]) {
             });
         return;
     }
-    // Short factors can start directly with the four weights of their two
-    // low coordinates. With unit parent weight they share one product.
-    let first_level = if let [r, s, ..] = point && d <= 8 {
-        let both = *r * *s;
-        let r_only = *r + both;
-        let s_only = *s + both;
-        out[..4].copy_from_slice(&[F128::ONE + *r + s_only, r_only, s_only, both]);
-        2
-    } else {
-        out[0] = F128::ONE;
-        0
+    // Short factors can start directly with the weights of their low
+    // coordinates. With unit parent weight, two coordinates share the single
+    // product rs; three coordinates need only rs, rt, st and rst, and every
+    // one of the eight weights is a sum of those and the coordinates.
+    let first_level = match *point {
+        [r, s] => {
+            let both = r * s;
+            let r_only = r + both;
+            let s_only = s + both;
+            out[..4].copy_from_slice(&[F128::ONE + r + s_only, r_only, s_only, both]);
+            2
+        }
+        [r, s, t, ..] if d <= 8 => {
+            let rs = r * s;
+            let rt = r * t;
+            let st = s * t;
+            let rst = rs * t;
+            let rs_only = rs + rst;
+            let rt_only = rt + rst;
+            let st_only = st + rst;
+            let r_only = r + rs_only + rt;
+            let s_only = s + rs_only + st;
+            let t_only = t + rt_only + st;
+            out[..8].copy_from_slice(&[
+                F128::ONE + r + s + t + rs_only + rt_only + st_only,
+                r_only,
+                s_only,
+                rs_only,
+                t_only,
+                rt_only,
+                st_only,
+                rst,
+            ]);
+            3
+        }
+        _ => {
+            out[0] = F128::ONE;
+            0
+        }
     };
     // The two-lane PMULL kernel makes the smaller expansion levels too short
     // to amortize a Rayon fork/join. Production-geometry crossover sweeps put
