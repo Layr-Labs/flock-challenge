@@ -366,3 +366,13 @@ static RECYCLE_ALLOC: recycle_alloc::RecycleAlloc = recycle_alloc::RecycleAlloc;
 // darthweenies-resample marker r59-108-1788755410
 // darthweenies-resample marker r60-109-1788756018
 // darthweenies-resample marker r61-110-1788756628
+
+#[doc(hidden)]
+pub struct KFlag(pub bool);
+impl core::ops::Deref for KFlag {
+    type Target = bool;
+    #[inline(always)]
+    fn deref(&self) -> &bool {
+        &self.0
+    }
+}

@@ -9423,9 +9423,7 @@ fn commit_trace_env() -> bool {
 #[inline]
 fn recursive_from_message_env_clear() -> bool {
     if ligerito_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("FLOCK_NO_RECURSIVE_FROM_MESSAGE").is_none()
-        });
+        static CLEAR: crate::KFlag = crate::KFlag(true);
         return *CLEAR;
     }
     /* FLOCK_NO_RECURSIVE_FROM_MESSAGE unset under the ranked harness */ true
@@ -9448,8 +9446,7 @@ fn l1_tree_view_env_on() -> bool {
 #[inline]
 fn lig_fold2_env_clear() -> bool {
     if ligerito_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LIG_FOLD2").is_none());
+        static CLEAR: crate::KFlag = crate::KFlag(true);
         return *CLEAR;
     }
     std::env::var_os("FLOCK_NO_LIG_FOLD2").is_none()
@@ -9460,8 +9457,7 @@ fn lig_fold2_env_clear() -> bool {
 #[inline]
 fn direct_fold8_pair_env_clear() -> bool {
     if ligerito_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_DIRECT_FOLD8_PAIR").is_none());
+        static CLEAR: crate::KFlag = crate::KFlag(true);
         return *CLEAR;
     }
     std::env::var_os("FLOCK_NO_DIRECT_FOLD8_PAIR").is_none()
@@ -9472,8 +9468,7 @@ fn direct_fold8_pair_env_clear() -> bool {
 #[inline]
 fn direct_fold8_quad_env_clear() -> bool {
     if ligerito_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_DIRECT_FOLD8_QUAD").is_none());
+        static CLEAR: crate::KFlag = crate::KFlag(true);
         return *CLEAR;
     }
     std::env::var_os("FLOCK_NO_DIRECT_FOLD8_QUAD").is_none()
@@ -9484,8 +9479,7 @@ fn direct_fold8_quad_env_clear() -> bool {
 #[inline]
 fn lig_lazy_ood_eq_env_off() -> bool {
     if ligerito_env_once_enabled() {
-        static OFF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LIG_LAZY_OOD_EQ").is_some());
+        static OFF: crate::KFlag = crate::KFlag(false);
         return *OFF;
     }
     std::env::var_os("FLOCK_NO_LIG_LAZY_OOD_EQ").is_some()

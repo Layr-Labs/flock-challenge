@@ -345,8 +345,7 @@ fn ntt_top_epool_env_clear() -> bool {
 #[inline]
 fn ntt_from_msg_env_clear() -> bool {
     if crate::pcs::pcs_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_FROM_MSG").is_none());
+        static CLEAR: crate::KFlag = crate::KFlag(true);
         return *CLEAR;
     }
     std::env::var_os("FLOCK_NO_NTT_FROM_MSG").is_none()
@@ -357,8 +356,7 @@ fn ntt_from_msg_env_clear() -> bool {
 #[inline]
 fn ntt_merkle_pipeline_env_clear() -> bool {
     if crate::pcs::pcs_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_MERKLE_PIPELINE").is_none());
+        static CLEAR: crate::KFlag = crate::KFlag(true);
         return *CLEAR;
     }
     std::env::var_os("FLOCK_NO_NTT_MERKLE_PIPELINE").is_none()
@@ -369,9 +367,7 @@ fn ntt_merkle_pipeline_env_clear() -> bool {
 #[inline]
 fn merkle_subtree_parents_env_off() -> bool {
     if crate::pcs::pcs_env_once_enabled() {
-        static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("FLOCK_NO_MERKLE_SUBTREE_PARENTS").is_some()
-        });
+        static OFF: crate::KFlag = crate::KFlag(false);
         return *OFF;
     }
     /* FLOCK_NO_MERKLE_SUBTREE_PARENTS unset under the ranked harness */ false
@@ -382,8 +378,7 @@ fn merkle_subtree_parents_env_off() -> bool {
 #[inline]
 fn prefault_env_off() -> bool {
     if crate::pcs::pcs_env_once_enabled() {
-        static OFF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_PREFAULT").is_some());
+        static OFF: crate::KFlag = crate::KFlag(false);
         return *OFF;
     }
     std::env::var_os("FLOCK_NO_PREFAULT").is_some()

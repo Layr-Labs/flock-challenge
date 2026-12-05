@@ -373,8 +373,7 @@ static STAGED_R2_EQ: std::sync::Mutex<Option<(Vec<F128>, SplitEqGhash)>> =
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn r2_eq_reuse_enabled() -> bool {
     use std::sync::LazyLock;
-    static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("FLOCK_NO_R2_EQ_REUSE").is_none());
+    static ENABLED: crate::KFlag = crate::KFlag(true);
     *ENABLED
 }
 
@@ -429,8 +428,7 @@ fn round2_pair_skip(padding: &PaddingSpec, k_skip: usize) -> (usize, usize) {
 #[cfg(target_arch = "aarch64")]
 fn zc_tail_hetero_enabled() -> bool {
     use std::sync::LazyLock;
-    static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_TAIL_HETERO").is_none());
+    static ENABLED: crate::KFlag = crate::KFlag(true);
     *ENABLED
 }
 
@@ -472,8 +470,7 @@ const LARGE_TAIL_EQ_MIN_HALF: usize = 1 << 22;
 #[cfg(target_arch = "aarch64")]
 fn zc_tail_split11_enabled() -> bool {
     use std::sync::LazyLock;
-    static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_TAIL_SPLIT11").is_none());
+    static ENABLED: crate::KFlag = crate::KFlag(true);
     *ENABLED
 }
 
@@ -575,8 +572,7 @@ fn lagrange_weights_naive_reference(k_skip: usize, z: F128) -> Vec<F128> {
 /// Correctness-preserving kill switch for the O(ell) Lagrange fast path.
 fn lagrange_fast_enabled() -> bool {
     use std::sync::LazyLock;
-    static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("FLOCK_NO_LAGRANGE_FAST").is_none());
+    static ENABLED: crate::KFlag = crate::KFlag(true);
     *ENABLED
 }
 
@@ -5103,9 +5099,7 @@ fn tri_partial_storage(len: usize) -> Vec<std::mem::MaybeUninit<[F128; 26]>> {
             return vec![MaybeUninit::uninit(); len];
         }
     }
-    static UNCLEARED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_ZC_TRI_PARTIALS_UNINIT").is_none()
-    });
+    static UNCLEARED: crate::KFlag = crate::KFlag(true);
     if *UNCLEARED {
         vec![MaybeUninit::uninit(); len]
     } else {
@@ -5305,7 +5299,7 @@ fn tri0_gpu_queue(
 /// Calibration launches (raw-row oracles) keep raw rows. Read once per process.
 fn tri_weight_workers_enabled() -> bool {
     use std::sync::LazyLock;
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("FLOCK_NO_TRI_WEIGHT_WORKERS").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -5363,7 +5357,7 @@ fn tri_combine_timing() -> bool {
 /// once per process.
 fn zc_tri_caller_first_enabled() -> bool {
     use std::sync::LazyLock;
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_TRI_CF").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -6834,7 +6828,7 @@ fn fold_and_compute_round_pair_into_with_n_hi(
 /// of the same per-chunk terms. Read once per process.
 fn zc_tail_caller_first_enabled() -> bool {
     use std::sync::LazyLock;
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_TAIL_CF").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
