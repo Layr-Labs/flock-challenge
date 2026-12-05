@@ -1605,23 +1605,37 @@ fn expand_root_fold_with(plan: &RootPlan, v: &mut [F128]) {
     let constant = |value: u32| -> W {
         std::array::from_fn(|i| if (value >> i) & 1 == 1 { one } else { F128::ZERO })
     };
-    // sum[i] = x[i] + y[i] + carry[0] + ... + carry[i-1]  (as in `ReverseTranspose`).
-    let add = |v: &[F128], x: &W, y: &W, carry_base: usize| -> W {
+    // A half G consists of a message addition, D rotation, C addition and
+    // B rotation. Build each rotated lane when its new A or C is available.
+    // The two carries of the message addition enter the sum by XOR.
+    #[inline(never)]
+    fn half_g<const D_ROT: usize, const B_ROT: usize>(
+        a: &mut W,
+        b: &W,
+        c: &mut W,
+        d: &W,
+        msg: &W,
+        carries: &[[F128; CARRY_BITS_PER_ADD]; 3],
+        next_b: &mut W,
+        next_d: &mut W,
+    ) {
         let mut prefix = F128::ZERO;
-        std::array::from_fn(|i| {
-            let s = x[i] + y[i] + prefix;
+        for i in 0..WORD_BITS {
+            a[i] += (b[i] + msg[i]) + prefix;
+            next_d[(i + WORD_BITS - D_ROT) % WORD_BITS] = d[i] + a[i];
             if i < CARRY_BITS_PER_ADD {
-                prefix += v[carry_base + i];
+                prefix += carries[0][i] + carries[1][i];
             }
-            s
-        })
-    };
-    let xor_rot = |x: &W, y: &W, rotation: usize| -> W {
-        std::array::from_fn(|i| {
-            let s = (i + rotation) % WORD_BITS;
-            x[s] + y[s]
-        })
-    };
+        }
+        let mut prefix = F128::ZERO;
+        for i in 0..WORD_BITS {
+            c[i] += next_d[i] + prefix;
+            next_b[(i + WORD_BITS - B_ROT) % WORD_BITS] = b[i] + c[i];
+            if i < CARRY_BITS_PER_ADD {
+                prefix += carries[2][i];
+            }
+        }
+    }
 
     let cv: [W; 8] = std::array::from_fn(|w| leaf(v, cv_bit(w, 0)));
     let messages: [W; 16] = std::array::from_fn(|w| leaf(v, m_bit(w, 0)));
@@ -1643,29 +1657,34 @@ fn expand_root_fold_with(plan: &RootPlan, v: &mut [F128]) {
         leaf(v, BLEN_BASE),
         leaf(v, FLAGS_BASE),
     ];
+    let (a_lanes, rest) = state.split_at_mut(4);
+    let (b_lanes, rest) = rest.split_at_mut(4);
+    let (c_lanes, d_lanes) = rest.split_at_mut(4);
     for r in 0..N_ROUNDS {
         for g_in_round in 0..N_G_PER_ROUND {
             let g = r * N_G_PER_ROUND + g_in_round;
             let [la, lb, lc, ld] = G_LANES[g_in_round];
             let [mx_idx, my_idx] = PER_ROUND_MSG_IDX[r][g_in_round];
-            let (a, b, c, d) = (state[la], state[lb], state[lc], state[ld]);
-            let tmp_0 = add(v, &a, &b, g_add_carry_bit(g, ADD_TMP0, 0));
-            let a_1 = add(v, &tmp_0, &messages[mx_idx], g_add_carry_bit(g, ADD_A1, 0));
-            let d_1 = xor_rot(&d, &a_1, 16);
-            let c_1 = add(v, &c, &d_1, g_add_carry_bit(g, ADD_C1, 0));
-            let b_1 = xor_rot(&b, &c_1, 12);
-            let tmp_1 = add(v, &a_1, &b_1, g_add_carry_bit(g, ADD_TMP1, 0));
-            let a_2 = add(v, &tmp_1, &messages[my_idx], g_add_carry_bit(g, ADD_A2, 0));
-            let d_2 = xor_rot(&d_1, &a_2, 8);
-            let c_2 = add(v, &c_1, &d_2, g_add_carry_bit(g, ADD_C2, 0));
-            let b_new = xor_rot(&b_1, &c_2, 7);
+            let (a, b) = (&mut a_lanes[la], &mut b_lanes[lb - 4]);
+            let (c, d) = (&mut c_lanes[lc - 8], &mut d_lanes[ld - 12]);
+            let start = g_add_carry_bit(g, ADD_TMP0, 0);
+            // The circuit stores three adjacent carry words for each half G:
+            // TMP, A and C, in that order. Each word omits its carry-out bit.
+            let (carries, _) =
+                v[start..start + ADDS_PER_G * CARRY_BITS_PER_ADD].as_chunks::<CARRY_BITS_PER_ADD>();
+            let mut b1 = [F128::ZERO; WORD_BITS];
+            let mut d1 = [F128::ZERO; WORD_BITS];
+            half_g::<16, 12>(
+                a, b, c, d, &messages[mx_idx], carries[ADD_TMP0..=ADD_C1].try_into().unwrap(),
+                &mut b1, &mut d1,
+            );
+            half_g::<8, 7>(
+                a, &b1, c, &d1, &messages[my_idx], carries[ADD_TMP1..=ADD_C2].try_into().unwrap(),
+                b, d,
+            );
             let (b_base, d_base) = (g_lin_bit(g, LIN_B_NEW, 0), g_lin_bit(g, LIN_D_NEW, 0));
-            v[b_base..b_base + WORD_BITS].copy_from_slice(&b_new);
-            v[d_base..d_base + WORD_BITS].copy_from_slice(&d_2);
-            state[la] = a_2;
-            state[lb] = b_new;
-            state[lc] = c_2;
-            state[ld] = d_2;
+            v[b_base..b_base + WORD_BITS].copy_from_slice(b);
+            v[d_base..d_base + WORD_BITS].copy_from_slice(d);
         }
     }
     for w in 0..8 {
@@ -3246,15 +3265,15 @@ pub(crate) mod witgen_simd {
                     )
                 }
                 QuadInput::Seeded(inputs) => {
-                    let cv_v = std::array::from_fn(|w| vld1q_u32(inputs.cv[w].as_ptr()));
-                    let m = std::array::from_fn(|w| vld1q_u32(inputs.message[w].as_ptr()));
+                    let cv_v = std::array::from_fn(|w| vld1q_u32(inputs.cv()[w].as_ptr()));
+                    let m = std::array::from_fn(|w| vld1q_u32(inputs.message()[w].as_ptr()));
                     (
                         cv_v,
                         m,
-                        vld1q_u32(inputs.counter_lo.as_ptr()),
-                        vld1q_u32(inputs.counter_hi.as_ptr()),
-                        vld1q_u32(inputs.block_len.as_ptr()),
-                        vld1q_u32(inputs.flags.as_ptr()),
+                        vld1q_u32(inputs.counter_lo().as_ptr()),
+                        vdupq_n_u32(0),
+                        vdupq_n_u32(CompressionQuadSoa::BLOCK_LEN),
+                        vdupq_n_u32(CompressionQuadSoa::FLAGS),
                     )
                 }
             };
@@ -4090,21 +4109,21 @@ pub(crate) mod witgen_simd {
         z: *mut u32,
     ) {
         unsafe {
-            let cv_mem = inputs.cv.as_ptr().cast::<u32>();
-            let m_mem = inputs.message.as_ptr().cast::<u32>();
-            let tlo = vld1q_u32(inputs.counter_lo.as_ptr());
-            let thi = vld1q_u32(inputs.counter_hi.as_ptr());
-            let blen = vld1q_u32(inputs.block_len.as_ptr());
-            let flags = vld1q_u32(inputs.flags.as_ptr());
+            let cv_mem = inputs.cv().as_ptr().cast::<u32>();
+            let m_mem = inputs.message().as_ptr().cast::<u32>();
+            let tlo = vld1q_u32(inputs.counter_lo().as_ptr());
+            let thi = vdupq_n_u32(0);
+            let blen = vdupq_n_u32(CompressionQuadSoa::BLOCK_LEN);
+            let flags = vdupq_n_u32(CompressionQuadSoa::FLAGS);
             let mut state: [V4; 16] = [
-                vld1q_u32(inputs.cv[0].as_ptr()),
-                vld1q_u32(inputs.cv[1].as_ptr()),
-                vld1q_u32(inputs.cv[2].as_ptr()),
-                vld1q_u32(inputs.cv[3].as_ptr()),
-                vld1q_u32(inputs.cv[4].as_ptr()),
-                vld1q_u32(inputs.cv[5].as_ptr()),
-                vld1q_u32(inputs.cv[6].as_ptr()),
-                vld1q_u32(inputs.cv[7].as_ptr()),
+                vld1q_u32(inputs.cv()[0].as_ptr()),
+                vld1q_u32(inputs.cv()[1].as_ptr()),
+                vld1q_u32(inputs.cv()[2].as_ptr()),
+                vld1q_u32(inputs.cv()[3].as_ptr()),
+                vld1q_u32(inputs.cv()[4].as_ptr()),
+                vld1q_u32(inputs.cv()[5].as_ptr()),
+                vld1q_u32(inputs.cv()[6].as_ptr()),
+                vld1q_u32(inputs.cv()[7].as_ptr()),
                 vdupq_n_u32(BLAKE3_IV[0]),
                 vdupq_n_u32(BLAKE3_IV[1]),
                 vdupq_n_u32(BLAKE3_IV[2]),
@@ -4805,7 +4824,7 @@ pub(crate) mod witgen_simd {
             let mut local_words = core::mem::MaybeUninit::<[V4; 24]>::uninit();
             let seeded_words: Option<(*const u32, *const u32)> = match &inputs {
                 QuadInput::Seeded(q) => {
-                    Some((q.cv.as_ptr().cast::<u32>(), q.message.as_ptr().cast::<u32>()))
+                    Some((q.cv().as_ptr().cast::<u32>(), q.message().as_ptr().cast::<u32>()))
                 }
                 QuadInput::Blocks(_) => None,
             };
@@ -4869,15 +4888,15 @@ pub(crate) mod witgen_simd {
                     )
                 }
                 QuadInput::Seeded(inputs) => {
-                    let cv_v = std::array::from_fn(|w| vld1q_u32(inputs.cv[w].as_ptr()));
-                    let m = std::array::from_fn(|w| vld1q_u32(inputs.message[w].as_ptr()));
+                    let cv_v = std::array::from_fn(|w| vld1q_u32(inputs.cv()[w].as_ptr()));
+                    let m = std::array::from_fn(|w| vld1q_u32(inputs.message()[w].as_ptr()));
                     (
                         cv_v,
                         m,
-                        vld1q_u32(inputs.counter_lo.as_ptr()),
-                        vld1q_u32(inputs.counter_hi.as_ptr()),
-                        vld1q_u32(inputs.block_len.as_ptr()),
-                        vld1q_u32(inputs.flags.as_ptr()),
+                        vld1q_u32(inputs.counter_lo().as_ptr()),
+                        vdupq_n_u32(0),
+                        vdupq_n_u32(CompressionQuadSoa::BLOCK_LEN),
+                        vdupq_n_u32(CompressionQuadSoa::FLAGS),
                     )
                 }
             };
@@ -8359,10 +8378,7 @@ mod tests {
                 block_inputs[2][lane].1[0] ^= 2;
             }
             let blocks_before = block_inputs;
-            let seeded_before: [_; 3] = std::array::from_fn(|i| {
-                let s = &seeded[i];
-                (s.cv, s.message, s.counter_lo, s.counter_hi, s.block_len, s.flags)
-            });
+            let seeded_before = seeded.clone();
             let stale_a: Vec<u32> = (0..U32S).map(|_| rng.next_u32()).collect();
             let stale_b: Vec<u32> = (0..U32S).map(|_| rng.next_u32()).collect();
             for seeded_path in [true, false] {
@@ -8431,11 +8447,7 @@ mod tests {
                 checked += 3;
             }
             assert_eq!(block_inputs, blocks_before, "block inputs changed");
-            for i in 0..3 {
-                let s = &seeded[i];
-                assert_eq!((s.cv, s.message, s.counter_lo, s.counter_hi, s.block_len, s.flags),
-                    seeded_before[i], "seeded inputs changed");
-            }
+            assert_eq!(seeded, seeded_before, "seeded inputs changed");
         }
         assert_eq!(checked, 96 * 2 * 3);
     }
