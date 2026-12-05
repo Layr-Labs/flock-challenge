@@ -5,6 +5,7 @@ mod r2steal {
     const ENTRY: &str = "kernel void zc_r2_products_horner_cs(";
     const FLAG: &str = "    device atomic_uint* cs_flag     [[buffer(10)]],\n";
     const HEAD: &str = "    nib[lid] = nib_tab_dev[lid];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    const CONST_HEAD: &str = "    // R2CS_STEAL_HEAD\n";
     const LOOP: &str = "    for (uint step = 0u; step < (p.xpt & 0x7fffffffu); step++) {\n";
 
     /// The steal source (`super::super::ENV_NO_R2_STEAL`): `source` (the
@@ -29,25 +30,30 @@ mod r2steal {
             return None;
         }
         let kernel = &source[start..];
-        if [FLAG, HEAD, LOOP].iter().any(|t| kernel.matches(t).count() != 1) {
+        let use_const32 = source[..start].contains("#define R2CS_CONST32");
+        let head_marker = if use_const32 { CONST_HEAD } else { HEAD };
+        if [FLAG, head_marker, LOOP].iter().any(|t| kernel.matches(t).count() != 1) {
             return None;
         }
         let flag = start + kernel.find(FLAG)? + FLAG.len();
-        let head = start + kernel.find(HEAD)?;
+        let head = start + kernel.find(head_marker)?;
         let step = start + kernel.find(LOOP)? + LOOP.len();
-        if !(flag <= head && head + HEAD.len() <= step) {
+        if !(flag <= head && head + head_marker.len() <= step) {
             return None;
         }
         let mut out = String::with_capacity(source.len() + 512);
-        out.push_str(&source[..start]);
         out.push_str("#pragma METAL internals : enable\n");
-        out.push_str(&source[start..flag]);
+        out.push_str(&source[..flag]);
         out.push_str("    volatile coherent(system) device const uint* cs_cut [[buffer(11)]],\n");
         out.push_str(&source[flag..head]);
         out.push_str("    threadgroup uint cs_cut_tg;\n    if (lid == 0u) { cs_cut_tg = cs_cut[0]; }\n");
-        out.push_str(HEAD);
+        if use_const32 {
+            out.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+        } else {
+            out.push_str(HEAD);
+        }
         out.push_str("    if ((tgid >> 2) >= cs_cut_tg) { return; }\n");
-        out.push_str(&source[head + HEAD.len()..step]);
+        out.push_str(&source[head + head_marker.len()..step]);
         out.push_str("        if (step != 0u && (step & 3u) == 0u && simd_any((tgid >> 2) >= cs_cut[0])) { break; }\n");
         out.push_str(&source[step..]);
         Some(out)
@@ -89,13 +95,27 @@ mod r2steal {
                 }
             }
             let nib = words(256 * 4);
+            // Linear 8x256 byte table for R2CS_CONST32 steal test (tab8[b*256+0] == 0).
+            let basis = words(64 * 4);
+            let mut tab8 = vec![0u32; 8 * 256 * 4];
+            for b in 0..8usize {
+                for v in 1..256usize {
+                    let bit = v.trailing_zeros() as usize;
+                    let prev = v ^ (1 << bit);
+                    for w in 0..4 {
+                        tab8[(b * 256 + v) * 4 + w] =
+                            tab8[(b * 256 + prev) * 4 + w] ^ basis[(b * 8 + bit) * 4 + w];
+                    }
+                }
+            }
             let eq_lo = words(1024 * 4);
             let eq_hi = words(CHUNKS * 4);
             let base = zc_r2_msl_source(false).into_owned();
-            let variants = [
-                ("original", Some("1"), None),
-                ("lean", None, Some("1")),
-                ("lean b == 1", None, None),
+            let variants: [(&str, Option<&str>, Option<&str>, bool); 4] = [
+                ("original", Some("1"), None, false),
+                ("lean", None, Some("1"), false),
+                ("lean b == 1", None, None, false),
+                ("lean b == 1 const32", None, None, true),
             ];
             unsafe {
                 let pool = gpu.pool_push();
@@ -104,7 +124,9 @@ mod r2steal {
                     std::ptr::copy_nonoverlapping(v.as_ptr().cast::<u8>(), gpu.buffer_contents(buf), v.len() * 4);
                     buf
                 };
-                let ins = [upload(&a_in), upload(&b_in), upload(&eq_lo), upload(&eq_hi), upload(&nib)];
+                let nib_buf = upload(&nib);
+                let tab8_buf = upload(&tab8);
+                let ins = [upload(&a_in), upload(&b_in), upload(&eq_lo), upload(&eq_hi)];
                 // The head-compacted layout of the ranked walk.
                 let l: [u32; 8] = [1, 2568, 236, 16_448, 1920, 0, 0, 0];
                 let blocks = CHUNKS * LO / 128;
@@ -116,9 +138,10 @@ mod r2steal {
                 let parts = gpu.new_buffer(p_bytes).unwrap();
                 let flag = gpu.new_buffer(16).unwrap();
                 let cut = gpu.new_buffer(16).unwrap();
-                for (name, c1, c2) in variants {
+                for (name, c1, c2, const32) in variants {
                     let plain = format!(
-                        "{base}{}",
+                        "{base}{}{}",
+                        if const32 { "#define R2CS_CONST32 1\n" } else { "" },
                         r2cs_fast::source_for(ZC_R2_CS_MSL_SOURCE, c1.map(OsStr::new), c2.map(OsStr::new))
                     );
                     let steal = super::source(&plain).unwrap_or_else(|| panic!("{name}: steal source"));
@@ -130,6 +153,11 @@ mod r2steal {
                     ];
                     let width = gpu.pipeline_resources(psos[0]).1;
                     assert_eq!(width, gpu.pipeline_resources(psos[1]).1, "{name}: SIMD width");
+                    if const32 {
+                        assert!(gpu.pipeline_resources(psos[0]).0 <= 2048, "{name}: plain TG SRAM <= 2048");
+                        assert!(gpu.pipeline_resources(psos[1]).0 <= 2048, "{name}: steal TG SRAM <= 2048");
+                    }
+                    let tab_buf = if const32 { tab8_buf } else { nib_buf };
                     let params: [u32; 4] = [LO as u32, 16 | if width == 32 { 0x8000_0000 } else { 0 }, 127, 121];
                     // (pipeline, claim word) -> parts, anchors, deltas, flag.
                     let run = |pso: Id, word: u32| -> [Vec<u8>; 4] {
@@ -144,6 +172,7 @@ mod r2steal {
                         for (index, buffer) in ins.iter().enumerate() {
                             gpu.set_buffer(enc, *buffer, 0, index);
                         }
+                        gpu.set_buffer(enc, tab_buf, 0, 4);
                         gpu.set_buffer(enc, parts, 0, 5);
                         gpu.set_bytes(enc, core::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 16), 6);
                         gpu.set_buffer(enc, anchors, 0, 7);
@@ -175,7 +204,7 @@ mod r2steal {
                         gpu.release(pso);
                     }
                 }
-                for buffer in ins.into_iter().chain([anchors, deltas, parts, flag, cut]) {
+                for buffer in ins.into_iter().chain([nib_buf, tab8_buf, anchors, deltas, parts, flag, cut]) {
                     gpu.release(buffer);
                 }
                 gpu.pool_pop(pool);
