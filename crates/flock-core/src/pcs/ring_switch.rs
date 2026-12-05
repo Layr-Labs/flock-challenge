@@ -2978,6 +2978,44 @@ fn prepare_fold8_dual(generators: &[F128]) -> Vec<F128> {
     dual
 }
 
+/// Column of the scaled linear map in descending polynomial degree. Row j
+/// of the dual represents output bit j by the top bit of a field product.
+/// After scaling those rows, the transpose collects all output bits for each
+/// degree. The feedback corrections recover the images of the monomials.
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3", target_endian = "little"))]
+fn fold8_dual_column_reversed(dual: &[F128], scale: F128) -> [F128; 128] {
+    let mut scaled = [F128::ZERO; 128];
+    crate::field::f128_slice::scale_slice_into(&mut scaled, dual, scale);
+    let mut column = [F128::ZERO; 128];
+    // SAFETY: both arrays have 128 entries and the output stride is one.
+    unsafe { tensor_algebra_transpose_into_neon(&scaled, column.as_mut_ptr(), 1) };
+    fold8_top_bit_corrections(&mut column);
+    column
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_feature = "aes", target_feature = "sha3", target_endian = "little"))]
+#[test]
+fn dual_columns_match_every_ladder_degree() {
+    let mut state = 0xca94_52f8_074b_b143u64;
+    let mut word = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let generators: [F128; 128] = std::array::from_fn(|_| F128::new(word(), word()));
+    let table = build_fold_byte_table(&generators);
+    let dual = prepare_fold8_dual(&generators);
+    for scale in [F128::ZERO, F128::ONE, F128::new(0, 1 << 63), F128::new(word(), word())] {
+        let column = fold8_dual_column_reversed(&dual, scale);
+        let mut value = scale;
+        for actual in column.into_iter().rev() {
+            assert_eq!(actual, fold_one_slot(value, &table));
+            value = mul_by_x(value);
+        }
+    }
+}
+
 #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3", target_endian = "little"))]
 #[inline(never)]
 fn compose_fold8_dual(e_hi: F128, dual: &[F128], out: &mut [F128]) {
@@ -4290,38 +4328,27 @@ pub(crate) fn prove_batched_padded_with_owned_canonical_fold8<Ch: Challenger>(
                             use rayon::prelude::*;
                             let a_base = crate::epool::SyncPtr(a_state.as_mut_ptr());
                             let w_base = crate::epool::SyncPtr(w_state.as_mut_ptr());
-                            let (fold8, table) = (&fold8, &table);
+                            let fold8 = &fold8;
                             if super::ligerito::pcs_slice7_enabled() {
                                 // Balanced 3-way split inside the outer 2-opening par_iter (6 clean
                                 // ~14 us tasks total): overlaps `build_eq_split` behind `w_state`
                                 // halves (0..32 and 32..64, disjoint 512 B cache-line spans per row)
                                 // and eliminates nested par_iter contention across 10+ threads.
                                 let tail = &suffix[6..];
+                                #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3", target_endian = "little"))]
+                                let dual = prepare_fold8_dual(&scaled_eq_r_dprime);
+                                #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3", target_endian = "little")))]
+                                let table = &table;
                                 let run_w_half = |lo: usize, hi: usize| {
-                                    #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
-                                    if rs_dual_eor3_enabled()
-                                        && super::ligerito::pcs_slice3_enabled()
-                                        && n_packed % 2 == 0
-                                    {
-                                        let banks = table_bank_ptrs(table);
-                                        for d_low in lo..hi {
-                                            let mut bp = low_eq[d_low];
-                                            let mut bit = 0usize;
-                                            unsafe {
-                                                while bit < n_packed {
-                                                    let bp0 = bp;
-                                                    let bp1 = mul_by_x(bp0);
-                                                    let v0 = fold_one_slot_banks(bp0, &banks);
-                                                    let v1 = fold_one_slot_banks(bp1, &banks);
-                                                    w_base.ptr().add(bit * 64 + d_low).write(v0);
-                                                    w_base.ptr().add((bit + 1) * 64 + d_low).write(v1);
-                                                    bp = mul_by_x(bp1);
-                                                    bit += 2;
-                                                }
-                                            }
+                                    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3", target_endian = "little"))]
+                                    for d_low in lo..hi {
+                                        let column = fold8_dual_column_reversed(&dual, low_eq[d_low]);
+                                        for (bit, value) in column.into_iter().rev().enumerate() {
+                                            // SAFETY: each half owns disjoint columns of the 128 by 64 state.
+                                            unsafe { w_base.ptr().add(bit * 64 + d_low).write(value) };
                                         }
-                                        return;
                                     }
+                                    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3", target_endian = "little")))]
                                     for d_low in lo..hi {
                                         let mut basis_product = low_eq[d_low];
                                         unsafe {
@@ -4364,6 +4391,7 @@ pub(crate) fn prove_batched_padded_with_owned_canonical_fold8<Ch: Challenger>(
                                 );
                                 eq_split_early = Some(eq_built);
                             } else {
+                                let table = &table;
                                 rayon::join(
                                 || {
                                     (0..64usize).into_par_iter().with_min_len(8).for_each(|e| {
