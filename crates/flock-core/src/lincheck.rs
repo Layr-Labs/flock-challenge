@@ -712,13 +712,24 @@ pub(crate) fn build_eq_table_optimized_into(point: &[F128], out: &mut [F128]) {
             });
         return;
     }
-    out[0] = F128::ONE;
+    // Short factors can start directly with the four weights of their two
+    // low coordinates. With unit parent weight they share one product.
+    let first_level = if let [r, s, ..] = point && d <= 8 {
+        let both = *r * *s;
+        let r_only = *r + both;
+        let s_only = *s + both;
+        out[..4].copy_from_slice(&[F128::ONE + *r + s_only, r_only, s_only, both]);
+        2
+    } else {
+        out[0] = F128::ONE;
+        0
+    };
     // The two-lane PMULL kernel makes the smaller expansion levels too short
     // to amortize a Rayon fork/join. Production-geometry crossover sweeps put
     // the stable median minimum at 2^14 entries on ten performance cores.
     const PAR_THRESHOLD: usize = 1 << 14;
     const PAR_CHUNK: usize = 1 << 8;
-    for (j, &r_j) in point.iter().enumerate() {
+    for (j, &r_j) in point.iter().enumerate().skip(first_level) {
         let len = 1usize << j;
         let (lo, rest) = out.split_at_mut(len);
         let hi = &mut rest[..len];
