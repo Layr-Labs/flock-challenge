@@ -1156,6 +1156,22 @@ pub fn merkle_multi_proof_sorted(
     multi_proof_from_active(tree, num_leaves, sorted_unique_positions.to_vec())
 }
 
+/// Consume a sorted query vector after its final row lookup. Its allocation
+/// becomes the mutable frontier used to build the proof.
+pub(crate) fn merkle_multi_proof_sorted_owned(
+    tree: &[Hash],
+    num_leaves: usize,
+    positions: Vec<usize>,
+) -> Vec<Hash> {
+    assert!(num_leaves.is_power_of_two());
+    assert_eq!(tree.len(), 2 * num_leaves - 1);
+    if positions.is_empty() || num_leaves == 1 {
+        return Vec::new();
+    }
+    debug_assert!(positions.windows(2).all(|w| w[0] < w[1]));
+    multi_proof_from_active(tree, num_leaves, positions)
+}
+
 /// Kill switch for the frontier-capped multi-proof (`FLOCK_NO_MP_FRONTIER_CAP`,
 /// any value, keeps the record's `q · d` reservation and its second frontier
 /// buffer). Read once per process.
