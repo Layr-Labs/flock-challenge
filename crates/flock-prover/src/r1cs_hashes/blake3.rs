@@ -1606,12 +1606,12 @@ fn expand_root_fold_with(plan: &RootPlan, v: &mut [F128]) {
         std::array::from_fn(|i| if (value >> i) & 1 == 1 { one } else { F128::ZERO })
     };
     // sum[i] = x[i] + y[i] + carry[0] + ... + carry[i-1]  (as in `ReverseTranspose`).
-    let add = |v: &[F128], x: &W, y: &W, carry_base: usize| -> W {
+    let add = |x: &W, y: &W, carry: &[F128; CARRY_BITS_PER_ADD]| -> W {
         let mut prefix = F128::ZERO;
         std::array::from_fn(|i| {
             let s = x[i] + y[i] + prefix;
             if i < CARRY_BITS_PER_ADD {
-                prefix += v[carry_base + i];
+                prefix += carry[i];
             }
             s
         })
@@ -1623,8 +1623,11 @@ fn expand_root_fold_with(plan: &RootPlan, v: &mut [F128]) {
         })
     };
 
-    let cv: [W; 8] = std::array::from_fn(|w| leaf(v, cv_bit(w, 0)));
-    let messages: [W; 16] = std::array::from_fn(|w| leaf(v, m_bit(w, 0)));
+    // Borrow the input words in place. G outputs occupy a disjoint region.
+    let (header, tail) = v.split_at_mut(GS_BASE);
+    let (groups, high_output) = tail.split_at_mut(OUT_HI_BASE - GS_BASE);
+    let cv = header[CV_BASE..OUT_LO_BASE].as_chunks::<WORD_BITS>().0;
+    let messages = header[M_BASE..T_LO_BASE].as_chunks::<WORD_BITS>().0;
     let mut state: [W; 16] = [
         cv[0],
         cv[1],
@@ -1638,41 +1641,45 @@ fn expand_root_fold_with(plan: &RootPlan, v: &mut [F128]) {
         constant(BLAKE3_IV[1]),
         constant(BLAKE3_IV[2]),
         constant(BLAKE3_IV[3]),
-        leaf(v, T_LO_BASE),
-        leaf(v, T_HI_BASE),
-        leaf(v, BLEN_BASE),
-        leaf(v, FLAGS_BASE),
+        leaf(header, T_LO_BASE),
+        leaf(header, T_HI_BASE),
+        leaf(header, BLEN_BASE),
+        leaf(header, FLAGS_BASE),
     ];
     for r in 0..N_ROUNDS {
         for g_in_round in 0..N_G_PER_ROUND {
             let g = r * N_G_PER_ROUND + g_in_round;
+            let row = &mut groups[g * G_STRIDE..(g + 1) * G_STRIDE];
+            let (carry_words, linear_words) = row.split_at_mut(ADDS_PER_G * CARRY_BITS_PER_ADD);
+            let carries = carry_words.as_chunks::<CARRY_BITS_PER_ADD>().0;
+            let linear = linear_words.as_chunks_mut::<WORD_BITS>().0;
             let [la, lb, lc, ld] = G_LANES[g_in_round];
             let [mx_idx, my_idx] = PER_ROUND_MSG_IDX[r][g_in_round];
             let (a, b, c, d) = (state[la], state[lb], state[lc], state[ld]);
-            let tmp_0 = add(v, &a, &b, g_add_carry_bit(g, ADD_TMP0, 0));
-            let a_1 = add(v, &tmp_0, &messages[mx_idx], g_add_carry_bit(g, ADD_A1, 0));
+            let tmp_0 = add(&a, &b, &carries[ADD_TMP0]);
+            let a_1 = add(&tmp_0, &messages[mx_idx], &carries[ADD_A1]);
             let d_1 = xor_rot(&d, &a_1, 16);
-            let c_1 = add(v, &c, &d_1, g_add_carry_bit(g, ADD_C1, 0));
+            let c_1 = add(&c, &d_1, &carries[ADD_C1]);
             let b_1 = xor_rot(&b, &c_1, 12);
-            let tmp_1 = add(v, &a_1, &b_1, g_add_carry_bit(g, ADD_TMP1, 0));
-            let a_2 = add(v, &tmp_1, &messages[my_idx], g_add_carry_bit(g, ADD_A2, 0));
+            let tmp_1 = add(&a_1, &b_1, &carries[ADD_TMP1]);
+            let a_2 = add(&tmp_1, &messages[my_idx], &carries[ADD_A2]);
             let d_2 = xor_rot(&d_1, &a_2, 8);
-            let c_2 = add(v, &c_1, &d_2, g_add_carry_bit(g, ADD_C2, 0));
+            let c_2 = add(&c_1, &d_2, &carries[ADD_C2]);
             let b_new = xor_rot(&b_1, &c_2, 7);
-            let (b_base, d_base) = (g_lin_bit(g, LIN_B_NEW, 0), g_lin_bit(g, LIN_D_NEW, 0));
-            v[b_base..b_base + WORD_BITS].copy_from_slice(&b_new);
-            v[d_base..d_base + WORD_BITS].copy_from_slice(&d_2);
+            linear[LIN_B_NEW] = b_new;
+            linear[LIN_D_NEW] = d_2;
             state[la] = a_2;
             state[lb] = b_new;
             state[lc] = c_2;
             state[ld] = d_2;
         }
     }
+    let (cv_words, low_output) = header.split_at_mut(OUT_LO_BASE);
     for w in 0..8 {
-        let (lo_base, hi_base) = (out_lo_bit(w, 0), out_hi_bit(w, 0));
+        let base = w * WORD_BITS;
         for i in 0..WORD_BITS {
-            v[lo_base + i] = state[w][i] + state[w + 8][i];
-            v[hi_base + i] = state[w + 8][i] + cv[w][i];
+            low_output[base + i] = state[w][i] + state[w + 8][i];
+            high_output[base + i] = state[w + 8][i] + cv_words[CV_BASE + base + i];
         }
     }
 }
