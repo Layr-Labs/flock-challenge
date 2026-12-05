@@ -1210,7 +1210,7 @@ fn round2_ab_rebuild_geometry(total_bytes: usize) -> Option<(usize, usize, usize
     if hi_size * chunk_bytes != total_bytes {
         return None;
     }
-    let cap = hi_size * crate::gpu_commit::ZC_R2_CS_SHARE_CEIL_PCT / 100;
+    let cap = hi_size * crate::gpu_commit::zc_r2_cs_ceil_pct() / 100;
     (cap > 0 && cap < hi_size).then_some((cap, hi_size, chunk_bytes))
 }
 

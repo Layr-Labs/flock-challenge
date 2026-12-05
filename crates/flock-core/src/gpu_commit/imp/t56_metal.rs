@@ -770,6 +770,14 @@ impl ZcT56Loop {
     /// the steal boundary and the buffer is parked until [`zc_t56_retire`].
     /// `taken` = leading chunks left to the GPU, for the trace.
     pub(crate) fn finish(self, taken: usize, hi_size: usize) {
+        // Diagnostic: the buffer's GPU end when it completed (0 when the CPU
+        // folded every chunk before the GPU signalled).
+        if self.chunks > 0 && self.done() && !self.failed() {
+            let _ = unsafe { self.gpu.wait_cb(self.cb) };
+            crate::tmark::diag::t56_end(unsafe { cb_gpu_interval(self.gpu, self.cb) }.1);
+        } else {
+            crate::tmark::diag::t56_end(0.0);
+        }
         self.set_cut(0);
         if self.failed() {
             // As the record's join on a failed buffer: the arm is off for

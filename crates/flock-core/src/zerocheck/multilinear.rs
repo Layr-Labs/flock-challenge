@@ -5569,6 +5569,7 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
                     let Some(ref job) = job else {
                         return;
                     };
+                    crate::tmark::diag::t56_drain();
                     loop {
                         let x_hi = {
                             let mut g = claims.lock().unwrap_or_else(|e| e.into_inner());

@@ -3028,6 +3028,7 @@ fn commit_with_round1_ab_precompute(
             // from this arm's measured wall (an Instant read is free; the
             // store is one relaxed atomic per prove).
             flock_core::tmark::mark("ab arm end");
+            flock_core::tmark::diag::ab_end();
             flock_core::gpu_commit::note_ab_arm_running(false);
             flock_core::gpu_commit::note_precompute_branch_wall_ms(wall_ms);
             if flock_core::phase_timing_env_on() {

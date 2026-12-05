@@ -976,6 +976,17 @@ pub const ENV_NO_ZC_R2_CS_SHARE: &str = "FLOCK_NO_ZC_R2_CS_SHARE";
 /// ranked machine; the gain at the ceiling is 123 CPU chunks, about 0.8 ms.
 pub(crate) const ZC_R2_CS_SHARE_CEIL_PCT: usize = 43;
 
+/// The R2-CS share ceiling this process uses (diagnostic: the trial's arm,
+/// else [`ZC_R2_CS_SHARE_CEIL_PCT`]). Read once per process; every use of the
+/// ceiling goes through it, so the offer, the anchors view, the A/B rebuild
+/// prefix and the measured share's clamp always agree.
+pub(crate) fn zc_r2_cs_ceil_pct() -> usize {
+    static PCT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        crate::tmark::diag::r2_ceil_pct().unwrap_or(ZC_R2_CS_SHARE_CEIL_PCT)
+    });
+    *PCT
+}
+
 /// Measured prices below this are taken as bad samples: a wall this small
 /// means the oracle dispatch did not run or its timestamps are broken.
 pub(crate) const ZC_R2_CS_PRICE_FLOOR: f64 = 0.15;
@@ -1005,7 +1016,7 @@ pub const ENV_NO_R2_OFFER_CEIL: &str = "FLOCK_NO_R2_OFFER_CEIL";
 /// the anchors view ([`zc_r2_cs_view_chunks`]); a unit test holds both.
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn zc_r2_offer_ceil_chunks(hi: usize) -> usize {
-    hi * ZC_R2_CS_SHARE_CEIL_PCT / 100
+    hi * zc_r2_cs_ceil_pct() / 100
 }
 
 pub(crate) fn zc_r2_offer_ceil_enabled() -> bool {
@@ -1024,7 +1035,7 @@ pub(crate) fn zc_r2_cs_measured_share_enabled() -> bool {
 /// measured share's ceiling (0 when the item is off: the K share's prefix
 /// covers the record's cap).
 pub(crate) fn zc_r2_cs_view_chunks(hi: usize) -> usize {
-    if zc_r2_cs_measured_share_enabled() { (hi * ZC_R2_CS_SHARE_CEIL_PCT).div_ceil(100) } else { 0 }
+    if zc_r2_cs_measured_share_enabled() { (hi * zc_r2_cs_ceil_pct()).div_ceil(100) } else { 0 }
 }
 
 pub(crate) fn zc_r2_cs_enabled() -> bool {
@@ -1327,6 +1338,9 @@ pub(crate) fn gpu_zc_t56_cap() -> usize {
     static CAP: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
         if std::env::var_os(ENV_NO_ZC_T56_GPU).is_some() {
             return 0;
+        }
+        if let Some(cap) = crate::tmark::diag::t56_cap() {
+            return cap;
         }
         match std::env::var_os(ENV_ZC_T56_GPU_CHUNKS) {
             None => ZC_T56_GPU_DEFAULT_CHUNKS,
@@ -18504,6 +18518,7 @@ kernel void blake3_pow_seg_tail(
         }
 
         crate::tmark::mark("root ready");
+        crate::tmark::diag::root_ready();
         let total_nodes = 2 * stream.n_leaves - 1;
         let codeword_len = params.codeword_len_f128();
         let tree = unsafe {
@@ -21024,6 +21039,13 @@ kernel void zc_eq_rows(
             };
             if wait.is_ok() {
                 Gpu::recycle_done(sig);
+                if self.arm == FoldArm::Lincheck && crate::tmark::diag::wants_lc() {
+                    // Diagnostic: the lincheck prefix's own GPU end.
+                    unsafe {
+                        let _ = gpu.wait_cb(cb);
+                        crate::tmark::diag::lc_gpu_end(cb_gpu_interval(gpu, cb).1);
+                    }
+                }
             }
             let gpu_ms = unsafe { zc_fold_gpu_wall_ms(gpu, cb) };
             let wall_ms = self.submitted.elapsed().as_secs_f64() * 1e3;
@@ -21497,6 +21519,9 @@ kernel void zc_eq_rows(
         static BIAS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
             if std::env::var("FLOCK_NO_LC_GATE_BIAS").is_ok_and(|v| v == "1") {
                 return 0;
+            }
+            if let Some(b) = crate::tmark::diag::lc_bias() {
+                return b;
             }
             std::env::var("FLOCK_LC_GATE_BIAS").ok().and_then(|v| v.parse().ok()).unwrap_or(2)
         });
@@ -25890,6 +25915,7 @@ kernel void zc_r2_horner_oracle(
         /// prefix down), with the claim word lowered to it; `None` once the
         /// signal has been seen or the whole prefix is taken.
         pub(crate) fn claim(&self) -> Option<usize> {
+            crate::tmark::diag::r2_drain();
             let mut g = self.claims.lock().unwrap_or_else(|e| e.into_inner());
             if g.stop || g.next == 0 {
                 return None;
@@ -26855,7 +26881,7 @@ kernel void zc_r2_horner_oracle(
         // whose own measurement never moves it can exercise the longer
         // prefix. Other builds have no such path.
         if on && let Some(n) = option_env!("FLOCK_ZC_R2_CS_TEST_SHARE").and_then(|v| v.parse::<usize>().ok()) {
-            return n.clamp(hi_size / 8, hi_size * super::ZC_R2_CS_SHARE_CEIL_PCT / 100);
+            return n.clamp(hi_size / 8, hi_size * super::zc_r2_cs_ceil_pct() / 100);
         }
         if !on || record != cap || cap == 0 || !(p.is_finite() && m.is_finite()) || m <= 0.0 {
             return record;
@@ -26868,7 +26894,7 @@ kernel void zc_r2_horner_oracle(
         if !(rho.is_finite()) || rho <= 0.0 {
             return record;
         }
-        let ceil = hi_size * super::ZC_R2_CS_SHARE_CEIL_PCT / 100;
+        let ceil = hi_size * super::zc_r2_cs_ceil_pct() / 100;
         ((hi_size as f64 / (1.0 + rho)).floor() as usize).clamp(record, ceil.max(record))
     }
 
@@ -26880,7 +26906,7 @@ kernel void zc_r2_horner_oracle(
     /// The largest prefix R2-CS is ever handed (the share clamp's ceiling).
     fn zc_r2_cs_max_share(hi_size: usize) -> usize {
         if super::zc_r2_cs_measured_share_enabled() {
-            hi_size * super::ZC_R2_CS_SHARE_CEIL_PCT / 100
+            hi_size * super::zc_r2_cs_ceil_pct() / 100
         } else {
             zc_r2_cs_record_max_share(hi_size)
         }
@@ -26992,6 +27018,12 @@ kernel void zc_r2_horner_oracle(
                 }
             } else if gpu.spin_wait_cb(job.cb, 2.0).is_err() {
                 return poison(job.cb);
+            }
+            if !job.calibration && job.steal.is_some() && crate::tmark::diag::wants_r2() {
+                // Diagnostic: the buffer's own end time needs its completed
+                // status, which the signal does not wait for.
+                let _ = gpu.wait_cb(job.cb);
+                crate::tmark::diag::r2_end(cb_gpu_interval(gpu, job.cb).1);
             }
             let first_wall = match job.steal.as_ref() {
                 Some(s) if seen => s.t_seen.lock().map_or(None, |t| *t).unwrap_or(0.0),

@@ -1166,6 +1166,7 @@ fn partial_fold_packed_z_best_gpu_split(
             eq_outer,
             claim_lo,
         );
+        crate::tmark::diag::lc_cpu_end();
         let mut suffix_ms = t_suffix.elapsed().as_secs_f64() * 1e3;
         if crate::gpu_commit::lincheck_fold_tune_take_replays() {
             for _ in 0..2 {
