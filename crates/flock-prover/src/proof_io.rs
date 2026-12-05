@@ -817,14 +817,29 @@ impl<'a> GatherBundle<'a> {
     /// userspace counterpart of [`Self::write_all_to`] for a destination whose
     /// front is already memory (a mapped publish file).
     pub(crate) fn copy_split(&self, head: &mut [u8], tail: &mut Vec<u8>) {
-        let mut at = 0;
-        for part in self.parts() {
-            let n = part.len().min(head.len() - at);
-            head[at..at + n].copy_from_slice(&part[..n]);
-            at += n;
-            tail.extend_from_slice(&part[n..]);
+        let mut parts = self.parts();
+        let mut remaining = head;
+        while !remaining.is_empty() {
+            let part = parts.next().expect("gather shorter than its head");
+            if part.len() > remaining.len() {
+                let (front, back) = part.split_at(remaining.len());
+                remaining.copy_from_slice(front);
+                tail.extend_from_slice(back);
+                break;
+            }
+            let (dst, rest) = remaining.split_at_mut(part.len());
+            // A length word alternates with nearly every row payload. Give
+            // these fixed-width copies a statically sized destination.
+            if let Ok(word) = <&[u8; 8]>::try_from(part) {
+                dst[..8].copy_from_slice(word);
+            } else {
+                dst.copy_from_slice(part);
+            }
+            remaining = rest;
         }
-        assert_eq!(at, head.len(), "gather shorter than its head");
+        for part in parts {
+            tail.extend_from_slice(part);
+        }
     }
 
     /// Write every byte to `w` with vectored writes (at most 1024 slices per
