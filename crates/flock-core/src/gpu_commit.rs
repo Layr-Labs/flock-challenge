@@ -14017,6 +14017,7 @@ kernel void blake3_pow_seg_tail(
                 _ => 0,
             }
         };
+        crate::tmark::diag::hybrid(hybrid_cpu_sixteenths());
         // Dead-lane zeros the bands may skip: only for the early prefix's
         // split, and only once this process's winner verification admitted
         // the skip (`GPU_DEAD_STORE_ADMITTED`).
@@ -18504,6 +18505,8 @@ kernel void blake3_pow_seg_tail(
         }
 
         crate::tmark::mark("root ready");
+        crate::tmark::diag::root_ready();
+        crate::tmark::diag::hybrid_if_unset(hybrid_cpu_sixteenths());
         let total_nodes = 2 * stream.n_leaves - 1;
         let codeword_len = params.codeword_len_f128();
         let tree = unsafe {
@@ -29087,6 +29090,14 @@ kernel void zc_ab_finish(
                 gpu.join_cb_sig(job.cb, job.sig.as_ref(), 2.0)
             };
             if ok.is_ok() {
+                if !job.calibration && crate::tmark::diag::wants_k_gpu() {
+                    // Diagnostic (KGpu arm only): the buffer's own GPU times
+                    // need its completed status, which the signal join does
+                    // not wait for.
+                    let _ = gpu.wait_cb(job.cb);
+                    let (gs, ge) = cb_gpu_interval(gpu, job.cb);
+                    crate::tmark::diag::k_gpu(gs, ge);
+                }
                 Gpu::recycle_done(job.sig);
             }
             let wait_ms = waited.elapsed().as_secs_f64() * 1e3;

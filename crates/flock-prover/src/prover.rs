@@ -3524,6 +3524,7 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
 
     flock_core::gpu_commit::lc_gpu_wake_arm(false);
     flock_core::tmark::mark("zc end");
+    flock_core::tmark::diag::zc_end();
     let cpu_lc0 = phase_timing.then(process_cpu_ms);
     let t_lc = std::time::Instant::now();
     let x_ab = r1cs.x_ab_from_mlv(zc_claim.z, &zc_claim.mlv_challenges);
