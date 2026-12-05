@@ -13998,6 +13998,7 @@ pub fn recursive_prover_with_basis<Ch: Challenger>(
         target,
         l0_codeword,
         l0_tree,
+        0,
         None,
         None,
         None,
@@ -14028,6 +14029,33 @@ pub fn recursive_prover_with_basis_precomputed_round0<Ch: Challenger>(
     round1_lookahead: Option<[F128; 6]>,
     challenger: &mut Ch,
 ) -> LigeritoProof {
+    recursive_prover_with_basis_precomputed_round0_lazy(
+        config,
+        packed_witness,
+        b_initial,
+        target,
+        l0_codeword,
+        l0_tree,
+        0,
+        round0_uv,
+        round1_lookahead,
+        challenger,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recursive_prover_with_basis_precomputed_round0_lazy<Ch: Challenger>(
+    config: &ProverConfig,
+    packed_witness: Vec<F128>,
+    b_initial: Vec<F128>,
+    target: F128,
+    l0_codeword: &[F128],
+    l0_tree: &[Hash],
+    l0_lazy_prefix_leaves: usize,
+    round0_uv: (F128, F128),
+    round1_lookahead: Option<[F128; 6]>,
+    challenger: &mut Ch,
+) -> LigeritoProof {
     recursive_prover_with_basis_impl(
         config,
         packed_witness,
@@ -14035,6 +14063,7 @@ pub fn recursive_prover_with_basis_precomputed_round0<Ch: Challenger>(
         target,
         l0_codeword,
         l0_tree,
+        l0_lazy_prefix_leaves,
         Some(SumcheckMessage {
             u_0: round0_uv.0,
             u_2: round0_uv.1,
@@ -14062,6 +14091,7 @@ pub(crate) fn recursive_prover_with_basis_direct_ab_fold2<Ch: Challenger>(
     target: F128,
     l0_codeword: &[F128],
     l0_tree: &[Hash],
+    l0_lazy_prefix_leaves: usize,
     round0_uv: (F128, F128),
     round1_lookahead: [F128; 6],
     challenger: &mut Ch,
@@ -14073,6 +14103,7 @@ pub(crate) fn recursive_prover_with_basis_direct_ab_fold2<Ch: Challenger>(
         target,
         l0_codeword,
         l0_tree,
+        l0_lazy_prefix_leaves,
         Some(SumcheckMessage {
             u_0: round0_uv.0,
             u_2: round0_uv.1,
@@ -14101,6 +14132,7 @@ pub(crate) fn recursive_prover_with_basis_direct_fold4<Ch: Challenger>(
     target: F128,
     l0_codeword: &[F128],
     l0_tree: &[Hash],
+    l0_lazy_prefix_leaves: usize,
     round0_uv: (F128, F128),
     round1_lookahead: [F128; 6],
     round2_lookahead: super::Fold4Lookahead2,
@@ -14118,6 +14150,7 @@ pub(crate) fn recursive_prover_with_basis_direct_fold4<Ch: Challenger>(
         target,
         l0_codeword,
         l0_tree,
+        l0_lazy_prefix_leaves,
         Some(SumcheckMessage {
             u_0: round0_uv.0,
             u_2: round0_uv.1,
@@ -14147,6 +14180,7 @@ pub(crate) fn recursive_prover_with_basis_direct_fold8<Ch: Challenger>(
     target: F128,
     l0_codeword: &[F128],
     l0_tree: &[Hash],
+    l0_lazy_prefix_leaves: usize,
     round0_uv: (F128, F128),
     challenger: &mut Ch,
 ) -> LigeritoProof {
@@ -14161,6 +14195,7 @@ pub(crate) fn recursive_prover_with_basis_direct_fold8<Ch: Challenger>(
         target,
         l0_codeword,
         l0_tree,
+        l0_lazy_prefix_leaves,
         Some(SumcheckMessage {
             u_0: round0_uv.0,
             u_2: round0_uv.1,
@@ -14258,6 +14293,78 @@ impl ReadyOrPendingProof<'_> {
     }
 }
 
+fn open_l0_rows_maybe_lazy(
+    l0_codeword: &[F128],
+    l0_log_d: usize,
+    l0_num_interleaved: usize,
+    l0_lazy_prefix_leaves: usize,
+    queries: &[usize],
+    parallel: bool,
+) -> Vec<Vec<F128>> {
+    if l0_lazy_prefix_leaves == 0 {
+        if parallel {
+            use rayon::prelude::*;
+            return queries
+                .par_iter()
+                .map(|&q| {
+                    let start = q * l0_num_interleaved;
+                    l0_codeword[start..start + l0_num_interleaved].to_vec()
+                })
+                .collect();
+        }
+        return queries
+            .iter()
+            .map(|&q| {
+                let start = q * l0_num_interleaved;
+                l0_codeword[start..start + l0_num_interleaved].to_vec()
+            })
+            .collect();
+    }
+    let ntt = AdditiveNttF128::standard(l0_log_d);
+    let mut lazy_tiles: Vec<usize> = queries
+        .iter()
+        .copied()
+        .filter(|&q| q < l0_lazy_prefix_leaves)
+        .map(|q| q & !15)
+        .collect();
+    lazy_tiles.sort_unstable();
+    lazy_tiles.dedup();
+    let tile_len = 16 * l0_num_interleaved;
+    let materialize = |&tile_base: &usize| -> Vec<F128> {
+        let start = tile_base * l0_num_interleaved;
+        let mut buf = l0_codeword[start..start + tile_len].to_vec();
+        ntt.forward_transform_interleaved_last4_tile(
+            &mut buf,
+            l0_log_d,
+            l0_num_interleaved,
+            tile_base,
+        );
+        buf
+    };
+    let tiles: Vec<Vec<F128>> = if parallel && lazy_tiles.len() >= 16 {
+        use rayon::prelude::*;
+        lazy_tiles.par_iter().map(materialize).collect()
+    } else {
+        lazy_tiles.iter().map(materialize).collect()
+    };
+    queries
+        .iter()
+        .map(|&q| {
+            if q < l0_lazy_prefix_leaves {
+                let tile_base = q & !15;
+                let idx = lazy_tiles
+                    .binary_search(&tile_base)
+                    .expect("queried lazy tile materialized");
+                let row_off = (q - tile_base) * l0_num_interleaved;
+                tiles[idx][row_off..row_off + l0_num_interleaved].to_vec()
+            } else {
+                let start = q * l0_num_interleaved;
+                l0_codeword[start..start + l0_num_interleaved].to_vec()
+            }
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn recursive_prover_with_basis_impl<Ch: Challenger>(
     config: &ProverConfig,
@@ -14266,6 +14373,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     target: F128,
     l0_codeword: &[F128],
     l0_tree: &[Hash],
+    l0_lazy_prefix_leaves: usize,
     first_msg: Option<SumcheckMessage>,
     round1_lookahead: Option<[F128; 6]>,
     round2_lookahead: Option<super::Fold4Lookahead2>,
@@ -14705,12 +14813,27 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     let num_queries_0 = config.queries[0];
     let queries_0 = sample_distinct_queries(challenger, l0_block_len, num_queries_0);
     let alpha_0 = challenger.sample_f128_vec(ceil_log2(num_queries_0));
+    let l0_log_d = n1 + log_inv_rate_0;
+    debug_assert!(
+        l0_lazy_prefix_leaves == 0
+            || (l0_log_d >= 4
+                && l0_lazy_prefix_leaves <= l0_block_len
+                && l0_lazy_prefix_leaves.is_multiple_of(16))
+    );
     let use_c2 = lig_c2_enabled(use_lazy_l1_ood);
     let open_l0 = || {
-        use rayon::prelude::*;
         rayon::join(
             || merkle_multi_proof_for(l0_tree, l0_block_len, &queries_0),
-            || queries_0.par_iter().map(|&q| l0_row(q).to_vec()).collect::<Vec<Vec<F128>>>(),
+            || {
+                open_l0_rows_maybe_lazy(
+                    l0_codeword,
+                    l0_log_d,
+                    l0_num_interleaved,
+                    l0_lazy_prefix_leaves,
+                    &queries_0,
+                    true,
+                )
+            },
         )
     };
     let _t = std::time::Instant::now();
@@ -14733,14 +14856,15 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                 let tree = unsafe { core::slice::from_raw_parts(tree_ptr as *const Hash, tree_len) };
                 merkle_multi_proof_for(tree, l0_block_len, &q_bg)
             });
-            let (dual, enforced, opened_rows) = c2::Dual::new_sync_with_opened_rows(
+            let (dual, enforced, opened_rows) = c2::Dual::new_sync_with_opened_rows_lazy(
                 l0_depth,
-                n1 + log_inv_rate_0,
+                l0_log_d,
                 log_inv_rate_0,
                 &r_lane_fold,
                 &queries_0,
                 &alpha_0,
                 l0_row,
+                l0_lazy_prefix_leaves,
             );
             (
                 ReadyOrPendingProof::PendingMerkle {
@@ -14762,39 +14886,42 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                 let tree = unsafe { core::slice::from_raw_parts(tree_ptr as *const Hash, tree_len) };
                 let cw = unsafe { core::slice::from_raw_parts(cw_ptr as *const F128, cw_len) };
                 let merkle_proof = merkle_multi_proof_for(tree, l0_block_len, &q_bg);
-                let opened_rows = q_bg
-                    .iter()
-                    .map(|&q| {
-                        let start = q * l0_num_interleaved;
-                        cw[start..start + l0_num_interleaved].to_vec()
-                    })
-                    .collect();
+                let opened_rows = open_l0_rows_maybe_lazy(
+                    cw,
+                    l0_log_d,
+                    l0_num_interleaved,
+                    l0_lazy_prefix_leaves,
+                    &q_bg,
+                    false,
+                );
                 RecursiveProof {
                     opened_rows,
                     merkle_proof,
                 }
             });
-            let dual = c2::Dual::new_sync(
+            let dual = c2::Dual::new_sync_lazy(
                 l0_depth,
-                n1 + log_inv_rate_0,
+                l0_log_d,
                 log_inv_rate_0,
                 &r_lane_fold,
                 &queries_0,
                 &alpha_0,
                 l0_row,
+                l0_lazy_prefix_leaves,
             );
             (ReadyOrPendingProof::Pending(pending), Some(dual), None)
         } else if c2::w6_c2_open_enabled() {
             let ((dual, enforced, opened_rows), merkle_proof) = rayon::join(
                 || {
-                    c2::Dual::new_sync_with_opened_rows(
+                    c2::Dual::new_sync_with_opened_rows_lazy(
                         l0_depth,
-                        n1 + log_inv_rate_0,
+                        l0_log_d,
                         log_inv_rate_0,
                         &r_lane_fold,
                         &queries_0,
                         &alpha_0,
                         l0_row,
+                        l0_lazy_prefix_leaves,
                     )
                 },
                 || merkle_multi_proof_for(l0_tree, l0_block_len, &queries_0),
@@ -14810,14 +14937,15 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         } else {
             let (dual, (merkle_proof, opened_rows)) = rayon::join(
                 || {
-                    c2::Dual::new_sync(
+                    c2::Dual::new_sync_lazy(
                         l0_depth,
-                        n1 + log_inv_rate_0,
+                        l0_log_d,
                         log_inv_rate_0,
                         &r_lane_fold,
                         &queries_0,
                         &alpha_0,
                         l0_row,
+                        l0_lazy_prefix_leaves,
                     )
                 },
                 open_l0,

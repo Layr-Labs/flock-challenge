@@ -1608,6 +1608,29 @@ impl Dual {
         alpha: &[F128],
         row: impl Fn(usize) -> &'a [F128] + Sync,
     ) -> (Self, F128) {
+        Self::new_sync_lazy(
+            depth,
+            log_d,
+            log_inv_rate,
+            lane_challenges,
+            queries,
+            alpha,
+            row,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_sync_lazy<'a>(
+        depth: usize,
+        log_d: usize,
+        log_inv_rate: usize,
+        lane_challenges: &[F128],
+        queries: &[usize],
+        alpha: &[F128],
+        row: impl Fn(usize) -> &'a [F128] + Sync,
+        lazy_prefix_leaves: usize,
+    ) -> (Self, F128) {
         let (dual, enforced, _) = Self::new_sync_inner(
             depth,
             log_d,
@@ -1617,11 +1640,13 @@ impl Dual {
             alpha,
             row,
             false,
+            lazy_prefix_leaves,
         );
         (dual, enforced)
     }
 
-    pub(super) fn new_sync_with_opened_rows<'a>(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_sync_with_opened_rows_lazy<'a>(
         depth: usize,
         log_d: usize,
         log_inv_rate: usize,
@@ -1629,6 +1654,7 @@ impl Dual {
         queries: &[usize],
         alpha: &[F128],
         row: impl Fn(usize) -> &'a [F128] + Sync,
+        lazy_prefix_leaves: usize,
     ) -> (Self, F128, Vec<Vec<F128>>) {
         Self::new_sync_inner(
             depth,
@@ -1639,6 +1665,7 @@ impl Dual {
             alpha,
             row,
             true,
+            lazy_prefix_leaves,
         )
     }
 
@@ -1652,14 +1679,22 @@ impl Dual {
         alpha: &[F128],
         row: impl Fn(usize) -> &'a [F128] + Sync,
         capture_rows: bool,
+        lazy_prefix_leaves: usize,
     ) -> (Self, F128, Vec<Vec<F128>>) {
         assert!((2..=3).contains(&depth));
         assert!(log_inv_rate + depth < log_d);
         assert!(queries.iter().all(|&q| q < 1usize << log_d));
+        debug_assert!(
+            lazy_prefix_leaves == 0
+                || (log_d >= 4
+                    && lazy_prefix_leaves <= (1usize << log_d)
+                    && lazy_prefix_leaves.is_multiple_of(16))
+        );
         let cache_len = 1usize << (depth + 1);
         let mask = cache_len - 1;
         let inv_layers = depth + 1;
         let lane_weights = build_eq_table(lane_challenges);
+        let num_lanes = lane_weights.len();
         #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
         let use_c2_neon = super::pcs_c2_neon_enabled();
         #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
@@ -1752,6 +1787,113 @@ impl Dual {
                 [cache[j], cache[j + 1]] = dot_pair(row(base + j), row(base + j + 1));
             }
         };
+        let fill_cache_slice = |rows: &[F128], cache: &mut [F128; 16]| {
+            #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+            if let Some(ref prep) = quad_prep64
+                && num_lanes == 64
+            {
+                for j in (0..cache_len).step_by(4) {
+                    let o = j * 64;
+                    let r0 = &rows[o..o + 64];
+                    let r1 = &rows[o + 64..o + 128];
+                    let r2 = &rows[o + 128..o + 192];
+                    let r3 = &rows[o + 192..o + 256];
+                    let [c0, c1, c2, c3] =
+                        unsafe { neon_c2::fold_quad64(prep, r0, r1, r2, r3, shared_tail_on) };
+                    cache[j] = c0;
+                    cache[j + 1] = c1;
+                    cache[j + 2] = c2;
+                    cache[j + 3] = c3;
+                }
+                return;
+            }
+            #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+            if let Some(ref prep) = quad_prep8
+                && num_lanes == 8
+            {
+                for j in (0..cache_len).step_by(4) {
+                    let o = j * 8;
+                    let r0 = &rows[o..o + 8];
+                    let r1 = &rows[o + 8..o + 16];
+                    let r2 = &rows[o + 16..o + 24];
+                    let r3 = &rows[o + 24..o + 32];
+                    let [c0, c1, c2, c3] = unsafe { neon_c2::fold_quad8(prep, r0, r1, r2, r3) };
+                    cache[j] = c0;
+                    cache[j + 1] = c1;
+                    cache[j + 2] = c2;
+                    cache[j + 3] = c3;
+                }
+                return;
+            }
+            for j in (0..cache_len).step_by(2) {
+                let o = j * num_lanes;
+                [cache[j], cache[j + 1]] = dot_pair(
+                    &rows[o..o + num_lanes],
+                    &rows[o + num_lanes..o + 2 * num_lanes],
+                );
+            }
+        };
+        struct LazyTileCache {
+            tile_base: usize,
+            buf64: core::mem::MaybeUninit<[F128; 16 * 64]>,
+            buf_dyn: Vec<F128>,
+        }
+        impl LazyTileCache {
+            #[inline]
+            fn new() -> Self {
+                Self {
+                    tile_base: usize::MAX,
+                    buf64: core::mem::MaybeUninit::uninit(),
+                    buf_dyn: Vec::new(),
+                }
+            }
+            #[inline]
+            fn materialize<'b>(
+                &mut self,
+                ntt: &AdditiveNttF128,
+                log_d: usize,
+                num_lanes: usize,
+                tile_base: usize,
+                row: &(impl Fn(usize) -> &'b [F128] + Sync),
+            ) -> &[F128] {
+                if num_lanes == 64 {
+                    if self.tile_base != tile_base {
+                        let dst = self.buf64.as_mut_ptr().cast::<F128>();
+                        for r in 0..16 {
+                            let src = row(tile_base + r);
+                            debug_assert_eq!(src.len(), 64);
+                            // SAFETY: `dst` points to `16 * 64` F128 slots and `src` has 64 initialized F128s.
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(src.as_ptr(), dst.add(r * 64), 64);
+                            }
+                        }
+                        // SAFETY: all `16 * 64` F128 elements were just initialized above.
+                        let tile = unsafe { core::slice::from_raw_parts_mut(dst, 16 * 64) };
+                        ntt.forward_transform_interleaved_last4_tile(tile, log_d, 64, tile_base);
+                        self.tile_base = tile_base;
+                    }
+                    // SAFETY: `self.tile_base == tile_base != usize::MAX`, so `buf64` is initialized.
+                    unsafe { core::slice::from_raw_parts(self.buf64.as_ptr().cast::<F128>(), 16 * 64) }
+                } else {
+                    if self.tile_base != tile_base {
+                        let need = 16 * num_lanes;
+                        self.buf_dyn.resize(need, F128::ZERO);
+                        for r in 0..16 {
+                            self.buf_dyn[r * num_lanes..(r + 1) * num_lanes]
+                                .copy_from_slice(row(tile_base + r));
+                        }
+                        ntt.forward_transform_interleaved_last4_tile(
+                            &mut self.buf_dyn,
+                            log_d,
+                            num_lanes,
+                            tile_base,
+                        );
+                        self.tile_base = tile_base;
+                    }
+                    &self.buf_dyn
+                }
+            }
+        }
         let weights: Vec<F128> = if queries.is_empty() {
             Vec::new()
         } else {
@@ -1790,14 +1932,26 @@ impl Dual {
                               scale_out: &mut [F128; 4],
                               pos_out: &mut usize,
                               w2_out: &mut F128,
-                              row_out: Option<&mut Vec<F128>>|
+                              row_out: Option<&mut Vec<F128>>,
+                              tile_cache: &mut LazyTileCache|
          -> crate::field::F256Unreduced {
             let base = q & !mask;
             let qoff = q - base;
             let mut cache = [F128::ZERO; 16];
-            fill_cache(base, &mut cache);
-            if let Some(dst) = row_out {
-                *dst = row(q).to_vec();
+            if lazy_prefix_leaves > 0 && q < lazy_prefix_leaves {
+                let tile_base = q & !15;
+                let tile = tile_cache.materialize(&ntt, log_d, num_lanes, tile_base, &row);
+                let sub_off = (base - tile_base) * num_lanes;
+                fill_cache_slice(&tile[sub_off..sub_off + cache_len * num_lanes], &mut cache);
+                if let Some(dst) = row_out {
+                    let row_off = (q - tile_base) * num_lanes;
+                    *dst = tile[row_off..row_off + num_lanes].to_vec();
+                }
+            } else {
+                fill_cache(base, &mut cache);
+                if let Some(dst) = row_out {
+                    *dst = row(q).to_vec();
+                }
             }
             let enf = w.mul_unreduced(cache[qoff]);
             #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
@@ -1861,11 +2015,17 @@ impl Dual {
                     .zip(opened_rows.par_chunks_mut(chunk_sz))
                     .map(|((((((qs, ws), st_c), sc_c), ps_c), w2_c), rw_c)| {
                         let mut acc = crate::field::F256Unreduced::ZERO;
+                        let mut tile_cache = LazyTileCache::new();
                         let m = qs.len();
                         for idx in 0..m {
                             #[cfg(target_arch = "aarch64")]
                             if prefetch_64 && idx + 1 < m {
-                                let next_base = qs[idx + 1] & !mask;
+                                let next_q = qs[idx + 1];
+                                let next_base = if lazy_prefix_leaves > 0 && next_q < lazy_prefix_leaves {
+                                    next_q & !15
+                                } else {
+                                    next_q & !mask
+                                };
                                 let p = row(next_base).as_ptr().cast::<u8>();
                                 unsafe {
                                     core::arch::asm!(
@@ -1890,6 +2050,7 @@ impl Dual {
                                 &mut ps_c[idx],
                                 &mut w2_c[idx],
                                 Some(&mut rw_c[idx]),
+                                &mut tile_cache,
                             );
                         }
                         acc
@@ -1904,6 +2065,7 @@ impl Dual {
                     .reduce()
             } else {
                 let mut enf_sum = crate::field::F256Unreduced::ZERO;
+                let mut tile_cache = LazyTileCache::new();
                 for idx in 0..n_queries {
                     enf_sum ^= eval_one_query(
                         queries[idx],
@@ -1913,6 +2075,7 @@ impl Dual {
                         &mut positions[idx],
                         &mut w2_pows[idx],
                         Some(&mut opened_rows[idx]),
+                        &mut tile_cache,
                     );
                 }
                 enf_sum.reduce()
@@ -1928,9 +2091,12 @@ impl Dual {
                 .zip(positions.par_iter_mut())
                 .zip(w2_pows.par_iter_mut())
                 .with_min_len(min_len)
-                .map(|(((((&q, &w), stage_out), scale_out), pos_out), w2_out)| {
-                    eval_one_query(q, w, stage_out, scale_out, pos_out, w2_out, None)
-                })
+                .map_init(
+                    LazyTileCache::new,
+                    |tile_cache, (((((&q, &w), stage_out), scale_out), pos_out), w2_out)| {
+                        eval_one_query(q, w, stage_out, scale_out, pos_out, w2_out, None, tile_cache)
+                    },
+                )
                 .reduce(
                     || crate::field::F256Unreduced::ZERO,
                     |mut a, b| {
@@ -1941,6 +2107,7 @@ impl Dual {
                 .reduce()
         } else {
             let mut enf_sum = crate::field::F256Unreduced::ZERO;
+            let mut tile_cache = LazyTileCache::new();
             for (((((&q, &w), stage_out), scale_out), pos_out), w2_out) in queries
                 .iter()
                 .zip(&weights)
@@ -1949,7 +2116,16 @@ impl Dual {
                 .zip(positions.iter_mut())
                 .zip(w2_pows.iter_mut())
             {
-                enf_sum ^= eval_one_query(q, w, stage_out, scale_out, pos_out, w2_out, None);
+                enf_sum ^= eval_one_query(
+                    q,
+                    w,
+                    stage_out,
+                    scale_out,
+                    pos_out,
+                    w2_out,
+                    None,
+                    &mut tile_cache,
+                );
             }
             enf_sum.reduce()
         };
@@ -2582,5 +2758,85 @@ mod shared_tail_tests {
         assert_eq!(row_dot_pair(&a, &b, &w), [oracle(&a), oracle(&b)]);
         let narrow: Vec<F128> = w[..8].to_vec();
         assert_eq!(row_dot_pair(&a[..8], &a[..8], &narrow), [dot(&a[..8], &narrow); 2]);
+    }
+
+    /// Lazy 4-layer L0 tile opening in `c2::Dual` must reproduce materialized
+    /// `enforced`, `opened_rows`, `Dual::message`, and `Dual::materialize`
+    /// bit-for-bit across depth 2 and depth 3, both lazy prefix (including
+    /// shared 16-row tiles) and materialized suffix.
+    #[test]
+    fn lazy_prefix_dual_and_opened_rows_match_materialized() {
+        let mut state = 0xC2_1A27_0001u64;
+        let log_d = 10usize;
+        let log_inv_rate = 1usize;
+        let n_leaves = 1usize << log_d;
+        let num_lanes = 64usize;
+        let ntt = AdditiveNttF128::standard(log_d);
+        let mut pre: Vec<F128> = (0..n_leaves * num_lanes).map(|_| rng_f128(&mut state)).collect();
+        for pos in (1..n_leaves).step_by(2) {
+            pre[pos * num_lanes + ROW_HEAD..(pos + 1) * num_lanes].fill(F128::ZERO);
+        }
+        let mut full = pre.clone();
+        ntt.forward_transform_interleaved_from_layer(&mut full, num_lanes, log_d - 4);
+        let lazy_prefix = 512usize; // first half lazy, second half materialized
+        let mut mixed = pre.clone();
+        mixed[lazy_prefix * num_lanes..].copy_from_slice(&full[lazy_prefix * num_lanes..]);
+
+        let lane_challenges: Vec<F128> = (0..6).map(|_| rng_f128(&mut state)).collect();
+        // Mix of lazy prefix (including same-tile hits 0/1/15 and 33/34), boundary 511/512, and suffix.
+        let queries = vec![
+            0, 1, 15, 16, 33, 34, 47, 128, 255, 496, 511, 512, 513, 600, 777, 1023,
+        ];
+        let alpha: Vec<F128> = (0..4).map(|_| rng_f128(&mut state)).collect();
+        let rs: Vec<F128> = (0..3).map(|_| rng_f128(&mut state)).collect();
+
+        for depth in [2usize, 3usize] {
+            let (mut d_full, enf_full, rows_full) = Dual::new_sync_with_opened_rows_lazy(
+                depth,
+                log_d,
+                log_inv_rate,
+                &lane_challenges,
+                &queries,
+                &alpha,
+                |q| &full[q * num_lanes..(q + 1) * num_lanes],
+                0,
+            );
+            let (mut d_lazy, enf_lazy, rows_lazy) = Dual::new_sync_with_opened_rows_lazy(
+                depth,
+                log_d,
+                log_inv_rate,
+                &lane_challenges,
+                &queries,
+                &alpha,
+                |q| &mixed[q * num_lanes..(q + 1) * num_lanes],
+                lazy_prefix,
+            );
+            assert_eq!(enf_lazy, enf_full, "enforced mismatch at depth={depth}");
+            assert_eq!(rows_lazy, rows_full, "opened_rows mismatch at depth={depth}");
+            assert_eq!(d_lazy.message(&[]), d_full.message(&[]), "msg0 mismatch at depth={depth}");
+            assert_eq!(
+                d_lazy.message(&rs[..depth]),
+                d_full.message(&rs[..depth]),
+                "msg_d mismatch at depth={depth}"
+            );
+            assert_eq!(
+                d_lazy.materialize(&rs[..depth]),
+                d_full.materialize(&rs[..depth]),
+                "materialize mismatch at depth={depth}"
+            );
+            // Also check non-capturing `new_sync_lazy`.
+            let (mut d_lazy2, enf_lazy2) = Dual::new_sync_lazy(
+                depth,
+                log_d,
+                log_inv_rate,
+                &lane_challenges,
+                &queries,
+                &alpha,
+                |q| &mixed[q * num_lanes..(q + 1) * num_lanes],
+                lazy_prefix,
+            );
+            assert_eq!(enf_lazy2, enf_full);
+            assert_eq!(d_lazy2.materialize(&rs[..depth]), d_full.materialize(&rs[..depth]));
+        }
     }
 }

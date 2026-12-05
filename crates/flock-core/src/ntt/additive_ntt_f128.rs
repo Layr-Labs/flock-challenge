@@ -868,6 +868,47 @@ impl AdditiveNttF128 {
         );
     }
 
+    /// Apply the final 4 forward NTT layers (`log_d - 4 .. log_d`) in place to
+    /// one 16-row SoA tile (`16 * num_ntts` elements) starting at position
+    /// `tile_base` (a multiple of 16).
+    ///
+    /// Used by the lazy L0 open path when the GPU ran `ntt_final_t3_leaf_nostore`
+    /// and left the pre-final-4-layer state in `l0_codeword[..prefix_leaves]`.
+    #[inline]
+    pub(crate) fn forward_transform_interleaved_last4_tile(
+        &self,
+        tile: &mut [F128],
+        log_d: usize,
+        num_ntts: usize,
+        tile_base: usize,
+    ) {
+        debug_assert!(log_d >= 4 && log_d <= self.log_domain_size());
+        debug_assert_eq!(tile_base & 15, 0);
+        debug_assert!(tile_base + 16 <= (1usize << log_d));
+        debug_assert_eq!(tile.len(), 16 * num_ntts);
+        let b = tile_base >> 4;
+        // Layers log_d - 4 and log_d - 3 (16 rows = 4 quarters of 4 rows).
+        let t0 = self.twiddle(log_d - 4, b);
+        let t1a = self.twiddle(log_d - 3, b << 1);
+        let t1b = self.twiddle(log_d - 3, (b << 1) + 1);
+        butterfly_interleaved_fused_2layer_rows_seq(tile, t0, t1a, t1b, 4, num_ntts, 0);
+        // Layers log_d - 2 and log_d - 1 (four 4-row sub-blocks).
+        let sub = 4 * num_ntts;
+        for c in 0..4usize {
+            let t2 = self.twiddle(log_d - 2, (b << 2) + c);
+            let t3a = self.twiddle(log_d - 1, (b << 3) + 2 * c);
+            let t3b = self.twiddle(log_d - 1, (b << 3) + 2 * c + 1);
+            let slice = &mut tile[c * sub..(c + 1) * sub];
+            if t2.hi == 0 && t3a.hi == 0 && t3b.hi == 0 {
+                butterfly_interleaved_fused_2layer_low_twiddles_rows_seq(
+                    slice, t2, t3a, t3b, 1, num_ntts,
+                );
+            } else {
+                butterfly_interleaved_fused_2layer_rows_seq(slice, t2, t3a, t3b, 1, num_ntts, 0);
+            }
+        }
+    }
+
     /// Variant of [`Self::forward_transform_interleaved_from_layer`] that calls
     /// `finish_chunk(offset, chunk)` exactly once for every disjoint finalized
     /// cache chunk. `offset` is in `F128` elements from the start of `data`.

@@ -180,6 +180,7 @@ pub fn open_batch_mixed_ligerito_with_owned_canonical_fold8<Ch: Challenger>(
                 combined.target_combined,
                 &prover_data.codeword,
                 &*prover_data.merkle_tree,
+                prover_data.l0_lazy_prefix_leaves,
                 combined.round0_prime,
                 challenger,
             )
@@ -193,6 +194,7 @@ pub fn open_batch_mixed_ligerito_with_owned_canonical_fold8<Ch: Challenger>(
             combined.target_combined,
             &prover_data.codeword,
             &*prover_data.merkle_tree,
+            prover_data.l0_lazy_prefix_leaves,
             combined.round0_prime,
             combined
                 .round1_lookahead
@@ -214,6 +216,7 @@ pub fn open_batch_mixed_ligerito_with_owned_canonical_fold8<Ch: Challenger>(
             combined.target_combined,
             &prover_data.codeword,
             &*prover_data.merkle_tree,
+            prover_data.l0_lazy_prefix_leaves,
             combined.round0_prime,
             combined
                 .round1_lookahead
@@ -221,13 +224,14 @@ pub fn open_batch_mixed_ligerito_with_owned_canonical_fold8<Ch: Challenger>(
             challenger,
         )
     } else {
-        ligerito::recursive_prover_with_basis_precomputed_round0(
+        ligerito::recursive_prover_with_basis_precomputed_round0_lazy(
             lig_config,
             packed_witness,
             combined.b_combined,
             combined.target_combined,
             &prover_data.codeword,
             &*prover_data.merkle_tree,
+            prover_data.l0_lazy_prefix_leaves,
             combined.round0_prime,
             combined.round1_lookahead,
             challenger,
