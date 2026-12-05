@@ -681,7 +681,7 @@ fn prove_fast_ligerito_from_witness_with_commit_codeword<Ch: Challenger>(
         prover_data,
         z_packed,
         s_hat_v_ab,
-        s_hat_v_c,
+        mut s_hat_v_c,
     }, recycle_bound, canonical_ab) = prove_fast_core_with_commit_codeword(
         r1cs,
         pcs_params,
@@ -697,23 +697,22 @@ fn prove_fast_ligerito_from_witness_with_commit_codeword<Ch: Challenger>(
         challenger,
     );
 
-    let mut canonical_fold8 = [canonical_ab, None];
     let padding = r1cs.padding_spec();
     let pre_ab: Option<&[F128]> = s_hat_v_ab.as_deref();
-    let pre_c: Option<&[F128]> = pre_c_slot(r1cs, &s_hat_v_c);
-    // Zerocheck round 1 already collapsed C's sixty-four-bank statistic to the
-    // canonical `s_hat_v_c` (it needs it for its own round message). On the
-    // DirectFold8 route the open is handed only the wide form and collapsed it
-    // a second time; give it the finished vector instead
-    // (`FLOCK_NO_OPEN_C_CANONICAL_REUSE=1` kills).
-    let c_canonical_staged = open_c_canonical_reuse_enabled()
-        && match (s_hat_v_c.fold8.as_deref(), pre_c) {
-            (Some(fold8), Some(pre)) if std::ptr::eq(fold8.as_ptr(), pre.as_ptr()) => {
-                pcs::ring_switch::stash_collapsed_s_hat_v_fold8(fold8, &s_hat_v_c.s_hat_v_c);
-                true
-            }
-            _ => false,
-        };
+    // C's wide capture and its canonical vector come from the same round.
+    // Transfer the vector through C's claim slot while the wide buffer is borrowed.
+    let n_packed = 1usize << pcs::LOG_PACKING;
+    let (pre_c, canonical_c) = if open_c_canonical_reuse_enabled()
+        && ranked_direct_fold8_precompute_enabled(r1cs)
+        && let Some(wide) = s_hat_v_c.fold8.as_deref()
+        && wide.len() == 64 * n_packed
+        && s_hat_v_c.s_hat_v_c.len() == n_packed
+    {
+        (Some(wide), Some(std::mem::take(&mut s_hat_v_c.s_hat_v_c)))
+    } else {
+        (pre_c_slot(r1cs, &s_hat_v_c), None)
+    };
+    let mut canonical_fold8 = [canonical_ab, canonical_c];
     let phase_timing = flock_core::phase_timing_env_on();
     flock_core::tmark::mark("open start");
     let cpu_open0 = phase_timing.then(process_cpu_ms);
@@ -773,9 +772,6 @@ fn prove_fast_ligerito_from_witness_with_commit_codeword<Ch: Challenger>(
         }),
     };
     let [ab, c] = claims;
-    if c_canonical_staged {
-        pcs::ring_switch::clear_collapsed_s_hat_v_fold8();
-    }
     // PCS and its helper scope have finished all reads of this owner.
     if recycle_bound && let Some(statistic) = s_hat_v_ab {
         flock_core::scratch::give_lincheck_eq(statistic);

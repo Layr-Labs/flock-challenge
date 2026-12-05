@@ -1385,12 +1385,12 @@ pub(super) unsafe fn fold_bank_major_64x128_rows2(
         while lane < 128 {
             let mut acc = [KaraNeon::zero(); 4];
             let mut bank = 0usize;
-            let mut row = xp.add(lane);
             while bank < 64 {
                 let (w0, w1) = load_pair_whole(wp.add(bank));
                 let w_lo = vuzp1q_u64(w0, w1);
                 let w_hi = vuzp2q_u64(w0, w1);
                 let w_mid = veorq_u64(w_lo, w_hi);
+                let row = xp.add(bank * 128 + lane);
                 let (r0_0, r0_1) = load_pair_whole(row);
                 let (r0_2, r0_3) = load_pair_whole(row.add(2));
                 let (r1_0, r1_1) = load_pair_whole(row.add(128));
@@ -1400,15 +1400,12 @@ pub(super) unsafe fn fold_bank_major_64x128_rows2(
                 kara_acc_two_banks(&mut acc[2], r0_2, r1_2, w_lo, w_hi, w_mid);
                 kara_acc_two_banks(&mut acc[3], r0_3, r1_3, w_lo, w_hi, w_mid);
                 bank += 2;
-                row = row.add(256);
             }
 
-            let lo = reduce_wide_pair(kara_to_wide(acc[0]), kara_to_wide(acc[1]));
-            let hi = reduce_wide_pair(kara_to_wide(acc[2]), kara_to_wide(acc[3]));
-            vst1q_u64(out.add(lane).cast::<u64>(), lo[0]);
-            vst1q_u64(out.add(lane + 1).cast::<u64>(), lo[1]);
-            vst1q_u64(out.add(lane + 2).cast::<u64>(), hi[0]);
-            vst1q_u64(out.add(lane + 3).cast::<u64>(), hi[1]);
+            // Fold the Karatsuba limbs directly with the field polynomial.
+            let dst = out.add(lane);
+            store_pair_whole(dst, reduce_fold_kara(acc[0]), reduce_fold_kara(acc[1]));
+            store_pair_whole(dst.add(2), reduce_fold_kara(acc[2]), reduce_fold_kara(acc[3]));
             lane += 4;
         }
     }

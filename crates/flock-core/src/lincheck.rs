@@ -2786,6 +2786,43 @@ mod tests {
     }
 
     #[test]
+    fn owned_c_fold8_matches_recomputed_second_claim_and_transcript() {
+        use crate::challenger::FsChallenger;
+        use crate::pcs::ring_switch::{
+            collapse_s_hat_v_fold8, prove_batched_padded_with_owned_canonical_fold8,
+        };
+
+        let mut rng = Rng::new(0x464f_4c44_3843);
+        let ab = rng.f128_vec(8192);
+        let c = rng.f128_vec(8192);
+        let packed = vec![F128::ZERO; 1024];
+        let padding = crate::zerocheck::PaddingSpec::dense(17);
+        for c_point in [[F128::new(3, 1); 11], [F128::ZERO; 11]] {
+            let ab_point = [F128::new(2, 1); 11];
+            let points: [&[F128]; 2] = [&ab_point, &c_point];
+            let run = |hint: Option<Vec<F128>>| {
+                let owner = hint.as_ref().filter(|v| v.len() == 128).map(Vec::as_ptr);
+                let mut hints = [None, hint];
+                let mut ch = FsChallenger::new(b"owned-c-fold8");
+                let (proofs, weights) = prove_batched_padded_with_owned_canonical_fold8(
+                    &packed, &points, &[Some(&ab), Some(&c)], &mut hints, &padding, &mut ch, false,
+                );
+                if let Some(ptr) = owner {
+                    assert_eq!(proofs[1].0.s_hat_v.as_ptr(), ptr);
+                }
+                let values: Vec<_> = proofs.into_iter()
+                    .map(|(p, o)| (p.s_hat_v, o.sumcheck_claim))
+                    .collect();
+                (values, weights, ch.sample_f128())
+            };
+            let control = run(None);
+            let canonical = collapse_s_hat_v_fold8(&c, &c_point[1..7]);
+            assert_eq!(control, run(Some(canonical)));
+            assert_eq!(control, run(Some(vec![F128::ONE; 127])));
+        }
+    }
+
+    #[test]
     fn first_bound_capture_gate_and_short_fallbacks_are_exact() {
         assert!(fold8_capture_selected(32, 14, 6, usize::MAX));
         for (m, k_log, k_skip, par_min) in [
