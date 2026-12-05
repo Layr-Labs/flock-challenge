@@ -1187,6 +1187,47 @@ fn multi_proof_sibling_bound(q: usize, d: usize) -> usize {
     s.saturating_sub(q)
 }
 
+/// Finish a dense frontier a word at a time. A bit denotes a missing node,
+/// and stays at its leftmost starting position as its ancestors are formed.
+fn emit_small_frontier(
+    tree: &[Hash],
+    mut start: usize,
+    mut width: usize,
+    active: &[usize],
+    proof: &mut Vec<Hash>,
+) {
+    let mut occupied = 0u64;
+    for &position in active {
+        occupied |= 1u64 << position;
+    }
+    let mut missing = !occupied & (u64::MAX >> (64 - width));
+
+    // At height h, these masks select the left child every 2^(h+1) bits.
+    let left_masks = [
+        0x5555_5555_5555_5555, 0x1111_1111_1111_1111,
+        0x0101_0101_0101_0101, 0x0001_0001_0001_0001,
+        0x0000_0001_0000_0001, 0x0000_0000_0000_0001,
+    ];
+    for (height, mask) in left_masks.into_iter().enumerate() {
+        let stride = 1 << height;
+        let both = missing & (missing >> stride) & mask;
+        // Clear both members of every fully missing pair. The remaining
+        // bits identify the actual sibling addresses in ascending order.
+        let mut singles = missing ^ (both | (both << stride));
+        while singles != 0 {
+            let pos = (singles.trailing_zeros() as usize) >> height;
+            proof.push(tree[start + pos]);
+            singles &= singles - 1;
+        }
+        if both == 0 {
+            break;
+        }
+        missing = both;
+        start += width;
+        width >>= 1;
+    }
+}
+
 /// Bottom-up traversal shared by both entries; `active` is sorted-unique.
 fn multi_proof_from_active(tree: &[Hash], num_leaves: usize, mut active: Vec<usize>) -> Vec<Hash> {
     debug_assert!(active.iter().all(|&p| p < num_leaves));
@@ -1221,6 +1262,10 @@ fn multi_proof_from_active(tree: &[Hash], num_leaves: usize, mut active: Vec<usi
         // either; the remaining folds are skipped. The pushed sequence is
         // unchanged (it is empty from this level on).
         while level_len > 1 && active.len() < level_len {
+            if level_len <= 64 && active.len() >= 8 {
+                emit_small_frontier(tree, level_start, level_len, &active, &mut proof);
+                break;
+            }
             let n = active.len();
             let mut i = 0;
             let mut w = 0;
@@ -2045,6 +2090,19 @@ mod tests {
             let want = multi_proof_reference(&tree, n, &q);
             assert_eq!(merkle_multi_proof_sorted(&tree, n, &q), want, "mask {mask:#x}");
             assert_eq!(merkle_multi_proof(&tree, n, &q), want, "mask {mask:#x}");
+        }
+        // A fully missing subtree emits a single hash at its root. Exercise
+        // both ends of the word and every height below the 64-node root.
+        let tree: Vec<Hash> = (0..127).map(label).collect();
+        for size in [1, 2, 4, 8, 16, 32] {
+            for first in [0, 64 - size] {
+                let queries: Vec<_> = (0..64)
+                    .filter(|p| !(first..first + size).contains(p))
+                    .collect();
+                let proof = merkle_multi_proof_sorted(&tree, 64, &queries);
+                assert_eq!(proof.len(), 1);
+                assert_eq!(proof, multi_proof_reference(&tree, 64, &queries));
+            }
         }
         // Dense random subsets of a 256-leaf tree (lower levels fully covered
         // only partially, upper levels fully covered).
