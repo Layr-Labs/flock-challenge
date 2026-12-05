@@ -15127,6 +15127,7 @@ kernel void blake3_pow_seg_tail(
         gpu.release(cb3);
         r?;
         crate::tmark::mark("cb3 host woke");
+        crate::tmark::diag::cb3();
         // node is rounded down, so a node over the GPU prefix's last 256ths
         // and the suffix's first is rebuilt too: its children on the prefix
         // side are cb2's (every aligned block inside the prefix lies inside
@@ -15303,6 +15304,7 @@ kernel void blake3_pow_seg_tail(
                     // Same clock as the command buffers' GPU timestamps.
                     let cpu_done_s = crate::tmark::now_ns() as f64 * 1e-9;
                     crate::tmark::mark("hybrid cpu ntt done");
+                    crate::tmark::diag::ntt();
                     // CPU tail hash (see `super::ENV_NO_HYBRID_CPU_TAIL_HASH`):
                     // only while cb2 still runs once the AB sibling has
                     // returned (the CPU is idle only then), never in the
@@ -15386,6 +15388,7 @@ kernel void blake3_pow_seg_tail(
                     // max(cb2, cpu NTT) + cb3: price the GPU arm as cb2's
                     // start to cb3's end and the CPU arm as the NTT wall.
                     crate::tmark::mark("cb3 host woke");
+                    crate::tmark::diag::cb3();
                     let (cb2_s, cb2_e) = cb2_gpu_interval(gpu, cb2);
                     let (cb3_s, cb3_e) = cb_gpu_interval(gpu, cb3);
                     crate::tmark::mark_gpu("cb2 gpu start", "cb2 gpu end", cb2_s, cb2_e);
@@ -18504,6 +18507,7 @@ kernel void blake3_pow_seg_tail(
         }
 
         crate::tmark::mark("root ready");
+        crate::tmark::diag::root();
         let total_nodes = 2 * stream.n_leaves - 1;
         let codeword_len = params.codeword_len_f128();
         let tree = unsafe {

@@ -2986,6 +2986,7 @@ fn commit_with_round1_ab_precompute(
         flock_core::gpu_commit::join_builds();
     }
     flock_core::tmark::mark("commit join start");
+    flock_core::tmark::diag::join();
     // The CPU tail hash of the hybrid commit waits for this arm (see
     // `gpu_commit::ENV_NO_HYBRID_CPU_TAIL_HASH`).
     flock_core::gpu_commit::note_ab_arm_running(true);
@@ -3028,6 +3029,7 @@ fn commit_with_round1_ab_precompute(
             // from this arm's measured wall (an Instant read is free; the
             // store is one relaxed atomic per prove).
             flock_core::tmark::mark("ab arm end");
+            flock_core::tmark::diag::ab();
             flock_core::gpu_commit::note_ab_arm_running(false);
             flock_core::gpu_commit::note_precompute_branch_wall_ms(wall_ms);
             if flock_core::phase_timing_env_on() {
@@ -3524,6 +3526,7 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
 
     flock_core::gpu_commit::lc_gpu_wake_arm(false);
     flock_core::tmark::mark("zc end");
+    flock_core::tmark::diag::zce();
     let cpu_lc0 = phase_timing.then(process_cpu_ms);
     let t_lc = std::time::Instant::now();
     let x_ab = r1cs.x_ab_from_mlv(zc_claim.z, &zc_claim.mlv_challenges);

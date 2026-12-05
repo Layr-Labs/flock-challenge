@@ -6880,6 +6880,7 @@ impl Blake3Setup {
                     &self.pcs_params,
                 );
                 flock_core::tmark::mark("witgen end");
+                flock_core::tmark::diag::wit();
                 // A rebuild-only handle (complete rows; round-two A/B
                 // rebuild) is not a deferral.
                 let (deferred_ab, r2_rebuild_only) = match deferred_ab {
