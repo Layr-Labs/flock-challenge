@@ -976,6 +976,23 @@ pub const ENV_NO_ZC_R2_CS_SHARE: &str = "FLOCK_NO_ZC_R2_CS_SHARE";
 /// ranked machine; the gain at the ceiling is 123 CPU chunks, about 0.8 ms.
 pub(crate) const ZC_R2_CS_SHARE_CEIL_PCT: usize = 43;
 
+/// Kill switch for the raw-witness K-pass GPU kernel + R2-CS prefix store
+/// elision (`FLOCK_NO_ZC_K_RAW`, any value: incumbent compact-state K-pass).
+pub const ENV_NO_ZC_K_RAW: &str = "FLOCK_NO_ZC_K_RAW";
+
+pub(crate) fn zc_k_raw_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os(ENV_NO_ZC_K_RAW).is_none());
+    *ON && zc_k_v2_enabled() && gpu_zc_k_byte16_enabled()
+}
+
+/// Active R2-CS share ceiling percent of `hi`: 50% (1024/2048 chunks) when
+/// raw-witness K-pass + store-free R2-CS is enabled (aligning `ab_ready` and
+/// R2-CS ceiling directly with the 1024-chunk K GPU prefix), else 43% (880).
+pub(crate) fn zc_r2_cs_share_ceil_pct() -> usize {
+    if zc_k_raw_enabled() { 50 } else { ZC_R2_CS_SHARE_CEIL_PCT }
+}
+
 /// Measured prices below this are taken as bad samples: a wall this small
 /// means the oracle dispatch did not run or its timestamps are broken.
 pub(crate) const ZC_R2_CS_PRICE_FLOOR: f64 = 0.15;
@@ -1005,7 +1022,7 @@ pub const ENV_NO_R2_OFFER_CEIL: &str = "FLOCK_NO_R2_OFFER_CEIL";
 /// the anchors view ([`zc_r2_cs_view_chunks`]); a unit test holds both.
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn zc_r2_offer_ceil_chunks(hi: usize) -> usize {
-    hi * ZC_R2_CS_SHARE_CEIL_PCT / 100
+    hi * zc_r2_cs_share_ceil_pct() / 100
 }
 
 pub(crate) fn zc_r2_offer_ceil_enabled() -> bool {
@@ -1024,7 +1041,7 @@ pub(crate) fn zc_r2_cs_measured_share_enabled() -> bool {
 /// measured share's ceiling (0 when the item is off: the K share's prefix
 /// covers the record's cap).
 pub(crate) fn zc_r2_cs_view_chunks(hi: usize) -> usize {
-    if zc_r2_cs_measured_share_enabled() { (hi * ZC_R2_CS_SHARE_CEIL_PCT).div_ceil(100) } else { 0 }
+    if zc_r2_cs_measured_share_enabled() { (hi * zc_r2_cs_share_ceil_pct()).div_ceil(100) } else { 0 }
 }
 
 pub(crate) fn zc_r2_cs_enabled() -> bool {
@@ -5874,6 +5891,7 @@ kernel void zc_k_finish(
     const ZC_K_V2_MSL_SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
+#pragma METAL internals : enable
 // ZCK_BYTE16_HOOK
 
 // Native 16x16->32 carry-less leaf from bit-position-mod-3 residue planes.
@@ -5913,7 +5931,8 @@ static inline uint4 zck_gf_reduce_u32(uint4 lo, uint4 hi) {
     return lo ^ t;
 }
 
-static inline uint4 zck_mul(uint4 a, uint4 b) {
+__attribute__((noinline))
+static uint4 zck_mul(uint4 a, uint4 b) {
     uint4 p0 = zck_clmul64_u(a.xy, b.xy);
     uint4 p2 = zck_clmul64_u(a.zw, b.zw);
     uint4 pm = zck_clmul64_u(a.xy ^ a.zw, b.xy ^ b.zw) ^ p0 ^ p2;
@@ -6039,11 +6058,16 @@ kernel void zc_k_fold_v2(
     device uint4*       tg_part [[buffer(6)]],
     constant ZcKParams& p       [[buffer(7)]],
     device atomic_uint* flag    [[buffer(8)]],
+    volatile coherent(system) device const uint* cut [[buffer(9)]],
     uint tg  [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]],
     ushort sl [[thread_index_in_simdgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]])
 {
+    threadgroup uint cut_tg;
+    if (lid == 0u) { cut_tg = cut[0]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((tg / p.sb_per_chunk) >= cut_tg) { return; }
     threadgroup uint4 sred[8][8];
 #ifdef ZCK_BYTE16
     constant uint4* tab8 = nib_dev;
@@ -6117,6 +6141,129 @@ kernel void zc_k_fold_v2(
     uint4 b2 = simd_shuffle(b, ushort(qb + 2));
     uint4 b3 = simd_shuffle(b, ushort(qb + 3));
     // Quad lane q owns aggregate slots 2q and 2q + 1.
+    uint q = lid & 3u;
+    uint4 x0, y0, x1, y1;
+    if (q == 0u) {
+        x0 = aw1; y0 = b1; x1 = aw0 ^ aw1; y1 = b0 ^ b1;
+    } else if (q == 1u) {
+        x0 = aw3; y0 = b3; x1 = aw2 ^ aw3; y1 = b2 ^ b3;
+    } else if (q == 2u) {
+        x0 = aw2; y0 = b2; x1 = aw0 ^ aw2; y1 = b0 ^ b2;
+    } else {
+        x0 = aw1 ^ aw3; y0 = b1 ^ b3;
+        x1 = aw0 ^ aw1 ^ aw2 ^ aw3; y1 = b0 ^ b1 ^ b2 ^ b3;
+    }
+    uint4 r0 = zck_mul(x0, y0);
+    uint4 r1 = zck_mul(x1, y1);
+    for (ushort off = 4; off < 32; off <<= 1) {
+        r0 ^= simd_shuffle_xor(r0, off);
+        r1 ^= simd_shuffle_xor(r1, off);
+    }
+    if (sl < 4) {
+        sred[sg][2u * uint(sl)] = r0;
+        sred[sg][2u * uint(sl) + 1u] = r1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid < 8u) {
+        uint4 s = uint4(0u);
+        for (uint j = 0u; j < 8u; j++) { s ^= sred[j][lid]; }
+        tg_part[ulong(tg) * 8ul + ulong(lid)] = s;
+    }
+}
+
+static inline uint4 zck_fold8_dev(uint lo, uint hi, device const uint4* tab8) {
+    uint4 r = uint4(0u);
+    if (lo != 0u) {
+        uchar4 b0 = as_type<uchar4>(lo);
+        r ^= tab8[b0.x] ^ tab8[256u + b0.y] ^ tab8[512u + b0.z] ^ tab8[768u + b0.w];
+    }
+    if (hi != 0u) {
+        uchar4 b1 = as_type<uchar4>(hi);
+        r ^= tab8[1024u + b1.x] ^ tab8[1280u + b1.y] ^ tab8[1536u + b1.z] ^ tab8[1792u + b1.w];
+    }
+    return r;
+}
+
+// Raw-witness cascade K fold: reads packed witness rows (a_pack, b_pack)
+// directly via four 8x256 scaled byte tables split across constant cache
+// (tabs01, 64 KiB) and device L1/L2 (tabs23, 64 KiB), eliminating round-two
+// compact-state writes/reads across the GPU prefix.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void zc_k_fold_raw(
+    device const uint4* a_pack  [[buffer(0)]],
+    device const uint4* b_pack  [[buffer(1)]],
+    constant uint4*     tabs01  [[buffer(2)]],
+    device const uint4* consts  [[buffer(3)]],
+    device uint4*       out_a   [[buffer(4)]],
+    device uint4*       out_b   [[buffer(5)]],
+    device uint4*       tg_part [[buffer(6)]],
+    constant ZcKParams& p       [[buffer(7)]],
+    device atomic_uint* flag    [[buffer(8)]],
+    device const uint4* tabs23  [[buffer(9)]],
+    volatile coherent(system) device const uint* cut [[buffer(10)]],
+    uint tg  [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    ushort sl [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup uint cut_tg;
+    if (lid == 0u) { cut_tg = cut[0]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((tg / p.sb_per_chunk) >= cut_tg) { return; }
+    threadgroup uint4 sred[8][8];
+    uint i = lid & 63u;
+    uint k = lid >> 6u;
+    ulong blk = ulong(tg) * 4ul + ulong(k);
+    uint4 a = uint4(0u);
+    uint4 b = uint4(0u);
+    if (i <= 60u) {
+        ulong base = (blk << 7) + ulong(i) * 2ul;
+        uint4 ap0 = a_pack[base];
+        a = zck_fold8_const(ap0.x, ap0.y, tabs01) ^ zck_fold8_const(ap0.z, ap0.w, tabs01 + 2048u);
+        if (i < 60u) {
+            uint4 ap1 = a_pack[base + 1ul];
+            a ^= zck_fold8_dev(ap1.x, ap1.y, tabs23) ^ zck_fold8_dev(ap1.z, ap1.w, tabs23 + 2048u);
+        }
+        if (p.hc != 0u && i < 4u) {
+            b = uint4(1u, 0u, 0u, 0u);
+        } else {
+            uint4 bp0 = b_pack[base];
+            if (i < 60u) {
+                uint4 bp1 = b_pack[base + 1ul];
+                if (p.hc != 0u && ((bp0.x & bp0.y & bp0.z & bp0.w) & (bp1.x & bp1.y & bp1.z & bp1.w)) == 0xffffffffu) {
+                    b = uint4(1u, 0u, 0u, 0u);
+                } else {
+                    b = zck_fold8_const(bp0.x, bp0.y, tabs01) ^ zck_fold8_const(bp0.z, bp0.w, tabs01 + 2048u)
+                      ^ zck_fold8_dev(bp1.x, bp1.y, tabs23) ^ zck_fold8_dev(bp1.z, bp1.w, tabs23 + 2048u);
+                }
+            } else {
+                if (p.hc != 0u && (bp0.x & bp0.y & bp0.z & bp0.w) == 0xffffffffu) {
+                    b = consts[0] ^ uint4(1u, 0u, 0u, 0u);
+                } else {
+                    b = zck_fold8_const(bp0.x, bp0.y, tabs01) ^ zck_fold8_const(bp0.z, bp0.w, tabs01 + 2048u);
+                }
+            }
+        }
+        out_a[ulong(tg) * 244ul + ulong(i < 60u ? 60u * k + i : 240u + k)] = a;
+        if (i < 4u || i == 59u) {
+            if (any(b != uint4(1u, 0u, 0u, 0u))) {
+                atomic_fetch_or_explicit(flag, 1u, memory_order_relaxed);
+            }
+        } else {
+            out_b[blk * 56ul + ulong(i == 60u ? 55u : i - 4u)] = b;
+        }
+    }
+    uint t = ((tg % p.sb_per_chunk) * 256u + lid) >> 2u;
+    uint4 aw = (i <= 60u) ? zck_mul(consts[2u + t], a) : uint4(0u);
+    ushort qb = sl & ushort(0xFFFC);
+    uint4 aw0 = simd_shuffle(aw, qb);
+    uint4 aw1 = simd_shuffle(aw, ushort(qb + 1));
+    uint4 aw2 = simd_shuffle(aw, ushort(qb + 2));
+    uint4 aw3 = simd_shuffle(aw, ushort(qb + 3));
+    uint4 b0 = simd_shuffle(b, qb);
+    uint4 b1 = simd_shuffle(b, ushort(qb + 1));
+    uint4 b2 = simd_shuffle(b, ushort(qb + 2));
+    uint4 b3 = simd_shuffle(b, ushort(qb + 3));
     uint q = lid & 3u;
     uint4 x0, y0, x1, y1;
     if (q == 0u) {
@@ -25526,7 +25673,7 @@ kernel void zc_r2_horner_oracle(
             );
         }
         unsafe {
-            let nib_buf = match gpu.new_buffer(256 * 16) {
+            let nib_buf = match gpu.new_buffer((256 + 2048) * 16) {
                 Ok(buf) => buf,
                 Err(e) => {
                     gpu.release(horner_pso);
@@ -26025,6 +26172,7 @@ kernel void zc_r2_horner_oracle(
         cs: Option<&ZcR2CsBind>,
         signal: Option<u64>,
         pure: bool,
+        raw_skip_chunks: usize,
     ) -> Result<Id, String> {
         unsafe {
             #[repr(C)]
@@ -26071,7 +26219,7 @@ kernel void zc_r2_horner_oracle(
             if let Some(bind) = cs {
                 // R2-CS: the compact state, its layout and the head flag.
                 let l = &bind.layout;
-                // `pad0`: R2 C capture (read only by `r2cs_fast2.metal`).
+                // `pad0`: R2 C capture; `pad1`: chunks `< pad1` skip compact-state stores.
                 let lp: [u32; 8] = [
                     u32::from(l.hc),
                     l.a_base as u32,
@@ -26079,7 +26227,7 @@ kernel void zc_r2_horner_oracle(
                     l.d_base as u32,
                     l.d_stride as u32,
                     u32::from(pure),
-                    0,
+                    raw_skip_chunks as u32,
                     0,
                 ];
                 let lb = std::slice::from_raw_parts(lp.as_ptr().cast::<u8>(), core::mem::size_of_val(&lp));
@@ -26113,6 +26261,13 @@ kernel void zc_r2_horner_oracle(
         let buf = unsafe { gpu.wrap_buffer(data.as_ptr().cast_mut(), len)? };
         state.wraps.push((ptr, len, buf));
         Ok(buf)
+    }
+
+    unsafe fn zc_r2_wrap_retain(gpu: &Gpu, data: &[u8]) -> Result<Id, String> {
+        let state_mutex = zc_r2_state().ok_or_else(|| "zc-r2 state unavailable".to_string())?;
+        let mut state = state_mutex.lock().map_err(|_| "zc-r2 lock poisoned".to_string())?;
+        let buf = unsafe { zc_r2_wrap(&mut state, gpu, data)? };
+        Ok(unsafe { gpu.retain(buf) })
     }
 
     unsafe fn zc_r2_upload_eq_lo(
@@ -26339,6 +26494,7 @@ kernel void zc_r2_horner_oracle(
                     None,
                     None,
                     false,
+                    0,
                 )?;
                 state.prefetch_cb = cb;
                 Ok(())
@@ -26392,6 +26548,7 @@ kernel void zc_r2_horner_oracle(
             None,
             usize::MAX,
             false,
+            0,
         )
     }
 
@@ -26425,6 +26582,7 @@ kernel void zc_r2_horner_oracle(
         cs_live: Option<(usize, usize, usize)>,
         ab_ready_chunks: usize,
         pure: bool,
+        raw_skip_chunks: usize,
     ) -> Option<ZcR2Job> {
         use std::sync::atomic::Ordering;
         if !super::gpu_zc_r2_enabled() || ZC_R2_POISONED.load(Ordering::Relaxed) {
@@ -26458,6 +26616,7 @@ kernel void zc_r2_horner_oracle(
             tuned.min(hi_size)
         };
         let chunks = zc_r2_clamp_to_published(chunks, ab_ready_chunks);
+        let chunks = if !calibration && raw_skip_chunks > 0 { chunks.min(raw_skip_chunks) } else { chunks };
         if chunks == 0 {
             return None;
         }
@@ -26507,8 +26666,9 @@ kernel void zc_r2_horner_oracle(
             {
                 ZC_R2_CS_MODE.store(ZC_R2_CS_DISABLED, Ordering::Relaxed);
             }
-            // Nibble decomposition of the 32 KiB byte table (per prove; the
-            // table depends on the round challenge z).
+            // Nibble decomposition + full 32 KiB byte table copy (per prove; the
+            // table depends on the round challenge z). `r2cs_fast2.metal` reads
+            // `tab8 = nib_tab_dev + 256u` directly through the constant cache.
             let nib = gpu.buffer_contents(state.nib_buf).cast::<F128>();
             for j in 0..8 {
                 for n in 0..16 {
@@ -26516,6 +26676,7 @@ kernel void zc_r2_horner_oracle(
                     *nib.add(j * 32 + 16 + n) = table_data[j * 256 + (n << 4)];
                 }
             }
+            std::ptr::copy_nonoverlapping(table_data.as_ptr(), nib.add(256), 8 * 256);
             // eq_lo / eq_hi / partials buffers (grown once, reused).
             zc_r2_upload_eq_lo(gpu, &mut state, eq_lo, horner).ok()?;
             let need_hi = hi_size * 16;
@@ -26592,6 +26753,10 @@ kernel void zc_r2_horner_oracle(
                         let bind = ZcR2CsBind { layout: l, anchors: state.cs_a_buf, deltas: state.cs_d_buf };
                         return Some((bind, ZcR2CsViews([NIL, NIL])));
                     }
+                    if raw_skip_chunks >= chunks && r2cs_fast::fast2_selected() {
+                        let bind = ZcR2CsBind { layout: l, anchors: state.cs_flag_buf, deltas: state.cs_flag_buf };
+                        return Some((bind, ZcR2CsViews([NIL, NIL])));
+                    }
                     let (a_ptr, d_ptr, d_len) = cs_live?;
                     let (need_a, need_d) = l.ends(blocks);
                     if need_a / 16 > u32::MAX as usize || need_d > u32::MAX as usize {
@@ -26666,6 +26831,7 @@ kernel void zc_r2_horner_oracle(
                 timed_cs.map(|(bind, _)| bind),
                 steal_value,
                 pure,
+                if timed_cs.is_some() && r2cs_fast::fast2_selected() { raw_skip_chunks } else { 0 },
             )
             .ok()?;
             let steal = steal_value.map(|value| ZcR2Steal {
@@ -26693,6 +26859,7 @@ kernel void zc_r2_horner_oracle(
                     Some(bind),
                     None,
                     false,
+                    0,
                 )
                 .unwrap_or(NIL),
                 None => NIL,
@@ -26855,7 +27022,7 @@ kernel void zc_r2_horner_oracle(
         // whose own measurement never moves it can exercise the longer
         // prefix. Other builds have no such path.
         if on && let Some(n) = option_env!("FLOCK_ZC_R2_CS_TEST_SHARE").and_then(|v| v.parse::<usize>().ok()) {
-            return n.clamp(hi_size / 8, hi_size * super::ZC_R2_CS_SHARE_CEIL_PCT / 100);
+            return n.clamp(hi_size / 8, hi_size * super::zc_r2_cs_share_ceil_pct() / 100);
         }
         if !on || record != cap || cap == 0 || !(p.is_finite() && m.is_finite()) || m <= 0.0 {
             return record;
@@ -26868,7 +27035,7 @@ kernel void zc_r2_horner_oracle(
         if !(rho.is_finite()) || rho <= 0.0 {
             return record;
         }
-        let ceil = hi_size * super::ZC_R2_CS_SHARE_CEIL_PCT / 100;
+        let ceil = hi_size * super::zc_r2_cs_share_ceil_pct() / 100;
         ((hi_size as f64 / (1.0 + rho)).floor() as usize).clamp(record, ceil.max(record))
     }
 
@@ -26880,7 +27047,7 @@ kernel void zc_r2_horner_oracle(
     /// The largest prefix R2-CS is ever handed (the share clamp's ceiling).
     fn zc_r2_cs_max_share(hi_size: usize) -> usize {
         if super::zc_r2_cs_measured_share_enabled() {
-            hi_size * super::ZC_R2_CS_SHARE_CEIL_PCT / 100
+            hi_size * super::zc_r2_cs_share_ceil_pct() / 100
         } else {
             zc_r2_cs_record_max_share(hi_size)
         }
@@ -27185,6 +27352,7 @@ kernel void zc_r2_horner_oracle(
                     None,
                     None,
                     false,
+                    0,
                 ) else {
                     break;
                 };
@@ -28151,6 +28319,7 @@ kernel void zc_ab_finish(
     /// the first launch for its geometry.
     struct ZcK {
         fold_pso: Id,
+        raw_fold_pso: Id,
         finish_pso: Id,
         /// 256 nibble entries of the rho1-scaled byte table (per prove).
         nib_buf: Id,
@@ -28168,6 +28337,8 @@ kernel void zc_ab_finish(
         flag_buf: Id,
         /// Scratch output of the round-two premap touch dispatch.
         touch_buf: Id,
+        /// Coherent dynamic steal boundary: GPU TGs skip chunks `>= cut_buf[0]`.
+        cut_buf: Id,
         chunks: usize,
         per_chunk_a: usize,
         per_chunk_b: usize,
@@ -28237,19 +28408,29 @@ kernel void zc_ab_finish(
         *slot = Some((ptr, len, held as usize));
     }
 
-    /// The K arm's two pipelines (`zc_k_fold`, `zc_k_finish`) and the device
-    /// they were built on, as raw handles. Built once per process, normally by
-    /// the prewarm helper ([`zc_k_prewarm_start`]); `None` = no embedded
-    /// metallib or a pipeline failed (arm off).
-    static ZC_K_PSOS: std::sync::OnceLock<Option<(usize, usize, usize)>> = std::sync::OnceLock::new();
+    /// The K arm's pipelines (`zc_k_fold[_v2]`, `zc_k_fold_raw`, `zc_k_finish`)
+    /// and the device they were built on, as raw handles.
+    static ZC_K_PSOS: std::sync::OnceLock<Option<(usize, usize, usize, usize)>> = std::sync::OnceLock::new();
     /// Whether the fold pipeline last built is `zc_k_fold_v2` (it then reads
     /// the rho2 nibble table after the byte-table nibbles in `nib_buf`).
     static ZC_K_V2_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Whether the raw-witness K-pass kernel passed its warm-up oracle and is
+    /// admitted for timed proves (allowing R2-CS to skip compact stores on
+    /// chunks `< raw_k_chunks`).
+    static ZC_K_RAW_ADMITTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub(crate) fn zc_k_raw_admitted() -> bool {
+        use std::sync::atomic::Ordering;
+        super::zc_k_raw_enabled()
+            && ZC_K_MODE.load(Ordering::Relaxed) == ZC_K_ADMITTED
+            && ZC_K_RAW_ADMITTED.load(Ordering::Relaxed)
+    }
 
     /// Build the K arm's pipelines on `device` from the embedded metallib; the
-    /// faster fold (`zc_k_fold_v2`, see [`super::zc_k_v2_enabled`]) from
+    /// faster fold (`zc_k_fold_v2`, see [`super::zc_k_v2_enabled`]) and raw
+    /// witness fold (`zc_k_fold_raw`, see [`super::zc_k_raw_enabled`]) from
     /// source, keeping the embedded fold if that fails.
-    unsafe fn zc_k_build_psos(api: &Api, device: Id, cached_lib: Id) -> Result<(Id, Id), String> {
+    unsafe fn zc_k_build_psos(api: &Api, device: Id, cached_lib: Id) -> Result<(Id, Id, Id), String> {
         unsafe {
             let release = |obj: Id| {
                 if !obj.is_null() {
@@ -28300,25 +28481,38 @@ kernel void zc_ab_finish(
             // from source here (the prewarm thread); on any failure the
             // embedded kernel stays.
             ZC_K_V2_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+            let mut raw_fold: Id = NIL;
             if super::zc_k_v2_enabled() && (skip_v1 || fold.is_ok()) {
-                let v2 = (|| -> Result<Id, String> {
+                let v2 = (|| -> Result<(Id, Id), String> {
                     let (lib, owns) = zc_shared_library(api, device).map_or_else(|| {
                         let src = zc_k_v2_source();
                         compile_library(api, device, &src, "zc-k v2").map(|l| (l, true))
                     }, |l| Ok((l, false)))?;
                     let pso = build_pso(api, device, lib, "zc_k_fold_v2");
+                    let raw = if super::zc_k_raw_enabled() {
+                        build_pso(api, device, lib, "zc_k_fold_raw").unwrap_or(NIL)
+                    } else {
+                        NIL
+                    };
                     if owns { release(lib); }
-                    pso
+                    match pso {
+                        Ok(p) => Ok((p, raw)),
+                        Err(e) => {
+                            if !raw.is_null() { release(raw); }
+                            Err(e)
+                        }
+                    }
                 })();
                 match v2 {
-                    Ok(pso) => {
+                    Ok((pso, raw)) => {
                         if let Ok(old) = fold {
                             release(old);
                         }
                         fold = Ok(pso);
+                        raw_fold = raw;
                         ZC_K_V2_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
                         if skip_v1 && (debug_enabled() || super::gpu_zc_k_debug()) {
-                            eprintln!("[zc-k-gpu] ranked dead-PSO skip: skipped zc_k_fold (cached_lib={})", !owns_library);
+                            eprintln!("[zc-k-gpu] ranked dead-PSO skip: skipped zc_k_fold (cached_lib={}, raw={})", !owns_library, !raw_fold.is_null());
                         }
                     }
                     Err(e) => {
@@ -28339,6 +28533,7 @@ kernel void zc_ab_finish(
                 (Ok(a), Ok(b)) => (a, b),
                 (a, b) => {
                     let mut err = String::new();
+                    if !raw_fold.is_null() { release(raw_fold); }
                     for r in [a, b] {
                         match r {
                             Ok(p) => release(p),
@@ -28358,10 +28553,18 @@ kernel void zc_ab_finish(
                 || query(finish_pso, c"maxTotalThreadsPerThreadgroup") < 8
             {
                 release(fold_pso);
+                if !raw_fold.is_null() { release(raw_fold); }
                 release(finish_pso);
                 return Err("zc-k PSOs cannot run their threadgroup shapes".into());
             }
-            Ok((fold_pso, finish_pso))
+            if !raw_fold.is_null()
+                && (query(raw_fold, c"maxTotalThreadsPerThreadgroup") < 256
+                    || query(raw_fold, c"threadExecutionWidth") != 32)
+            {
+                release(raw_fold);
+                raw_fold = NIL;
+            }
+            Ok((fold_pso, raw_fold, finish_pso))
         }
     }
 
@@ -28382,9 +28585,20 @@ kernel void zc_ab_finish(
             let _ = ZC_K_PSOS.get_or_init(|| unsafe {
                 zc_k_build_psos(&gpu.api, gpu.device, gpu.embedded_lib)
                     .ok()
-                    .map(|(f, g)| (f as usize, g as usize, gpu.device as usize))
+                    .map(|(f, r, g)| (f as usize, r as usize, g as usize, gpu.device as usize))
             });
         }
+    }
+
+    pub(crate) fn zc_k_raw_skip_chunks(k_share: usize, hi_size: usize) -> usize {
+        let r_cs = f64::from_bits(ZC_R2_CS_RATIO.load(std::sync::atomic::Ordering::Relaxed));
+        if r_cs > 0.0 && r_cs.is_finite() {
+            let g = zc_r2_cs_gate_share(r_cs, hi_size);
+            if g < k_share.saturating_sub(100) {
+                return k_share.saturating_sub(128).max(g);
+            }
+        }
+        k_share
     }
 
     /// The K arm's share for this launch: the requested one, except that the
@@ -28417,24 +28631,24 @@ kernel void zc_ab_finish(
             let shared = *ZC_K_PSOS.get_or_init(|| {
                 zc_k_build_psos(&gpu.api, gpu.device, gpu.embedded_lib)
                     .ok()
-                    .map(|(f, g)| (f as usize, g as usize, gpu.device as usize))
+                    .map(|(f, r, g)| (f as usize, r as usize, g as usize, gpu.device as usize))
             });
             let wait_ms = waited.elapsed().as_secs_f64() * 1e3;
             // Handles built on another device object cannot run on this
             // context's queue: build them here instead.
-            let (fold_pso, finish_pso, how) = match shared {
-                Some((f, g, dev)) if dev == gpu.device as usize => (f as Id, g as Id, "shared"),
+            let (fold_pso, raw_fold_pso, finish_pso, how) = match shared {
+                Some((f, r, g, dev)) if dev == gpu.device as usize => (f as Id, r as Id, g as Id, "shared"),
                 _ => {
-                    let (f, g) = zc_k_build_psos(&gpu.api, gpu.device, gpu.embedded_lib)?;
-                    (f, g, "built at the launch")
+                    let (f, r, g) = zc_k_build_psos(&gpu.api, gpu.device, gpu.embedded_lib)?;
+                    (f, r, g, "built at the launch")
                 }
             };
             if super::gpu_zc_k_debug() {
-                eprintln!("[zc-k-gpu] pipelines: {how} (joined after {wait_ms:.2} ms)");
+                eprintln!("[zc-k-gpu] pipelines: {how} (joined after {wait_ms:.2} ms, raw={})", !raw_fold_pso.is_null());
             }
-            let mut made: Vec<Id> = Vec::with_capacity(8);
+            let mut made: Vec<Id> = Vec::with_capacity(9);
             for len in [
-                (2048 + 1024) * 16,
+                8192 * 16,
                 (2 + n_weights + chunks) * 16,
                 chunks * per_chunk_a * 16,
                 chunks * per_chunk_b * 16,
@@ -28442,6 +28656,7 @@ kernel void zc_ab_finish(
                 chunks * 8 * 16,
                 16,
                 8 * 16,
+                16,
             ] {
                 match gpu.new_buffer(len) {
                     Ok(b) => made.push(b),
@@ -28450,6 +28665,7 @@ kernel void zc_ab_finish(
                             gpu.release(b);
                         }
                         gpu.release(fold_pso);
+                        if !raw_fold_pso.is_null() { gpu.release(raw_fold_pso); }
                         gpu.release(finish_pso);
                         return Err(e);
                     }
@@ -28457,6 +28673,7 @@ kernel void zc_ab_finish(
             }
             Ok(ZcK {
                 fold_pso,
+                raw_fold_pso,
                 finish_pso,
                 nib_buf: made[0],
                 consts_buf: made[1],
@@ -28466,6 +28683,7 @@ kernel void zc_ab_finish(
                 part_buf: made[5],
                 flag_buf: made[6],
                 touch_buf: made[7],
+                cut_buf: made[8],
                 chunks,
                 per_chunk_a,
                 per_chunk_b,
@@ -28477,22 +28695,28 @@ kernel void zc_ab_finish(
 
     /// An in-flight K pass GPU prefix.
     pub(crate) struct ZcKJob {
+        gpu: &'static Gpu,
         cb: Id,
         /// `cb`'s completion signal (`super::ENV_NO_JOIN_SIGNAL`).
         sig: Option<DoneSig>,
         /// Views released at the join (the deltas one may be the round-one
         /// arm's retained view).
         views: [Id; 2],
+        /// Coherent steal boundary pointer (`Some` on timed v2/raw launches).
+        cut: Option<*mut u32>,
         chunks: usize,
         per_chunk_a: usize,
         per_chunk_b: usize,
         calibration: bool,
+        raw: bool,
         submitted: std::time::Instant,
     }
 
     // SAFETY: the handles are only waited/released by the launching thread;
-    // Metal objects are themselves thread-safe.
+    // Metal objects are themselves thread-safe and `cut` is mutated under the
+    // caller's claim lock.
     unsafe impl Send for ZcKJob {}
+    unsafe impl Sync for ZcKJob {}
 
     impl ZcKJob {
         /// First chunk the CPU queue folds: zero during the oracle probe (the
@@ -28508,6 +28732,29 @@ kernel void zc_ab_finish(
         /// GPU prefix length in chunks.
         pub(crate) fn chunks(&self) -> usize {
             self.chunks
+        }
+
+        pub(crate) fn is_raw(&self) -> bool {
+            self.raw
+        }
+
+        pub(crate) fn can_steal(&self) -> bool {
+            self.cut.is_some()
+        }
+
+        pub(crate) fn done(&self) -> bool {
+            let done = match self.sig.as_ref() {
+                Some(s) => unsafe { self.gpu.done_signaled(s) },
+                None => unsafe { self.gpu.cb_status(self.cb) >= 4 },
+            };
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            done
+        }
+
+        pub(crate) fn set_cut(&self, hi: usize) {
+            if let Some(cut) = self.cut {
+                unsafe { cut.write_volatile(hi as u32) };
+            }
         }
     }
 
@@ -28532,16 +28779,17 @@ kernel void zc_ab_finish(
     }
 
     /// Record the oracle verdict of the first launch.
-    pub(crate) fn zc_k_verdict(equal: bool, chunks: usize, hi_size: usize) {
+    pub(crate) fn zc_k_verdict(equal: bool, raw: bool, chunks: usize, hi_size: usize) {
         use std::sync::atomic::Ordering;
         ZC_K_MODE.store(if equal { ZC_K_ADMITTED } else { ZC_K_DISABLED }, Ordering::Relaxed);
+        ZC_K_RAW_ADMITTED.store(equal && raw, Ordering::Relaxed);
         if super::gpu_zc_k_debug() {
             if equal {
                 eprintln!(
-                    "[zc-k-gpu] oracle: GPU outputs and sums of chunks 0..{chunks} EQUAL the CPU's -> admitted, share {chunks}/{hi_size}"
+                    "[zc-k-gpu] oracle (raw={raw}): GPU outputs and sums of chunks 0..{chunks} EQUAL the CPU's -> admitted, share {chunks}/{hi_size}"
                 );
             } else {
-                eprintln!("[zc-k-gpu] oracle MISMATCH -> arm disabled for the process");
+                eprintln!("[zc-k-gpu] oracle MISMATCH (raw={raw}) -> arm disabled for the process");
             }
         }
     }
@@ -28985,6 +29233,9 @@ kernel void zc_ab_finish(
             }
             std::ptr::copy_nonoverlapping(eq_hi.as_ptr(), consts.add(2 + n_weights), chunks);
             *gpu.buffer_contents(state.flag_buf).cast::<u32>() = 0;
+            let cut_ptr = gpu.buffer_contents(state.cut_buf).cast::<u32>();
+            cut_ptr.write_volatile(chunks as u32);
+            let v2_active = ZC_K_V2_ACTIVE.load(Ordering::Relaxed);
             #[repr(C)]
             struct P {
                 sb_per_chunk: u32,
@@ -29025,6 +29276,9 @@ kernel void zc_ab_finish(
                 gpu.set_buffer(enc, state.tgp_buf, 0, 6);
                 gpu.set_bytes(enc, pb, 7);
                 gpu.set_buffer(enc, state.flag_buf, 0, 8);
+                if v2_active {
+                    gpu.set_buffer(enc, state.cut_buf, 0, 9);
+                }
                 gpu.dispatch(enc, (chunks * sb_per_chunk) as u64, 256);
                 // Serial dispatches of one encoder: the finish reads the
                 // superblock sums the fold wrote.
@@ -29043,15 +29297,19 @@ kernel void zc_ab_finish(
                 Ok((cb, sig))
             })();
             gpu.pool_pop(pool);
+            let calibration = mode == ZC_K_UNCALIBRATED;
             match submitted {
                 Ok((cb, sig)) => Some(ZcKJob {
+                    gpu,
                     cb,
+                    cut: (!calibration && v2_active && sig.is_some()).then_some(cut_ptr),
                     sig,
                     views: [a_view, d_view],
                     chunks,
                     per_chunk_a,
                     per_chunk_b,
-                    calibration: mode == ZC_K_UNCALIBRATED,
+                    calibration,
+                    raw: false,
                     submitted: std::time::Instant::now(),
                 }),
                 Err(e) => {
@@ -29066,8 +29324,195 @@ kernel void zc_ab_finish(
         }
     }
 
+    /// Launch the raw-witness K-pass GPU prefix over chunks `0..chunks`,
+    /// reading directly from `a_packed` and `b_packed` via four 8x256 byte
+    /// tables (`w0..w3 * base_table`). Reuses `ZC_R2_STATE`'s Metal buffer
+    /// wraps (zero duplicate views, zero compact-state reads).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch_zc_k_prefix_raw(
+        a_packed: &[u8],
+        b_packed: &[u8],
+        base_table: &[F128],
+        table_l1: &[F128],
+        rho2: F128,
+        head_compact: bool,
+        head_b: F128,
+        eq_lo: &[F128],
+        eq_hi: &[F128],
+        chunks: usize,
+        per_chunk_a: usize,
+        per_chunk_b: usize,
+    ) -> Option<ZcKJob> {
+        use std::sync::atomic::Ordering;
+        if !super::zc_k_raw_enabled() {
+            return None;
+        }
+        let debug = super::gpu_zc_k_debug();
+        zc_t56_retire();
+        let mode = ZC_K_MODE.load(Ordering::Relaxed);
+        let n_weights = eq_lo.len() / 2;
+        let out_chunk = 4 * n_weights;
+        let need_ab_bytes = chunks * out_chunk * 32;
+        if mode == ZC_K_DISABLED
+            || chunks == 0
+            || eq_hi.len() < chunks
+            || base_table.len() != 8 * 256
+            || table_l1.len() != 8 * 256
+            || out_chunk == 0
+            || !out_chunk.is_multiple_of(256)
+            || per_chunk_a != out_chunk / 256 * 244
+            || per_chunk_b != out_chunk / 64 * 56
+            || need_ab_bytes > a_packed.len()
+            || need_ab_bytes > b_packed.len()
+        {
+            return None;
+        }
+        let sb_per_chunk = out_chunk / 256;
+        let gpu = gpu().ok()?;
+        let state_mutex = ZC_K_STATE
+            .get_or_init(|| match zc_k_init(gpu, chunks, per_chunk_a, per_chunk_b, sb_per_chunk, n_weights) {
+                Ok(s) => Some(std::sync::Mutex::new(s)),
+                Err(e) => {
+                    if debug {
+                        eprintln!("[zc-k-gpu] init failed (arm off): {e}");
+                    }
+                    None
+                }
+            })
+            .as_ref()?;
+        let state = match state_mutex.lock() {
+            Ok(s) => s,
+            Err(_) => {
+                note_poisoned_lock("zc-k raw launch", false);
+                return None;
+            }
+        };
+        if state.raw_fold_pso.is_null()
+            || state.chunks != chunks
+            || state.per_chunk_a != per_chunk_a
+            || state.per_chunk_b != per_chunk_b
+            || state.sb_per_chunk != sb_per_chunk
+            || state.n_weights != n_weights
+        {
+            return None;
+        }
+        // Release any leftover views from round 1 / round 2 so they never leak.
+        if let Some((_, _, b)) = zc_k_view_take() {
+            unsafe { gpu.release(b) };
+        }
+        drop(ZcKPremap(zc_k_premap_take()));
+        unsafe {
+            let a_view = zc_r2_wrap_retain(gpu, a_packed).ok()?;
+            let b_view = match zc_r2_wrap_retain(gpu, b_packed) {
+                Ok(v) => v,
+                Err(_) => {
+                    gpu.release(a_view);
+                    return None;
+                }
+            };
+            // Build four 8x256 byte tables (w0, w1, w2, w3) directly into
+            // `state.nib_buf` (128 KiB) using only two NEON `scale_slice_into`
+            // passes + XORs:
+            //   w0 = (1+r1)(1+r2), w1 = r1(1+r2), w2 = (1+r1)r2, w3 = r1*r2
+            let nib = std::slice::from_raw_parts_mut(gpu.buffer_contents(state.nib_buf).cast::<F128>(), 8192);
+            let (t01, t23) = nib.split_at_mut(4096);
+            let (t0, t1) = t01.split_at_mut(2048);
+            let (t2, t3) = t23.split_at_mut(2048);
+            for j in 0..2048 {
+                t0[j] = base_table[j] + table_l1[j];
+            }
+            crate::field::f128_slice::scale_slice_into(t2, t0, rho2);
+            for j in 0..2048 {
+                t0[j] += t2[j];
+            }
+            crate::field::f128_slice::scale_slice_into(t3, table_l1, rho2);
+            for j in 0..2048 {
+                t1[j] = table_l1[j] + t3[j];
+            }
+            let consts = gpu.buffer_contents(state.consts_buf).cast::<F128>();
+            *consts = rho2;
+            *consts.add(1) = head_b;
+            for t in 0..n_weights {
+                *consts.add(2 + t) = eq_lo[2 * t + 1];
+            }
+            std::ptr::copy_nonoverlapping(eq_hi.as_ptr(), consts.add(2 + n_weights), chunks);
+            *gpu.buffer_contents(state.flag_buf).cast::<u32>() = 0;
+            let cut_ptr = gpu.buffer_contents(state.cut_buf).cast::<u32>();
+            cut_ptr.write_volatile(chunks as u32);
+            #[repr(C)]
+            struct P {
+                sb_per_chunk: u32,
+                eq_hi_off: u32,
+                hc: u32,
+                pad: [u32; 9],
+            }
+            let params = P {
+                sb_per_chunk: sb_per_chunk as u32,
+                eq_hi_off: (2 + n_weights) as u32,
+                hc: u32::from(head_compact && head_b == F128::ONE),
+                pad: [0; 9],
+            };
+            let pb = std::slice::from_raw_parts((&raw const params).cast::<u8>(), core::mem::size_of::<P>());
+            let pool = gpu.pool_push();
+            let submitted = (|| -> Result<(Id, Option<DoneSig>), String> {
+                let cb = gpu.command_buffer()?;
+                let enc = gpu.compute_encoder(cb)?;
+                gpu.set_pipeline(enc, state.raw_fold_pso);
+                gpu.set_buffer(enc, a_view, 0, 0);
+                gpu.set_buffer(enc, b_view, 0, 1);
+                gpu.set_buffer(enc, state.nib_buf, 0, 2);
+                gpu.set_buffer(enc, state.consts_buf, 0, 3);
+                gpu.set_buffer(enc, state.out_a, 0, 4);
+                gpu.set_buffer(enc, state.out_b, 0, 5);
+                gpu.set_buffer(enc, state.tgp_buf, 0, 6);
+                gpu.set_bytes(enc, pb, 7);
+                gpu.set_buffer(enc, state.flag_buf, 0, 8);
+                gpu.set_buffer(enc, state.nib_buf, 4096 * 16, 9);
+                gpu.set_buffer(enc, state.cut_buf, 0, 10);
+                gpu.dispatch(enc, (chunks * sb_per_chunk) as u64, 256);
+                gpu.set_pipeline(enc, state.finish_pso);
+                gpu.set_buffer(enc, state.tgp_buf, 0, 0);
+                gpu.set_buffer(enc, state.consts_buf, 0, 1);
+                gpu.set_buffer(enc, state.part_buf, 0, 2);
+                gpu.set_bytes(enc, pb, 3);
+                gpu.dispatch(enc, chunks as u64, 8);
+                gpu.end_encoding(enc);
+                let sig = if super::join_signal_enabled() { gpu.arm_done(cb) } else { None };
+                let cb = gpu.retain(cb);
+                gpu.commit_async(cb);
+                Ok((cb, sig))
+            })();
+            gpu.pool_pop(pool);
+            let calibration = mode == ZC_K_UNCALIBRATED;
+            match submitted {
+                Ok((cb, sig)) => Some(ZcKJob {
+                    gpu,
+                    cb,
+                    cut: (!calibration && sig.is_some()).then_some(cut_ptr),
+                    sig,
+                    views: [a_view, b_view],
+                    chunks,
+                    per_chunk_a,
+                    per_chunk_b,
+                    calibration,
+                    raw: true,
+                    submitted: std::time::Instant::now(),
+                }),
+                Err(e) => {
+                    if debug {
+                        eprintln!("[zc-k-gpu] raw submit failed ({e}); arm skipped");
+                    }
+                    gpu.release(a_view);
+                    gpu.release(b_view);
+                    None
+                }
+            }
+        }
+    }
+
     /// Join the K pass GPU prefix (after the CPU queue has drained).
-    pub(crate) fn zc_k_wait(job: ZcKJob, hi_size: usize) -> ZcKResult {
+    /// `taken` is the leading chunk count left to the GPU (`<= job.chunks`).
+    pub(crate) fn zc_k_wait(job: ZcKJob, hi_size: usize, taken: usize) -> ZcKResult {
         use std::sync::atomic::Ordering;
         let debug = super::gpu_zc_k_debug();
         let gpu = match gpu() {
@@ -29114,8 +29559,9 @@ kernel void zc_ab_finish(
                     return ZcKResult::Failed;
                 }
             };
+            let taken = taken.min(job.chunks);
             let parts = gpu.buffer_contents(state.part_buf).cast::<[F128; 8]>();
-            let parts: Vec<[F128; 8]> = std::slice::from_raw_parts(parts, job.chunks).to_vec();
+            let parts: Vec<[F128; 8]> = std::slice::from_raw_parts(parts, taken).to_vec();
             let a = gpu.buffer_contents(state.out_a).cast::<F128>().cast_const();
             let b = gpu.buffer_contents(state.out_b).cast::<F128>().cast_const();
             let b_ones = *gpu.buffer_contents(state.flag_buf).cast::<u32>() == 0;
@@ -29123,15 +29569,17 @@ kernel void zc_ab_finish(
             if debug && !job.calibration {
                 let fired = ZC_K_FIRED.fetch_add(1, Ordering::Relaxed) + 1;
                 eprintln!(
-                    "[zc-k-gpu] fired: GPU prefix {}/{hi_size} K chunks (CPU folded {}), gpu={gpu_ms:.2}ms \
+                    "[zc-k-gpu] fired (raw={}): GPU prefix {taken}/{hi_size} K chunks (cap {}, CPU folded {}), gpu={gpu_ms:.2}ms \
                      submit-to-drain={:.2}ms wait={wait_ms:.3}ms fired_proves={fired}",
+                    job.raw,
                     job.chunks,
-                    hi_size - job.chunks,
+                    hi_size - taken,
                     job.submitted.elapsed().as_secs_f64() * 1e3,
                 );
             } else if debug {
                 eprintln!(
-                    "[zc-k-gpu] oracle probe: GPU prefix {} chunks gpu={gpu_ms:.2}ms submit-to-drain={:.2}ms",
+                    "[zc-k-gpu] oracle probe (raw={}): GPU prefix {} chunks gpu={gpu_ms:.2}ms submit-to-drain={:.2}ms",
+                    job.raw,
                     job.chunks,
                     job.submitted.elapsed().as_secs_f64() * 1e3,
                 );
@@ -29140,8 +29588,8 @@ kernel void zc_ab_finish(
                 parts,
                 a,
                 b,
-                len_a: job.chunks * job.per_chunk_a,
-                len_b: job.chunks * job.per_chunk_b,
+                len_a: taken * job.per_chunk_a,
+                len_b: taken * job.per_chunk_b,
                 b_ones,
             }
         }
@@ -30789,7 +31237,8 @@ kernel void zf_fold8(device const uint4* z      [[buffer(0)]],
     }
 }
 
-static inline uint4 zf_mul_tab2_d(uint4 v, device const uint4* tab) {
+__attribute__((noinline))
+static uint4 zf_mul_tab2_d(uint4 v, device const uint4* tab) {
     uint h = v.w >> 16;
     uint4 a = tab[h & 255u] ^ tab[256u + (h >> 8)];
     for (int i = 6; i >= 0; i--) {
@@ -31322,8 +31771,9 @@ pub(crate) use imp::{ZcAbJob, ZcAbResult, launch_zc_ab_completion, zc_ab_prewarm
 /// Zerocheck cascade K pass GPU prefix arm (see `ENV_NO_ZC_K_GPU`).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use imp::{
-    ZcKJob, ZcKLayout, ZcKResult, launch_zc_k_prefix, zc_k_launch_share, zc_k_premap, zc_k_prewarm,
-    zc_k_prewarm_wanted, zc_k_verdict, zc_k_wait,
+    ZcKJob, ZcKLayout, ZcKResult, launch_zc_k_prefix, launch_zc_k_prefix_raw, zc_k_launch_share,
+    zc_k_premap, zc_k_prewarm, zc_k_prewarm_wanted, zc_k_raw_admitted, zc_k_raw_skip_chunks,
+    zc_k_verdict, zc_k_wait,
 };
 
 /// Tri pass 0 GPU arm (see `ENV_NO_ZC_T0_GPU`).

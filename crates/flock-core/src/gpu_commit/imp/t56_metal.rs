@@ -93,7 +93,8 @@ static inline uint4 gf_reduce_u32(uint4 lo, uint4 hi) {
     return lo ^ t;
 }
 
-static inline uint4 gf_mul_u32(uint4 a, uint4 b) {
+__attribute__((noinline))
+static uint4 gf_mul_u32(uint4 a, uint4 b) {
     uint4 p0 = clmul64_u16(a.xy, b.xy);
     uint4 p2 = clmul64_u16(a.zw, b.zw);
     uint4 pm = clmul64_u16(a.xy ^ a.zw, b.xy ^ b.zw) ^ p0 ^ p2;
@@ -186,9 +187,6 @@ constant uint T56_OUT = 8192u;
 
 struct T56Params { uint tg_base; uint pad0; uint pad1; uint pad2; };
 
-#ifdef T56_CONST32
-[[max_total_threads_per_threadgroup(256)]]
-#endif
 kernel void zc_t56_fold(
     device const uint4* a_in   [[buffer(0)]],
     device const uint4* b_in   [[buffer(1)]],
@@ -206,14 +204,14 @@ kernel void zc_t56_fold(
     uint lid [[thread_index_in_threadgroup]])
 {
 #ifdef T56_CONST32
-    // 8,192 B exact (4 TG/core occupancy on Apple Silicon): reduction buffer
-    // only; both rho_a and rho_b 4x256 word-32 tables plus eq_odd live in the
-    // read-only constant cache with zero per-TG table build.
-    threadgroup ulong4 red[256];
+    // 4,096 B exact (reduced 128-bit accumulators + high occupancy on Apple
+    // Silicon): both rho_a and rho_b 4x256 word-32 tables plus eq_odd live in
+    // the read-only constant cache with zero per-TG table build.
+    threadgroup uint4 red[256];
     const uint tg = p.tg_base + tg_rel;
-    if (lid == 0u) { red[0].x = ulong(cut[0]); }
+    if (lid == 0u) { red[0].x = cut[0]; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if ((tg >> 2) >= uint(red[0].x)) { return; }
+    if ((tg >> 2) >= red[0].x) { return; }
 #elif defined(T56_TAB_16K)
     // 16,384 B exact (2 TG/core occupancy on Apple Silicon): 512 uint4s for
     // rho_a byte-16 Horner + 512 uint4s for rho_b byte-16 Horner; cut_tg
@@ -268,10 +266,11 @@ kernel void zc_t56_fold(
     device uint4* bo = b_out + ulong(chunk) * T56_OUT;
 #ifdef T56_CONST32
     constant uint4* eq_odd = consts + 2048u;
+    uint4 acc_a = uint4(0u), acc_b = uint4(0u), acc_c = uint4(0u), acc_d = uint4(0u);
 #else
     device const uint4* eq_odd = consts + 1024u;
-#endif
     ulong4 acc_a = ulong4(0ul), acc_b = ulong4(0ul), acc_c = ulong4(0ul), acc_d = ulong4(0ul);
+#endif
     uint4 qa = uint4(0u), qb = uint4(0u);
     for (uint j = 0u; j < 8u; j++) {
         const uint o = (quarter << 11) + (j << 8) + lid;
@@ -334,6 +333,15 @@ kernel void zc_t56_fold(
         const uint4 h1a = xor_lanes(ha, ushort(1)), h1b = xor_lanes(hb, ushort(1));
         const uint4 h2a = xor_lanes(ha, ushort(2)), h2b = xor_lanes(hb, ushort(2));
         const uint4 hha = xor_lanes(h1a, ushort(2)), hhb = xor_lanes(h1b, ushort(2));
+#ifdef T56_CONST32
+        acc_b ^= gf_mul_u32(sel_b ? pa : ea, sel_b ? pb : eb);
+        if ((l & 3u) == (j & 3u)) { qa = qsa; qb = qsb; }
+        const uint4 ca = l < 4u ? ha : (sel_b ? h1a : h2a);
+        const uint4 cb = l < 4u ? hb : (sel_b ? h1b : h2b);
+        acc_c ^= gf_mul_u32(ca, cb);
+        acc_a ^= gf_mul_u32(l == 0u ? hha : wa, l == 0u ? hhb : fb);
+        if ((j & 3u) == 3u) { acc_d ^= gf_mul_u32(qa, qb); }
+#else
         acc_b = acc_mul(acc_b, sel_b ? pa : ea, sel_b ? pb : eb);
         if ((l & 3u) == (j & 3u)) { qa = qsa; qb = qsb; }
         const uint4 ca = l < 4u ? ha : (sel_b ? h1a : h2a);
@@ -341,7 +349,38 @@ kernel void zc_t56_fold(
         acc_c = acc_mul(acc_c, ca, cb);
         acc_a = acc_mul(acc_a, l == 0u ? hha : wa, l == 0u ? hhb : fb);
         if ((j & 3u) == 3u) { acc_d = acc_mul(acc_d, qa, qb); }
+#endif
     }
+#ifdef T56_CONST32
+    acc_a = xor_lanes(acc_a, ushort(8));
+    acc_b = xor_lanes(acc_b, ushort(8));
+    acc_c = xor_lanes(acc_c, ushort(8));
+    acc_d = xor_lanes(acc_d, ushort(8));
+    acc_a = xor_lanes(acc_a, ushort(16));
+    acc_b = xor_lanes(acc_b, ushort(16));
+    acc_c = xor_lanes(acc_c, ushort(16));
+    acc_d = xor_lanes(acc_d, ushort(16));
+    // Retire every earlier reader (`red[0].x`) before writing reduction slots.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((lid & 31u) < 8u) {
+        const uint base = (lid >> 5) * 32u + l;
+        red[base] = acc_a;
+        red[base + 8u] = acc_b;
+        red[base + 16u] = acc_c;
+        red[base + 24u] = acc_d;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid < 32u) {
+        uint4 s = red[lid];
+        for (uint k = 1u; k < 8u; k++) { s ^= red[(k << 5) + lid]; }
+        banks[(ulong(tg) << 5) + lid] = ulong4(
+            (ulong(s.y) << 32) | ulong(s.x),
+            (ulong(s.w) << 32) | ulong(s.z),
+            0ul,
+            0ul
+        );
+    }
+#else
     acc_a = xor_lanes4(acc_a, ushort(8));
     acc_b = xor_lanes4(acc_b, ushort(8));
     acc_c = xor_lanes4(acc_c, ushort(8));
@@ -352,9 +391,7 @@ kernel void zc_t56_fold(
     acc_d = xor_lanes4(acc_d, ushort(16));
     // Retire every earlier reader (`tab` or staged `red[0].x`) before writing reduction slots.
     threadgroup_barrier(mem_flags::mem_threadgroup);
-#ifndef T56_CONST32
     threadgroup ulong4* red = reinterpret_cast<threadgroup ulong4*>(tab);
-#endif
     if ((lid & 31u) < 8u) {
         const uint base = (lid >> 5) * 32u + l;
         red[base] = acc_a;
@@ -368,6 +405,7 @@ kernel void zc_t56_fold(
         for (uint k = 1u; k < 8u; k++) { s ^= red[(k << 5) + lid]; }
         banks[(ulong(tg) << 5) + lid] = s;
     }
+#endif
 }
 "#;
 

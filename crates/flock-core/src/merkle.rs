@@ -1209,17 +1209,42 @@ fn multi_proof_from_active(tree: &[Hash], num_leaves: usize, mut active: Vec<usi
     let mut level_len = num_leaves;
 
     if frontier_cap {
-        // In-place frontier: the parent list is written over the child list.
-        // Write index `w` never passes read index `i` (each step reads at
-        // least one entry and writes exactly one), so every entry is read
-        // before it can be overwritten. Same parents in the same order.
-        //
-        // Covered-level stop: the frontier is sorted-unique inside
-        // `0..level_len`, so `active.len() == level_len` means every node of
-        // this level is known. No sibling is missing here, and folding keeps
-        // the parent level fully covered, so no level above emits anything
-        // either; the remaining folds are skipped. The pushed sequence is
-        // unchanged (it is empty from this level on).
+        if active.is_empty() || level_len <= 1 {
+            return proof;
+        }
+        // Independent-level prefix gather: for sorted-unique leaves, the first
+        // level where any pair can meet as siblings is determined by the
+        // minimum XOR of consecutive indices. Below that level every active
+        // path emits its sibling unconditionally without rewriting `active`.
+        let indep_levels = if active.len() == 1 {
+            depth
+        } else {
+            let mut min_xor = usize::MAX;
+            for w in active.windows(2) {
+                let x = w[0] ^ w[1];
+                if x < min_xor {
+                    min_xor = x;
+                }
+            }
+            ((usize::BITS - 1 - min_xor.leading_zeros()) as usize).min(depth)
+        };
+        if indep_levels > 0 {
+            for s in 0..indep_levels {
+                let level = &tree[level_start..level_start + level_len];
+                for &p in &active {
+                    proof.push(level[(p >> s) ^ 1]);
+                }
+                level_start += level_len;
+                level_len >>= 1;
+            }
+            if level_len <= 1 || active.len() >= level_len {
+                debug_assert!(proof.len() <= cap || cap == 0);
+                return proof;
+            }
+            for p in &mut active {
+                *p >>= indep_levels;
+            }
+        }
         while level_len > 1 && active.len() < level_len {
             let n = active.len();
             let mut i = 0;

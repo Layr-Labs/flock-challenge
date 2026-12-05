@@ -185,7 +185,18 @@ mod r2cs_fast {
                 let layouts = [([1u32, 2568, 236, 16_448, 1920], &pads[..2]), ([0, 0, 256, 0, 2048], &pads[..])];
                 let mut runs = 0;
                 for (nib_name, nib) in [("random", &nib_rand), ("unity", &nib_unity)] {
-                    let nib_buf = upload(nib);
+                    let mut nib_ext = Vec::with_capacity((256 + 2048) * 4);
+                    nib_ext.extend_from_slice(nib);
+                    for b in 0..8 {
+                        for v in 0..256 {
+                            let lo = v & 15;
+                            let hi = v >> 4;
+                            for w in 0..4 {
+                                nib_ext.push(nib[(b * 32 + lo) * 4 + w] ^ nib[(b * 32 + 16 + hi) * 4 + w]);
+                            }
+                        }
+                    }
+                    let nib_buf = upload(&nib_ext);
                     for (li, (l, pads)) in layouts.iter().enumerate() {
                         let a_bytes = 16 * (l[1] as usize + blocks * l[2] as usize);
                         let d_bytes = l[3] as usize + blocks * l[4] as usize;
