@@ -251,7 +251,7 @@ mod imp {
         // the reserved-worker spin (`FLOCK_NO_RESV_PARK=1`, exact `1`, keeps
         // the record's spin). Scheduling only: the same jobs, the same pool.
         let resv_park = !::std::result::Result::<::std::string::String, ::std::env::VarError>::Err(::std::env::VarError::NotPresent).is_ok_and(|v| v == "1");
-        RESV_HOT_OFF.store(resv_park || ::std::option::Option::<::std::ffi::OsString>::None.is_some(), Ordering::Relaxed);
+        RESV_HOT_OFF.store((resv_park && !crate::tmark::diag::resv_spin()) || ::std::option::Option::<::std::ffi::OsString>::None.is_some(), Ordering::Relaxed);
         crate::lock_spin_arm();
         let deadline = Instant::now() + MAX_KEEPALIVE;
         rayon::spawn_broadcast(move |ctx| {
@@ -259,7 +259,7 @@ mod imp {
             if ctx.index() + 1 == ctx.num_threads() {
                 return;
             }
-            pool_spin_body(deadline, ctx.index() + HOT_PROVE_RESERVED >= ctx.num_threads());
+            pool_spin_body(deadline, ctx.index() + crate::tmark::diag::resv(HOT_PROVE_RESERVED) >= ctx.num_threads());
         });
         true
     }
@@ -274,6 +274,7 @@ mod imp {
     fn pool_spin_body(deadline: Instant, leaves_at_witness: bool) {
         let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut idle: u32 = 0;
+        let yield_every = crate::tmark::diag::yield_every(HOT_PROVE_YIELD_EVERY);
         while POOL_SPIN.load(Ordering::Relaxed) {
             if let Some(rayon::Yield::Executed) = rayon::yield_now() {
                 idle = 0;
@@ -284,7 +285,7 @@ mod imp {
                     break;
                 }
                 idle = idle.wrapping_add(1);
-                if idle % HOT_PROVE_YIELD_EVERY == 0 {
+                if idle % yield_every == 0 {
                     std::thread::yield_now();
                     if Instant::now() >= deadline {
                         break;
@@ -354,7 +355,7 @@ mod imp {
         let deadline = Instant::now() + MAX_KEEPALIVE;
         rayon::spawn_broadcast(move |ctx| {
             // The other workers are spinning already.
-            if ctx.index() + HOT_PROVE_RESERVED < ctx.num_threads() {
+            if ctx.index() + crate::tmark::diag::resv(HOT_PROVE_RESERVED) < ctx.num_threads() {
                 return;
             }
             resv_hot_body(deadline);
