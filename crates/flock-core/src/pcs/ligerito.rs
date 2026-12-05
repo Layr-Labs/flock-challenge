@@ -6379,45 +6379,36 @@ fn expand_singleton_window_lean(
         let layer = log_d - 1 - s;
         let half = 1usize << s;
         let twiddle = ntt.twiddle(layer, position >> (s + 1));
+        // A bottom-side seed adds the input to its scaled image. Absorb
+        // that addition into the constant once, before processing the row.
+        let factor = F128::new(twiddle.lo ^ ((local_pos >> s) & 1) as u64, twiddle.hi);
         let (top, rest) = window.split_at_mut(half);
         let bottom = &mut rest[..half];
         #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
         if use_neon && half >= 4 {
-            if local_pos & half == 0 {
-                crate::field::f128_slice::scale_slice_into(bottom, top, twiddle);
-            } else {
-                use core::arch::aarch64::{uint64x2_t, vld1q_u64, vst1q_u64};
-                use crate::field::gf2_128::aarch64::{const_prep, mul_const_prep};
-                // `twiddle * v + v == (twiddle + 1) * v` in GF(2^128).
-                let tw1 = twiddle + F128::ONE;
-                // SAFETY: `top` and `bottom` are disjoint slices of length `half` (multiple of 4).
-                unsafe {
-                    let p = const_prep(core::mem::transmute::<F128, uint64x2_t>(tw1));
-                    let tp = top.as_ptr();
-                    let bp = bottom.as_mut_ptr();
-                    let mut i = 0usize;
-                    while i < half {
-                        let v0 = vld1q_u64(tp.add(i).cast::<u64>());
-                        let v1 = vld1q_u64(tp.add(i + 1).cast::<u64>());
-                        let v2 = vld1q_u64(tp.add(i + 2).cast::<u64>());
-                        let v3 = vld1q_u64(tp.add(i + 3).cast::<u64>());
-                        vst1q_u64(bp.add(i).cast::<u64>(), mul_const_prep(p, v0));
-                        vst1q_u64(bp.add(i + 1).cast::<u64>(), mul_const_prep(p, v1));
-                        vst1q_u64(bp.add(i + 2).cast::<u64>(), mul_const_prep(p, v2));
-                        vst1q_u64(bp.add(i + 3).cast::<u64>(), mul_const_prep(p, v3));
-                        i += 4;
-                    }
-                }
-            }
+            crate::field::f128_slice::scale_slice_into(bottom, top, factor);
             continue;
         }
-        if local_pos & half == 0 {
-            for (t, b) in top.iter().zip(bottom.iter_mut()) {
-                *b = twiddle * *t;
-            }
-        } else {
-            for (&v, b) in top.iter().zip(bottom.iter_mut()) {
-                *b = twiddle * v + v;
+        for (&v, out) in top.iter().zip(bottom) {
+            *out = factor * v;
+        }
+    }
+}
+
+#[test]
+fn singleton_scale_matches_scattered_expansion() {
+    let log_d = 12;
+    let ntt = AdditiveNttF128::standard(log_d);
+    for k in [0, 1, 2, 3, 8] {
+        let len = 1usize << k;
+        for local in 0..len {
+            for seed in [F128::ZERO, F128::ONE, F128::new(local as u64, 1 << 63)] {
+                let block = (1 << (log_d - k)) - 1;
+                let mut expected = vec![F128::ZERO; len];
+                expand_singleton_window(&ntt, &mut expected, block, k, log_d, local, seed);
+                let mut actual = vec![F128::new(7, 11); len];
+                expand_singleton_window_lean(&ntt, &mut actual, block, k, log_d, local, seed);
+                assert_eq!(actual, expected, "k={k}, local={local}");
             }
         }
     }
