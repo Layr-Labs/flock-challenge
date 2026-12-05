@@ -838,13 +838,35 @@ mod neon_c2 {
         both_shared: bool,
     ) -> [F128; 4] {
         unsafe {
-            let mut acc = [Kara::zero(); 4];
+            const HEAD_PAIRS: usize = ROW_HEAD.div_ceil(2);
             let mut wp = prep.triples.as_ptr().cast::<F128>();
             let mut p0 = r0.as_ptr();
             let mut p1 = r1.as_ptr();
             let mut p2 = r2.as_ptr();
             let mut p3 = r3.as_ptr();
-            let mut rem = if both_shared { 29usize } else { 32usize };
+            // Equal suffixes contribute the same unreduced triple to each row
+            // of a pair. Seed the two rows before folding their distinct heads.
+            let mut acc = if both_shared {
+                let mut tail_weights = wp.add(HEAD_PAIRS * 3);
+                let mut tail0 = p0.add(HEAD_PAIRS * 2);
+                let mut tail2 = p2.add(HEAD_PAIRS * 2);
+                let (lo, hi, mid) = load_triple_post(&mut tail_weights);
+                let (a, b) = load_pair_post(&mut tail0);
+                let mut first = kara_init_two(a, b, lo, hi, mid);
+                let (c, d) = load_pair_post(&mut tail2);
+                let mut second = kara_init_two(c, d, lo, hi, mid);
+                for _ in HEAD_PAIRS + 1..32 {
+                    let (lo, hi, mid) = load_triple_post(&mut tail_weights);
+                    let (a, b) = load_pair_post(&mut tail0);
+                    let (c, d) = load_pair_post(&mut tail2);
+                    kara_acc_two(&mut first, a, b, lo, hi, mid);
+                    kara_acc_two(&mut second, c, d, lo, hi, mid);
+                }
+                [first, first, second, second]
+            } else {
+                [Kara::zero(); 4]
+            };
+            let mut rem = if both_shared { HEAD_PAIRS } else { 32usize };
             while rem != 0 {
                 let (w_lo, w_hi, w_mid) = load_triple_post(&mut wp);
                 let (a0, a1) = load_pair_post(&mut p0);
@@ -856,36 +878,6 @@ mod neon_c2 {
                 let (d0, d1) = load_pair_post(&mut p3);
                 kara_acc_two(&mut acc[3], d0, d1, w_lo, w_hi, w_mid);
                 rem -= 1;
-            }
-            if both_shared {
-                let mut t01 = Kara::zero();
-                let mut t23 = Kara::zero();
-                let mut tail = 3usize;
-                core::arch::asm!(
-                    "/* {0} */",
-                    inout(reg) tail,
-                    options(pure, nomem, nostack, preserves_flags),
-                );
-                while tail != 0 {
-                    let (w_lo, w_hi, w_mid) = load_triple_post(&mut wp);
-                    let (a0, a1) = load_pair_post(&mut p0);
-                    kara_acc_two(&mut t01, a0, a1, w_lo, w_hi, w_mid);
-                    let (c0, c1) = load_pair_post(&mut p2);
-                    kara_acc_two(&mut t23, c0, c1, w_lo, w_hi, w_mid);
-                    tail -= 1;
-                }
-                acc[0].ll = veorq_u64(acc[0].ll, t01.ll);
-                acc[0].hh = veorq_u64(acc[0].hh, t01.hh);
-                acc[0].mm = veorq_u64(acc[0].mm, t01.mm);
-                acc[1].ll = veorq_u64(acc[1].ll, t01.ll);
-                acc[1].hh = veorq_u64(acc[1].hh, t01.hh);
-                acc[1].mm = veorq_u64(acc[1].mm, t01.mm);
-                acc[2].ll = veorq_u64(acc[2].ll, t23.ll);
-                acc[2].hh = veorq_u64(acc[2].hh, t23.hh);
-                acc[2].mm = veorq_u64(acc[2].mm, t23.mm);
-                acc[3].ll = veorq_u64(acc[3].ll, t23.ll);
-                acc[3].hh = veorq_u64(acc[3].hh, t23.hh);
-                acc[3].mm = veorq_u64(acc[3].mm, t23.mm);
             }
             let lo = reduce_kara_pair(acc[0], acc[1]);
             let hi = reduce_kara_pair(acc[2], acc[3]);
@@ -2547,6 +2539,30 @@ mod shared_tail_tests {
             *state ^ (*state >> 29)
         };
         F128::new(next(), next())
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    #[test]
+    fn quad_suffix_seeds_match_four_independent_dots() {
+        let mut state = 0x7145_2083_992fu64;
+        let weights: [F128; 64] = std::array::from_fn(|_| rng_f128(&mut state));
+        let prep = unsafe { neon_c2::prepare_triples::<32>(&weights) };
+        let mut rows: [[F128; 64]; 4] =
+            std::array::from_fn(|_| std::array::from_fn(|_| rng_f128(&mut state)));
+        for (pair, lane) in [(0, None), (1, Some(57)), (0, Some(58)), (1, Some(63))] {
+            for pair in rows.chunks_exact_mut(2) {
+                let (a, b) = pair.split_at_mut(1);
+                b[0][ROW_HEAD..].copy_from_slice(&a[0][ROW_HEAD..]);
+            }
+            if let Some(lane) = lane {
+                rows[pair * 2 + 1][lane] += F128::ONE;
+            }
+            let expected = rows.each_ref().map(|r| dot(r, &weights));
+            let [a, b, c, d] = &rows;
+            for shared in [true, false] {
+                assert_eq!(unsafe { neon_c2::fold_quad64(&prep, a, b, c, d, shared) }, expected);
+            }
+        }
     }
 
     /// A rate-1/2 codeword of 64-lane rows whose message is zero at every odd
