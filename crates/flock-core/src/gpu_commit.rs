@@ -501,6 +501,41 @@ pub(crate) fn gpu_done_event_enabled() -> bool {
     *ON
 }
 
+/// Kill switch for the GPU bridge (`FLOCK_NO_GPU_BRIDGE`, any value: off).
+/// The GPU idles down after a short gap: once its round-two work is done it
+/// waits for the K pass launch, and in about half the timed proves the K
+/// command buffer then starts ~0.45 ms after its commit instead of ~0.07 ms
+/// (M4 Max, ten pool threads; the same launch-to-start spread the lincheck
+/// wake removes). From the first zerocheck start on, one SIMD group of a
+/// private kernel spins on a second command queue, polling one
+/// system-coherent word, so the GPU never idles down between the
+/// zerocheck, lincheck and opening launches. Each opening's return
+/// releases the running launch (a new word value; the kernel returns) and
+/// makes the next one, which keeps the GPU awake into the next prove (the
+/// timed one after the warm-up) and, after the last prove, ends at its poll
+/// bound; a zerocheck start whose launch has already ended makes a new one. It reads and writes only its own
+/// two buffers and nothing waits on it: proof bytes are unchanged. Read
+/// once per process.
+pub const ENV_NO_GPU_BRIDGE: &str = "FLOCK_NO_GPU_BRIDGE";
+
+pub(crate) fn gpu_bridge_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(ENV_NO_GPU_BRIDGE).is_none())
+}
+
+/// Start the GPU bridge (see [`ENV_NO_GPU_BRIDGE`]); a no-op off macOS or
+/// when it is already running.
+pub fn gpu_bridge_start() {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    imp::gpu_bridge_start();
+}
+
+/// Release the GPU bridge kernel (idempotent).
+pub fn gpu_bridge_stop() {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    imp::gpu_bridge_stop();
+}
+
 pub(crate) fn lc_gpu_wake_enabled() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         !std::env::var(ENV_NO_LC_GPU_WAKE).is_ok_and(|v| v == "1")
@@ -22300,6 +22335,140 @@ kernel void zc_eq_rows(
                 fresh.push((ev as usize, 0u64));
             }
             DONE_POOL.lock().unwrap_or_else(|e| e.into_inner()).extend(fresh);
+        }
+    }
+
+    /// GPU bridge kernel (see `super::ENV_NO_GPU_BRIDGE`): one SIMD group
+    /// polls a system-coherent word until it no longer holds the launch's
+    /// generation or `max_iters` polls have passed, then stores its poll
+    /// count; its first sink word is written only on an impossible value.
+    const BRIDGE_MSL_SOURCE: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+#pragma METAL internals : enable
+constant constexpr thread_scope FSRD_BRIDGE_SCOPE_SYSTEM = static_cast<thread_scope>(3);
+kernel void fsrd_gpu_bridge(
+    volatile coherent(system) device const uint* flag [[buffer(0)]],
+    device uint* sink [[buffer(1)]],
+    constant uint& max_iters [[buffer(2)]],
+    constant uint& launch_gen [[buffer(3)]],
+    uint lid [[thread_index_in_threadgroup]])
+{
+    uint acc = 0u;
+    uint i = 0u;
+    for (; i < max_iters; i++) {
+        // A system-scope fence before each read, so the read sees the
+        // host's store of the word; any value but this launch's own
+        // generation releases it.
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, FSRD_BRIDGE_SCOPE_SYSTEM);
+        if (flag[0] != launch_gen) { break; }
+        for (uint j = 0u; j < 64u; j++) {
+            acc = acc * 1664525u + 1013904223u;
+        }
+    }
+    if (acc == 0x9e3779b9u && lid == 0u) { sink[0] = acc; }
+    if (lid == 0u) { sink[1] = i; }
+}
+"#;
+
+    /// Most polls of one bridge launch: the bound that ends the launch made
+    /// at the last prove's return (about 0.28 s on an M4 Max; a timed
+    /// prove's zerocheck-to-opening stretch takes about 0.1 of it).
+    const BRIDGE_MAX_ITERS: u32 = 1_000_000;
+
+    /// `(queue, pso, flag, sink)`, built once (the warm-up prove's first
+    /// start), or `None` when the kernel does not build.
+    static BRIDGE: std::sync::OnceLock<Option<(usize, usize, usize, usize)>> = std::sync::OnceLock::new();
+    static BRIDGE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Generation of the latest launch (the word's value while it runs).
+    static BRIDGE_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    /// The latest launch's command buffer (retained), so a start can tell
+    /// whether it has already ended at its poll bound.
+    static BRIDGE_CB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn bridge_state(gpu: &Gpu) -> Option<(Id, Id, Id, Id)> {
+        let v = *BRIDGE.get_or_init(|| unsafe {
+            let lib = compile_library(&gpu.api, gpu.device, BRIDGE_MSL_SOURCE, "fsrd-bridge").ok()?;
+            let pso = build_pso(&gpu.api, gpu.device, lib, "fsrd_gpu_bridge").ok()?;
+            let q: Id = send!(gpu.api, unsafe extern "C" fn(Id, Sel) -> Id, gpu.device, c"newCommandQueue");
+            if q.is_null() {
+                return None;
+            }
+            let flag = gpu.new_buffer(16).ok()?;
+            let sink = gpu.new_buffer(16).ok()?;
+            Some((q as usize, pso as usize, flag as usize, sink as usize))
+        });
+        v.map(|(q, p, f, k)| (q as Id, p as Id, f as Id, k as Id))
+    }
+
+    pub(crate) fn gpu_bridge_start() {
+        use std::sync::atomic::Ordering;
+        if !super::gpu_bridge_enabled() {
+            return;
+        }
+        let Ok(gpu) = gpu() else { return };
+        let Some((q, pso, flag, sink)) = bridge_state(gpu) else {
+            return;
+        };
+        if BRIDGE_ACTIVE.swap(true, Ordering::SeqCst) {
+            // Running unless the latest launch already ended at its bound.
+            let cb = BRIDGE_CB.load(Ordering::SeqCst) as Id;
+            if cb.is_null() || unsafe { gpu.cb_status(cb) } < 4 {
+                return;
+            }
+        }
+        unsafe {
+            let g = BRIDGE_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1).max(1);
+            gpu.buffer_contents(sink).cast::<u32>().add(1).write_volatile(u32::MAX);
+            // A new generation also releases a launch still running.
+            gpu.buffer_contents(flag).cast::<u32>().write_volatile(g);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            let pool = gpu.pool_push();
+            let cb: Id = send!(gpu.api, unsafe extern "C" fn(Id, Sel) -> Id, q, c"commandBuffer");
+            if !cb.is_null()
+                && let Ok(enc) = gpu.compute_encoder(cb)
+            {
+                gpu.set_pipeline(enc, pso);
+                gpu.set_buffer(enc, flag, 0, 0);
+                gpu.set_buffer(enc, sink, 0, 1);
+                let iters = BRIDGE_MAX_ITERS;
+                gpu.set_bytes(enc, std::slice::from_raw_parts((&raw const iters).cast::<u8>(), 4), 2);
+                gpu.set_bytes(enc, std::slice::from_raw_parts((&raw const g).cast::<u8>(), 4), 3);
+                gpu.dispatch(enc, 1, 32);
+                gpu.end_encoding(enc);
+                let old = BRIDGE_CB.swap(gpu.retain(cb) as usize, Ordering::SeqCst);
+                if old != 0 {
+                    gpu.release(old as Id);
+                }
+                gpu.commit_async(cb);
+            }
+            gpu.pool_pop(pool);
+        }
+    }
+
+    pub(crate) fn gpu_bridge_stop() {
+        use std::sync::atomic::Ordering;
+        if !BRIDGE_ACTIVE.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(gpu) = gpu()
+            && let Some((_, _, flag, sink)) = bridge_state(gpu)
+        {
+            // No launch has generation 0: this releases the running one.
+            unsafe { gpu.buffer_contents(flag).cast::<u32>().write_volatile(0) };
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if crate::tmark::on() {
+                // Diagnostic only: the kernel's poll count at exit.
+                let t = std::time::Instant::now();
+                let p = unsafe { gpu.buffer_contents(sink).cast::<u32>().add(1) };
+                let mut polls = unsafe { p.read_volatile() };
+                while polls == u32::MAX && t.elapsed().as_micros() < 2000 {
+                    std::hint::spin_loop();
+                    polls = unsafe { p.read_volatile() };
+                }
+                crate::tmark::mark("bridge stopped");
+                eprintln!("[gpu-bridge] stopped after {polls} polls (max {BRIDGE_MAX_ITERS})");
+            }
         }
     }
 
