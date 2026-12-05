@@ -1718,6 +1718,9 @@ pub const ENV_SPLIT_CPU_TILT: &str = "FLOCK_SPLIT_CPU_TILT";
 /// Default CPU-ward tilt of the tuned commit split, in 256ths of the
 /// position range (see [`ENV_NO_SPLIT_CPU_TILT`]).
 pub(crate) const SPLIT_CPU_TILT_256: usize = 4;
+/// Floor of the published hybrid commit split's CPU share, in 256ths (see the floor at the
+/// end of the ranked exact-AB tune): set from the runner reading of Meganpark980320's 5a38e953.
+pub(crate) const SPLIT_CPU_FLOOR_256: usize = 98;
 
 /// The tilt in 256ths (see [`ENV_NO_SPLIT_CPU_TILT`]).
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
@@ -17191,6 +17194,21 @@ kernel void blake3_pow_seg_tail(
             tilted
         } else {
             chosen
+        };
+        // Floor of the published CPU share at SPLIT_CPU_FLOOR_256 256ths: a ranked-runner
+        // diagnostic (Meganpark980320 5a38e953) read the slow trial group with a published
+        // CPU share of 94-98/256 (median 96) and a commit root about 0.8 ms later, against
+        // 96-99 (median 98) in the fast group. Raising a tuned split below the floor up to it
+        // moves only which side builds which leaves; the codeword and tree are the same bytes,
+        // and the byte verification below still checks the published split.
+        let chosen = {
+            let fine = hybrid_fine_enabled() && hybrid_gpu_suffix_hash_enabled();
+            let share = if chosen != 0 && hybrid_split_valid(chosen) { split_cpu_share256(chosen) } else { 0 };
+            if share != 0 && share < super::SPLIT_CPU_FLOOR_256 {
+                tilt_split_toward_cpu(chosen, super::SPLIT_CPU_FLOOR_256 - share, fine)
+            } else {
+                chosen
+            }
         };
 
         let matches_reference = || {
