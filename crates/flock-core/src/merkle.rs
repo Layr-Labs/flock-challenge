@@ -1224,6 +1224,35 @@ fn multi_proof_from_active(tree: &[Hash], num_leaves: usize, mut active: Vec<usi
             let n = active.len();
             let mut i = 0;
             let mut w = 0;
+            // In sparse levels, retire four independent parents together. The
+            // fifth child guards against a pair crossing the group boundary.
+            if n >= 64 && n <= level_len / 8 {
+                let hashes = &tree[level_start..level_start + level_len];
+                while i + 4 < n {
+                    let a = active[i];
+                    let b = active[i + 1];
+                    let c = active[i + 2];
+                    let d = active[i + 3];
+                    let e = active[i + 4];
+                    if ((a ^ 1) != b) & ((b ^ 1) != c) & ((c ^ 1) != d) & ((d ^ 1) != e) {
+                        proof.extend_from_slice(&[
+                            hashes[a ^ 1], hashes[b ^ 1], hashes[c ^ 1], hashes[d ^ 1],
+                        ]);
+                        active[w..w + 4].copy_from_slice(&[a >> 1, b >> 1, c >> 1, d >> 1]);
+                        i += 4;
+                        w += 4;
+                    } else {
+                        if (a ^ 1) == b {
+                            i += 2;
+                        } else {
+                            proof.push(hashes[a ^ 1]);
+                            i += 1;
+                        }
+                        active[w] = a >> 1;
+                        w += 1;
+                    }
+                }
+            }
             while i < n {
                 let p = active[i];
                 if i + 1 < n && active[i + 1] == (p ^ 1) {
@@ -2027,6 +2056,24 @@ mod tests {
             len >>= 1;
         }
         out
+    }
+
+    #[test]
+    fn multi_proof_sparse_group_boundaries_match_reference() {
+        let n = 4096;
+        let tree: Vec<Hash> = (0..2 * n - 1).map(|i: usize| {
+            let mut hash = [0; 32];
+            hash[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            hash
+        }).collect();
+        for count in [63, 64, 65, 68, 69] {
+            for pair_at in 0..count - 1 {
+                let mut positions: Vec<_> = (0..count).map(|i| 32 * i).collect();
+                positions[pair_at + 1] = positions[pair_at] + 1;
+                let expected = multi_proof_reference(&tree, n, &positions);
+                assert_eq!(merkle_multi_proof_sorted(&tree, n, &positions), expected);
+            }
+        }
     }
 
     #[test]
