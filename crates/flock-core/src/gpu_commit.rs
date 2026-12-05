@@ -14017,6 +14017,7 @@ kernel void blake3_pow_seg_tail(
                 _ => 0,
             }
         };
+        crate::tmark::diag::hybrid(hybrid_cpu_sixteenths());
         // Dead-lane zeros the bands may skip: only for the early prefix's
         // split, and only once this process's winner verification admitted
         // the skip (`GPU_DEAD_STORE_ADMITTED`).
@@ -17192,6 +17193,13 @@ kernel void blake3_pow_seg_tail(
         } else {
             chosen
         };
+        // Runner diagnostic (pin arms only): the arm's fixed split replaces
+        // the tuned one exactly where the tilt applies, so the dead-store
+        // check, the byte verification and publication below see it.
+        let chosen = crate::tmark::diag::pin_split(
+            chosen,
+            hybrid_fine_enabled() && hybrid_gpu_suffix_hash_enabled(),
+        );
 
         let matches_reference = || {
             cpu_codeword.len() == params.codeword_len_f128()
@@ -18504,6 +18512,7 @@ kernel void blake3_pow_seg_tail(
         }
 
         crate::tmark::mark("root ready");
+        crate::tmark::diag::hybrid_if_unset(hybrid_cpu_sixteenths());
         let total_nodes = 2 * stream.n_leaves - 1;
         let codeword_len = params.codeword_len_f128();
         let tree = unsafe {
