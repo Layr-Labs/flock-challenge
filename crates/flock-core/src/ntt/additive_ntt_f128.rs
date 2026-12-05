@@ -1455,8 +1455,7 @@ impl AdditiveNttF128 {
         odd_tail: usize,
     ) -> bool {
         use rayon::prelude::*;
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_HYBRID_TOP_TILE").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         const LOG_D: usize = 20;
         const NUM_NTTS: usize = 64;
         const BLOCK4_POS: usize = 1 << (LOG_D - 4);

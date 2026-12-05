@@ -1290,7 +1290,7 @@ pub const ENV_ZC_T56_GPU_CHUNKS: &str = "FLOCK_ZC_T56_GPU_CHUNKS";
 
 /// The 5+6 arm's default share, in 5+6 chunks (of 512), when
 /// `FLOCK_ZC_T56_GPU_CHUNKS` is unset.
-pub const ZC_T56_GPU_DEFAULT_CHUNKS: usize = 192;
+pub const ZC_T56_GPU_DEFAULT_CHUNKS: usize = 200;
 
 /// Kill switch for the 5+6 arm's late-GPU steal (`FLOCK_NO_ZC_T56_LOOP=1`:
 /// the record's join, where the CPU queue, having folded the chunks after the
@@ -1781,8 +1781,7 @@ pub fn witness_env_once_enabled() -> bool {
 #[inline]
 fn witness_gpu_stream_env_off() -> bool {
     if witness_env_once_enabled() {
-        static OFF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_WITNESS_GPU_STREAM").is_some());
+        static OFF: crate::KFlag = crate::KFlag(false);
         return *OFF;
     }
     std::env::var_os("FLOCK_NO_WITNESS_GPU_STREAM").is_some()
@@ -1794,8 +1793,7 @@ fn witness_gpu_stream_env_off() -> bool {
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 fn early_gpu_prefix_env_off() -> bool {
     if witness_env_once_enabled() {
-        static OFF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_EARLY_GPU_PREFIX").is_some());
+        static OFF: crate::KFlag = crate::KFlag(false);
         return *OFF;
     }
     std::env::var_os("FLOCK_NO_EARLY_GPU_PREFIX").is_some()
@@ -4341,8 +4339,7 @@ fn lazy_gpu_codeword_env_clear() -> bool {
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn gpu_table_reuse_env_clear() -> bool {
     if gpu_env_once_enabled() {
-        static CLEAR: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GPU_TABLE_REUSE").is_none());
+        static CLEAR: crate::KFlag = crate::KFlag(true);
         return *CLEAR;
     }
     std::env::var_os("FLOCK_NO_GPU_TABLE_REUSE").is_none()

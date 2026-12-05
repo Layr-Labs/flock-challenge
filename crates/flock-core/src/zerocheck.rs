@@ -42,9 +42,7 @@ use univariate_skip_optimized::{
 };
 
 fn zc_tail_fused_fold_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_ZC_TAIL_FUSED_FOLD").is_none()
-    });
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
