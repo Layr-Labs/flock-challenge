@@ -641,6 +641,44 @@ fn lagrange_weights_lambda_naive_reference(k_skip: usize, z: F128) -> Vec<F128> 
     weights
 }
 
+/// Evaluate the 64 Lambda samples directly, joining adjacent child
+/// interpolants with the normalized vanishing polynomial of their subspace.
+fn interpolate_lambda64(values: &[F128], z: F128) -> F128 {
+    use crate::field::F8;
+    struct Plan {
+        offsets: [F128; 63],
+        normalizers: [F128; 5],
+    }
+    static PLAN: std::sync::LazyLock<Plan> = std::sync::LazyLock::new(|| {
+        let twiddles = crate::ntt::compute_twiddles(6, F8::ZERO);
+        let offsets = std::array::from_fn(|i| PHI_8_TABLE[twiddles[i].0 as usize]);
+        let normalizers = std::array::from_fn(|j| {
+            // T_j at the base of the second pair of child cosets.
+            let t = twiddles[32 >> j];
+            PHI_8_TABLE[(t * (t + F8::ONE)).inv().0 as usize]
+        });
+        Plan { offsets, normalizers }
+    });
+
+    // Translate Lambda to the zero-based domain. T_0(x) = x.
+    let plan = &*PLAN;
+    let mut selector = z + PHI_8_TABLE[64];
+    let mut partial = [F128::ZERO; 32];
+    for (i, pair) in values.chunks_exact(2).enumerate() {
+        partial[i] = pair[0] + (pair[0] + pair[1]) * (selector + plan.offsets[31 + i]);
+    }
+    for (j, &scale) in plan.normalizers.iter().enumerate() {
+        selector = (selector.square() + selector) * scale;
+        let parents = 16 >> j;
+        for i in 0..parents {
+            let left = partial[2 * i];
+            let right = partial[2 * i + 1];
+            partial[i] = left + (left + right) * (selector + plan.offsets[parents - 1 + i]);
+        }
+    }
+    partial[0]
+}
+
 /// Interpolate a degree-`< 2^k_skip` polynomial at z, given its `2^k_skip`
 /// evaluations on Λ. Returns `Σ_i L_i^Λ(z) · values[i]`.
 ///
@@ -650,12 +688,38 @@ fn lagrange_weights_lambda_naive_reference(k_skip: usize, z: F128) -> Vec<F128> 
 pub fn interpolate_at_z_on_lambda(values: &[F128], k_skip: usize, z: F128) -> F128 {
     let ell = 1usize << k_skip;
     assert_eq!(values.len(), ell);
+    if k_skip == 6 && lagrange_fast_enabled() {
+        return interpolate_lambda64(values, z);
+    }
     let weights = lagrange_weights_lambda_naive(k_skip, z);
     let mut acc = F128::ZERO;
     for i in 0..ell {
         acc += weights[i] * values[i];
     }
     acc
+}
+
+#[cfg(test)]
+#[test]
+fn lambda64_direct_interpolation_matches_nodes_and_monomials() {
+    let nodes = &PHI_8_TABLE[64..128];
+    let samples: Vec<_> = (0..64u64)
+        .map(|i| F128::new(i.wrapping_mul(0xc23a287b51d9), !(i * 17)))
+        .collect();
+    for (&node, &expected) in nodes.iter().zip(&samples) {
+        assert_eq!(interpolate_lambda64(&samples, node), expected);
+    }
+    for z in [F128::ZERO, F128::ONE, F128::new(0x1342_9971, 0xe321_a65b)] {
+        let mut powers = [F128::ONE; 64];
+        let mut expected = F128::ONE;
+        for degree in 0..64 {
+            assert_eq!(interpolate_lambda64(&powers, z), expected, "degree {degree}");
+            for (value, &node) in powers.iter_mut().zip(nodes) {
+                *value *= node;
+            }
+            expected *= z;
+        }
+    }
 }
 
 /// Interpolate a degree-`< 2·2^k_skip` polynomial at z, given its `2^k_skip`
