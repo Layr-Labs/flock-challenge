@@ -13719,6 +13719,11 @@ fn sample_distinct_queries_probe<Ch: Challenger>(
         count <= block_len,
         "sample_distinct_queries: count ({count}) > block_len ({block_len}) — config is too thin for this query count"
     );
+    if block_len <= 4096 && count >= 32 {
+        return sample_bitmap_queries(count, || {
+            (challenger.sample_f128().lo as usize) % block_len
+        });
+    }
     // For uniform draws, the first batch expects at most one colliding pair
     // at these densities. Reuse the required output sort for membership.
     if count * count.saturating_sub(1) / 2 <= block_len {
@@ -13738,6 +13743,35 @@ fn sample_distinct_queries_probe<Ch: Challenger>(
     });
     out.sort_unstable();
     out
+}
+
+/// Draw positions below 4096. Each occupied word is marked in a second
+/// bitmap so ascending enumeration visits only words containing queries.
+fn sample_bitmap_queries(count: usize, mut draw: impl FnMut() -> usize) -> Vec<usize> {
+    let mut words = [0u64; 64];
+    let mut occupied = 0u64;
+    let mut remaining = count;
+    while remaining != 0 {
+        let query = draw();
+        let index = query / 64;
+        let bit = 1u64 << (query % 64);
+        let word = &mut words[index];
+        remaining -= usize::from(*word & bit == 0);
+        *word |= bit;
+        occupied |= 1u64 << index;
+    }
+
+    let mut positions = Vec::with_capacity(count);
+    while occupied != 0 {
+        let index = occupied.trailing_zeros() as usize;
+        occupied &= occupied - 1;
+        let mut word = words[index];
+        while word != 0 {
+            positions.push(index * 64 + word.trailing_zeros() as usize);
+            word &= word - 1;
+        }
+    }
+    positions
 }
 
 fn sample_sort_then_repair(count: usize, mut draw: impl FnMut() -> usize) -> Vec<usize> {
