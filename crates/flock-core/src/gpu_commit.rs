@@ -1033,6 +1033,42 @@ pub(crate) fn zc_r2_cs_enabled() -> bool {
     *ON
 }
 
+/// Kill switch for the R2-CS constant-cache 8-bit table kernel
+/// (`FLOCK_NO_R2CS_CONST32=1`: keeps the TG-SRAM nibble-to-byte build in
+/// `r2cs_fast2.metal`). Read once per process.
+pub const ENV_NO_R2CS_CONST32: &str = "FLOCK_NO_R2CS_CONST32";
+
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) fn r2cs_const32_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !env_is_one(ENV_NO_R2CS_CONST32))
+}
+
+/// Kill switch for the `zf_fold8_pretab2` constant-staged 8 KiB TG-SRAM
+/// 256-thread kernel (`FLOCK_NO_ZF_CONST32=1`: restores 128-thread `device
+/// const uint4*` byte-16 lookups). Read once per process.
+pub const ENV_NO_ZF_CONST32: &str = "FLOCK_NO_ZF_CONST32";
+
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) fn zf_const32_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !env_is_one(ENV_NO_ZF_CONST32))
+}
+
+/// Kill switch for Weapon C3 (`ZC_TG8K`): L1-constant-cache-friendly staging
+/// in `zc_t56_fold` (`8 KiB` aliased TG `rho_a` + `8 KiB` const16 `rho_b`),
+/// `zc_t0_fold` (`16 KiB` aliased TG `rho0+rho1` + `8 KiB` const16 `rho2`),
+/// and `zc_k_fold_v2` (`8 KiB` const16 `rtab` keeping `1 KiB` TG SRAM).
+/// `FLOCK_NO_ZC_TG8K=1` restores the wave-ab `CONST32`/`ZCK_BYTE16` kernels.
+/// Read once per process.
+pub const ENV_NO_ZC_TG8K: &str = "FLOCK_NO_ZC_TG8K";
+
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) fn zc_tg8k_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !env_is_one(ENV_NO_ZC_TG8K))
+}
+
 /// Kill switch for the R2-CS late-GPU steal (`FLOCK_NO_R2_STEAL`, any value:
 /// the record's join, where the CPU sweep, having walked the chunks after the
 /// arm's prefix, waits for the GPU; the R2-CS library is then the record's
@@ -1353,6 +1389,12 @@ pub(crate) fn gpu_zc_t56_debug() -> bool {
 
 /// Geometry, constants and bank finish of the 5+6 arm.
 pub(crate) mod zc_t56;
+
+/// `G66_2T_B16_SIBLING` (`4+6+6+4` L0 NTT pass fusion).
+pub(crate) mod g66_b16;
+pub use g66_b16::ENV_NO_G66_B16;
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) use g66_b16::g66_b16_enabled;
 
 /// Kill switch for the tri pass 0 GPU arm (`FLOCK_NO_ZC_T0_GPU`, any value:
 /// the CPU queue folds every chunk of the first tri pass, as before). Tri
@@ -3038,11 +3080,16 @@ pub(crate) fn gpu_zero_lane_s8_enabled() -> bool {
 /// block's live columns, uniformly per group, so no partial round exists).
 /// At s = 4 a block's 7.56 live rounds still round up to the dense 8.
 #[inline]
+pub(crate) fn gpu_zero_tail_lanes_ranked() -> bool {
+    GPU_ZERO_TAIL_LANES.load(std::sync::atomic::Ordering::SeqCst) == GPU_ZERO_TAIL_LANES_RANKED
+}
+
+#[inline]
 pub(crate) fn gpu_zero_lane_pass(log_d: usize, s: usize) -> bool {
     log_d == 20
         && (s == 12 || (s == 8 && gpu_zero_lane_s8_enabled()))
         && gpu_zero_lane_enabled()
-        && GPU_ZERO_TAIL_LANES.load(std::sync::atomic::Ordering::SeqCst) == GPU_ZERO_TAIL_LANES_RANKED
+        && gpu_zero_tail_lanes_ranked()
 }
 
 /// Exact-`1`, uncached rollback for first-pass zero-column compaction.
@@ -3327,6 +3374,18 @@ pub(crate) fn gpu_t3_bytetab_enabled() -> bool {
 pub(crate) fn gpu_hybrid_final_leaf_enabled() -> bool {
     // FLOCK_NO_HYBRID_FINAL_LEAF unset under the ranked harness (env_clear): compile-time default
     true
+}
+
+/// Opt-in gate for no-store fused final NTT + lazy CPU 4-layer L0 tile open:
+/// default OFF (uses storing `ntt_final_t3_leaf` and materialized L0 codeword,
+/// zero cross-TG `slot_pool` atomics risk). Set `FLOCK_L0_LAZY_OPEN=1` (and
+/// leave `FLOCK_NO_L0_LAZY_OPEN` unset) to opt in. Read once per process.
+pub(crate) fn l0_lazy_open_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_L0_LAZY_OPEN").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && std::env::var_os("FLOCK_NO_L0_LAZY_OPEN").is_none()
+    })
 }
 
 #[cfg(test)]
@@ -3899,6 +3958,7 @@ pub(crate) fn finish_from_z_first_pass_or_fallback(
 pub struct GpuCodeword {
     ptr: *const F128,
     len: usize,
+    lazy_prefix_leaves: usize,
 }
 
 /// Read-only ranked L0 tree in the persistent shared Metal buffer.
@@ -3942,8 +4002,16 @@ impl GpuCodeword {
         not(all(target_os = "macos", target_arch = "aarch64")),
         allow(dead_code)
     )]
-    pub(crate) unsafe fn new(ptr: *const F128, len: usize) -> Self {
-        Self { ptr, len }
+    pub(crate) unsafe fn new(ptr: *const F128, len: usize, lazy_prefix_leaves: usize) -> Self {
+        Self {
+            ptr,
+            len,
+            lazy_prefix_leaves,
+        }
+    }
+
+    pub(crate) fn lazy_prefix_leaves(&self) -> usize {
+        self.lazy_prefix_leaves
     }
 }
 
@@ -5924,6 +5992,35 @@ static inline uint4 zck_mul(uint4 a, uint4 b) {
 }
 
 #ifdef ZCK_BYTE16
+#ifdef ZCK_CONST16
+static inline uint4 zck_shl16(uint4 a) {
+    uint h = a.w >> 16;
+    return uint4(
+        (a.x << 16) ^ ((h << 7) ^ (h << 2) ^ (h << 1) ^ h),
+        (a.y << 16) | (a.x >> 16),
+        (a.z << 16) | (a.y >> 16),
+        (a.w << 16) | (a.z >> 16)
+    );
+}
+
+// x * rho2 via 2x256 byte-16 constant table (8 KiB -> fits L1 constant cache,
+// keeping 1 KiB TG SRAM and zero extra barriers).
+static inline uint4 zck_mulc_c16(uint4 x, constant uint4* tab) {
+    uchar4 b3 = as_type<uchar4>(x.w);
+    uint4 a = tab[b3.z] ^ tab[256u + b3.w];
+    a = zck_shl16(a) ^ tab[b3.x] ^ tab[256u + b3.y];
+    uchar4 b2 = as_type<uchar4>(x.z);
+    a = zck_shl16(a) ^ tab[b2.z] ^ tab[256u + b2.w];
+    a = zck_shl16(a) ^ tab[b2.x] ^ tab[256u + b2.y];
+    uchar4 b1 = as_type<uchar4>(x.y);
+    a = zck_shl16(a) ^ tab[b1.z] ^ tab[256u + b1.w];
+    a = zck_shl16(a) ^ tab[b1.x] ^ tab[256u + b1.y];
+    uchar4 b0 = as_type<uchar4>(x.x);
+    a = zck_shl16(a) ^ tab[b0.z] ^ tab[256u + b0.w];
+    a = zck_shl16(a) ^ tab[b0.x] ^ tab[256u + b0.y];
+    return a;
+}
+#endif
 static inline uint4 zck_shl32(uint4 a) {
     uint h = a.w;
     return uint4(
@@ -6049,7 +6146,11 @@ kernel void zc_k_fold_v2(
     constant uint4* tab8 = nib_dev;
     constant uint4* rtab = nib_dev + 2048u;
     #define ZCK_FOLD(lo, hi) zck_fold8_const((lo), (hi), tab8)
+#ifdef ZCK_CONST16
+    #define ZCK_MULC(v) zck_mulc_c16((v), rtab)
+#else
     #define ZCK_MULC(v) zck_mulc_const((v), rtab)
+#endif
 #else
     threadgroup uint4 nib[256];
     threadgroup uint4 rtab[512];
@@ -8622,6 +8723,845 @@ kernel void ntt_fused_reg4g4x2(device uint4* data                [[buffer(0)]],
 
     }
 
+    /// `G66_2T_B16_SIBLING` (`4+6+6+4` L0 NTT pass fusion) GPU verification:
+    /// pipeline resources (`tgm == 24576`, `max_thr >= 128`), isolated compile
+    /// time, bit-exactness across `log_d = 12, 16, 20` and coarse/fine hybrid
+    /// splits + Wave B `nostore` + dead-slot poison, and hardware-timestamp ABBA.
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    mod g66_b16_gpu_tests {
+        use super::*;
+        use crate::field::F128;
+
+        #[test]
+        fn g66_b16_pipelines_resources_and_compile_time() {
+            let gpu = match gpu() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            if !super::super::g66_b16_enabled() {
+                return;
+            }
+            assert!(gpu.g66_b16_ready(), "g66-b16 pipelines failed to build");
+            unsafe {
+                for (name, pso) in [
+                    ("ntt_g6_2t_b16_p1_zl", gpu.pso_ntt_g6_p1_zl),
+                    ("ntt_g6_2t_b16_p1_dense", gpu.pso_ntt_g6_p1_dense),
+                    ("ntt_g6_2t_b16_p2", gpu.pso_ntt_g6_p2),
+                ] {
+                    let (tgm, simd, max_thr) = gpu.pipeline_resources(pso);
+                    eprintln!("[g66-b16] {name}: tgm={tgm} B, simd={simd}, max_thr={max_thr}");
+                    assert_eq!(
+                        tgm,
+                        super::super::g66_b16::EXPECTED_TGSM_BYTES,
+                        "{name} TGSM mismatch (pad[440] must stay intact)"
+                    );
+                    assert!(max_thr >= 128, "{name} max_thr={max_thr} < 128 (register spill!)");
+                }
+                let (zl_tgm, _, zl_thr) = gpu.pipeline_resources(gpu.pso_ntt4g4x2_zl);
+                let (d_tgm, _, d_thr) = gpu.pipeline_resources(gpu.pso_ntt4g4x2);
+                eprintln!(
+                    "[g66-b16] incumbent: g4x2_zl=(tgm={zl_tgm}, max_thr={zl_thr}), \
+                     g4x2_dense=(tgm={d_tgm}, max_thr={d_thr})"
+                );
+                // Measure isolated library compile + 3 PSO builds.
+                let pool = gpu.pool_push();
+                let t0 = std::time::Instant::now();
+                let lib = compile_library(&gpu.api, gpu.device, super::super::g66_b16::MSL_SOURCE, "g66-bench").unwrap();
+                let p1 = build_pso(&gpu.api, gpu.device, lib, "ntt_g6_2t_b16_p1_zl").unwrap();
+                let p2 = build_pso(&gpu.api, gpu.device, lib, "ntt_g6_2t_b16_p1_dense").unwrap();
+                let p3 = build_pso(&gpu.api, gpu.device, lib, "ntt_g6_2t_b16_p2").unwrap();
+                let compile_ms = t0.elapsed().as_secs_f64() * 1e3;
+                eprintln!("[g66-b16] isolated compile_library + 3 PSOs: {compile_ms:.1} ms");
+                for obj in [p1, p2, p3, lib] {
+                    gpu.release(obj);
+                }
+                gpu.pool_pop(pool);
+            }
+        }
+
+        /// Test-only parameterized `s` dense kernel using the exact `g66_b16.metal`
+        /// primitives (with `s_bot = 0, 6`) to verify the `G66_2T_B16_SIBLING`
+        /// algorithm directly on `log_d = 12` (`s=6, 0`) and `log_d = 16` (`s=6, 0`).
+        fn generic_s_test_source() -> String {
+            let extra = r#"
+static inline uint4 mul_d0_s0(uint4 v) { return gf_mulx(v); }
+static inline uint4 mul_d0_s6(uint4 v) {
+    uint u0 = 0u, u1 = v.x, u2 = v.y ^ v.x, u3 = v.z ^ v.y;
+    uint h0 = v.w ^ v.z, h1 = v.w;
+    ACC_SHL(v, 1u,  u0, u1, u2, u3, h0)
+    ACC_SHL(v, 2u,  u0, u1, u2, u3, h0)
+    ACC_SHL(v, 4u,  u0, u1, u2, u3, h0)
+    ACC_SHL(v, 8u,  u0, u1, u2, u3, h0)
+    ACC_SHL(v, 16u, u0, u1, u2, u3, h0)
+    return gf_reduce_h2(u0, u1, u2, u3, h0, h1);
+}
+static inline uint4 mul_d0_any(uint4 v, uint s_bot) {
+    switch (s_bot) {
+        case 0u: return mul_d0_s0(v);
+        case 4u: return mul_d0_s4(v);
+        case 6u: return mul_d0_s6(v);
+        case 10u: return mul_d0_s10(v);
+        default: return uint4(0u);
+    }
+}
+#define D0_J5_ANY(V) mul_d0_any((V), P.s)
+[[max_total_threads_per_threadgroup(128)]]
+kernel void ntt_g6_2t_b16_test_any_s(device uint4* data           [[buffer(0)]],
+                                     device const uint4* twiddles [[buffer(1)]],
+                                     constant NttParams& P        [[buffer(2)]],
+                                     uint tgid [[threadgroup_position_in_grid]],
+                                     uint lid  [[thread_index_in_threadgroup]])
+{
+    threadgroup uint4 tabB[1024u];
+    threadgroup uint4 twl[96u];
+    threadgroup uint4 pad[416u];
+    const uint sg = lid >> 5u;
+    const uint sl = lid & 31u;
+    const bool hi_half = sl >= 16u;
+    const uint ln = (sg << 4u) | (sl & 15u);
+    threadgroup const uint4* my_tab = hi_half ? &tabB[512u] : &tabB[0u];
+    const uint B = tgid >> P.s;
+    const uint r = tgid & ((1u << P.s) - 1u);
+    const uint pos = (B << (P.log_d - P.l)) + r;
+    G6_PREFETCH_TWL(P.l)
+    uint4 e[32];
+    const uint base_idx = ((pos + (hi_half ? (32u << P.s) : 0u)) << 6u) + ln;
+    const uint step = 1u << (P.s + 6u);
+    for (uint i = 0u; i < 32u; i++) { e[i] = data[base_idx + i * step]; }
+    G6_COMPUTE_BODY(P.l, D0_J5_ANY)
+    for (uint i = 0u; i < 32u; i++) { data[base_idx + i * step] = e[i]; }
+}
+"#;
+            format!("{}\n{extra}", super::super::g66_b16::MSL_SOURCE)
+        }
+
+        #[test]
+        fn g66_b16_matches_cpu_and_incumbent_log12_16_20() {
+            let gpu = match gpu() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            if !gpu.g66_b16_ready() {
+                return;
+            }
+            unsafe {
+                let pool = gpu.pool_push();
+                // 1. log_d = 12 (0..6 + 6..12) and log_d = 16 (4..10 + 10..16)
+                // via the exact G66 algorithm against CPU AdditiveNttF128.
+                let pso_any = compile_supplemental_pipeline(
+                    gpu,
+                    &generic_s_test_source(),
+                    "ntt_g6_2t_b16_test_any_s",
+                )
+                .unwrap();
+                for &(log_d, l0, l1) in &[(12usize, 0usize, 6usize), (16, 4, 10)] {
+                    let ntt = AdditiveNttF128::standard(log_d);
+                    let tws = super::super::flat_twiddle_table(&ntt, log_d);
+                    let n_elems = 64usize << log_d;
+                    let mut x = 0x6616_0001u64 ^ (log_d as u64);
+                    let input: Vec<F128> = (0..n_elems)
+                        .map(|_| {
+                            x ^= x << 13;
+                            x ^= x >> 7;
+                            x ^= x << 17;
+                            let lo = x;
+                            x ^= x << 13;
+                            x ^= x >> 7;
+                            x ^= x << 17;
+                            F128::new(lo, x)
+                        })
+                        .collect();
+                    let mut expect = input.clone();
+                    ntt.forward_transform_interleaved_scalar_from_layer(&mut expect, 64, l0);
+                    let data_bytes = n_elems * 16;
+                    let data = gpu.new_buffer(data_bytes).unwrap();
+                    let tw = gpu.new_buffer(tws.len() * 16).unwrap();
+                    std::ptr::copy_nonoverlapping(input.as_ptr().cast::<u8>(), gpu.buffer_contents(data), data_bytes);
+                    std::ptr::copy_nonoverlapping(tws.as_ptr().cast::<u8>(), gpu.buffer_contents(tw), tws.len() * 16);
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    gpu.set_pipeline(enc, pso_any);
+                    gpu.set_buffer(enc, data, 0, 0);
+                    gpu.set_buffer(enc, tw, 0, 1);
+                    for l in [l0, l1] {
+                        let s = log_d - l - 6;
+                        set_ntt_params(
+                            gpu,
+                            enc,
+                            NttParams { log_d: log_d as u32, l: l as u32, f: 6, s: s as u32 },
+                            None,
+                        );
+                        gpu.dispatch(enc, 1u64 << (log_d - 6), 128);
+                    }
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb).unwrap();
+                    let got = std::slice::from_raw_parts(gpu.buffer_contents(data).cast::<F128>(), n_elems);
+                    assert!(got == expect.as_slice(), "G66 mismatch at log_d={log_d}");
+                    gpu.release(data);
+                    gpu.release(tw);
+                }
+                gpu.release(pso_any);
+
+                // 2. log_d = 20 production kernels (p1_zl, p1_dense, p2) on 1/16 prefix (64 MiB):
+                // verify each pass individually vs CPU AdditiveNttF128 AND chained vs 4+4+4!
+                let (tw, data, input, len) = zero_lane_tests::zl_fixture(gpu);
+                let ntt20 = AdditiveNttF128::standard(20);
+                let positions = 1usize << 16;
+                let n_elems = positions * 64;
+                let load = || std::ptr::copy_nonoverlapping(input.as_ptr(), gpu.buffer_contents(data), len);
+                let read_f128 = || {
+                    std::slice::from_raw_parts(gpu.buffer_contents(data).cast::<F128>(), n_elems).to_vec()
+                };
+                let poison_dead = || {
+                    let p = gpu.buffer_contents(data).cast::<u8>();
+                    for pos in (1..positions).step_by(2) {
+                        std::ptr::write_bytes(p.add((pos * 64 + 57) * 16), 0xA5, 7 * 16);
+                    }
+                };
+                // Helper: compute CPU reference over block 0 (1/16) using a 1-block shadow of a 2^20 slice
+                // Wait: block_range indexes `data` by `log2_pow2(data.len()/64)`, so we run CPU per-layer
+                // oracle over the 1/16 prefix (block 0 of layers 4..16)!
+                let cpu_prefix_layers = |src: &[F128], l_start: usize, l_end: usize| -> Vec<F128> {
+                    let mut buf = src.to_vec();
+                    for layer in l_start..l_end {
+                        let block_size = 1usize << (20 - layer);
+                        let half = block_size >> 1;
+                        let n_blocks = positions / block_size;
+                        for b in 0..n_blocks {
+                            let tw_v = ntt20.twiddle(layer, b);
+                            let base = b * block_size;
+                            for r in 0..half {
+                                let u_off = (base + r) * 64;
+                                let v_off = (base + r + half) * 64;
+                                for ln in 0..64 {
+                                    let u = buf[u_off + ln];
+                                    let v = buf[v_off + ln];
+                                    let nu = u + v * tw_v;
+                                    buf[u_off + ln] = nu;
+                                    buf[v_off + ln] = nu + v;
+                                }
+                            }
+                        }
+                    }
+                    buf
+                };
+                let input_f128: Vec<F128> = std::slice::from_raw_parts(input.as_ptr().cast::<F128>(), n_elems).to_vec();
+                let expect_after_p1 = cpu_prefix_layers(&input_f128, 4, 10);
+                let expect_after_p2 = cpu_prefix_layers(&expect_after_p1, 10, 16);
+
+                // 2a. Pass A ZL (l=4,f=6,s=10) alone vs CPU layers 4..10
+                load();
+                {
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    gpu.set_pipeline(enc, gpu.pso_ntt_g6_p1_zl);
+                    gpu.set_buffer(enc, data, 0, 0);
+                    gpu.set_buffer(enc, tw, 0, 1);
+                    set_ntt_params(gpu, enc, NttParams { log_d: 20, l: 4, f: 6, s: 10 }, None);
+                    gpu.dispatch(enc, super::super::g66_b16::PASS_A_ZL_GROUPS_PER_BLOCK, 128);
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb).unwrap();
+                }
+                assert!(read_f128() == expect_after_p1, "Pass A ZL diverges from CPU layers 4..10");
+
+                // 2b. Pass A Dense (l=4,f=6,s=10) alone on NON-ZERO odd lanes vs CPU layers 4..10
+                let mut rough = input_f128.clone();
+                for pos in (1..positions).step_by(2) {
+                    for ln in 57..64 {
+                        rough[pos * 64 + ln] = F128::new(pos as u64 ^ 0x1234_5678, ln as u64 | 0x9900);
+                    }
+                }
+                let expect_rough_p1 = cpu_prefix_layers(&rough, 4, 10);
+                std::ptr::copy_nonoverlapping(rough.as_ptr().cast::<u8>(), gpu.buffer_contents(data), len);
+                {
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    gpu.set_pipeline(enc, gpu.pso_ntt_g6_p1_dense);
+                    gpu.set_buffer(enc, data, 0, 0);
+                    gpu.set_buffer(enc, tw, 0, 1);
+                    set_ntt_params(gpu, enc, NttParams { log_d: 20, l: 4, f: 6, s: 10 }, None);
+                    gpu.dispatch(enc, 1024, 128);
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb).unwrap();
+                }
+                assert!(read_f128() == expect_rough_p1, "Pass A dense diverges from CPU layers 4..10");
+
+                // 2c. Pass B (l=10,f=6,s=4) dense zt=0 on non-zero odd lanes vs CPU layers 10..16
+                let expect_rough_p2 = cpu_prefix_layers(&expect_rough_p1, 10, 16);
+                {
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    gpu.set_pipeline(enc, gpu.pso_ntt_g6_p2);
+                    gpu.set_buffer(enc, data, 0, 0);
+                    gpu.set_buffer(enc, tw, 0, 1);
+                    set_ntt_params(gpu, enc, NttParams { log_d: 20, l: 10, f: 6, s: 4 }, Some(0));
+                    gpu.dispatch(enc, 1024, 128);
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb).unwrap();
+                }
+                assert!(read_f128() == expect_rough_p2, "Pass B zt=0 diverges from CPU layers 10..16");
+
+                // 2d. Chained Pass A ZL + Pass B (zt=7) WITH 0xA5 dead-slot poison vs CPU AND vs incumbent 4+4+4!
+                load();
+                poison_dead();
+                {
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    gpu.set_buffer(enc, data, 0, 0);
+                    gpu.set_buffer(enc, tw, 0, 1);
+                    gpu.set_pipeline(enc, gpu.pso_ntt_g6_p1_zl);
+                    set_ntt_params(gpu, enc, NttParams { log_d: 20, l: 4, f: 6, s: 10 }, None);
+                    gpu.dispatch(enc, super::super::g66_b16::PASS_A_ZL_GROUPS_PER_BLOCK, 128);
+                    gpu.set_pipeline(enc, gpu.pso_ntt_g6_p2);
+                    set_ntt_params(gpu, enc, NttParams { log_d: 20, l: 10, f: 6, s: 4 }, Some(7));
+                    gpu.dispatch(enc, 1024, 128);
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb).unwrap();
+                }
+                let got_g66_poison = read_f128();
+                assert!(got_g66_poison == expect_after_p2, "Pass A ZL + Pass B (zt=7, poisoned) diverges from CPU");
+                for pos in (1..positions).step_by(2) {
+                    for ln in 57..64 {
+                        assert_eq!(got_g66_poison[pos * 64 + ln], F128::ZERO, "dead slot not zeroed after Pass B");
+                    }
+                }
+                // Cross-check against incumbent 4+4+4 (g4x2_zl l=4, g4x2_zl l=8, g4x2 l=12)
+                load();
+                {
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    gpu.set_buffer(enc, data, 0, 0);
+                    gpu.set_buffer(enc, tw, 0, 1);
+                    for (l, pso, tpg, g, zt) in [
+                        (4usize, gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), super::super::zero_lane_groups_per_block(12), None),
+                        (8usize, gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), 16 * super::super::zero_lane_groups_per_block(8), None),
+                        (12usize, gpu.pso_ntt4g4x2, 64u64, 1024u64, Some(7u32)),
+                    ] {
+                        gpu.set_pipeline(enc, pso);
+                        set_ntt_params(gpu, enc, NttParams { log_d: 20, l: l as u32, f: 4, s: (16 - l) as u32 }, zt);
+                        gpu.dispatch(enc, g, tpg);
+                    }
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb).unwrap();
+                }
+                assert!(read_f128() == got_g66_poison, "G66 diverges from incumbent 4+4+4");
+
+                gpu.release(tw);
+                gpu.release(data);
+                gpu.pool_pop(pool);
+            }
+        }
+
+        /// Full `log_d = 20` (1 GiB codeword) equivalence across coarse (`11/16`)
+        /// AND fine (`166/256`, `197/256`, `255/256`, `1/256`) hybrid splits +
+        /// Wave B `nostore` + lazy 4-layer CPU reconstruction + `from_z_zero_store_from`
+        /// dead-slot poison!
+        #[test]
+        fn g66_b16_hybrid_splits_and_nostore_log20() {
+            let gpu = match gpu() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            if !gpu.g66_b16_ready() {
+                return;
+            }
+            let expect_nostore = gpu.final_leaf_nostore_ready();
+            const LOG_D: usize = 20;
+            const N_LEAVES: usize = 1 << LOG_D;
+            const CW_BYTES: usize = N_LEAVES * 1024;
+            const TREE_BYTES: usize = (2 * N_LEAVES - 1) * 32;
+            let _g_gpu = super::super::GpuZeroTailLanes::scope(64, 7);
+            let _g_cpu = crate::ntt::additive_ntt_f128::ZeroOddTailLanes::scope(64, 7);
+            let ntt = AdditiveNttF128::standard(LOG_D);
+            let tws = super::super::flat_twiddle_table(&ntt, LOG_D);
+            unsafe {
+                let pool = gpu.pool_push();
+                let tw = gpu.new_buffer(tws.len() * 16).unwrap();
+                std::ptr::copy_nonoverlapping(tws.as_ptr().cast::<u8>(), gpu.buffer_contents(tw), tws.len() * 16);
+                let z = gpu.new_buffer(CW_BYTES / 2).unwrap();
+                {
+                    let w = gpu.buffer_contents(z).cast::<u64>();
+                    let mut x = 0x66_C1_F128u64;
+                    for i in 0..CW_BYTES / 16 {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        *w.add(i) = x;
+                    }
+                    let zb = gpu.buffer_contents(z).cast::<u8>();
+                    for pos in (1..N_LEAVES / 2).step_by(2) {
+                        std::ptr::write_bytes(zb.add((pos * 64 + 57) * 16), 0, 7 * 16);
+                    }
+                }
+                let staging = gpu.new_buffer(CW_BYTES).unwrap();
+                let tree = gpu.new_buffer(TREE_BYTES).unwrap();
+
+                // Reference: from_z + incumbent 4+4+4 + storing ntt_final_t3_leaf + upper Merkle
+                run_from_z_first_pass(gpu, z, staging, tw, LOG_D).unwrap();
+                {
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    gpu.set_buffer(enc, staging, 0, 0);
+                    gpu.set_buffer(enc, tw, 0, 1);
+                    for (l, pso, tpg, g, zt) in [
+                        (4usize, gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), 16 * super::super::zero_lane_groups_per_block(12), None),
+                        (8usize, gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), 256 * super::super::zero_lane_groups_per_block(8), None),
+                        (12usize, gpu.pso_ntt4g4x2, 64u64, 16384u64, Some(7u32)),
+                    ] {
+                        gpu.set_pipeline(enc, pso);
+                        set_ntt_params(gpu, enc, NttParams { log_d: 20, l: l as u32, f: 4, s: (16 - l) as u32 }, zt);
+                        gpu.dispatch(enc, g, tpg);
+                    }
+                    encode_final_leaf_and_upper(gpu, enc, gpu.pso_final_leaf, staging, tw, tree, LOG_D, 4, true);
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb).unwrap();
+                }
+                let ref_tree = std::slice::from_raw_parts(gpu.buffer_contents(tree), TREE_BYTES).to_vec();
+                // Sample reference codeword tiles (start, boundaries, end) to check lazy 4-layer reconstruction.
+                let sample_tiles: &[usize] = &[
+                    0, 16, 4080, 4096, 679_920, 679_936, 806_896, 806_912, 1_044_464, 1_044_480, N_LEAVES - 16,
+                ];
+                let staging_f128 = std::slice::from_raw_parts(gpu.buffer_contents(staging).cast::<F128>(), N_LEAVES * 64);
+                let ref_samples: Vec<Vec<F128>> = sample_tiles
+                    .iter()
+                    .map(|&tb| staging_f128[tb * 64..(tb + 16) * 64].to_vec())
+                    .collect();
+
+                // 1. Test coarse (11/16) and fine (166/256, 197/256, 1/256) through the REAL
+                // production hybrid driver WITH dead-slot poison (`from_z_zero_store_from`) AND nostore=true!
+                for &(label, k_split) in &[
+                    ("coarse 11/16", 5usize),
+                    ("fine 166/256", 5 + 16 * 10),
+                    ("fine 197/256", 3 + 16 * 11),
+                    ("fine 1/256", 15 + 16 * 15),
+                ] {
+                    let e0 = from_z_zero_store_from(gpu, LOG_D, k_split, true);
+                    assert!(e0 > 0 || k_split == 15 + 16 * 15, "{label}: expected dead-store skip active (e0={e0})");
+                    poison_dead_slots_if_zero(gpu, staging, LOG_D);
+                    std::ptr::write_bytes(gpu.buffer_contents(tree), 0x3C, TREE_BYTES);
+                    run_from_z_first_pass_with(
+                        gpu,
+                        z,
+                        staging,
+                        tw,
+                        LOG_D,
+                        FromZFirstPassPlan::new(LOG_D).with_zero_store_from(e0),
+                    )
+                    .unwrap();
+                    let lazy_leaves = run_commit_graph_from_z_hybrid_impl(
+                        gpu, z, staging, tw, tree, LOG_D, N_LEAVES, k_split, true, None, expect_nostore,
+                    )
+                    .unwrap();
+                    let expected_prefix = if expect_nostore {
+                        hybrid_prefix256(k_split) * (N_LEAVES / 256)
+                    } else {
+                        0
+                    };
+                    assert_eq!(lazy_leaves, expected_prefix, "{label}: lazy_leaves mismatch");
+                    let got_tree = std::slice::from_raw_parts(gpu.buffer_contents(tree), TREE_BYTES);
+                    assert!(got_tree == ref_tree.as_slice(), "{label}: Merkle tree mismatch!");
+                    // Verify every sample tile (lazy 4-layer reconstruct if in prefix, direct if in CPU suffix).
+                    let got_cw = std::slice::from_raw_parts(gpu.buffer_contents(staging).cast::<F128>(), N_LEAVES * 64);
+                    let mut tile_buf = [F128::ZERO; 16 * 64];
+                    for (&tb, ref_tile) in sample_tiles.iter().zip(&ref_samples) {
+                        let start = tb * 64;
+                        if tb < lazy_leaves {
+                            tile_buf.copy_from_slice(&got_cw[start..start + 16 * 64]);
+                            ntt.forward_transform_interleaved_last4_tile(&mut tile_buf, LOG_D, 64, tb);
+                            assert!(tile_buf[..] == ref_tile[..], "{label}: lazy tile mismatch at {tb}");
+                        } else {
+                            assert!(got_cw[start..start + 16 * 64] == ref_tile[..], "{label}: suffix tile mismatch at {tb}");
+                        }
+                    }
+                    eprintln!("[g66-b16] {label} (k_split={k_split}, e0={e0}, lazy={lazy_leaves}): BIT-EXACT!");
+                }
+
+                // 2. Test extreme fine prefix 255/256 (Pass A on 16/16, Pass B + nostore final_leaf on 255/256,
+                // CPU layer 10..20 on last 1/256 = layer-10 blocks 1020..1024).
+                run_from_z_first_pass(gpu, z, staging, tw, LOG_D).unwrap();
+                std::ptr::write_bytes(gpu.buffer_contents(tree), 0x5A, TREE_BYTES);
+                {
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    encode_ntt_passes_prefix_frac(gpu, enc, staging, tw, LOG_D, 4, 4, 10, 16, 16);
+                    let lazy = encode_hybrid_prefix_tail(
+                        gpu, enc, staging, tw, tree, LOG_D, N_LEAVES, 10, 255, 256, true,
+                    );
+                    let expected_255 = if expect_nostore { 255 * (N_LEAVES / 256) } else { 0 };
+                    assert_eq!(lazy, expected_255);
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb).unwrap();
+                }
+                let data_mut = std::slice::from_raw_parts_mut(gpu.buffer_contents(staging).cast::<F128>(), N_LEAVES * 64);
+                let suffix_leaf_start = 255 * (N_LEAVES / 256);
+                // CPU finishes layer 10..20 on layer-10 blocks 1020..1024 (last 1/256).
+                ntt.forward_transform_interleaved_block_range(data_mut, 64, 10, LOG_D, 1020, 1024, 7);
+                {
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    encode_merkle_suffix_selected(gpu, enc, staging, tree, N_LEAVES, suffix_leaf_start, true, true);
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb).unwrap();
+                }
+                // Rebuild top levels of last sixteenth + top 4 levels of tree.
+                let tree_ptr = gpu.buffer_contents(tree).cast::<crate::merkle::Hash>();
+                {
+                    let mut ls = 0usize;
+                    let mut ll = N_LEAVES;
+                    while ll > 256 { ls += ll; ll /= 2; }
+                    let mut lo = 15 * 16;
+                    let mut cnt = 16usize;
+                    while ll > 16 {
+                        let ws = ls + ll;
+                        let r = std::slice::from_raw_parts(tree_ptr.add(ls + lo), cnt);
+                        let w = std::slice::from_raw_parts_mut(tree_ptr.add(ws + lo / 2), cnt / 2);
+                        crate::merkle::hash_ranked_blake3_parent_chunk(r, w);
+                        ls = ws; ll /= 2; lo /= 2; cnt /= 2;
+                    }
+                    let mut ls = 0usize;
+                    let mut ll = N_LEAVES;
+                    while ll > 16 { ls += ll; ll /= 2; }
+                    while ll > 1 {
+                        let ws = ls + ll;
+                        let r = std::slice::from_raw_parts(tree_ptr.add(ls), ll);
+                        let w = std::slice::from_raw_parts_mut(tree_ptr.add(ws), ll / 2);
+                        crate::merkle::hash_ranked_blake3_parent_chunk(r, w);
+                        ls = ws; ll /= 2;
+                    }
+                }
+                let got_tree_255 = std::slice::from_raw_parts(gpu.buffer_contents(tree), TREE_BYTES);
+                assert!(got_tree_255 == ref_tree.as_slice(), "fine 255/256: Merkle tree mismatch!");
+                eprintln!("[g66-b16] fine 255/256 (nostore + CPU layer-10 suffix): BIT-EXACT!");
+
+                for buf in [tw, z, staging, tree] {
+                    gpu.release(buf);
+                }
+                gpu.pool_pop(pool);
+            }
+        }
+
+        /// Isolated GPU hardware-timestamp (`GPUEndTime - GPUStartTime`) ABBA at
+        /// `log_d = 20, prefix = 11/16`: incumbent `4+4+4` (Passes 1+2+3) vs
+        /// `G66_2T_B16_SIBLING` (Pass A + Pass B), reporting BOTH per-pass and
+        /// single-CB combined GPU ms!
+        #[test]
+        #[ignore]
+        fn g66_b16_gpu_timestamp_abba() {
+            let gpu = match gpu() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            assert!(gpu.g66_b16_ready(), "g66-b16 pipelines not ready");
+            const LOG_D: usize = 20;
+            const PREFIX16: u64 = 11;
+            const POSITIONS: usize = (1usize << LOG_D) / 16 * PREFIX16 as usize;
+            const DATA_BYTES: usize = POSITIONS * 64 * 16;
+            let _g_gpu = super::super::GpuZeroTailLanes::scope(64, 7);
+            let ntt = AdditiveNttF128::standard(LOG_D);
+            let tws = super::super::flat_twiddle_table(&ntt, LOG_D);
+            let median = |v: &mut Vec<f64>| -> f64 {
+                v.sort_by(|a, b| a.total_cmp(b));
+                let n = v.len();
+                if n % 2 == 1 { v[n / 2] } else { 0.5 * (v[n / 2 - 1] + v[n / 2]) }
+            };
+            unsafe {
+                let pool = gpu.pool_push();
+                let tw = gpu.new_buffer(tws.len() * 16).unwrap();
+                std::ptr::copy_nonoverlapping(tws.as_ptr().cast::<u8>(), gpu.buffer_contents(tw), tws.len() * 16);
+                let data = gpu.new_buffer(DATA_BYTES).unwrap();
+                std::ptr::write_bytes(gpu.buffer_contents(data), 0x5A, DATA_BYTES);
+
+                let run_one_pass = |pso: Id, tpg: u64, groups: u64, l: u32, f: u32, s: u32, zt: Option<u32>| -> f64 {
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    gpu.set_pipeline(enc, pso);
+                    gpu.set_buffer(enc, data, 0, 0);
+                    gpu.set_buffer(enc, tw, 0, 1);
+                    set_ntt_params(gpu, enc, NttParams { log_d: 20, l, f, s }, zt);
+                    gpu.dispatch(enc, groups, tpg);
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb).unwrap();
+                    let (t0, t1) = cb_gpu_interval(gpu, cb);
+                    (t1 - t0) * 1e3
+                };
+                let run_inc_combined = || -> f64 {
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    gpu.set_buffer(enc, data, 0, 0);
+                    gpu.set_buffer(enc, tw, 0, 1);
+                    for (l, pso, tpg, g, zt) in [
+                        (4u32, gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), PREFIX16 * super::super::zero_lane_groups_per_block(12), None),
+                        (8u32, gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), PREFIX16 * 16 * super::super::zero_lane_groups_per_block(8), None),
+                        (12u32, gpu.pso_ntt4g4x2, 64u64, PREFIX16 * 1024, Some(7u32)),
+                    ] {
+                        gpu.set_pipeline(enc, pso);
+                        set_ntt_params(gpu, enc, NttParams { log_d: 20, l, f: 4, s: 16 - l }, zt);
+                        gpu.dispatch(enc, g, tpg);
+                    }
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb).unwrap();
+                    let (t0, t1) = cb_gpu_interval(gpu, cb);
+                    (t1 - t0) * 1e3
+                };
+                let run_g66_combined = || -> f64 {
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    gpu.set_buffer(enc, data, 0, 0);
+                    gpu.set_buffer(enc, tw, 0, 1);
+                    gpu.set_pipeline(enc, gpu.pso_ntt_g6_p1_zl);
+                    set_ntt_params(gpu, enc, NttParams { log_d: 20, l: 4, f: 6, s: 10 }, None);
+                    gpu.dispatch(enc, PREFIX16 * super::super::g66_b16::PASS_A_ZL_GROUPS_PER_BLOCK, 128);
+                    gpu.set_pipeline(enc, gpu.pso_ntt_g6_p2);
+                    set_ntt_params(gpu, enc, NttParams { log_d: 20, l: 10, f: 6, s: 4 }, Some(7));
+                    gpu.dispatch(enc, PREFIX16 * 1024, 128);
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb).unwrap();
+                    let (t0, t1) = cb_gpu_interval(gpu, cb);
+                    (t1 - t0) * 1e3
+                };
+
+                // Warmup
+                for _ in 0..4 {
+                    let _ = run_inc_combined();
+                    let _ = run_g66_combined();
+                }
+
+                // Per-pass ABBA (6 rounds = 12 samples/arm)
+                let (mut p1_4, mut p2_8, mut p3_12) = (Vec::new(), Vec::new(), Vec::new());
+                let (mut pa_6, mut pb_6) = (Vec::new(), Vec::new());
+                let (mut tot_inc, mut tot_g66) = (Vec::new(), Vec::new());
+                for r in 0..12 {
+                    let g66_first = (r % 4 == 1) || (r % 4 == 2); // ABBA order
+                    if g66_first {
+                        tot_g66.push(run_g66_combined());
+                        pa_6.push(run_one_pass(gpu.pso_ntt_g6_p1_zl, 128, PREFIX16 * super::super::g66_b16::PASS_A_ZL_GROUPS_PER_BLOCK, 4, 6, 10, None));
+                        pb_6.push(run_one_pass(gpu.pso_ntt_g6_p2, 128, PREFIX16 * 1024, 10, 6, 4, Some(7)));
+                        tot_inc.push(run_inc_combined());
+                        p1_4.push(run_one_pass(gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), PREFIX16 * super::super::zero_lane_groups_per_block(12), 4, 4, 12, None));
+                        p2_8.push(run_one_pass(gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), PREFIX16 * 16 * super::super::zero_lane_groups_per_block(8), 8, 4, 8, None));
+                        p3_12.push(run_one_pass(gpu.pso_ntt4g4x2, 64, PREFIX16 * 1024, 12, 4, 4, Some(7)));
+                    } else {
+                        tot_inc.push(run_inc_combined());
+                        p1_4.push(run_one_pass(gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), PREFIX16 * super::super::zero_lane_groups_per_block(12), 4, 4, 12, None));
+                        p2_8.push(run_one_pass(gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), PREFIX16 * 16 * super::super::zero_lane_groups_per_block(8), 8, 4, 8, None));
+                        p3_12.push(run_one_pass(gpu.pso_ntt4g4x2, 64, PREFIX16 * 1024, 12, 4, 4, Some(7)));
+                        tot_g66.push(run_g66_combined());
+                        pa_6.push(run_one_pass(gpu.pso_ntt_g6_p1_zl, 128, PREFIX16 * super::super::g66_b16::PASS_A_ZL_GROUPS_PER_BLOCK, 4, 6, 10, None));
+                        pb_6.push(run_one_pass(gpu.pso_ntt_g6_p2, 128, PREFIX16 * 1024, 10, 6, 4, Some(7)));
+                    }
+                }
+                let m_p1 = median(&mut p1_4);
+                let m_p2 = median(&mut p2_8);
+                let m_p3 = median(&mut p3_12);
+                let m_inc = median(&mut tot_inc);
+                let m_pa = median(&mut pa_6);
+                let m_pb = median(&mut pb_6);
+                let m_g66 = median(&mut tot_g66);
+                eprintln!("=== G66_2T_B16_SIBLING vs 4+4+4 GPU Timestamp ABBA (log_d=20, prefix=11/16, 12 samples/arm) ===");
+                eprintln!("Incumbent 4+4+4 per-pass medians: P1(4..8 zl)={m_p1:.3} ms, P2(8..12 zl)={m_p2:.3} ms, P3(12..16 dense)={m_p3:.3} ms (sum={:.3} ms)", m_p1 + m_p2 + m_p3);
+                eprintln!("Candidate G66   per-pass medians: PA(4..10 zl)={m_pa:.3} ms, PB(10..16 dense)={m_pb:.3} ms (sum={:.3} ms)", m_pa + m_pb);
+                eprintln!("Single-CB combined median: Incumbent={m_inc:.3} ms vs G66={m_g66:.3} ms -> delta={:+.3} ms ({:+.2}%)", m_g66 - m_inc, (m_g66 - m_inc) / m_inc * 100.0);
+
+                gpu.release(tw);
+                gpu.release(data);
+                gpu.pool_pop(pool);
+            }
+        }
+    }
+
+    /// Weapon C3 (`ZC_TG8K`): bit-exactness and resource-limit parity for
+    /// `zc_t56_fold`, `zc_t0_fold`, and `zc_k_fold_v2`.
+    #[cfg(test)]
+    mod c3_tg8k_tests {
+        use super::*;
+
+        fn fill_rng(ptr: *mut u8, bytes: usize, mut x: u64) {
+            let w = ptr.cast::<u64>();
+            for i in 0..bytes / 8 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                unsafe { *w.add(i) = x };
+            }
+        }
+
+        #[test]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        fn c3_tg8k_kernels_exactness_and_resources() {
+            let gpu = match gpu() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            unsafe {
+                let pool = gpu.pool_push();
+                // 1. zc_t56_fold: T56_TG8K (exact 8,192 B TG SRAM) == T56_CONST32.
+                {
+                    use super::super::zc_t56;
+                    let chunks = 8usize;
+                    let a_in = gpu.new_buffer(chunks * zc_t56::IN_A * 16).unwrap();
+                    let b_in = gpu.new_buffer(chunks * zc_t56::IN_B * 16).unwrap();
+                    let a0 = gpu.new_buffer(chunks * zc_t56::OUT * 16).unwrap();
+                    let b0 = gpu.new_buffer(chunks * zc_t56::OUT * 16).unwrap();
+                    let k0 = gpu.new_buffer(chunks * zc_t56::BANKS * 32).unwrap();
+                    let a1 = gpu.new_buffer(chunks * zc_t56::OUT * 16).unwrap();
+                    let b1 = gpu.new_buffer(chunks * zc_t56::OUT * 16).unwrap();
+                    let k1 = gpu.new_buffer(chunks * zc_t56::BANKS * 32).unwrap();
+                    let cb_buf = gpu.new_buffer(zc_t56::CONSTS_B32 * 16).unwrap();
+                    let cut = gpu.new_buffer(16).unwrap();
+                    gpu.buffer_contents(cut).cast::<u32>().write_volatile(u32::MAX);
+                    fill_rng(gpu.buffer_contents(a_in), chunks * zc_t56::IN_A * 16, 0x1111_2222);
+                    fill_rng(gpu.buffer_contents(b_in), chunks * zc_t56::IN_B * 16, 0x3333_4444);
+                    let eq_lo: Vec<F128> = (0..zc_t56::LO).map(|i| F128::new(i as u64 ^ 0x55aa, (i as u64).wrapping_mul(0x9e37))).collect();
+                    zc_t56::consts_b32_into(
+                        std::slice::from_raw_parts_mut(gpu.buffer_contents(cb_buf).cast::<F128>(), zc_t56::CONSTS_B32),
+                        F128::new(0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210),
+                        F128::new(0x0f1e_2d3c_4b5a_6978, 0x8796_a5b4_c3d2_e1f0),
+                        &eq_lo,
+                    );
+                    let p_off = compile_supplemental_pipeline(gpu, &format!("#define T56_CONST32 1\n{}", t56_metal::ZC_T56_MSL_SOURCE), "zc_t56_fold").unwrap();
+                    let p_on = compile_supplemental_pipeline(gpu, &format!("#define T56_CONST32 1\n#define T56_TG8K 1\n{}", t56_metal::ZC_T56_MSL_SOURCE), "zc_t56_fold").unwrap();
+                    let (tg, w, mt) = gpu.pipeline_resources(p_on);
+                    assert_eq!((tg, w), (8192, 32), "zc_t56 T56_TG8K must keep exact 8,192 B TG SRAM");
+                    assert!(mt >= 256);
+                    for (pso, ao, bo, bk) in [(p_off, a0, b0, k0), (p_on, a1, b1, k1)] {
+                        let cb = gpu.command_buffer().unwrap();
+                        let enc = gpu.compute_encoder(cb).unwrap();
+                        gpu.set_pipeline(enc, pso);
+                        gpu.set_buffer(enc, a_in, 0, 0);
+                        gpu.set_buffer(enc, b_in, 0, 1);
+                        gpu.set_buffer(enc, ao, 0, 2);
+                        gpu.set_buffer(enc, bo, 0, 3);
+                        gpu.set_buffer(enc, cb_buf, 0, 4);
+                        gpu.set_buffer(enc, bk, 0, 5);
+                        let params = [0u32; 4];
+                        gpu.set_bytes(enc, core::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 16), 6);
+                        gpu.set_buffer(enc, cut, 0, 7);
+                        gpu.dispatch(enc, (4 * chunks) as u64, 256);
+                        gpu.end_encoding(enc);
+                        gpu.commit_and_wait(cb).unwrap();
+                    }
+                    assert_eq!(std::slice::from_raw_parts(gpu.buffer_contents(a0), chunks * zc_t56::OUT * 16), std::slice::from_raw_parts(gpu.buffer_contents(a1), chunks * zc_t56::OUT * 16));
+                    assert_eq!(std::slice::from_raw_parts(gpu.buffer_contents(b0), chunks * zc_t56::OUT * 16), std::slice::from_raw_parts(gpu.buffer_contents(b1), chunks * zc_t56::OUT * 16));
+                    assert_eq!(std::slice::from_raw_parts(gpu.buffer_contents(k0), chunks * zc_t56::BANKS * 32), std::slice::from_raw_parts(gpu.buffer_contents(k1), chunks * zc_t56::BANKS * 32));
+                    for b in [a_in, b_in, a0, b0, k0, a1, b1, k1, cb_buf, cut, p_off, p_on] { gpu.release(b); }
+                }
+                // 2. zc_t0_fold: T0_TG8K (exact 16,384 B TG SRAM) == T0_CONST32.
+                {
+                    let chunks = 16usize;
+                    let a_in = gpu.new_buffer(chunks * T0_IN * 16).unwrap();
+                    let b_in = gpu.new_buffer(chunks * T0_IN * 16).unwrap();
+                    let a0 = gpu.new_buffer(chunks * T0_OUT * 16).unwrap();
+                    let b0 = gpu.new_buffer(chunks * T0_OUT * 16).unwrap();
+                    let k0 = gpu.new_buffer(chunks * 32 * 32).unwrap();
+                    let a1 = gpu.new_buffer(chunks * T0_OUT * 16).unwrap();
+                    let b1 = gpu.new_buffer(chunks * T0_OUT * 16).unwrap();
+                    let k1 = gpu.new_buffer(chunks * 32 * 32).unwrap();
+                    let cb_buf = gpu.new_buffer(t0_metal::T0_CONSTS_B32 * 16).unwrap();
+                    let ctl = gpu.new_buffer(16).unwrap();
+                    gpu.buffer_contents(ctl).cast::<u32>().write_volatile(chunks as u32);
+                    gpu.buffer_contents(ctl).cast::<u32>().add(1).write_volatile(chunks as u32);
+                    fill_rng(gpu.buffer_contents(a_in), chunks * T0_IN * 16, 0x5555_6666);
+                    fill_rng(gpu.buffer_contents(b_in), chunks * T0_IN * 16, 0x7777_8888);
+                    let consts = std::slice::from_raw_parts_mut(gpu.buffer_contents(cb_buf).cast::<F128>(), t0_metal::T0_CONSTS_B32);
+                    for (k, r) in [
+                        F128::new(0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00),
+                        F128::new(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210),
+                        F128::new(0xdead_beef_cafe_babe, 0x0bad_f00d_face_feed),
+                    ].into_iter().enumerate() {
+                        super::super::zc_t56::byte32_into(&mut consts[1024 * k..1024 * (k + 1)], r);
+                    }
+                    for y in 0..128 { consts[3072 + y] = F128::new(y as u64 ^ 0x1337, (y as u64).wrapping_mul(0xbeef)); }
+                    let p_off = compile_supplemental_pipeline(gpu, &format!("#define T0_CONST32 1\n{}", t0_metal::ZC_T0_MSL_SOURCE), "zc_t0_fold").unwrap();
+                    let p_on = compile_supplemental_pipeline(gpu, &format!("#define T0_CONST32 1\n#define T0_TG8K 1\n{}", t0_metal::ZC_T0_MSL_SOURCE), "zc_t0_fold").unwrap();
+                    let (tg, w, mt) = gpu.pipeline_resources(p_on);
+                    assert_eq!((tg, w), (16384, 32), "zc_t0 T0_TG8K must keep exact 16,384 B TG SRAM");
+                    assert!(mt >= 256);
+                    for (pso, ao, bo, bk) in [(p_off, a0, b0, k0), (p_on, a1, b1, k1)] {
+                        let cb = gpu.command_buffer().unwrap();
+                        let enc = gpu.compute_encoder(cb).unwrap();
+                        gpu.set_pipeline(enc, pso);
+                        gpu.set_buffer(enc, a_in, 0, 0);
+                        gpu.set_buffer(enc, b_in, 0, 1);
+                        gpu.set_buffer(enc, ao, 0, 2);
+                        gpu.set_buffer(enc, bo, 0, 3);
+                        gpu.set_buffer(enc, cb_buf, 0, 4);
+                        gpu.set_buffer(enc, bk, 0, 5);
+                        gpu.set_buffer(enc, ctl, 0, 6);
+                        let base = 0u32;
+                        gpu.set_bytes(enc, core::slice::from_raw_parts((&raw const base).cast::<u8>(), 4), 7);
+                        gpu.dispatch(enc, chunks as u64, 256);
+                        gpu.end_encoding(enc);
+                        gpu.commit_and_wait(cb).unwrap();
+                    }
+                    assert_eq!(std::slice::from_raw_parts(gpu.buffer_contents(a0), chunks * T0_OUT * 16), std::slice::from_raw_parts(gpu.buffer_contents(a1), chunks * T0_OUT * 16));
+                    assert_eq!(std::slice::from_raw_parts(gpu.buffer_contents(b0), chunks * T0_OUT * 16), std::slice::from_raw_parts(gpu.buffer_contents(b1), chunks * T0_OUT * 16));
+                    assert_eq!(std::slice::from_raw_parts(gpu.buffer_contents(k0), chunks * 32 * 32), std::slice::from_raw_parts(gpu.buffer_contents(k1), chunks * 32 * 32));
+                    for b in [a_in, b_in, a0, b0, k0, a1, b1, k1, cb_buf, ctl, p_off, p_on] { gpu.release(b); }
+                }
+                // 3. zc_k_fold_v2: ZCK_CONST16 (exact 1,024 B TG SRAM) == ZCK_BYTE16 + zc_shared_library builds.
+                {
+                    let chunks = 8usize;
+                    let sb = 64usize;
+                    let n_tgs = chunks * sb;
+                    let blocks = n_tgs * 4;
+                    let a_stride = 244usize;
+                    let d_stride = 122usize;
+                    let anchors = gpu.new_buffer((blocks * a_stride + 16) * 16).unwrap();
+                    let deltas = gpu.new_buffer((blocks * d_stride + 16) * 16).unwrap();
+                    let nib_buf = gpu.new_buffer((2048 + 1024) * 16).unwrap();
+                    let cb_buf = gpu.new_buffer((2 + sb * 64 + chunks) * 16).unwrap();
+                    let a0 = gpu.new_buffer(n_tgs * 244 * 16).unwrap();
+                    let b0 = gpu.new_buffer(blocks * 56 * 16).unwrap();
+                    let t0 = gpu.new_buffer(n_tgs * 8 * 16).unwrap();
+                    let a1 = gpu.new_buffer(n_tgs * 244 * 16).unwrap();
+                    let b1 = gpu.new_buffer(blocks * 56 * 16).unwrap();
+                    let t1 = gpu.new_buffer(n_tgs * 8 * 16).unwrap();
+                    let flag = gpu.new_buffer(16).unwrap();
+                    fill_rng(gpu.buffer_contents(anchors), blocks * a_stride * 16, 0xaaaa_bbbb);
+                    fill_rng(gpu.buffer_contents(deltas), blocks * d_stride * 16, 0xcccc_dddd);
+                    fill_rng(gpu.buffer_contents(cb_buf), (2 + sb * 64 + chunks) * 16, 0xeeee_ffff);
+                    fill_rng(gpu.buffer_contents(nib_buf), 2048 * 16, 0x2468_ace0);
+                    let ns = std::slice::from_raw_parts_mut(gpu.buffer_contents(nib_buf).cast::<F128>(), 2048 + 1024);
+                    for j in 0..8 { ns[j * 256] = F128::ZERO; }
+                    super::super::zc_t56::byte32_into(&mut ns[2048..3072], F128::new(0x1357_9bdf_2468_ace0, 0xfdb9_7531_eca8_6420));
+                    let p_off = compile_supplemental_pipeline(gpu, &ZC_K_V2_MSL_SOURCE.replace("// ZCK_BYTE16_HOOK", "#define ZCK_BYTE16 1"), "zc_k_fold_v2").unwrap();
+                    let p_on = compile_supplemental_pipeline(gpu, &ZC_K_V2_MSL_SOURCE.replace("// ZCK_BYTE16_HOOK", "#define ZCK_BYTE16 1\n#define ZCK_CONST16 1"), "zc_k_fold_v2").unwrap();
+                    let (tg, w, mt) = gpu.pipeline_resources(p_on);
+                    assert_eq!((tg, w), (1024, 32), "zc_k ZCK_CONST16 must keep exact 1,024 B TG SRAM");
+                    assert!(mt >= 256);
+                    assert!(zc_shared_library(&gpu.api, gpu.device).is_some(), "zc_shared_library must build");
+                    #[repr(C)]
+                    struct ZcKP { sb: u32, eq_hi: u32, hc: u32, ab: u32, astr: u32, ash: u32, db: u32, dstr: u32, dsh: u32, p: [u32; 3] }
+                    let params = ZcKP { sb: sb as u32, eq_hi: (2 + sb * 64) as u32, hc: 0, ab: 0, astr: a_stride as u32, ash: 0, db: 0, dstr: d_stride as u32, dsh: 0, p: [0; 3] };
+                    let pb = core::slice::from_raw_parts((&raw const params).cast::<u8>(), core::mem::size_of::<ZcKP>());
+                    for (pso, oa, ob, tp) in [(p_off, a0, b0, t0), (p_on, a1, b1, t1)] {
+                        gpu.buffer_contents(flag).cast::<u32>().write_volatile(0);
+                        let cb = gpu.command_buffer().unwrap();
+                        let enc = gpu.compute_encoder(cb).unwrap();
+                        gpu.set_pipeline(enc, pso);
+                        gpu.set_buffer(enc, anchors, 0, 0);
+                        gpu.set_buffer(enc, deltas, 0, 1);
+                        gpu.set_buffer(enc, nib_buf, 0, 2);
+                        gpu.set_buffer(enc, cb_buf, 0, 3);
+                        gpu.set_buffer(enc, oa, 0, 4);
+                        gpu.set_buffer(enc, ob, 0, 5);
+                        gpu.set_buffer(enc, tp, 0, 6);
+                        gpu.set_bytes(enc, pb, 7);
+                        gpu.set_buffer(enc, flag, 0, 8);
+                        gpu.dispatch(enc, n_tgs as u64, 256);
+                        gpu.end_encoding(enc);
+                        gpu.commit_and_wait(cb).unwrap();
+                    }
+                    assert_eq!(std::slice::from_raw_parts(gpu.buffer_contents(a0), n_tgs * 244 * 16), std::slice::from_raw_parts(gpu.buffer_contents(a1), n_tgs * 244 * 16));
+                    assert_eq!(std::slice::from_raw_parts(gpu.buffer_contents(b0), blocks * 56 * 16), std::slice::from_raw_parts(gpu.buffer_contents(b1), blocks * 56 * 16));
+                    assert_eq!(std::slice::from_raw_parts(gpu.buffer_contents(t0), n_tgs * 8 * 16), std::slice::from_raw_parts(gpu.buffer_contents(t1), n_tgs * 8 * 16));
+                    for b in [anchors, deltas, nib_buf, cb_buf, a0, b0, t0, a1, b1, t1, flag, p_off, p_on] { gpu.release(b); }
+                }
+                gpu.pool_pop(pool);
+            }
+        }
+    }
+
     /// Re-add of 2633d97f (fkiene, carrying kshitij-hash f34681d2/eee7f9de)
     /// onto e60174c: pins which ranked final-pass kernels receive the splices,
     /// so the re-add cannot silently drift.
@@ -9512,6 +10452,53 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
         base
     }
 
+    const FINAL_LEAF_SLOT_WORDS: usize = 8;
+    const FINAL_LEAF_SLOTS: usize = FINAL_LEAF_SLOT_WORDS * 32; // 256 slots (> 4 TGs/core * 40 cores)
+    const FINAL_LEAF_SLOT_BYTES: usize = 64 * 1024; // 64 KiB (4 tiles * 16 rows * 64 lanes * 16 B)
+
+    /// Minimal standalone MSL source for `ntt_final_t3_leaf_nostore` and
+    /// `reset_slot_mask`, derived from [`final_leaf_pipeline_msl_source`] with
+    /// `ntt_final_t3` stripped so runtime compile covers only the nostore
+    /// kernel while preserving all byte-table, sibling-table, and dead-lane
+    /// splices, exact 8 KiB TG SRAM (`tabB[0]` broadcasts `my_slot`), and zero
+    /// DRAM codeword writeback.
+    pub(crate) fn final_leaf_nostore_msl_source() -> Option<String> {
+        let full = final_leaf_pipeline_msl_source();
+        let k_start = full.find("kernel void ntt_final_t3(")?;
+        let b3_start = full.find("constant uint B3_IV[8] = {")?;
+        if k_start >= b3_start {
+            return None;
+        }
+        let mut trimmed = String::with_capacity(full.len() - (b3_start - k_start) + 1024);
+        trimmed.push_str(&full[..k_start]);
+        trimmed.push_str(&full[b3_start..]);
+        splice_exact(
+            &trimmed,
+            &[
+                (
+                    "[[max_total_threads_per_threadgroup(64)]]\nkernel void ntt_final_t3_leaf(device uint4* data                [[buffer(0)]],\n                              device const uint4* twiddles      [[buffer(1)]],\n                              constant NttParams& P             [[buffer(2)]],\n                              device uint* leaves               [[buffer(3)]],\n                              device uint* parents1             [[buffer(4)]],\n                              device uint* parents2             [[buffer(5)]],\n                              device uint* parents3             [[buffer(6)]],\n                              uint tgid [[threadgroup_position_in_grid]],\n                              uint lid  [[thread_index_in_threadgroup]])",
+                    "kernel void reset_slot_mask(device uint* slot_mask [[buffer(0)]],\n                            uint lid [[thread_index_in_threadgroup]])\n{\n    if (lid < 8u) { slot_mask[lid] = 0u; }\n}\n\n[[max_total_threads_per_threadgroup(64)]]\nkernel void ntt_final_t3_leaf_nostore(device const uint4* data          [[buffer(0)]],\n                                      device const uint4* twiddles      [[buffer(1)]],\n                                      constant NttParams& P             [[buffer(2)]],\n                                      device uint* leaves               [[buffer(3)]],\n                                      device uint* parents1             [[buffer(4)]],\n                                      device uint* parents2             [[buffer(5)]],\n                                      device uint* parents3             [[buffer(6)]],\n                                      device uint4* slot_pool           [[buffer(7)]],\n                                      device atomic_uint* slot_mask     [[buffer(8)]],\n                                      uint tgid [[threadgroup_position_in_grid]],\n                                      uint lid  [[thread_index_in_threadgroup]])",
+                ),
+                (
+                    "    const uint lane = lid & 63u;\n\n    for (uint tt = 0; tt < LEAF_TILES; tt++) {",
+                    "    const uint lane = lid & 63u;\n    if (lid == 0u) {\n        uint acquired = 0u;\n        bool got = false;\n        while (!got) {\n            for (uint w = 0u; w < 8u; w++) {\n                uint cur = atomic_load_explicit(&slot_mask[w], memory_order_relaxed);\n                while (cur != 0xFFFFFFFFu) {\n                    const uint bit = ctz(~cur);\n                    const uint mbit = 1u << bit;\n                    const uint prev = atomic_fetch_or_explicit(&slot_mask[w], mbit, memory_order_relaxed);\n                    if ((prev & mbit) == 0u) {\n                        acquired = (w << 5) | bit;\n                        got = true;\n                        break;\n                    }\n                    cur = prev | mbit;\n                }\n                if (got) { break; }\n            }\n        }\n        ((threadgroup uint*)tabB)[0] = acquired;\n    }\n    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n    const uint my_slot = ((threadgroup uint*)tabB)[0];\n    device uint4* slot_base = slot_pool + ulong(my_slot) * (16ul * LEAF_TILES * 64ul);\n\n    for (uint tt = 0; tt < LEAF_TILES; tt++) {",
+                ),
+                (
+                    "        for (uint e = 0; e < NF; e++) {\n            data[((pos_base + (e << P.s)) << 6) + lane] = elems[e];\n        }",
+                    "        const uint slot_tile = tt << 4;\n        for (uint e = 0; e < NF; e++) {\n            slot_base[((slot_tile + e) << 6) + lane] = elems[e];\n        }",
+                ),
+                (
+                    "        device const uint4* leaf4 = data + id * 64u;",
+                    "        device const uint4* leaf4 = slot_base + (n << 6);",
+                ),
+                (
+                    "    LEAF_PARENT_LEVEL(level0, level1, parents1, NL / 2u)",
+                    "    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n    if (lid == 0u) {\n        atomic_fetch_and_explicit(&slot_mask[my_slot >> 5], ~(1u << (my_slot & 31u)), memory_order_relaxed);\n    }\n    LEAF_PARENT_LEVEL(level0, level1, parents1, NL / 2u)",
+                ),
+            ],
+        )
+    }
+
     pub(crate) fn final_leaf_selected(gpu: &Gpu, log_d: usize, n_leaves: usize) -> bool {
         !gpu.pso_final_leaf.is_null()
             && log_d >= 10
@@ -9522,7 +10509,11 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
             && super::gpu_table_reuse_env_clear()
     }
 
-    pub(crate) unsafe fn encode_ntt_and_merkle(
+    /// Encode passes `4..log_d` and the Merkle tree over all `n_leaves`. When
+    /// `nostore` is true and the private slot-pool nostore pipeline is ready,
+    /// skips writing back the final 4 NTT layers to `staging` and returns
+    /// `n_leaves` (else `0`).
+    pub(crate) unsafe fn encode_ntt_and_merkle_with(
         gpu: &Gpu,
         enc: Id,
         staging: Id,
@@ -9530,14 +10521,41 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
         tree_buf: Id,
         log_d: usize,
         n_leaves: usize,
-    ) {
+        nostore: bool,
+    ) -> usize {
         unsafe {
             if final_leaf_selected(gpu, log_d, n_leaves) {
                 encode_ntt_passes_prefix_frac(gpu, enc, staging, tw_buf, log_d, 4, 4, log_d - 4, 1, 1);
-                encode_final_leaf_and_upper(gpu, enc, gpu.pso_final_leaf, staging, tw_buf, tree_buf, log_d, 4, true);
+                if nostore && gpu.final_leaf_nostore_ready() {
+                    encode_final_leaf_and_upper_nostore(gpu, enc, staging, tw_buf, tree_buf, log_d, true);
+                    n_leaves
+                } else {
+                    encode_final_leaf_and_upper(gpu, enc, gpu.pso_final_leaf, staging, tw_buf, tree_buf, log_d, 4, true);
+                    0
+                }
             } else {
                 encode_ntt_passes(gpu, enc, staging, tw_buf, log_d, 4);
                 encode_merkle(gpu, enc, staging, tree_buf, n_leaves);
+                0
+            }
+        }
+    }
+
+    pub(crate) unsafe fn encode_final_leaf_and_upper_nostore(
+        gpu: &Gpu,
+        enc: Id,
+        data_buf: Id,
+        tw_buf: Id,
+        tree_buf: Id,
+        log_d: usize,
+        upper: bool,
+    ) {
+        unsafe {
+            let n_leaves = 1usize << log_d;
+            encode_final_leaf_prefix_nostore(gpu, enc, data_buf, tw_buf, tree_buf, log_d, n_leaves);
+            if upper {
+                let w3 = n_leaves + n_leaves / 2 + n_leaves / 4;
+                encode_merkle_upper(gpu, enc, tree_buf, w3, n_leaves / 8);
             }
         }
     }
@@ -9612,6 +10630,47 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
             gpu.set_buffer(enc, tree_buf, w1 * 32, 4);
             gpu.set_buffer(enc, tree_buf, w2 * 32, 5);
             gpu.set_buffer(enc, tree_buf, w3 * 32, 6);
+            gpu.dispatch(enc, (prefix_leaves / 64) as u64, 64);
+        }
+    }
+
+    /// No-store variant of [`encode_final_leaf_prefix`]: computes the final 4
+    /// NTT layers into an SLC-resident private slot pool (`256 × 64 KiB =
+    /// 16 MiB`), BLAKE3-hashes leaves and levels 1..3 into `tree_buf`, and
+    /// leaves `data_buf[..prefix_leaves * 64]` untouched at the post-layer
+    /// `log_d - 4` state.
+    pub(crate) unsafe fn encode_final_leaf_prefix_nostore(
+        gpu: &Gpu,
+        enc: Id,
+        data_buf: Id,
+        tw_buf: Id,
+        tree_buf: Id,
+        log_d: usize,
+        prefix_leaves: usize,
+    ) {
+        unsafe {
+            let n_leaves = 1usize << log_d;
+            debug_assert!(prefix_leaves <= n_leaves && prefix_leaves.is_multiple_of(64));
+            debug_assert!(gpu.final_leaf_nostore_ready());
+            gpu.set_pipeline(enc, gpu.pso_reset_slot_mask);
+            gpu.set_buffer(enc, gpu.final_leaf_slot_mask, 0, 0);
+            gpu.dispatch(enc, 1, 32);
+
+            let l = log_d - 4;
+            gpu.set_pipeline(enc, gpu.pso_final_leaf_nostore);
+            gpu.set_buffer(enc, data_buf, 0, 0);
+            gpu.set_buffer(enc, tw_buf, 0, 1);
+            let p = NttParams { log_d: log_d as u32, l: l as u32, f: 4, s: 0 };
+            set_ntt_params(gpu, enc, p, Some(super::gpu_dead_lanes(log_d)));
+            let w1 = n_leaves;
+            let w2 = w1 + n_leaves / 2;
+            let w3 = w2 + n_leaves / 4;
+            gpu.set_buffer(enc, tree_buf, 0, 3);
+            gpu.set_buffer(enc, tree_buf, w1 * 32, 4);
+            gpu.set_buffer(enc, tree_buf, w2 * 32, 5);
+            gpu.set_buffer(enc, tree_buf, w3 * 32, 6);
+            gpu.set_buffer(enc, gpu.final_leaf_slot_pool, 0, 7);
+            gpu.set_buffer(enc, gpu.final_leaf_slot_mask, 0, 8);
             gpu.dispatch(enc, (prefix_leaves / 64) as u64, 64);
         }
     }
@@ -9989,15 +11048,18 @@ kernel void parent_top(device uint* tree             [[buffer(0)]],
         l_from: usize,
         num: u64,
         den: u64,
-    ) {
+        nostore: bool,
+    ) -> usize {
         unsafe {
             let fused = hybrid_final_leaf_selected(gpu, log_d, n_leaves);
-            encode_hybrid_prefix_tail_with(
+            encode_hybrid_prefix_tail_with_nostore(
                 gpu, enc, staging, tw_buf, tree_buf, log_d, n_leaves, l_from, num, den, fused,
+                nostore,
             )
         }
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn encode_hybrid_prefix_tail_with(
         gpu: &Gpu,
@@ -10013,19 +11075,50 @@ kernel void parent_top(device uint* tree             [[buffer(0)]],
         fused: bool,
     ) {
         unsafe {
+            let _ = encode_hybrid_prefix_tail_with_nostore(
+                gpu, enc, staging, tw_buf, tree_buf, log_d, n_leaves, l_from, num, den, fused,
+                false,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn encode_hybrid_prefix_tail_with_nostore(
+        gpu: &Gpu,
+        enc: Id,
+        staging: Id,
+        tw_buf: Id,
+        tree_buf: Id,
+        log_d: usize,
+        n_leaves: usize,
+        l_from: usize,
+        num: u64,
+        den: u64,
+        fused: bool,
+        nostore: bool,
+    ) -> usize {
+        unsafe {
             let prefix_leaves = (n_leaves / den as usize) * num as usize;
             let fused = fused
                 && !gpu.pso_final_leaf.is_null()
                 && n_leaves / den as usize >= 256
                 && l_from < log_d - 4;
-            if fused {
+            let use_nostore = fused && nostore && gpu.final_leaf_nostore_ready();
+            let lazy_leaves = if fused {
                 encode_ntt_passes_prefix_frac(gpu, enc, staging, tw_buf, log_d, 4, l_from, log_d - 4, num, den);
-                encode_final_leaf_prefix(gpu, enc, staging, tw_buf, tree_buf, log_d, prefix_leaves);
+                if use_nostore {
+                    encode_final_leaf_prefix_nostore(gpu, enc, staging, tw_buf, tree_buf, log_d, prefix_leaves);
+                    prefix_leaves
+                } else {
+                    encode_final_leaf_prefix(gpu, enc, staging, tw_buf, tree_buf, log_d, prefix_leaves);
+                    0
+                }
             } else {
                 encode_ntt_passes_prefix_frac(gpu, enc, staging, tw_buf, log_d, 4, l_from, log_d, num, den);
-            }
+                0
+            };
             if fused && prefix_ladder_enabled() && encode_prefix_ladder(gpu, enc, tree_buf, n_leaves, prefix_leaves) {
-                return;
+                return lazy_leaves;
             }
             let mut start = 0usize;
             while start < prefix_leaves {
@@ -10040,6 +11133,7 @@ kernel void parent_top(device uint* tree             [[buffer(0)]],
                 }
                 start += size;
             }
+            lazy_leaves
         }
     }
 
@@ -10597,12 +11691,26 @@ kernel void blake3_pow_seg_tail(
         pub(crate) pso_ntt4g4x2: Id,
         /// Zero-lane compacted g4x2 (`ntt_fused_reg4g4x2_zl`), NIL when off.
         pub(crate) pso_ntt4g4x2_zl: Id,
+        /// `G66_2T_B16_SIBLING` (`4+6+6+4` L0 NTT pass fusion) pipelines:
+        /// Pass A (`l=4,f=6,s=10`) zero-lane compacted + dense fallback, and
+        /// Pass B (`l=10,f=6,s=4`) dense with branchless dead-lane load skip.
+        /// All `NIL` when `FLOCK_NO_G66_B16=1` or build fails.
+        pub(crate) pso_ntt_g6_p1_zl: Id,
+        pub(crate) pso_ntt_g6_p1_dense: Id,
+        pub(crate) pso_ntt_g6_p2: Id,
         /// Supplemental ranked final pass (`ntt_final_t3`). `NIL` when its
         /// compile failed, its pipeline cannot run 64-thread groups, or
         /// `FLOCK_NO_GPU_FINAL_T3` is set; the NTT encoders then keep
         /// `pso_ntt5mix`, which writes the same bytes.
         pub(crate) pso_ntt5t3: Id,
         pub(crate) pso_final_leaf: Id,
+        /// No-store fused final NTT + leaf/parent3 pipeline and its SLC-resident
+        /// private slot pool (`256 × 64 KiB = 16 MiB`) + atomic slot mask (`32 B`).
+        /// `NIL` when `FLOCK_NO_L0_LAZY_OPEN` is set or build fails.
+        pub(crate) pso_final_leaf_nostore: Id,
+        pub(crate) pso_reset_slot_mask: Id,
+        pub(crate) final_leaf_slot_pool: Id,
+        pub(crate) final_leaf_slot_mask: Id,
         /// Supplemental PCS Fiat--Shamir BLAKE3 nonce scanner.  Its single
         /// shared result word is protected because `Gpu` itself is global.
         pub(crate) pso_pow: Id,
@@ -10830,13 +11938,18 @@ kernel void blake3_pow_seg_tail(
     fn merkle_shared_library(api: &Api, device: Id) -> Option<Id> { shared_library(&MERKLE_SHARED_LIB, api, device, "merkle-shared", || format!("{REC_MERKLE_MSL_SOURCE}\n{PARENT_TOP_KERNEL}")) }
     fn zc_k_v2_source() -> std::borrow::Cow<'static, str> {
         if super::gpu_zc_k_byte16_enabled() {
-            std::borrow::Cow::Owned(ZC_K_V2_MSL_SOURCE.replace("// ZCK_BYTE16_HOOK", "#define ZCK_BYTE16 1"))
+            let defs = if super::zc_tg8k_enabled() {
+                "#define ZCK_BYTE16 1\n#define ZCK_CONST16 1"
+            } else {
+                "#define ZCK_BYTE16 1"
+            };
+            std::borrow::Cow::Owned(ZC_K_V2_MSL_SOURCE.replace("// ZCK_BYTE16_HOOK", defs))
         } else {
             std::borrow::Cow::Borrowed(ZC_K_V2_MSL_SOURCE)
         }
     }
 
-    fn zc_shared_library(api: &Api, device: Id) -> Option<Id> { shared_library(&ZC_SHARED_LIB, api, device, "zc-shared", || format!("{}\n{}\n{}", ab_mul9::source(ZC_AB_MSL_SOURCE), strip_msl_preamble(&zc_k_v2_source()), strip_msl_preamble(zfold::ZF_MSL_SOURCE))) }
+    fn zc_shared_library(api: &Api, device: Id) -> Option<Id> { shared_library(&ZC_SHARED_LIB, api, device, "zc-shared", || format!("{}\n{}\n{}", ab_mul9::source(ZC_AB_MSL_SOURCE), strip_msl_preamble(&zc_k_v2_source()), strip_msl_preamble(&zfold::zf_msl_source()))) }
     fn pow_race_tail_fragment() -> Option<String> {
         let s = strip_msl_preamble(POW_RACE_TAIL_MSL_SOURCE);
         let a = s.find("struct PowParams {")?;
@@ -11661,6 +12774,117 @@ kernel void blake3_pow_seg_tail(
                 } else {
                     NIL
                 });
+                let final_leaf_nostore_job = BuildJob::start(&api, fan, move || {
+                    if super::gpu_final_leaf_enabled() && super::l0_lazy_open_enabled() {
+                        (|| -> Result<(Id, Id), String> {
+                            let source = final_leaf_nostore_msl_source()
+                                .ok_or_else(|| "final-leaf-nostore splice anchor drifted".to_string())?;
+                            let library = compile_library(&api, device, &source, "final-leaf-nostore")?;
+                            let pso_leaf = build_pso(&api, device, library, "ntt_final_t3_leaf_nostore");
+                            let pso_reset = build_pso(&api, device, library, "reset_slot_mask");
+                            send!(api, unsafe extern "C" fn(Id, Sel) -> Id, library, c"release");
+                            match (pso_leaf, pso_reset) {
+                                (Ok(pl), Ok(pr)) => {
+                                    let max_threads: u64 = send!(
+                                        api,
+                                        unsafe extern "C" fn(Id, Sel) -> u64,
+                                        pl,
+                                        c"maxTotalThreadsPerThreadgroup"
+                                    );
+                                    if max_threads < 64 {
+                                        send!(api, unsafe extern "C" fn(Id, Sel) -> Id, pl, c"release");
+                                        send!(api, unsafe extern "C" fn(Id, Sel) -> Id, pr, c"release");
+                                        return Err(format!(
+                                            "final-leaf-nostore pipeline allows {max_threads} threads"
+                                        ));
+                                    }
+                                    Ok((pl, pr))
+                                }
+                                (pl, pr) => {
+                                    let mut msg = String::from("final-leaf-nostore:");
+                                    match pl {
+                                        Ok(p) => { send!(api, unsafe extern "C" fn(Id, Sel) -> Id, p, c"release"); }
+                                        Err(e) => { msg.push(' '); msg.push_str(&e); }
+                                    }
+                                    match pr {
+                                        Ok(p) => { send!(api, unsafe extern "C" fn(Id, Sel) -> Id, p, c"release"); }
+                                        Err(e) => { msg.push(' '); msg.push_str(&e); }
+                                    }
+                                    Err(msg)
+                                }
+                            }
+                        })()
+                        .unwrap_or_else(|e| {
+                            if debug_enabled() {
+                                eprintln!("[gpu-commit] {e}; keeping storing final-leaf");
+                            }
+                            (NIL, NIL)
+                        })
+                    } else {
+                        (NIL, NIL)
+                    }
+                });
+                let g66_b16_job = BuildJob::start(&api, fan, move || {
+                    if super::g66_b16_enabled() {
+                        (|| -> Result<(Id, Id, Id), String> {
+                            let library = compile_library(
+                                &api,
+                                device,
+                                super::g66_b16::MSL_SOURCE,
+                                "g66-b16",
+                            )?;
+                            let p1_zl = build_pso(&api, device, library, "ntt_g6_2t_b16_p1_zl");
+                            let p1_d = build_pso(&api, device, library, "ntt_g6_2t_b16_p1_dense");
+                            let p2 = build_pso(&api, device, library, "ntt_g6_2t_b16_p2");
+                            send!(api, unsafe extern "C" fn(Id, Sel) -> Id, library, c"release");
+                            match (p1_zl, p1_d, p2) {
+                                (Ok(a), Ok(b), Ok(c)) => {
+                                    let check = |p: Id| -> u64 {
+                                        send!(
+                                            api,
+                                            unsafe extern "C" fn(Id, Sel) -> u64,
+                                            p,
+                                            c"maxTotalThreadsPerThreadgroup"
+                                        )
+                                    };
+                                    let (ta, tb, tc) = (check(a), check(b), check(c));
+                                    if ta < 128 || tb < 128 || tc < 128 {
+                                        for p in [a, b, c] {
+                                            send!(api, unsafe extern "C" fn(Id, Sel) -> Id, p, c"release");
+                                        }
+                                        return Err(format!(
+                                            "g66-b16 max threads < 128: p1_zl={ta} p1_dense={tb} p2={tc}"
+                                        ));
+                                    }
+                                    Ok((a, b, c))
+                                }
+                                (ra, rb, rc) => {
+                                    let mut msg = String::from("g66-b16:");
+                                    for r in [ra, rb, rc] {
+                                        match r {
+                                            Ok(p) => {
+                                                send!(api, unsafe extern "C" fn(Id, Sel) -> Id, p, c"release");
+                                            }
+                                            Err(e) => {
+                                                msg.push(' ');
+                                                msg.push_str(&e);
+                                            }
+                                        }
+                                    }
+                                    Err(msg)
+                                }
+                            }
+                        })()
+                        .unwrap_or_else(|e| {
+                            if debug_enabled() {
+                                eprintln!("[gpu-commit] {e}; keeping 4+4+4 mid passes");
+                            }
+                            (NIL, NIL, NIL)
+                        })
+                    } else {
+                        (NIL, NIL, NIL)
+                    }
+                });
                 let mut main_p = match (main_serial, prebuilt_jobs) {
                     (Some(p), _) => p,
                     (None, jobs) => {
@@ -11700,6 +12924,42 @@ kernel void blake3_pow_seg_tail(
                 };
                 let mut pso_ntt5t3 = final_t3_job.get();
                 let pso_final_leaf = final_leaf_job.get();
+                let (pso_final_leaf_nostore, pso_reset_slot_mask) = final_leaf_nostore_job.get();
+                let (pso_ntt_g6_p1_zl, pso_ntt_g6_p1_dense, pso_ntt_g6_p2) = g66_b16_job.get();
+                let (final_leaf_slot_pool, final_leaf_slot_mask) = if !pso_final_leaf_nostore.is_null()
+                    && !pso_reset_slot_mask.is_null()
+                {
+                    const MTL_RESOURCE_STORAGE_MODE_PRIVATE: u64 = 0x20u64;
+                    let pool_buf: Id = send!(
+                        api,
+                        unsafe extern "C" fn(Id, Sel, u64, u64) -> Id,
+                        device,
+                        c"newBufferWithLength:options:",
+                        (FINAL_LEAF_SLOTS * FINAL_LEAF_SLOT_BYTES) as u64,
+                        MTL_RESOURCE_STORAGE_MODE_PRIVATE
+                    );
+                    let mask_buf: Id = send!(
+                        api,
+                        unsafe extern "C" fn(Id, Sel, u64, u64) -> Id,
+                        device,
+                        c"newBufferWithLength:options:",
+                        (FINAL_LEAF_SLOT_WORDS * core::mem::size_of::<u32>()) as u64,
+                        MTL_RESOURCE_STORAGE_MODE_PRIVATE
+                    );
+                    if !pool_buf.is_null() && !mask_buf.is_null() {
+                        (pool_buf, mask_buf)
+                    } else {
+                        if !pool_buf.is_null() {
+                            send!(api, unsafe extern "C" fn(Id, Sel) -> Id, pool_buf, c"release");
+                        }
+                        if !mask_buf.is_null() {
+                            send!(api, unsafe extern "C" fn(Id, Sel) -> Id, mask_buf, c"release");
+                        }
+                        (NIL, NIL)
+                    }
+                } else {
+                    (NIL, NIL)
+                };
                 let (pso_ntt4zg4_zero_root, pso_export_from_z_zero_root_tabs) = zero_root?;
                 if skip_final_t3 && pso_final_leaf.is_null() && super::gpu_final_t3_enabled() {
                     pso_ntt5t3 = build_final_t3();
@@ -11744,8 +13004,15 @@ kernel void blake3_pow_seg_tail(
                     pso_parent3_v4,
                     pso_ntt4g4x2,
                     pso_ntt4g4x2_zl,
+                    pso_ntt_g6_p1_zl,
+                    pso_ntt_g6_p1_dense,
+                    pso_ntt_g6_p2,
                     pso_ntt5t3,
                     pso_final_leaf,
+                    pso_final_leaf_nostore,
+                    pso_reset_slot_mask,
+                    final_leaf_slot_pool,
+                    final_leaf_slot_mask,
                     pso_pow,
                     pow_out,
                     pow_lock: std::sync::Mutex::new(()),
@@ -11763,6 +13030,24 @@ kernel void blake3_pow_seg_tail(
     // -----------------------------------------------------------------------
 
     impl Gpu {
+        #[inline]
+        pub(crate) fn final_leaf_nostore_ready(&self) -> bool {
+            super::l0_lazy_open_enabled()
+                && !self.pso_final_leaf_nostore.is_null()
+                && !self.pso_reset_slot_mask.is_null()
+                && !self.final_leaf_slot_pool.is_null()
+                && !self.final_leaf_slot_mask.is_null()
+        }
+
+        #[inline]
+        pub(crate) fn g66_b16_ready(&self) -> bool {
+            super::g66_b16_enabled()
+                && super::gpu_table_reuse_env_clear()
+                && !self.pso_ntt_g6_p1_zl.is_null()
+                && !self.pso_ntt_g6_p1_dense.is_null()
+                && !self.pso_ntt_g6_p2.is_null()
+        }
+
         pub(crate) unsafe fn pool_push(&self) -> *mut c_void {
             unsafe { (self.api.pool_push)() }
         }
@@ -12539,6 +13824,9 @@ kernel void blake3_pow_seg_tail(
     /// non-NIL `pso_ntt4g4x2`, compiled from [`with_g4x2_dead_lanes`]. Its
     /// dead lanes never use their own bytes and store zeros.
     fn g4x2_dead_lane_pass(gpu: &Gpu) -> bool {
+        if super::gpu_dead_lane_enabled() && gpu.g66_b16_ready() {
+            return true;
+        }
         static TEXT: OnceLock<bool> = OnceLock::new();
         let text = *TEXT.get_or_init(|| {
             super::gpu_dead_lane_enabled() && with_g4x2_dead_lanes(g4x2_msl_source()).is_some()
@@ -12608,6 +13896,93 @@ kernel void blake3_pow_seg_tail(
         }
     }
 
+    /// GPU pass plan for `[start_layer, log_d)`: uses `G66_2T_B16_SIBLING`
+    /// (`(4,6), (10,6), (16,4)`) at `log_d == 20, start_layer == 4` when ready,
+    /// otherwise the incumbent `<= 4`-layer schedule.
+    pub(crate) fn plan_passes_for_gpu(
+        gpu: &Gpu,
+        log_d: usize,
+        start_layer: usize,
+    ) -> Vec<(usize, usize)> {
+        if log_d == 20 && start_layer == 4 && gpu.g66_b16_ready() {
+            return vec![(4, 6), (10, 6), (16, 4)];
+        }
+        super::plan_passes(log_d, start_layer)
+    }
+
+    /// Select `(pso, tpg, full_groups, zt)` for one NTT pass `(l, f)` at `log_d`.
+    unsafe fn select_ntt_pass(
+        gpu: &Gpu,
+        log_d: usize,
+        l: usize,
+        f: usize,
+        share_log: usize,
+    ) -> (Id, u64, u64, Option<u32>) {
+        let s = log_d - l - f;
+        match f {
+            6 if log_d == 20 && l == 4 && s == 10 && gpu.g66_b16_ready() => {
+                if super::gpu_zero_lane_enabled() && super::gpu_zero_tail_lanes_ranked() {
+                    if debug_enabled() {
+                        eprintln!("[gpu-commit] g66-b16 pass A ZL l={l} s={s}");
+                    }
+                    (
+                        gpu.pso_ntt_g6_p1_zl,
+                        128u64,
+                        (1u64 << l) * super::g66_b16::PASS_A_ZL_GROUPS_PER_BLOCK,
+                        None,
+                    )
+                } else {
+                    (gpu.pso_ntt_g6_p1_dense, 128u64, 1u64 << (log_d - f), None)
+                }
+            }
+            6 if log_d == 20 && l == 10 && s == 4 && gpu.g66_b16_ready() => (
+                gpu.pso_ntt_g6_p2,
+                128u64,
+                1u64 << (log_d - f),
+                Some(super::gpu_dead_lanes(log_d)),
+            ),
+            4 if share_log > 0
+                && !gpu.pso_ntt4g4x2_zl.is_null()
+                && super::gpu_zero_lane_pass(log_d, s) =>
+            {
+                if debug_enabled() {
+                    eprintln!("[gpu-commit] zero-lane g4x2 pass l={l} s={s}");
+                }
+                (
+                    gpu.pso_ntt4g4x2_zl,
+                    g4x2_zl_tpg(),
+                    (1u64 << l) * super::zero_lane_groups_per_block(s),
+                    None,
+                )
+            }
+            4 if share_log > 0 && s > share_log && !gpu.pso_ntt4g4x2.is_null() => (
+                gpu.pso_ntt4g4x2,
+                64,
+                1u64 << (log_d - f - share_log),
+                Some(super::gpu_dead_lanes(log_d)),
+            ),
+            4 if share_log > 0 && s >= share_log => {
+                (gpu.pso_ntt4g4, 64u64, 1u64 << (log_d - f - share_log), None)
+            }
+            4 if super::pass_tune_enabled() && super::gpu_mixed_final_selected(log_d, l, f) => {
+                let pso = if gpu.pso_ntt5t3.is_null() {
+                    gpu.pso_ntt5mix
+                } else {
+                    gpu.pso_ntt5t3
+                };
+                (pso, 64u64, 1u64 << (log_d - f), None)
+            }
+            // s < 2 (the final pass): no same-B tiles exist to share, so spend
+            // the same occupancy currency the other way — halve the per-tile
+            // table footprint (byte-Horner 32-entry tables) so twice the tiles
+            // fit a core.
+            4 if super::pass_tune_enabled() => (gpu.pso_ntt4h8, 64u64, 1u64 << (log_d - f), None),
+            4 => (gpu.pso_ntt4, 64u64, 1u64 << (log_d - f), None),
+            3 => (gpu.pso_ntt3, 64u64, 1u64 << (log_d - f), None),
+            _ => (gpu.pso_ntt, 1u64 << (f + 5), 1u64 << (log_d - f), None),
+        }
+    }
+
     /// Encode the fused NTT passes for `layers [start_layer, log_d)` over a
     /// 64-lane interleaved buffer bound at `data_buf`.
     pub(crate) unsafe fn encode_ntt_passes(
@@ -12641,53 +14016,12 @@ kernel void blake3_pow_seg_tail(
             } else {
                 2usize
             };
-            for (pi, (l, f)) in super::plan_passes(log_d, start_layer).into_iter().enumerate() {
+            for (pi, (l, f)) in plan_passes_for_gpu(gpu, log_d, start_layer).into_iter().enumerate() {
                 if pi < p0 || pi >= p1 {
                     continue;
                 }
-                // Register-resident specializations for the production pass
-                // widths; the generic staged kernel covers the rest. At
-                // production passes with s >= 2, one 64-thread group builds
-                // the shared twiddle table once and processes four adjacent
-                // same-B tiles sequentially. This preserves the incumbent
-                // register occupancy; parallel 128/256/512-thread grouping
-                // loses badly because each lane keeps 16 F128s live.
                 let s = log_d - l - f;
-                let (pso, tpg, groups) = match f {
-                    4 if share_log > 0
-                        && !gpu.pso_ntt4g4x2_zl.is_null()
-                        && super::gpu_zero_lane_pass(log_d, s) =>
-                    {
-                        if debug_enabled() {
-                            eprintln!("[gpu-commit] zero-lane g4x2 pass l={l} s={s}");
-                        }
-                        (gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), (1u64 << l) * super::zero_lane_groups_per_block(s))
-                    }
-                    4 if share_log > 0 && s > share_log && !gpu.pso_ntt4g4x2.is_null() => {
-                        (gpu.pso_ntt4g4x2, 64, 1u64 << (log_d - f - share_log))
-                    }
-                    4 if share_log > 0 && s >= share_log => {
-                        (gpu.pso_ntt4g4, 64u64, 1u64 << (log_d - f - share_log))
-                    }
-                    4 if super::pass_tune_enabled()
-                        && super::gpu_mixed_final_selected(log_d, l, f) =>
-                    {
-                        let pso = if gpu.pso_ntt5t3.is_null() {
-                            gpu.pso_ntt5mix
-                        } else {
-                            gpu.pso_ntt5t3
-                        };
-                        (pso, 64u64, 1u64 << (log_d - f))
-                    }
-                    // s < 2 (the final pass): no same-B tiles exist to
-                    // share, so spend the same occupancy currency the other
-                    // way — halve the per-tile table footprint (byte-Horner
-                    // 32-entry tables) so twice the tiles fit a core.
-                    4 if super::pass_tune_enabled() => (gpu.pso_ntt4h8, 64u64, 1u64 << (log_d - f)),
-                    4 => (gpu.pso_ntt4, 64u64, 1u64 << (log_d - f)),
-                    3 => (gpu.pso_ntt3, 64u64, 1u64 << (log_d - f)),
-                    _ => (gpu.pso_ntt, 1u64 << (f + 5), 1u64 << (log_d - f)),
-                };
+                let (pso, tpg, groups, zt) = select_ntt_pass(gpu, log_d, l, f, share_log);
                 gpu.set_pipeline(enc, pso);
                 let p = NttParams {
                     log_d: log_d as u32,
@@ -12695,8 +14029,6 @@ kernel void blake3_pow_seg_tail(
                     f: f as u32,
                     s: s as u32,
                 };
-                // The dense g4x2 pipeline also reads the dead-lane count.
-                let zt = (!pso.is_null() && pso == gpu.pso_ntt4g4x2).then(|| super::gpu_dead_lanes(log_d));
                 set_ntt_params(gpu, enc, p, zt);
                 gpu.dispatch(enc, groups, tpg);
             }
@@ -12726,44 +14058,10 @@ kernel void blake3_pow_seg_tail(
             } else {
                 2usize
             };
-            for (l, f) in super::plan_passes(log_d, start_layer) {
+            for (l, f) in plan_passes_for_gpu(gpu, log_d, start_layer) {
                 debug_assert!(l >= 4, "prefix passes require layer >= 4 blocks");
                 let s = log_d - l - f;
-                let (pso, tpg, groups) = match f {
-                    4 if share_log > 0
-                        && !gpu.pso_ntt4g4x2_zl.is_null()
-                        && super::gpu_zero_lane_pass(log_d, s) =>
-                    {
-                        if debug_enabled() {
-                            eprintln!("[gpu-commit] zero-lane g4x2 pass l={l} s={s}");
-                        }
-                        (gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), (1u64 << l) * super::zero_lane_groups_per_block(s))
-                    }
-                    4 if share_log > 0 && s > share_log && !gpu.pso_ntt4g4x2.is_null() => {
-                        (gpu.pso_ntt4g4x2, 64, 1u64 << (log_d - f - share_log))
-                    }
-                    4 if share_log > 0 && s >= share_log => {
-                        (gpu.pso_ntt4g4, 64u64, 1u64 << (log_d - f - share_log))
-                    }
-                    4 if super::pass_tune_enabled()
-                        && super::gpu_mixed_final_selected(log_d, l, f) =>
-                    {
-                        let pso = if gpu.pso_ntt5t3.is_null() {
-                            gpu.pso_ntt5mix
-                        } else {
-                            gpu.pso_ntt5t3
-                        };
-                        (pso, 64u64, 1u64 << (log_d - f))
-                    }
-                    // s < 2 (the final pass): no same-B tiles exist to
-                    // share, so spend the same occupancy currency the other
-                    // way — halve the per-tile table footprint (byte-Horner
-                    // 32-entry tables) so twice the tiles fit a core.
-                    4 if super::pass_tune_enabled() => (gpu.pso_ntt4h8, 64u64, 1u64 << (log_d - f)),
-                    4 => (gpu.pso_ntt4, 64u64, 1u64 << (log_d - f)),
-                    3 => (gpu.pso_ntt3, 64u64, 1u64 << (log_d - f)),
-                    _ => (gpu.pso_ntt, 1u64 << (f + 5), 1u64 << (log_d - f)),
-                };
+                let (pso, tpg, groups, zt) = select_ntt_pass(gpu, log_d, l, f, share_log);
                 gpu.set_pipeline(enc, pso);
                 let p = NttParams {
                     log_d: log_d as u32,
@@ -12771,8 +14069,6 @@ kernel void blake3_pow_seg_tail(
                     f: f as u32,
                     s: s as u32,
                 };
-                // The dense g4x2 pipeline also reads the dead-lane count.
-                let zt = (!pso.is_null() && pso == gpu.pso_ntt4g4x2).then(|| super::gpu_dead_lanes(log_d));
                 set_ntt_params(gpu, enc, p, zt);
                 debug_assert_eq!(groups % 16, 0);
                 gpu.dispatch(enc, groups / 16 * prefix16, tpg);
@@ -12806,43 +14102,13 @@ kernel void blake3_pow_seg_tail(
             } else {
                 2usize
             };
-            for (l, f) in super::plan_passes(log_d, start_layer) {
+            for (l, f) in plan_passes_for_gpu(gpu, log_d, start_layer) {
                 if l < l_from || l >= l_to {
                     continue;
                 }
                 debug_assert!(1u64 << l >= den, "fine prefix finer than the pass's blocks");
                 let s = log_d - l - f;
-                let (pso, tpg, groups) = match f {
-                    4 if share_log > 0
-                        && !gpu.pso_ntt4g4x2_zl.is_null()
-                        && super::gpu_zero_lane_pass(log_d, s) =>
-                    {
-                        if debug_enabled() {
-                            eprintln!("[gpu-commit] zero-lane g4x2 pass l={l} s={s}");
-                        }
-                        (gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), (1u64 << l) * super::zero_lane_groups_per_block(s))
-                    }
-                    4 if share_log > 0 && s > share_log && !gpu.pso_ntt4g4x2.is_null() => {
-                        (gpu.pso_ntt4g4x2, 64, 1u64 << (log_d - f - share_log))
-                    }
-                    4 if share_log > 0 && s >= share_log => {
-                        (gpu.pso_ntt4g4, 64u64, 1u64 << (log_d - f - share_log))
-                    }
-                    4 if super::pass_tune_enabled()
-                        && super::gpu_mixed_final_selected(log_d, l, f) =>
-                    {
-                        let pso = if gpu.pso_ntt5t3.is_null() {
-                            gpu.pso_ntt5mix
-                        } else {
-                            gpu.pso_ntt5t3
-                        };
-                        (pso, 64u64, 1u64 << (log_d - f))
-                    }
-                    4 if super::pass_tune_enabled() => (gpu.pso_ntt4h8, 64u64, 1u64 << (log_d - f)),
-                    4 => (gpu.pso_ntt4, 64u64, 1u64 << (log_d - f)),
-                    3 => (gpu.pso_ntt3, 64u64, 1u64 << (log_d - f)),
-                    _ => (gpu.pso_ntt, 1u64 << (f + 5), 1u64 << (log_d - f)),
-                };
+                let (pso, tpg, groups, zt) = select_ntt_pass(gpu, log_d, l, f, share_log);
                 gpu.set_pipeline(enc, pso);
                 let p = NttParams {
                     log_d: log_d as u32,
@@ -12850,8 +14116,6 @@ kernel void blake3_pow_seg_tail(
                     f: f as u32,
                     s: s as u32,
                 };
-                // The dense g4x2 pipeline also reads the dead-lane count.
-                let zt = (!pso.is_null() && pso == gpu.pso_ntt4g4x2).then(|| super::gpu_dead_lanes(log_d));
                 set_ntt_params(gpu, enc, p, zt);
                 debug_assert_eq!(groups % den, 0);
                 gpu.dispatch(enc, groups / den * num, tpg);
@@ -13541,10 +14805,11 @@ kernel void blake3_pow_seg_tail(
         /// early-prefix commit (kill switch, non-hybrid split, or pure-GPU).
         early_k: usize,
         /// GPU-prefix command buffer (retained) committed directly behind the
-        /// final streamed tile, with the split it was encoded for. Queue
+        /// final streamed tile, with the split it was encoded for and the
+        /// lazy-open prefix leaf count (`0` if storing). Queue
         /// order makes it start the moment the first pass completes, deleting
         /// the host wait/encode bubble; `finish` consumes (or drains) it.
-        early_cb2: Option<(Id, usize)>,
+        early_cb2: Option<(Id, usize, usize)>,
         /// Pure-GPU split (k = 0) captured at stream creation: commit the
         /// whole after-first-pass graph (layers 4.. + Merkle) directly
         /// behind the final streamed tile, so the GPU flows from the first
@@ -13552,7 +14817,7 @@ kernel void blake3_pow_seg_tail(
         /// round trip. `FLOCK_NO_EARLY_GPU_GRAPH=1` restores the incumbent
         /// encode-at-finish path.
         early_full: bool,
-        early_graph: Option<Id>,
+        early_graph: Option<(Id, usize)>,
         /// First sixteenth whose dead-lane zeros the bands store, chosen at
         /// creation for `zero_store_k` (0 = all, the incumbent).
         zero_store_from: u32,
@@ -13716,8 +14981,8 @@ kernel void blake3_pow_seg_tail(
             {
                 let result = unsafe {
                     let pool = self.gpu.pool_push();
-                    let result = (|| -> Result<Id, String> {
-                        let cb2 = encode_hybrid_prefix_cb2(
+                    let result = (|| -> Result<(Id, usize), String> {
+                        let (cb2, lazy_leaves) = encode_hybrid_prefix_cb2(
                             self.gpu,
                             self.staging,
                             self.tw_buf,
@@ -13725,6 +14990,7 @@ kernel void blake3_pow_seg_tail(
                             self.log_d,
                             self.n_leaves,
                             self.early_k,
+                            true,
                         )?;
                         // Retain across the pool: completion is consumed by
                         // `finish` (same idiom as the streamed tiles above).
@@ -13732,17 +14998,17 @@ kernel void blake3_pow_seg_tail(
                         arm_cb2_done(self.gpu, cb2);
                         commit_cb2(self.gpu, cb2);
                         crate::tmark::mark("early cb2 committed");
-                        Ok(cb2)
+                        Ok((cb2, lazy_leaves))
                     })();
                     self.gpu.pool_pop(pool);
                     result
                 };
                 match result {
-                    Ok(cb2) => {
-                        self.early_cb2 = Some((cb2, self.early_k));
+                    Ok((cb2, lazy_leaves)) => {
+                        self.early_cb2 = Some((cb2, self.early_k, lazy_leaves));
                         if debug_enabled() {
                             eprintln!(
-                                "[gpu-commit] early hybrid prefix committed behind final tile (k={})",
+                                "[gpu-commit] early hybrid prefix committed behind final tile (k={}, lazy={lazy_leaves})",
                                 self.early_k
                             );
                         }
@@ -13763,22 +15029,30 @@ kernel void blake3_pow_seg_tail(
             {
                 let result = unsafe {
                     let pool = self.gpu.pool_push();
-                    let result = (|| -> Result<Id, String> {
+                    let result = (|| -> Result<(Id, usize), String> {
                         let cb = self.gpu.command_buffer()?;
                         let enc = self.gpu.compute_encoder(cb)?;
-                        encode_ntt_passes(self.gpu, enc, self.staging, self.tw_buf, self.log_d, 4);
-                        encode_merkle(self.gpu, enc, self.staging, self.tree_buf, self.n_leaves);
+                        let lazy_leaves = encode_ntt_and_merkle_with(
+                            self.gpu,
+                            enc,
+                            self.staging,
+                            self.tw_buf,
+                            self.tree_buf,
+                            self.log_d,
+                            self.n_leaves,
+                            true,
+                        );
                         self.gpu.end_encoding(enc);
                         let cb = self.gpu.retain(cb);
                         self.gpu.commit_async(cb);
                         crate::tmark::mark("early graph committed");
-                        Ok(cb)
+                        Ok((cb, lazy_leaves))
                     })();
                     self.gpu.pool_pop(pool);
                     result
                 };
                 match result {
-                    Ok(cb) => self.early_graph = Some(cb),
+                    Ok((cb, lazy_leaves)) => self.early_graph = Some((cb, lazy_leaves)),
                     Err(e) => {
                         if debug_enabled() {
                             eprintln!("[gpu-commit] early pure-GPU graph encode failed ({e})");
@@ -13902,14 +15176,14 @@ kernel void blake3_pow_seg_tail(
     impl Drop for FromZFirstPassStream {
         fn drop(&mut self) {
             let _ = self.wait_pending();
-            if let Some((cb2, _)) = self.early_cb2.take() {
+            if let Some((cb2, _, _)) = self.early_cb2.take() {
                 let _ = unsafe { self.gpu.wait_cb(cb2) };
                 unsafe {
                     fine_head_release(self.gpu, cb2);
                     self.gpu.release(cb2);
                 }
             }
-            if let Some(cb) = self.early_graph.take() {
+            if let Some((cb, _)) = self.early_graph.take() {
                 let _ = unsafe { self.gpu.wait_cb(cb) };
                 unsafe { self.gpu.release(cb) };
             }
@@ -14054,7 +15328,7 @@ kernel void blake3_pow_seg_tail(
             early_full: early_k == 0
                 && hybrid_cpu_sixteenths() == 0
                 && std::env::var_os("FLOCK_NO_EARLY_GPU_GRAPH").is_none()
-                && (!gpu.pso_ntt5t3.is_null() || !gpu.pso_ntt5mix.is_null()),
+                && (!gpu.pso_final_leaf.is_null() || !gpu.pso_ntt5t3.is_null() || !gpu.pso_ntt5mix.is_null()),
             early_graph: None,
             zero_store_from,
             zero_store_k: if zero_store_from > 0 { early_k } else { 0 },
@@ -14306,6 +15580,25 @@ kernel void blake3_pow_seg_tail(
         n_leaves: usize,
     ) -> Result<(), String> {
         unsafe {
+            run_commit_graph_from_z_with(
+                gpu, z_buf, staging, tw_buf, tree_buf, log_d, n_leaves, false,
+            )
+            .map(|_| ())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_commit_graph_from_z_with(
+        gpu: &Gpu,
+        z_buf: Id,
+        staging: Id,
+        tw_buf: Id,
+        tree_buf: Id,
+        log_d: usize,
+        n_leaves: usize,
+        nostore: bool,
+    ) -> Result<usize, String> {
+        unsafe {
             let pool = gpu.pool_push();
             let r = (|| {
                 let cb = gpu.command_buffer()?;
@@ -14325,19 +15618,21 @@ kernel void blake3_pow_seg_tail(
                     1usize << (log_d - 4),
                 );
                 // Passes 2..: layers 4..log_d in place over staging.
-                encode_ntt_and_merkle(gpu, enc, staging, tw_buf, tree_buf, log_d, n_leaves);
+                let lazy_leaves = encode_ntt_and_merkle_with(
+                    gpu, enc, staging, tw_buf, tree_buf, log_d, n_leaves, nostore,
+                );
                 gpu.end_encoding(enc);
                 gpu.commit_and_wait(cb)?;
                 record_pure_gpu_arm(gpu, cb);
                 if window_trace_enabled() {
                     let (s, e) = cb_gpu_interval(gpu, cb);
                     eprintln!(
-                        "[gpu-window] pure graph (fused final leaf {}): gpu dur {:.2} ms",
+                        "[gpu-window] pure graph (fused final leaf {}, lazy={lazy_leaves}): gpu dur {:.2} ms",
                         final_leaf_selected(gpu, log_d, n_leaves),
                         (e - s) * 1e3
                     );
                 }
-                Ok(())
+                Ok(lazy_leaves)
             })();
             gpu.pool_pop(pool);
             r
@@ -14373,7 +15668,7 @@ kernel void blake3_pow_seg_tail(
         ];
         unsafe {
             let mut cbs = Vec::new();
-            let passes = super::plan_passes(log_d, 4);
+            let passes = plan_passes_for_gpu(gpu, log_d, 4);
             for (i, &(l, f)) in passes.iter().enumerate() {
                 let cb = gpu.command_buffer()?;
                 let enc = gpu.compute_encoder(cb)?;
@@ -14411,17 +15706,20 @@ kernel void blake3_pow_seg_tail(
         tree_buf: Id,
         log_d: usize,
         n_leaves: usize,
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
         unsafe {
             let pool = gpu.pool_push();
             let r = (|| {
                 crate::tmark::mark("graph encode start");
                 if gw_split_cb_enabled() {
-                    return run_graph_after_from_z_split(gpu, staging, tw_buf, tree_buf, log_d, n_leaves);
+                    run_graph_after_from_z_split(gpu, staging, tw_buf, tree_buf, log_d, n_leaves)?;
+                    return Ok(0);
                 }
                 let cb = gpu.command_buffer()?;
                 let enc = gpu.compute_encoder(cb)?;
-                encode_ntt_and_merkle(gpu, enc, staging, tw_buf, tree_buf, log_d, n_leaves);
+                let lazy_leaves = encode_ntt_and_merkle_with(
+                    gpu, enc, staging, tw_buf, tree_buf, log_d, n_leaves, true,
+                );
                 gpu.end_encoding(enc);
                 if crate::tmark::on() {
                     gpu.commit_async(cb);
@@ -14437,12 +15735,12 @@ kernel void blake3_pow_seg_tail(
                 if window_trace_enabled() {
                     let (s, e) = cb_gpu_interval(gpu, cb);
                     eprintln!(
-                        "[gpu-window] pure graph (fused final leaf {}): gpu dur {:.2} ms",
+                        "[gpu-window] pure graph (fused final leaf {}, lazy={lazy_leaves}): gpu dur {:.2} ms",
                         final_leaf_selected(gpu, log_d, n_leaves),
                         (e - s) * 1e3
                     );
                 }
-                Ok(())
+                Ok(lazy_leaves)
             })();
             gpu.pool_pop(pool);
             r
@@ -14609,6 +15907,7 @@ kernel void blake3_pow_seg_tail(
         16 * (16 - k) - m
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn encode_hybrid_prefix_cb2(
         gpu: &Gpu,
         staging: Id,
@@ -14617,12 +15916,15 @@ kernel void blake3_pow_seg_tail(
         log_d: usize,
         n_leaves: usize,
         k_split: usize,
-    ) -> Result<Id, String> {
+        nostore: bool,
+    ) -> Result<(Id, usize), String> {
         let (k_cpu16, m) = decode_hybrid_split(k_split);
         debug_assert!((1..16).contains(&k_cpu16) && m < 16);
         if m > 0 {
             return unsafe {
-                encode_hybrid_prefix_cb2_fine(gpu, staging, tw_buf, tree_buf, log_d, n_leaves, k_split)
+                encode_hybrid_prefix_cb2_fine(
+                    gpu, staging, tw_buf, tree_buf, log_d, n_leaves, k_split, nostore,
+                )
             };
         }
         unsafe {
@@ -14630,9 +15932,11 @@ kernel void blake3_pow_seg_tail(
             let cb2 = gpu.command_buffer()?;
             let enc = gpu.compute_encoder(cb2)?;
             if hybrid_final_leaf_selected(gpu, log_d, n_leaves) {
-                encode_hybrid_prefix_tail(gpu, enc, staging, tw_buf, tree_buf, log_d, n_leaves, 4, prefix16, 16);
+                let lazy_leaves = encode_hybrid_prefix_tail(
+                    gpu, enc, staging, tw_buf, tree_buf, log_d, n_leaves, 4, prefix16, 16, nostore,
+                );
                 gpu.end_encoding(enc);
-                return Ok(cb2);
+                return Ok((cb2, lazy_leaves));
             }
             encode_ntt_passes_prefix(gpu, enc, staging, tw_buf, log_d, 4, prefix16);
             // Greedy aligned power-of-two subtree decomposition of the
@@ -14649,7 +15953,7 @@ kernel void blake3_pow_seg_tail(
                 start += size;
             }
             gpu.end_encoding(enc);
-            Ok(cb2)
+            Ok((cb2, 0))
         }
     }
 
@@ -14665,6 +15969,7 @@ kernel void blake3_pow_seg_tail(
         unsafe { gpu.cb_status(cb) == 5 }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn encode_hybrid_prefix_cb2_fine(
         gpu: &Gpu,
         staging: Id,
@@ -14673,7 +15978,8 @@ kernel void blake3_pow_seg_tail(
         log_d: usize,
         n_leaves: usize,
         k_split: usize,
-    ) -> Result<Id, String> {
+        nostore: bool,
+    ) -> Result<(Id, usize), String> {
         let (k_cpu16, m) = decode_hybrid_split(k_split);
         debug_assert!(log_d == 20 && (1..16).contains(&k_cpu16) && (1..16).contains(&m));
         unsafe {
@@ -14687,20 +15993,25 @@ kernel void blake3_pow_seg_tail(
             // and the signal form the head buffer and encoder 2 goes into the
             // returned cb2; [`commit_cb2`] commits the head right before it.
             let split = super::fine_sig_split_enabled() && !hybrid_arm_recording();
+            let boundary_layer = if log_d == 20 && gpu.g66_b16_ready() { 10usize } else { 8usize };
             let head = gpu.command_buffer()?;
             let enc = gpu.compute_encoder(head)?;
-            encode_ntt_passes_prefix_frac(gpu, enc, staging, tw_buf, log_d, 4, 4, 8, prefix16, 16);
+            encode_ntt_passes_prefix_frac(gpu, enc, staging, tw_buf, log_d, 4, 4, boundary_layer, prefix16, 16);
             gpu.end_encoding(enc);
             let v = FINE_SPLIT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             gpu.encode_signal_event(head, ev, v);
             FINE_SPLIT_WAIT.store(v, std::sync::atomic::Ordering::Release);
             let cb2 = if split { gpu.command_buffer()? } else { head };
             let enc = gpu.compute_encoder(cb2)?;
-            if hybrid_final_leaf_selected(gpu, log_d, n_leaves) {
-                encode_hybrid_prefix_tail(gpu, enc, staging, tw_buf, tree_buf, log_d, n_leaves, 8, prefix256, 256);
+            let lazy_leaves = if hybrid_final_leaf_selected(gpu, log_d, n_leaves) {
+                let lazy = encode_hybrid_prefix_tail(
+                    gpu, enc, staging, tw_buf, tree_buf, log_d, n_leaves, boundary_layer, prefix256, 256,
+                    nostore,
+                );
                 gpu.end_encoding(enc);
+                lazy
             } else {
-                encode_ntt_passes_prefix_frac(gpu, enc, staging, tw_buf, log_d, 4, 8, log_d, prefix256, 256);
+                encode_ntt_passes_prefix_frac(gpu, enc, staging, tw_buf, log_d, 4, boundary_layer, log_d, prefix256, 256);
                 let prefix_leaves = prefix256 as usize * (n_leaves / 256);
                 let mut start = 0usize;
                 while start < prefix_leaves {
@@ -14712,11 +16023,12 @@ kernel void blake3_pow_seg_tail(
                     start += size;
                 }
                 gpu.end_encoding(enc);
-            }
+                0
+            };
             if split {
                 fine_head_stash(gpu, cb2, head);
             }
-            Ok(cb2)
+            Ok((cb2, lazy_leaves))
         }
     }
 
@@ -15166,6 +16478,7 @@ kernel void blake3_pow_seg_tail(
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn run_commit_graph_from_z_hybrid_impl(
         gpu: &Gpu,
         z_buf: Id,
@@ -15176,8 +16489,9 @@ kernel void blake3_pow_seg_tail(
         n_leaves: usize,
         k_split: usize,
         first_pass_done: bool,
-        pre_cb2: Option<Id>,
-    ) -> Result<(), String> {
+        pre_cb2: Option<(Id, usize)>,
+        nostore: bool,
+    ) -> Result<usize, String> {
         use rayon::prelude::*;
         let (k_cpu16, fine_m) = decode_hybrid_split(k_split);
         debug_assert!((1..16).contains(&k_cpu16) && fine_m < 16);
@@ -15196,16 +16510,16 @@ kernel void blake3_pow_seg_tail(
                 // cb2: GPU prefix — remaining passes + aligned subtrees.
                 // A pre-committed cb2 (streamed early-prefix path) was
                 // already queued directly behind the final first-pass tile.
-                let cb2 = match pre_cb2 {
-                    Some(cb2) => cb2,
+                let (cb2, lazy_leaves) = match pre_cb2 {
+                    Some(pre) => pre,
                     None => {
-                        let cb2 = encode_hybrid_prefix_cb2(
-                            gpu, staging, tw_buf, tree_buf, log_d, n_leaves, k_split,
+                        let (cb2, lazy) = encode_hybrid_prefix_cb2(
+                            gpu, staging, tw_buf, tree_buf, log_d, n_leaves, k_split, nostore,
                         )?;
                         arm_cb2_done(gpu, cb2);
                         commit_cb2(gpu, cb2);
                         crate::tmark::mark("cb2 committed (late)");
-                        cb2
+                        (cb2, lazy)
                     }
                 };
                 let _fine_head = FineHeadRelease(gpu, cb2);
@@ -15259,11 +16573,13 @@ kernel void blake3_pow_seg_tail(
                         let want = FINE_SPLIT_WAIT.load(std::sync::atomic::Ordering::Acquire);
                         let head = fine_head_of(cb2);
                         let head_failed = || head.is_some_and(|h| gpu_cb_failed(gpu, h));
-                        ntt.forward_transform_interleaved_ranked_fine_range_and_then(
+                        let boundary_layer = if log_d == 20 && gpu.g66_b16_ready() { 10usize } else { 8usize };
+                        ntt.forward_transform_interleaved_ranked_fine_range_from_layer_and_then(
                             data,
                             64,
                             16 - k_cpu16,
                             fine_m,
+                            boundary_layer,
                             || {
                                 if ntt_first {
                                     // The NTT's own queues are done here:
@@ -15454,7 +16770,7 @@ kernel void blake3_pow_seg_tail(
                         level_start = write_start;
                         level_len /= 2;
                     }
-                    return Ok(());
+                    return Ok(lazy_leaves);
                 }
                 let deep_pipeline = hybrid_cpu_suffix_deep_pipeline_enabled();
                 let local_parent_levels = if deep_pipeline {
@@ -15646,13 +16962,14 @@ kernel void blake3_pow_seg_tail(
                     level_start = write_start;
                     level_len /= 2;
                 }
-                Ok(())
+                Ok(lazy_leaves)
             })();
             gpu.pool_pop(pool);
             r
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn run_commit_graph_from_z_hybrid(
         gpu: &Gpu,
         z_buf: Id,
@@ -15662,10 +16979,10 @@ kernel void blake3_pow_seg_tail(
         log_d: usize,
         n_leaves: usize,
         k_cpu16: usize,
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
         unsafe {
             run_commit_graph_from_z_hybrid_impl(
-                gpu, z_buf, staging, tw_buf, tree_buf, log_d, n_leaves, k_cpu16, false, None,
+                gpu, z_buf, staging, tw_buf, tree_buf, log_d, n_leaves, k_cpu16, false, None, true,
             )
         }
     }
@@ -16603,12 +17920,12 @@ kernel void blake3_pow_seg_tail(
             tw_buf,
             tree_buf,
         };
-        let run_graph = |k: usize| -> Result<(), String> {
+        let run_graph = |k: usize| -> Result<usize, String> {
             let c = &ctx;
             unsafe {
                 if k == 0 {
-                    run_commit_graph_from_z(
-                        c.gpu, c.z_buf, c.staging, c.tw_buf, c.tree_buf, log_d, n_leaves,
+                    run_commit_graph_from_z_with(
+                        c.gpu, c.z_buf, c.staging, c.tw_buf, c.tree_buf, log_d, n_leaves, true,
                     )
                 } else {
                     run_commit_graph_from_z_hybrid(
@@ -16629,7 +17946,7 @@ kernel void blake3_pow_seg_tail(
         // dispatch the timed prove runs. `FLOCK_NO_HYBRID_TUNE_STREAMED=1`
         // restores the full-graph probe.
         let streamed_probe = std::env::var_os("FLOCK_NO_HYBRID_TUNE_STREAMED").is_none();
-        let timed_graph = |k: usize| -> Result<(), String> {
+        let timed_graph = |k: usize| -> Result<usize, String> {
             if !streamed_probe {
                 return run_graph(k);
             }
@@ -16642,7 +17959,7 @@ kernel void blake3_pow_seg_tail(
                 } else {
                     run_commit_graph_from_z_hybrid_impl(
                         c.gpu, c.z_buf, c.staging, c.tw_buf, c.tree_buf, log_d, n_leaves, k, true,
-                        None,
+                        None, true,
                     )
                 }
             }
@@ -16824,25 +18141,12 @@ kernel void blake3_pow_seg_tail(
         if chosen != 0 {
             // Trust-but-verify the winner on this host: one more run, full
             // staging + tree byte compare against the CPU reference commit.
-            if run_graph(chosen).is_err() {
+            let Ok(lazy_leaves) = run_graph(chosen) else {
                 return;
-            }
-            let staging_ok = unsafe {
-                bytes_equal_parallel(
-                    gpu.buffer_contents(staging),
-                    core::slice::from_raw_parts(
-                        codeword.as_ptr().cast::<u8>(),
-                        core::mem::size_of_val(codeword),
-                    ),
-                )
             };
-            let tree_ok = unsafe {
-                bytes_equal_parallel(
-                    gpu.buffer_contents(tree_buf),
-                    core::slice::from_raw_parts(
-                        cpu_tree.as_ptr().cast::<u8>(),
-                        core::mem::size_of_val(cpu_tree),
-                    ),
+            let (staging_ok, tree_ok) = unsafe {
+                verify_codeword_and_tree(
+                    gpu, staging, tree_buf, codeword, cpu_tree, log_d, n_leaves, lazy_leaves,
                 )
             };
             if !(staging_ok && tree_ok) {
@@ -16858,6 +18162,104 @@ kernel void blake3_pow_seg_tail(
             }
         }
         TUNED_HYBRID_K.store(chosen, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Verify a GPU commit output against the CPU reference codeword & tree,
+    /// handling both materialized (`lazy_prefix_leaves == 0`) and lazy-prefix
+    /// (`ntt_final_t3_leaf_nostore`) runs: always checks 100% of `tree_buf`,
+    /// 100% of the materialized suffix of `staging`, and spot-checks lazy
+    /// prefix tiles through [`AdditiveNttF128::forward_transform_interleaved_last4_tile`].
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn verify_codeword_and_tree(
+        gpu: &Gpu,
+        staging: Id,
+        tree_buf: Id,
+        cpu_codeword: &[F128],
+        cpu_tree: &[Hash],
+        log_d: usize,
+        n_leaves: usize,
+        lazy_prefix_leaves: usize,
+    ) -> (bool, bool) {
+        let tree_ok = cpu_tree.len() == 2 * n_leaves - 1
+            && unsafe {
+                bytes_equal_parallel(
+                    gpu.buffer_contents(tree_buf),
+                    core::slice::from_raw_parts(
+                        cpu_tree.as_ptr().cast::<u8>(),
+                        core::mem::size_of_val(cpu_tree),
+                    ),
+                )
+            };
+        if cpu_codeword.len() != n_leaves * 64 {
+            return (false, tree_ok);
+        }
+        if lazy_prefix_leaves == 0 {
+            let staging_ok = unsafe {
+                bytes_equal_parallel(
+                    gpu.buffer_contents(staging),
+                    core::slice::from_raw_parts(
+                        cpu_codeword.as_ptr().cast::<u8>(),
+                        core::mem::size_of_val(cpu_codeword),
+                    ),
+                )
+            };
+            return (staging_ok, tree_ok);
+        }
+        if !lazy_prefix_leaves.is_multiple_of(16) || lazy_prefix_leaves > n_leaves {
+            return (false, tree_ok);
+        }
+        let staging_f128 = unsafe {
+            core::slice::from_raw_parts(
+                gpu.buffer_contents(staging).cast::<F128>(),
+                n_leaves * 64,
+            )
+        };
+        let suffix_ok = if lazy_prefix_leaves < n_leaves {
+            let off = lazy_prefix_leaves * 64;
+            unsafe {
+                bytes_equal_parallel(
+                    staging_f128.as_ptr().add(off).cast::<u8>(),
+                    core::slice::from_raw_parts(
+                        cpu_codeword[off..].as_ptr().cast::<u8>(),
+                        core::mem::size_of_val(&cpu_codeword[off..]),
+                    ),
+                )
+            }
+        } else {
+            true
+        };
+        if !suffix_ok {
+            return (false, tree_ok);
+        }
+        let ntt = AdditiveNttF128::standard(log_d);
+        let n_tiles = lazy_prefix_leaves / 16;
+        let mut tile_buf = [F128::ZERO; 16 * 64];
+        let mut check_tile = |t: usize| -> bool {
+            let tile_base = t * 16;
+            let start = tile_base * 64;
+            tile_buf.copy_from_slice(&staging_f128[start..start + 16 * 64]);
+            ntt.forward_transform_interleaved_last4_tile(&mut tile_buf, log_d, 64, tile_base);
+            tile_buf[..] == cpu_codeword[start..start + 16 * 64]
+        };
+        for t in 0..8.min(n_tiles) {
+            if !check_tile(t) {
+                return (false, tree_ok);
+            }
+        }
+        for t in n_tiles.saturating_sub(8)..n_tiles {
+            if !check_tile(t) {
+                return (false, tree_ok);
+            }
+        }
+        let stride = (n_tiles / 48).max(1);
+        let mut t = 0usize;
+        while t < n_tiles {
+            if !check_tile(t) {
+                return (false, tree_ok);
+            }
+            t += stride;
+        }
+        (true, tree_ok)
     }
 
     /// Contention-faithful broad calibration for the exact ranked prover.
@@ -16916,6 +18318,7 @@ kernel void blake3_pow_seg_tail(
             tree_buf: latched.tree_buf,
         };
         let staged_cb2 = std::sync::atomic::AtomicUsize::new(0);
+        let staged_lazy = std::sync::atomic::AtomicUsize::new(0);
         let timed_graph = |k: usize| -> Result<(), String> {
             let c = &ctx;
             unsafe {
@@ -16928,8 +18331,10 @@ kernel void blake3_pow_seg_tail(
                         params.k_code(),
                         params.n_leaves(),
                     )
+                    .map(|_| ())
                 } else {
                     let pre = staged_cb2.swap(0, Ordering::AcqRel);
+                    let pre_lazy = staged_lazy.swap(0, Ordering::AcqRel);
                     run_commit_graph_from_z_hybrid_impl(
                         c.gpu,
                         c.z_buf,
@@ -16940,8 +18345,10 @@ kernel void blake3_pow_seg_tail(
                         params.n_leaves(),
                         k,
                         true,
-                        (pre != 0).then_some(pre as Id),
+                        (pre != 0).then_some((pre as Id, pre_lazy)),
+                        true,
                     )
+                    .map(|_| ())
                 }
             }
         };
@@ -16971,7 +18378,7 @@ kernel void blake3_pow_seg_tail(
                     if !pre_cb2 || k == 0 || !(1..16).contains(&k) {
                         return Ok(());
                     }
-                    let cb2 = encode_hybrid_prefix_cb2(
+                    let (cb2, lazy_leaves) = encode_hybrid_prefix_cb2(
                         c.gpu,
                         c.staging,
                         c.tw_buf,
@@ -16979,8 +18386,10 @@ kernel void blake3_pow_seg_tail(
                         params.k_code(),
                         params.n_leaves(),
                         k,
+                        true,
                     )?;
                     commit_cb2(c.gpu, cb2);
+                    staged_lazy.store(lazy_leaves, Ordering::Release);
                     staged_cb2.store(cb2 as usize, Ordering::Release);
                     Ok(())
                 })
@@ -17193,27 +18602,20 @@ kernel void blake3_pow_seg_tail(
             chosen
         };
 
-        let matches_reference = || {
-            cpu_codeword.len() == params.codeword_len_f128()
-                && cpu_tree.len() == 2 * params.n_leaves() - 1
-                && unsafe {
-                    bytes_equal_parallel(
-                        gpu.buffer_contents(ctx.staging),
-                        core::slice::from_raw_parts(
-                            cpu_codeword.as_ptr().cast::<u8>(),
-                            core::mem::size_of_val(cpu_codeword),
-                        ),
-                    )
-                }
-                && unsafe {
-                    bytes_equal_parallel(
-                        gpu.buffer_contents(ctx.tree_buf),
-                        core::slice::from_raw_parts(
-                            cpu_tree.as_ptr().cast::<u8>(),
-                            core::mem::size_of_val(cpu_tree),
-                        ),
-                    )
-                }
+        let matches_reference = |lazy_leaves: usize| {
+            let (cw_ok, tree_ok) = unsafe {
+                verify_codeword_and_tree(
+                    gpu,
+                    ctx.staging,
+                    ctx.tree_buf,
+                    cpu_codeword,
+                    cpu_tree,
+                    params.k_code(),
+                    params.n_leaves(),
+                    lazy_leaves,
+                )
+            };
+            cw_ok && tree_ok
         };
         // First use of the dead-store skip (`FLOCK_NO_GPU_DEAD_STORE`): the
         // streamed bands never run in the warmup, so this verification runs
@@ -17230,7 +18632,7 @@ kernel void blake3_pow_seg_tail(
         let mut verified = false;
         if e0 > 0 {
             let log_d = params.k_code();
-            verified = unsafe {
+            let run_r = unsafe {
                 poison_dead_slots_if_zero(gpu, ctx.staging, log_d);
                 let pool = gpu.pool_push();
                 let r = run_from_z_first_pass_with(
@@ -17253,13 +18655,13 @@ kernel void blake3_pow_seg_tail(
                         chosen,
                         true,
                         None,
+                        true,
                     )
                 });
                 gpu.pool_pop(pool);
                 r
-            }
-            .is_ok()
-                && matches_reference();
+            };
+            verified = run_r.is_ok_and(matches_reference);
             if verified {
                 super::GPU_DEAD_STORE_ADMITTED.store(true, Ordering::Release);
             }
@@ -17271,9 +18673,9 @@ kernel void blake3_pow_seg_tail(
             }
         }
         if !verified {
-            verified = unsafe {
+            let run_r = unsafe {
                 if chosen == 0 {
-                    run_commit_graph_from_z(
+                    run_commit_graph_from_z_with(
                         gpu,
                         ctx.z_buf,
                         ctx.staging,
@@ -17281,6 +18683,7 @@ kernel void blake3_pow_seg_tail(
                         ctx.tree_buf,
                         params.k_code(),
                         params.n_leaves(),
+                        true,
                     )
                 } else {
                     run_commit_graph_from_z_hybrid(
@@ -17294,9 +18697,8 @@ kernel void blake3_pow_seg_tail(
                         chosen,
                     )
                 }
-            }
-            .is_ok()
-                && matches_reference();
+            };
+            verified = run_r.is_ok_and(matches_reference);
         }
 
         if dbg {
@@ -17566,8 +18968,24 @@ kernel void blake3_pow_seg_tail(
         };
         // The hybrid prefix's fused final leaf changes the GPU arm's cost, so
         // its tuned split must not be shared with the incumbent prefix.
-        if super::gpu_final_leaf_enabled() && super::gpu_hybrid_final_leaf_enabled() {
+        let key = if super::gpu_final_leaf_enabled() && super::gpu_hybrid_final_leaf_enabled() {
             key ^ 0x4859_4246_4C45_4146 // "HYBFLEAF"
+        } else {
+            key
+        };
+        // No-store fused final leaf changes cb2's cost substantially: keep
+        // candidate and FLOCK_NO_L0_LAZY_OPEN warmup caches strictly distinct.
+        let key = if super::gpu_final_leaf_enabled() && super::l0_lazy_open_enabled() {
+            key ^ fnv1a64(final_leaf_nostore_msl_source().as_deref().unwrap_or("")).rotate_left(11)
+                ^ 0x4C30_4C41_5A59_4F50 // "L0LAZYOP"
+        } else {
+            key
+        };
+        // G66_2T_B16_SIBLING (4+6+6+4) changes cb2's cost and fine-split
+        // boundary: keep candidate and FLOCK_NO_G66_B16=1 caches distinct.
+        if super::g66_b16_enabled() {
+            key ^ fnv1a64(super::g66_b16::MSL_SOURCE).rotate_left(13)
+                ^ 0x4736_365F_4231_3631 // "G66_B161"
         } else {
             key
         }
@@ -18219,21 +19637,26 @@ kernel void blake3_pow_seg_tail(
                     gpu, z_buf, staging, tw_buf, tree_buf, log_d, n_leaves, k_cpu16,
                 )
             } else {
-                run_commit_graph_from_z(gpu, z_buf, staging, tw_buf, tree_buf, log_d, n_leaves)
+                run_commit_graph_from_z_with(
+                    gpu, z_buf, staging, tw_buf, tree_buf, log_d, n_leaves, true,
+                )
             }
         };
-        if let Err(e) = run {
-            // Neither z nor the replicated codeword was written by the GPU,
-            // so the plain CPU path is a bit-identical fallback.
-            eprintln!("[gpu-commit] GPU failed mid-prove ({e}); falling back to CPU");
-            STAGING_IN_USE.store(false, Ordering::Release);
-            if let LatchState::On(state) = std::mem::replace(latch, LatchState::Off) {
-                release_latched(gpu, state);
+        let lazy_prefix_leaves = match run {
+            Ok(lazy) => lazy,
+            Err(e) => {
+                // Neither z nor the replicated codeword was written by the GPU,
+                // so the plain CPU path is a bit-identical fallback.
+                eprintln!("[gpu-commit] GPU failed mid-prove ({e}); falling back to CPU");
+                STAGING_IN_USE.store(false, Ordering::Release);
+                if let LatchState::On(state) = std::mem::replace(latch, LatchState::Off) {
+                    release_latched(gpu, state);
+                }
+                codeword = ensure_cpu_codeword(codeword, codeword_len);
+                let tree = cpu(&mut codeword);
+                return (CodewordBuf::Cpu(codeword), MerkleTreeBuf::Cpu(tree));
             }
-            codeword = ensure_cpu_codeword(codeword, codeword_len);
-            let tree = cpu(&mut codeword);
-            return (CodewordBuf::Cpu(codeword), MerkleTreeBuf::Cpu(tree));
-        }
+        };
         let graph_ms = t0.elapsed().as_secs_f64() * 1e3;
         // Zero-copy: opening only needs a query-dependent subset of the 64 MiB
         // tree; keep it in the persistent shared Metal buffer.
@@ -18241,7 +19664,7 @@ kernel void blake3_pow_seg_tail(
             super::GpuMerkleTree::new(gpu.buffer_contents(tree_buf).cast::<Hash>(), total_nodes)
         };
         if super::commit_timing_env_on() || debug_enabled() {
-            eprintln!("[commit-timing] gpu-commit: graph {graph_ms:.2} ms + zero-copy tree");
+            eprintln!("[commit-timing] gpu-commit: graph {graph_ms:.2} ms + zero-copy tree (lazy={lazy_prefix_leaves})");
         }
         // The replicated input codeword was never read by the from-z graph;
         // hand it straight back to the scratch pool for the next prove.
@@ -18250,7 +19673,11 @@ kernel void blake3_pow_seg_tail(
             crate::scratch::give_f128(codeword);
         }
         let gpu_codeword = unsafe {
-            super::GpuCodeword::new(gpu.buffer_contents(staging).cast::<F128>(), codeword_len)
+            super::GpuCodeword::new(
+                gpu.buffer_contents(staging).cast::<F128>(),
+                codeword_len,
+                lazy_prefix_leaves,
+            )
         };
         (CodewordBuf::Gpu(gpu_codeword), MerkleTreeBuf::Gpu(tree))
     }
@@ -18276,12 +19703,12 @@ kernel void blake3_pow_seg_tail(
         let early_graph_wait = stream
             .early_graph
             .take()
-            .map(|cb| {
+            .map(|(cb, lazy_leaves)| {
                 let gpu = stream.gpu;
                 super::help_pool_until(|| unsafe { gpu.cb_status(cb) } >= 4);
                 let r = unsafe { stream.gpu.wait_cb(cb) };
                 crate::tmark::mark("early graph waited");
-                (cb, r)
+                (cb, lazy_leaves, r)
             });
         let first_pass = stream.wait_pending().and_then(|()| {
             if stream.next_r == total_r {
@@ -18308,8 +19735,8 @@ kernel void blake3_pow_seg_tail(
         // function must have waited on it (or handed it to the graph, which
         // waits internally).
         let early = stream.early_cb2.take();
-        let drain_early = |early: Option<(Id, usize)>| {
-            if let Some((cb2, _)) = early {
+        let drain_early = |early: Option<(Id, usize, usize)>| {
+            if let Some((cb2, _, _)) = early {
                 let _ = unsafe { stream.gpu.wait_cb(cb2) };
                 unsafe {
                     fine_head_release(stream.gpu, cb2);
@@ -18321,7 +19748,7 @@ kernel void blake3_pow_seg_tail(
         // wait for it first on every path. When the split is still pure-GPU
         // and the stream state is intact it IS the commit graph; otherwise
         // it is drained and the incumbent paths below rebuild staging.
-        let early_graph_ok = early_graph_wait.map(|(cb, r)| unsafe {
+        let early_graph_ok = early_graph_wait.map(|(cb, lazy_leaves, r)| unsafe {
             crate::tmark::mark("early graph host woke");
             if crate::tmark::on() {
                 let (s, e) = cb_gpu_interval(stream.gpu, cb);
@@ -18331,7 +19758,7 @@ kernel void blake3_pow_seg_tail(
                 record_pure_gpu_arm(stream.gpu, cb);
             }
             stream.gpu.release(cb);
-            r
+            r.map(|()| lazy_leaves)
         });
         let run = if let Err(e) = first_pass {
             drain_early(early);
@@ -18339,7 +19766,7 @@ kernel void blake3_pow_seg_tail(
         } else if let Some(Err(e)) = early_graph_ok {
             drain_early(early);
             Err(e)
-        } else if early_graph_ok.is_some()
+        } else if let Some(Ok(early_graph_lazy)) = early_graph_ok
             && early.is_none()
             && state_matches
             && z_packed.as_ptr() as usize
@@ -18347,7 +19774,7 @@ kernel void blake3_pow_seg_tail(
             && z_packed.len() == 1usize << params.log_msg_len()
             && hybrid_cpu_sixteenths() == 0
         {
-            Ok(())
+            Ok(early_graph_lazy)
         } else if early_graph_ok.is_some() && state_matches && early.is_none() {
             // Split changed after the early graph ran (warmup only): staging
             // already holds the finished codeword, so re-prime layers 0..3
@@ -18365,6 +19792,7 @@ kernel void blake3_pow_seg_tail(
                                 run_commit_graph_from_z_hybrid_impl(
                                     stream.gpu, stream.z_buf, stream.staging, stream.tw_buf,
                                     stream.tree_buf, stream.log_d, stream.n_leaves, k_cpu16, true, None,
+                                    true,
                                 )
                             } else {
                                 run_commit_graph_after_from_z(
@@ -18386,7 +19814,7 @@ kernel void blake3_pow_seg_tail(
             let k_cpu16 = hybrid_cpu_sixteenths();
             unsafe {
                 match early {
-                    Some((cb2, k_early)) if k_early == k_cpu16 => {
+                    Some((cb2, k_early, early_lazy)) if k_early == k_cpu16 => {
                         // The bands skipped zeros (if any) for this split.
                         debug_assert!(stream.zero_store_k == 0 || stream.zero_store_k == k_early);
                         let r = run_commit_graph_from_z_hybrid_impl(
@@ -18399,12 +19827,13 @@ kernel void blake3_pow_seg_tail(
                             stream.n_leaves,
                             k_cpu16,
                             true,
-                            Some(cb2),
+                            Some((cb2, early_lazy)),
+                            true,
                         );
                         stream.gpu.release(cb2);
                         r
                     }
-                    Some(early_stale @ (_, _)) => {
+                    Some(early_stale @ (_, _, _)) => {
                         // The published split changed between the final tile
                         // and finish (possible only around warmup): the early
                         // prefix advanced the wrong block range past layer 4.
@@ -18432,6 +19861,7 @@ kernel void blake3_pow_seg_tail(
                                     k_cpu16,
                                     true,
                                     None,
+                                    true,
                                 )
                             } else {
                                 run_commit_graph_after_from_z(
@@ -18473,6 +19903,7 @@ kernel void blake3_pow_seg_tail(
                                     k_cpu16,
                                     true,
                                     None,
+                                    true,
                                 )
                             } else {
                                 run_commit_graph_after_from_z(
@@ -18490,18 +19921,21 @@ kernel void blake3_pow_seg_tail(
             }
         };
 
-        if let Err(e) = run {
-            eprintln!("[gpu-commit] streamed GPU failed ({e}); falling back to CPU");
-            stream.owns_lease = false;
-            STAGING_IN_USE.store(false, Ordering::Release);
-            if let LatchState::On(state) = std::mem::replace(&mut *latch, LatchState::Off) {
-                release_latched(stream.gpu, state);
+        let lazy_prefix_leaves = match run {
+            Ok(lazy) => lazy,
+            Err(e) => {
+                eprintln!("[gpu-commit] streamed GPU failed ({e}); falling back to CPU");
+                stream.owns_lease = false;
+                STAGING_IN_USE.store(false, Ordering::Release);
+                if let LatchState::On(state) = std::mem::replace(&mut *latch, LatchState::Off) {
+                    release_latched(stream.gpu, state);
+                }
+                drop(latch);
+                codeword = ensure_cpu_codeword(codeword, params.codeword_len_f128());
+                let tree = cpu(&mut codeword);
+                return (CodewordBuf::Cpu(codeword), MerkleTreeBuf::Cpu(tree));
             }
-            drop(latch);
-            codeword = ensure_cpu_codeword(codeword, params.codeword_len_f128());
-            let tree = cpu(&mut codeword);
-            return (CodewordBuf::Cpu(codeword), MerkleTreeBuf::Cpu(tree));
-        }
+        };
 
         crate::tmark::mark("root ready");
         let total_nodes = 2 * stream.n_leaves - 1;
@@ -18515,7 +19949,7 @@ kernel void blake3_pow_seg_tail(
         if super::commit_timing_env_on() || debug_enabled() {
             let wall_ms = stream.started.elapsed().as_secs_f64() * 1e3;
             eprintln!(
-                "[commit-timing] gpu-commit: streamed witness+graph window {wall_ms:.2} ms + zero-copy tree"
+                "[commit-timing] gpu-commit: streamed witness+graph window {wall_ms:.2} ms + zero-copy tree (lazy={lazy_prefix_leaves})"
             );
         }
         // Empty marker (latched streamed path) is a no-op drop.
@@ -18526,6 +19960,7 @@ kernel void blake3_pow_seg_tail(
             super::GpuCodeword::new(
                 stream.gpu.buffer_contents(stream.staging).cast::<F128>(),
                 codeword_len,
+                lazy_prefix_leaves,
             )
         };
         // Transfer the staging lease to `GpuCodeword`; its Drop releases it.
@@ -25198,6 +26633,9 @@ kernel void zc_r2_horner_oracle(
         cs_d_buf: Id,
         cs_d_cap: usize,
         cs_flag_buf: Id,
+        /// 32 KiB 8x256 constant-cache byte table for `R2CS_CONST32` (`NIL`
+        /// when `FLOCK_NO_R2CS_CONST32=1`).
+        cs_tab8_buf: Id,
         /// R2-CS steal (`super::ENV_NO_R2_STEAL`): the kernel's claim word
         /// (one u32; `NIL` = no steal kernel), the shared event a timed
         /// prefix signals after its dispatch, and that event's next value.
@@ -25555,6 +26993,7 @@ kernel void zc_r2_horner_oracle(
                 cs_d_buf: NIL,
                 cs_d_cap: 0,
                 cs_flag_buf: NIL,
+                cs_tab8_buf: NIL,
                 steal_cut_buf: NIL,
                 steal_ev: NIL,
                 steal_next: 0,
@@ -25630,12 +27069,19 @@ kernel void zc_r2_horner_oracle(
     /// Whether the R2-CS pipeline was built from the steal source
     /// (`super::ENV_NO_R2_STEAL`): its kernel reads the claim word.
     static ZC_R2_STEAL_KERNEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Whether the R2-CS pipeline was built with `R2CS_CONST32`
+    /// (`super::ENV_NO_R2CS_CONST32`): buffer 4 is a 32 KiB 8x256 `constant uint4*` table.
+    static ZC_R2_CS_CONST32: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// Compile the R2-CS library on `gpu`'s device and make its pipeline;
     /// with the steal on, from the steal source first (the record's source
     /// if that one does not build).
     fn zc_r2_cs_build_pso(gpu: &Gpu, flags: ZcR2SourceFlags) -> Result<(Id, Id), String> {
         let mut source = zc_r2_source_with_flags(flags).into_owned();
+        let use_const32 = super::r2cs_const32_enabled() && r2cs_fast::fast2_selected();
+        if use_const32 {
+            source.push_str("#define R2CS_CONST32 1\n");
+        }
         source.push_str(&r2cs_fast::source(ZC_R2_CS_MSL_SOURCE));
         if super::zc_r2_steal_enabled()
             && let Some(steal) = r2steal::source(&source)
@@ -25643,6 +27089,7 @@ kernel void zc_r2_horner_oracle(
             match zc_r2_cs_compile(gpu, &steal) {
                 Ok(built) => {
                     ZC_R2_STEAL_KERNEL.store(true, std::sync::atomic::Ordering::Relaxed);
+                    ZC_R2_CS_CONST32.store(use_const32, std::sync::atomic::Ordering::Relaxed);
                     return Ok(built);
                 }
                 Err(e) => {
@@ -25652,7 +27099,9 @@ kernel void zc_r2_horner_oracle(
                 }
             }
         }
-        zc_r2_cs_compile(gpu, &source)
+        let built = zc_r2_cs_compile(gpu, &source)?;
+        ZC_R2_CS_CONST32.store(use_const32, std::sync::atomic::Ordering::Relaxed);
+        Ok(built)
     }
 
     fn zc_r2_cs_compile(gpu: &Gpu, source: &str) -> Result<(Id, Id), String> {
@@ -25763,7 +27212,9 @@ kernel void zc_r2_horner_oracle(
             let width: u64 = send!(gpu.api, unsafe extern "C" fn(Id, Sel) -> u64, pso, c"threadExecutionWidth");
             let threads: u64 =
                 send!(gpu.api, unsafe extern "C" fn(Id, Sel) -> u64, pso, c"maxTotalThreadsPerThreadgroup");
-            if width != state.horner_resources.1 || width < 8 || threads < 256 {
+            let use_const32 = ZC_R2_CS_CONST32.load(std::sync::atomic::Ordering::Relaxed);
+            let min_width = if use_const32 { 32 } else { 8 };
+            if width != state.horner_resources.1 || width < min_width || threads < 256 {
                 if super::gpu_zc_r2_debug() {
                     eprintln!("[zc-r2] R2-CS PSO width={width} threads={threads} (R2-CS off)");
                 }
@@ -25772,6 +27223,12 @@ kernel void zc_r2_horner_oracle(
             if state.cs_flag_buf.is_null() {
                 state.cs_flag_buf = gpu.new_buffer(16).unwrap_or(NIL);
                 if state.cs_flag_buf.is_null() {
+                    return false;
+                }
+            }
+            if use_const32 && state.cs_tab8_buf.is_null() {
+                state.cs_tab8_buf = gpu.new_buffer(8 * 256 * 16).unwrap_or(NIL);
+                if state.cs_tab8_buf.is_null() {
                     return false;
                 }
             }
@@ -26065,7 +27522,12 @@ kernel void zc_r2_horner_oracle(
             gpu.set_buffer(enc, b_buf, 0, 1);
             gpu.set_buffer(enc, state.eq_lo_buf, 0, 2);
             gpu.set_buffer(enc, state.eq_hi_buf, 0, 3);
-            gpu.set_buffer(enc, state.nib_buf, 0, 4);
+            let tab_buf = if cs.is_some() && !state.cs_tab8_buf.is_null() {
+                state.cs_tab8_buf
+            } else {
+                state.nib_buf
+            };
+            gpu.set_buffer(enc, tab_buf, 0, 4);
             gpu.set_buffer(enc, if cs.is_some() { state.cs_part_buf } else { state.part_buf }, 0, 5);
             gpu.set_bytes(enc, pb, 6);
             if let Some(bind) = cs {
@@ -26515,6 +27977,14 @@ kernel void zc_r2_horner_oracle(
                     *nib.add(j * 32 + n) = table_data[j * 256 + n];
                     *nib.add(j * 32 + 16 + n) = table_data[j * 256 + (n << 4)];
                 }
+            }
+            if !state.cs_tab8_buf.is_null() {
+                debug_assert!((0..8).all(|j| table_data[j * 256] == F128::ZERO));
+                std::ptr::copy_nonoverlapping(
+                    table_data.as_ptr(),
+                    gpu.buffer_contents(state.cs_tab8_buf).cast::<F128>(),
+                    8 * 256,
+                );
             }
             // eq_lo / eq_hi / partials buffers (grown once, reused).
             zc_r2_upload_eq_lo(gpu, &mut state, eq_lo, horner).ok()?;
@@ -30587,6 +32057,7 @@ kernel void zc_loop_products(
         pub(crate) const ZF_MSL_SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
+// ZF_CONST32_HOOK
 
 struct ZfParams {
     uint out_lo;     // first absolute output index of this dispatch
@@ -30789,6 +32260,19 @@ kernel void zf_fold8(device const uint4* z      [[buffer(0)]],
     }
 }
 
+#ifdef ZF_CONST32
+static inline uint4 zf_mul_tab2_tg(uint4 v, threadgroup const uint4* tab) {
+    uint h = v.w >> 16;
+    uint4 a = tab[h & 255u] ^ tab[256u + (h >> 8)];
+    for (int i = 6; i >= 0; i--) {
+        a = gf_shl16(a);
+        h = (v[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
+        a ^= tab[h & 255u] ^ tab[256u + (h >> 8)];
+    }
+    return a;
+}
+#endif
+
 static inline uint4 zf_mul_tab2_d(uint4 v, device const uint4* tab) {
     uint h = v.w >> 16;
     uint4 a = tab[h & 255u] ^ tab[256u + (h >> 8)];
@@ -30800,20 +32284,99 @@ static inline uint4 zf_mul_tab2_d(uint4 v, device const uint4* tab) {
     return a;
 }
 
-// High-occupancy z-fold kernel: 128 threads/TG (1 output per 4 threads -> 32
-// outputs/TG), streamed ea[8] (32 scalar regs vs 128 in zf_fold8), zero
-// threadgroup memory, zero barriers, host-precomputed tight-packed 6 x 2x256
-// byte tables (48 KiB total, 8 KiB/level in device L1D/L2), and masked t0/t1
-// multiplies so inactive lanes skip redundant table loads.
+// High-occupancy z-fold kernel: under ZF_CONST32, 256 threads/TG (64 outs/TG)
+// stage each 8 KiB 2x256 level table from the 48 KiB constant buffer into
+// exact 8,192 B TG SRAM (4 TGs/core, 2 coalesced loads/thread) so the 260 MiB
+// z stream never contends with table lookups in L1D.
+#ifdef ZF_CONST32
+[[max_total_threads_per_threadgroup(256)]]
+#else
 [[max_total_threads_per_threadgroup(128)]]
+#endif
 kernel void zf_fold8_pretab2(device const uint4* z      [[buffer(0)]],
+#ifdef ZF_CONST32
+                             constant uint4* tabs       [[buffer(1)]],
+#else
                              device const uint4* tabs   [[buffer(1)]],
+#endif
                              device uint4* out          [[buffer(2)]],
                              constant ZfParams& P       [[buffer(3)]],
                              volatile device const uint* cut [[buffer(4)]],
                              uint tgid [[threadgroup_position_in_grid]],
                              uint lid  [[thread_index_in_threadgroup]])
 {
+#ifdef ZF_CONST32
+    threadgroup uint4 tab[512];
+    if (lid == 0u) { tab[0].x = cut[0]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (((P.out_lo + (tgid << 6)) >> P.block_log) >= tab[0].x) { return; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tab[lid] = tabs[1024u + lid];
+    tab[256u + lid] = tabs[1280u + lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint q = lid & 3u;
+    const uint sg = lid >> 5;
+    const uint o = ((sg & 6u) << 3) | (((lid & 31u) >> 2) << 1) | (sg & 1u);
+    const uint oa = P.out_lo + (tgid << 6) + o;
+    const uint ba = (oa << 6) + q;
+    const bool odd = (P.odd_live == 57u) && ((sg & 1u) != 0u);
+    uint4 ea[8];
+    for (uint e = 0u; e < 7u; e++) {
+        uint4 a0 = z[ba + (e << 3)];
+        uint4 a1 = z[ba + (e << 3) + 4u];
+        ea[e] = a0 ^ zf_mul_tab2_tg(a0 ^ a1, tab);
+    }
+    if (odd) {
+        if (q == 0u) {
+            uint4 a0 = z[ba + 56u];
+            ea[7] = a0 ^ zf_mul_tab2_tg(a0, tab);
+        } else {
+            ea[7] = uint4(0u);
+        }
+    } else {
+        uint4 a0 = z[ba + 56u];
+        uint4 a1 = z[ba + 60u];
+        ea[7] = a0 ^ zf_mul_tab2_tg(a0 ^ a1, tab);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tab[lid] = tabs[1536u + lid];
+    tab[256u + lid] = tabs[1792u + lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = 0u; e < 4u; e++) {
+        ea[e] = ea[2u * e] ^ zf_mul_tab2_tg(ea[2u * e] ^ ea[2u * e + 1u], tab);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tab[lid] = tabs[2048u + lid];
+    tab[256u + lid] = tabs[2304u + lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ea[0] = ea[0] ^ zf_mul_tab2_tg(ea[0] ^ ea[1], tab);
+    ea[1] = ea[2] ^ zf_mul_tab2_tg(ea[2] ^ ea[3], tab);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tab[lid] = tabs[2560u + lid];
+    tab[256u + lid] = tabs[2816u + lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint4 ra = ea[0] ^ zf_mul_tab2_tg(ea[0] ^ ea[1], tab);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tab[lid] = tabs[lid];
+    tab[256u + lid] = tabs[256u + lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        uint4 sa = simd_shuffle_xor(ra, ushort(1));
+        if ((q & 1u) == 0u) {
+            ra = ra ^ zf_mul_tab2_tg(ra ^ sa, tab);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tab[lid] = tabs[512u + lid];
+    tab[256u + lid] = tabs[768u + lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        uint4 sa = simd_shuffle_xor(ra, ushort(2));
+        if (q == 0u) {
+            out[oa] = ra ^ zf_mul_tab2_tg(ra ^ sa, tab);
+        }
+    }
+#else
     if (((P.out_lo + (tgid << 5)) >> P.block_log) >= cut[0]) { return; }
     const uint q = lid & 3u;
     const uint sg = lid >> 5;
@@ -30861,6 +32424,7 @@ kernel void zf_fold8_pretab2(device const uint4* z      [[buffer(0)]],
             out[oa] = ra ^ zf_mul_tab2_d(ra ^ sa, tabs + 512u);
         }
     }
+#endif
 }
 
 // Memory floor of the same access pattern: loads, XOR, one store per output.
@@ -30891,12 +32455,25 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
 }
 "#;
 
-        /// Outputs folded by one threadgroup (`zf_fold8_pretab2`, 128 threads/TG).
-        pub(crate) const ZF_OUTS_PER_TG: usize = 32;
+        /// Outputs folded by one threadgroup (`zf_fold8_pretab2`).
+        pub(crate) const ZF_OUTS_PER_TG_LEGACY: usize = 32;
+        pub(crate) const ZF_OUTS_PER_TG_CONST32: usize = 64;
+
+        pub(crate) fn zf_outs_per_tg() -> usize {
+            if super::super::zf_const32_enabled() { ZF_OUTS_PER_TG_CONST32 } else { ZF_OUTS_PER_TG_LEGACY }
+        }
 
         #[cfg_attr(not(test), allow(dead_code))]
         pub(crate) const ZF_CONSTS_BYTES: usize = 12 * 16;
         pub(crate) const ZF_TABS2_BYTES: usize = 6 * 512 * 16;
+
+        pub(crate) fn zf_msl_source() -> std::borrow::Cow<'static, str> {
+            if super::super::zf_const32_enabled() {
+                std::borrow::Cow::Owned(ZF_MSL_SOURCE.replace("// ZF_CONST32_HOOK", "#define ZF_CONST32 1"))
+            } else {
+                std::borrow::Cow::Borrowed(ZF_MSL_SOURCE)
+            }
+        }
 
         pub(crate) fn zf_fill_tabs2(challenges: &[F128; 6], dst: &mut [F128]) {
             debug_assert!(dst.len() >= 6 * 512);
@@ -30954,8 +32531,14 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
             odd_live: u32,
             out_lo: usize,
             out_n: usize,
+            const32: bool,
         ) {
-            debug_assert!(out_n.is_multiple_of(ZF_OUTS_PER_TG));
+            let (outs_per_tg, threads) = if const32 {
+                (ZF_OUTS_PER_TG_CONST32, 256u64)
+            } else {
+                (ZF_OUTS_PER_TG_LEGACY, 128u64)
+            };
+            debug_assert!(out_n.is_multiple_of(outs_per_tg));
             let p = ZfParams {
                 out_lo: out_lo as u32,
                 out_n: out_n as u32,
@@ -30973,7 +32556,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                     core::mem::size_of::<ZfParams>(),
                 );
                 gpu.set_bytes(enc, bytes, 3);
-                gpu.dispatch(enc, (out_n / ZF_OUTS_PER_TG) as u64, 128);
+                gpu.dispatch(enc, (out_n / outs_per_tg) as u64, threads);
             }
         }
 
@@ -30983,6 +32566,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
         struct ZfState {
             gpu: &'static Gpu,
             pso: Id,
+            const32: bool,
             consts: Id,
             out: Id,
             out_cap: usize,
@@ -31016,10 +32600,11 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
             unsafe {
                 let pool = gpu.pool_push();
                 let r = (|| -> Result<ZfState, String> {
+                    let const32 = super::super::zf_const32_enabled();
                     let pso = zc_shared_library(&gpu.api, gpu.device)
                         .and_then(|lib| build_pso(&gpu.api, gpu.device, lib, "zf_fold8_pretab2").ok())
                         .map_or_else(
-                            || compile_supplemental_pipeline(gpu, ZF_MSL_SOURCE, "zf_fold8_pretab2"),
+                            || compile_supplemental_pipeline(gpu, &zf_msl_source(), "zf_fold8_pretab2"),
                             Ok,
                         )?;
                     let consts = gpu.new_buffer(ZF_TABS2_BYTES)?;
@@ -31036,6 +32621,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                     Ok(ZfState {
                         gpu,
                         pso,
+                        const32,
                         consts,
                         out: NIL,
                         out_cap: 0,
@@ -31150,7 +32736,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
         ) -> Option<ZfJob> {
             if gpu_blocks == 0
                 || !block_len.is_power_of_two()
-                || !block_len.is_multiple_of(ZF_OUTS_PER_TG)
+                || !block_len.is_multiple_of(zf_outs_per_tg())
                 || z.len() != 64 * block_len * (z.len() / (64 * block_len))
                 || z.len() >= (1usize << 32)
             {
@@ -31232,6 +32818,7 @@ kernel void zf_read_floor(device const uint4* z      [[buffer(0)]],
                             odd_live as u32,
                             b0 * block_len,
                             (b1 - b0) * block_len,
+                            st.const32,
                         );
                         st.gpu.end_encoding(enc);
                         st.gpu.encode_signal_event(cb, st.ev, base + j as u64 + 1);
@@ -31637,6 +33224,95 @@ mod tests {
             let _ = job.finish(wait);
         }
         unsafe { gpu.release(zbuf) };
+    }
+
+    /// `ZF_CONST32` (256-thread, exact 8,192 B TG SRAM staged from 48 KiB
+    /// `constant uint4*` tables) matches the original 128-thread
+    /// `zf_fold8_pretab2` kernel and CPU `fold_banked_slot::<64>` bit-for-bit
+    /// across `odd_live=64`, `odd_live=57` with `a0.zw == 0` (ranked lo-tail),
+    /// and `odd_live=57` with nonzero high 64 bits.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn zf_const32_matches_original_kernel() {
+        use imp::zfold;
+        let gpu = match gpu_or_skip(imp::gpu()) {
+            Some(g) => g,
+            None => return,
+        };
+        let outs = 256usize;
+        let n = 64 * outs;
+        let mut rng = Rng::new(0x2F32);
+        let base_z = rng.vec(n);
+        let c32_src = zfold::ZF_MSL_SOURCE.replace("// ZF_CONST32_HOOK", "#define ZF_CONST32 1");
+        unsafe {
+            let pool = gpu.pool_push();
+            let pso_orig = imp::compile_supplemental_pipeline(gpu, zfold::ZF_MSL_SOURCE, "zf_fold8_pretab2").unwrap();
+            let pso_c32 = imp::compile_supplemental_pipeline(gpu, &c32_src, "zf_fold8_pretab2").unwrap();
+            let (tg_mem, width, max_thr) = gpu.pipeline_resources(pso_c32);
+            assert_eq!(tg_mem, 8192, "ZF_CONST32 must use exact 8,192 B TG SRAM");
+            assert_eq!(width, 32);
+            assert!(max_thr >= 256);
+            let tbuf = gpu.new_buffer(zfold::ZF_TABS2_BYTES).unwrap();
+            let out_orig = gpu.new_buffer(outs * 16).unwrap();
+            let out_c32 = gpu.new_buffer(outs * 16).unwrap();
+            let cut = gpu.new_buffer(16).unwrap();
+            gpu.buffer_contents(cut).cast::<u32>().write_volatile(u32::MAX);
+            for (case_idx, &(odd_live, lo_tail)) in [(64u32, false), (57, true), (57, false)].iter().enumerate() {
+                let mut z = base_z.clone();
+                if odd_live == 57 {
+                    for s in (1..outs).step_by(2) {
+                        for bank in 57..64 {
+                            z[s * 64 + bank] = F128::ZERO;
+                        }
+                        if lo_tail {
+                            z[s * 64 + 56].hi = 0;
+                        } else {
+                            z[s * 64 + 56].hi |= 1;
+                        }
+                    }
+                }
+                let zbuf = gpu.new_buffer(n * 16).unwrap();
+                std::ptr::copy_nonoverlapping(z.as_ptr().cast::<u8>(), gpu.buffer_contents(zbuf), n * 16);
+                for round in 0..3usize {
+                    let ch: [F128; 6] = match round {
+                        0 => [F128::ZERO; 6],
+                        1 => [F128::ONE; 6],
+                        _ => std::array::from_fn(|_| rng.f128()),
+                    };
+                    let w: [F128; 64] = std::array::from_fn(|bank| {
+                        let mut weight = F128::ONE;
+                        for (bit, &c) in ch.iter().enumerate() {
+                            weight *= if (bank >> bit) & 1 == 0 { F128::ONE + c } else { c };
+                        }
+                        weight
+                    });
+                    zfold::zf_fill_tabs2(
+                        &ch,
+                        core::slice::from_raw_parts_mut(gpu.buffer_contents(tbuf).cast::<F128>(), 6 * 512),
+                    );
+                    for (pso, obuf, c32) in [(pso_orig, out_orig, false), (pso_c32, out_c32, true)] {
+                        let cb = gpu.command_buffer().unwrap();
+                        let enc = gpu.compute_encoder(cb).unwrap();
+                        zfold::encode_zfold(gpu, enc, pso, zbuf, tbuf, obuf, cut, 8, odd_live, 0, outs, c32);
+                        gpu.end_encoding(enc);
+                        gpu.commit_and_wait(cb).unwrap();
+                    }
+                    let got_orig = core::slice::from_raw_parts(gpu.buffer_contents(out_orig).cast::<F128>(), outs);
+                    let got_c32 = core::slice::from_raw_parts(gpu.buffer_contents(out_c32).cast::<F128>(), outs);
+                    let want: Vec<F128> = (0..outs)
+                        .map(|s| crate::field::f128_slice::fold_banked_slot::<64>(&w, &z[s * 64..s * 64 + 64]))
+                        .collect();
+                    assert_eq!(got_orig, &want[..], "orig case {case_idx} round {round}");
+                    assert_eq!(got_c32, &want[..], "const32 case {case_idx} round {round}");
+                    assert_eq!(got_c32, got_orig, "const32 vs orig case {case_idx} round {round}");
+                }
+                gpu.release(zbuf);
+            }
+            for b in [tbuf, out_orig, out_c32, cut, pso_orig, pso_c32] {
+                gpu.release(b);
+            }
+            gpu.pool_pop(pool);
+        }
     }
 
     /// The four-bit-shift bases build exactly the incumbent zero-root table
@@ -34160,6 +35836,173 @@ mod tests {
                 assert_ne!(&outs[1].1[..32], &[0x3Cu8; 32][..]);
                 assert_eq!(&outs[1].1[prefix_leaves * 32..prefix_leaves * 32 + 32], &[0x3Cu8; 32][..]);
             }
+            gpu.release(tw_buf);
+            gpu.pool_pop(pool);
+        }
+    }
+
+    /// No-store fused final NTT + private SLC slot pool (`ntt_final_t3_leaf_nostore`):
+    /// verifies pipeline resource parity (TG SRAM & max threads), exact Merkle tree
+    /// identity, zero writes to `data_buf` in the prefix, bit-exact reconstruction
+    /// via `AdditiveNttF128::forward_transform_interleaved_last4_tile`, and high-concurrency
+    /// slot reuse across all GPU cores.
+    #[test]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn final_leaf_nostore_matches_storing_and_cpu_tile_open() {
+        use super::imp;
+        let gpu = match gpu_or_skip(imp::gpu().map(|g| g as *const imp::Gpu)) {
+            Some(g) => unsafe { &*g },
+            None => return,
+        };
+        if !gpu.final_leaf_nostore_ready() {
+            eprintln!("skipping: final-leaf-nostore unavailable (disabled or failed)");
+            return;
+        }
+        assert!(imp::final_leaf_nostore_msl_source().is_some());
+        let (store_tgm, store_simd, store_thr) = unsafe { gpu.pipeline_resources(gpu.pso_final_leaf) };
+        let (nostore_tgm, nostore_simd, nostore_thr) = unsafe { gpu.pipeline_resources(gpu.pso_final_leaf_nostore) };
+        eprintln!(
+            "[nostore-test] store=(tgm={store_tgm}, simd={store_simd}, max_thr={store_thr}) \
+             nostore=(tgm={nostore_tgm}, simd={nostore_simd}, max_thr={nostore_thr})"
+        );
+        assert!(
+            nostore_tgm <= store_tgm,
+            "nostore TG memory grew: {nostore_tgm} > {store_tgm}"
+        );
+        assert!(nostore_thr >= 64, "nostore max threads too low: {nostore_thr}");
+
+        // 1. Full domain (log_d = 12) + hybrid prefix fractions (log_d = 16).
+        for &(log_d, l_from, num, den) in &[
+            (12usize, 4usize, 1u64, 1u64),
+            (16, 4, 11, 16),
+            (16, 8, 166, 256),
+            (16, 8, 255, 256),
+            (16, 8, 1, 256),
+        ] {
+            let n_leaves = 1usize << log_d;
+            let prefix_leaves = (n_leaves / den as usize) * num as usize;
+            let ntt = AdditiveNttF128::standard(log_d);
+            let twiddles = flat_twiddle_table(&ntt, log_d);
+            let input = Rng::new(0xC0DE_0000 ^ (log_d as u64) ^ (num << 8)).vec(64 << log_d);
+            unsafe {
+                let pool = gpu.pool_push();
+                let data_bytes = (64usize << log_d) * 16;
+                let tree_bytes = (2 * n_leaves - 1) * 32;
+                let tw_buf = gpu.new_buffer(core::mem::size_of_val(twiddles.as_slice())).unwrap();
+                std::ptr::copy_nonoverlapping(
+                    twiddles.as_ptr().cast::<u8>(),
+                    gpu.buffer_contents(tw_buf),
+                    core::mem::size_of_val(twiddles.as_slice()),
+                );
+                let data_store = gpu.new_buffer(data_bytes).unwrap();
+                let tree_store = gpu.new_buffer(tree_bytes).unwrap();
+                let data_nostore = gpu.new_buffer(data_bytes).unwrap();
+                let tree_nostore = gpu.new_buffer(tree_bytes).unwrap();
+                std::ptr::copy_nonoverlapping(input.as_ptr().cast::<u8>(), gpu.buffer_contents(data_store), data_bytes);
+                std::ptr::copy_nonoverlapping(input.as_ptr().cast::<u8>(), gpu.buffer_contents(data_nostore), data_bytes);
+                std::ptr::write_bytes(gpu.buffer_contents(tree_store), 0x2A, tree_bytes);
+                std::ptr::write_bytes(gpu.buffer_contents(tree_nostore), 0x2A, tree_bytes);
+
+                let run_one = |data_buf: imp::Id, tree_buf: imp::Id, nostore: bool| -> usize {
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    let lazy = if num == den {
+                        if nostore {
+                            imp::encode_final_leaf_and_upper_nostore(gpu, enc, data_buf, tw_buf, tree_buf, log_d, true);
+                            n_leaves
+                        } else {
+                            imp::encode_final_leaf_and_upper(gpu, enc, gpu.pso_final_leaf, data_buf, tw_buf, tree_buf, log_d, 4, true);
+                            0
+                        }
+                    } else {
+                        imp::encode_hybrid_prefix_tail_with_nostore(
+                            gpu, enc, data_buf, tw_buf, tree_buf, log_d, n_leaves, l_from, num, den, true, nostore,
+                        )
+                    };
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb).unwrap();
+                    lazy
+                };
+                let lazy_s = run_one(data_store, tree_store, false);
+                let lazy_n = run_one(data_nostore, tree_nostore, true);
+                assert_eq!(lazy_s, 0);
+                assert_eq!(lazy_n, prefix_leaves);
+
+                let t_store = core::slice::from_raw_parts(gpu.buffer_contents(tree_store), tree_bytes);
+                let t_nostore = core::slice::from_raw_parts(gpu.buffer_contents(tree_nostore), tree_bytes);
+                assert!(t_store == t_nostore, "Merkle tree mismatch at ({log_d},{l_from},{num},{den})");
+
+                let d_store = core::slice::from_raw_parts(gpu.buffer_contents(data_store).cast::<F128>(), 64 << log_d);
+                let d_nostore = core::slice::from_raw_parts(gpu.buffer_contents(data_nostore).cast::<F128>(), 64 << log_d);
+                // Suffix untouched in both.
+                assert!(d_store[prefix_leaves * 64..] == d_nostore[prefix_leaves * 64..]);
+                // For full-domain direct final_leaf, nostore did NOT touch data_buf at all.
+                if num == den {
+                    assert!(d_nostore == input.as_slice(), "nostore modified input data_buf");
+                }
+                // Reconstruct every lazy 16-row tile on CPU and verify bit-exact equality.
+                let mut tile_buf = [F128::ZERO; 16 * 64];
+                for tile_base in (0..prefix_leaves).step_by(16) {
+                    let start = tile_base * 64;
+                    tile_buf.copy_from_slice(&d_nostore[start..start + 16 * 64]);
+                    ntt.forward_transform_interleaved_last4_tile(&mut tile_buf, log_d, 64, tile_base);
+                    assert!(
+                        tile_buf[..] == d_store[start..start + 16 * 64],
+                        "CPU lazy tile mismatch at ({log_d},{l_from},{num},{den}) tile_base={tile_base}"
+                    );
+                }
+                gpu.release(data_store);
+                gpu.release(tree_store);
+                gpu.release(data_nostore);
+                gpu.release(tree_nostore);
+                gpu.release(tw_buf);
+                gpu.pool_pop(pool);
+            }
+        }
+
+        // 2. High-concurrency stress test: 2^18 leaves = 4,096 threadgroups sharing
+        // 256 private slots back-to-back across 3 consecutive dispatches.
+        let log_d = 18usize;
+        let n_leaves = 1usize << log_d;
+        let ntt = AdditiveNttF128::standard(log_d);
+        let twiddles = flat_twiddle_table(&ntt, log_d);
+        let input = Rng::new(0x5107_B001).vec(64 << log_d);
+        unsafe {
+            let pool = gpu.pool_push();
+            let data_bytes = (64usize << log_d) * 16;
+            let tree_bytes = (2 * n_leaves - 1) * 32;
+            let tw_buf = gpu.new_buffer(core::mem::size_of_val(twiddles.as_slice())).unwrap();
+            std::ptr::copy_nonoverlapping(
+                twiddles.as_ptr().cast::<u8>(),
+                gpu.buffer_contents(tw_buf),
+                core::mem::size_of_val(twiddles.as_slice()),
+            );
+            let data_store = gpu.new_buffer(data_bytes).unwrap();
+            let tree_store = gpu.new_buffer(tree_bytes).unwrap();
+            let data_nostore = gpu.new_buffer(data_bytes).unwrap();
+            let tree_nostore = gpu.new_buffer(tree_bytes).unwrap();
+            std::ptr::copy_nonoverlapping(input.as_ptr().cast::<u8>(), gpu.buffer_contents(data_store), data_bytes);
+            std::ptr::copy_nonoverlapping(input.as_ptr().cast::<u8>(), gpu.buffer_contents(data_nostore), data_bytes);
+            let cb = gpu.command_buffer().unwrap();
+            let enc = gpu.compute_encoder(cb).unwrap();
+            imp::encode_final_leaf_and_upper(gpu, enc, gpu.pso_final_leaf, data_store, tw_buf, tree_store, log_d, 4, true);
+            gpu.end_encoding(enc);
+            gpu.commit_and_wait(cb).unwrap();
+            let ref_tree = core::slice::from_raw_parts(gpu.buffer_contents(tree_store), tree_bytes);
+            for iter in 0..3 {
+                std::ptr::write_bytes(gpu.buffer_contents(tree_nostore), 0x77 ^ iter as u8, tree_bytes);
+                let cb = gpu.command_buffer().unwrap();
+                let enc = gpu.compute_encoder(cb).unwrap();
+                imp::encode_final_leaf_and_upper_nostore(gpu, enc, data_nostore, tw_buf, tree_nostore, log_d, true);
+                gpu.end_encoding(enc);
+                gpu.commit_and_wait(cb).unwrap();
+                let got_tree = core::slice::from_raw_parts(gpu.buffer_contents(tree_nostore), tree_bytes);
+                assert!(got_tree == ref_tree, "stress iter {iter}: Merkle tree mismatch");
+            }
+            gpu.release(data_store);
+            gpu.release(tree_store);
+            gpu.release(data_nostore);
+            gpu.release(tree_nostore);
             gpu.release(tw_buf);
             gpu.pool_pop(pool);
         }

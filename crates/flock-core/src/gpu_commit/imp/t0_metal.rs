@@ -50,7 +50,7 @@ pub(crate) const T0_BANKS: usize = 32;
 /// Chunks per encoder (one completion signal each).
 pub(crate) const ZC_T0_GROUP: usize = 32;
 
-const ZC_T0_MSL_SOURCE: &str = r#"
+pub(super) const ZC_T0_MSL_SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
@@ -162,6 +162,49 @@ static inline uint4 fold8_c(device const uint4* v, constant uint4* tab) {
     const uint4 d1 = c2 ^ mul_w32_c(c2 ^ c3, tab + 1024u);
     return d0 ^ mul_w32_c(d0 ^ d1, tab + 2048u);
 }
+#ifdef T0_TG8K
+static inline uint4 mul_b16_u4(uint4 x, threadgroup const uint4* tab) {
+    uchar4 b3 = as_type<uchar4>(x.w);
+    uint4 a = tab[b3.z] ^ tab[256u + b3.w];
+    a = gf_shl16(a) ^ tab[b3.x] ^ tab[256u + b3.y];
+    uchar4 b2 = as_type<uchar4>(x.z);
+    a = gf_shl16(a) ^ tab[b2.z] ^ tab[256u + b2.w];
+    a = gf_shl16(a) ^ tab[b2.x] ^ tab[256u + b2.y];
+    uchar4 b1 = as_type<uchar4>(x.y);
+    a = gf_shl16(a) ^ tab[b1.z] ^ tab[256u + b1.w];
+    a = gf_shl16(a) ^ tab[b1.x] ^ tab[256u + b1.y];
+    uchar4 b0 = as_type<uchar4>(x.x);
+    a = gf_shl16(a) ^ tab[b0.z] ^ tab[256u + b0.w];
+    a = gf_shl16(a) ^ tab[b0.x] ^ tab[256u + b0.y];
+    return a;
+}
+
+static inline uint4 mul_b16_c(uint4 x, constant uint4* tab) {
+    uchar4 b3 = as_type<uchar4>(x.w);
+    uint4 a = tab[b3.z] ^ tab[256u + b3.w];
+    a = gf_shl16(a) ^ tab[b3.x] ^ tab[256u + b3.y];
+    uchar4 b2 = as_type<uchar4>(x.z);
+    a = gf_shl16(a) ^ tab[b2.z] ^ tab[256u + b2.w];
+    a = gf_shl16(a) ^ tab[b2.x] ^ tab[256u + b2.y];
+    uchar4 b1 = as_type<uchar4>(x.y);
+    a = gf_shl16(a) ^ tab[b1.z] ^ tab[256u + b1.w];
+    a = gf_shl16(a) ^ tab[b1.x] ^ tab[256u + b1.y];
+    uchar4 b0 = as_type<uchar4>(x.x);
+    a = gf_shl16(a) ^ tab[b0.z] ^ tab[256u + b0.w];
+    a = gf_shl16(a) ^ tab[b0.x] ^ tab[256u + b0.y];
+    return a;
+}
+
+static inline uint4 fold8_tg16(device const uint4* v, threadgroup const uint4* tg, constant uint4* tab) {
+    const uint4 c0 = v[0] ^ mul_b16_u4(v[0] ^ v[1], tg);
+    const uint4 c1 = v[2] ^ mul_b16_u4(v[2] ^ v[3], tg);
+    const uint4 c2 = v[4] ^ mul_b16_u4(v[4] ^ v[5], tg);
+    const uint4 c3 = v[6] ^ mul_b16_u4(v[6] ^ v[7], tg);
+    const uint4 d0 = c0 ^ mul_b16_u4(c0 ^ c1, tg + 512u);
+    const uint4 d1 = c2 ^ mul_b16_u4(c2 ^ c3, tg + 512u);
+    return d0 ^ mul_b16_c(d0 ^ d1, tab + 2048u);
+}
+#endif
 #endif
 
 static inline uint4 mul_b16(uint4 v, threadgroup const uint4* tab) {
@@ -239,9 +282,16 @@ kernel void zc_t0_fold(
     uint lid [[thread_index_in_threadgroup]])
 {
 #ifdef T0_CONST32
+#ifdef T0_TG8K
+    // 16,384 B exact: rho0 (8K) + rho1 (8K) staged into TG SRAM (aliased with
+    // red[256] after the fold loop); rho2 (8K) fits in L1 constant cache.
+    threadgroup uint4 tab16[1024];
+    threadgroup ulong4* red = reinterpret_cast<threadgroup ulong4*>(tab16);
+#else
     // 8,192 B exact (4 TG/core occupancy, up from 32 KiB / 1 TG/core):
     // all three challenges use 4x256 word-32 tables in constant cache.
     threadgroup ulong4 red[256];
+#endif
     const uint chunk = tg_base + tg_rel;
     if (lid == 0u) {
         const uint lim = min(ctl[0], ctl[1]);
@@ -249,6 +299,14 @@ kernel void zc_t0_fold(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (red[0].x != 0ul) { return; }
+#ifdef T0_TG8K
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tab16[lid]        = consts[lid];
+    tab16[256u + lid] = consts[256u + lid];
+    tab16[512u + lid] = consts[1024u + lid];
+    tab16[768u + lid] = consts[1280u + lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
 #else
     threadgroup uint4 nib[2048];
     threadgroup ulong4* red = reinterpret_cast<threadgroup ulong4*>(nib);
@@ -291,8 +349,13 @@ kernel void zc_t0_fold(
         const uint o = (j << 8) + lid;
         const uint y = o >> 3;
 #ifdef T0_CONST32
+#ifdef T0_TG8K
+        const uint4 fa = fold8_tg16(ai + 8u * o, tab16, consts);
+        const uint4 fb = fold8_tg16(bi + 8u * o, tab16, consts);
+#else
         const uint4 fa = fold8_c(ai + 8u * o, consts);
         const uint4 fb = fold8_c(bi + 8u * o, consts);
+#endif
 #else
         const uint4 fa = fold8(ai + 8u * o, nib);
         const uint4 fb = fold8(bi + 8u * o, nib);
@@ -347,8 +410,11 @@ unsafe fn zc_t0_build_pso(gpu: &Gpu) -> Result<Id, String> {
     unsafe {
         let pool = gpu.pool_push();
         let use_const32 = !super::super::env_is_one("FLOCK_NO_T0_CONST32");
+        let use_tg8k = use_const32 && super::super::zc_tg8k_enabled();
         let built = (|| -> Result<Id, String> {
-            let msl = if use_const32 {
+            let msl = if use_tg8k {
+                std::borrow::Cow::Owned(format!("#define T0_CONST32 1\n#define T0_TG8K 1\n{ZC_T0_MSL_SOURCE}"))
+            } else if use_const32 {
                 std::borrow::Cow::Owned(format!("#define T0_CONST32 1\n{ZC_T0_MSL_SOURCE}"))
             } else {
                 std::borrow::Cow::Borrowed(ZC_T0_MSL_SOURCE)

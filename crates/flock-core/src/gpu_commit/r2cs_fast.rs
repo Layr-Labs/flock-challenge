@@ -251,5 +251,177 @@ mod r2cs_fast {
                 gpu.pool_pop(pool);
             }
         }
+
+        /// The `R2CS_CONST32` kernel (32 KiB `constant uint4*` 8-bit table,
+        /// zero-word skips, `<= 2048 B` TG SRAM) matches the original R2-CS
+        /// kernel bit-for-bit across linear random and partition-of-unity byte
+        /// tables, sparse zero words, all padding patterns, and both layouts.
+        #[test]
+        fn r2cs_const32_matches_original_kernel() {
+            const CHUNKS: usize = 3;
+            const LO: usize = 16_384;
+            let gpu = gpu().expect("R2-CS const32 oracle requires Metal");
+            let mut seed = 0x517c_c1b7_2722_0a95u64;
+            let mut next = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            let mut words = |n: usize| -> Vec<u32> { (0..n).map(|_| next() as u32).collect() };
+            let mut a_in = words(CHUNKS * LO * 4);
+            let mut b_rand = words(CHUNKS * LO * 4);
+            // Inject zero 32-bit words (both lo and hi) to exercise zero-word skips.
+            for p in (0..CHUNKS * LO).step_by(7) {
+                a_in[p * 4] = 0;
+                a_in[p * 4 + 3] = 0;
+                if p % 14 == 0 {
+                    a_in[p * 4 + 1] = 0;
+                    b_rand[p * 4 + 2] = 0;
+                }
+            }
+            let make_tables = |basis: &[u32]| -> (Vec<u32>, Vec<u32>) {
+                let mut nib = vec![0u32; 256 * 4];
+                for pos in 0..16usize {
+                    for n in 0..16usize {
+                        for bit in 0..4usize {
+                            if (n >> bit) & 1 == 1 {
+                                for w in 0..4 {
+                                    nib[(pos * 16 + n) * 4 + w] ^= basis[(pos * 4 + bit) * 4 + w];
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut tab8 = vec![0u32; 8 * 256 * 4];
+                for b in 0..8usize {
+                    for v in 0..256usize {
+                        let lo = v & 15;
+                        let hi = v >> 4;
+                        for w in 0..4 {
+                            tab8[(b * 256 + v) * 4 + w] =
+                                nib[(b * 32 + lo) * 4 + w] ^ nib[(b * 32 + 16 + hi) * 4 + w];
+                        }
+                    }
+                }
+                (nib, tab8)
+            };
+            let basis_rand = words(64 * 4);
+            let mut basis_unity = basis_rand.clone();
+            let mut sum = [1u32, 0, 0, 0];
+            for row in basis_rand.chunks(4).take(63) {
+                for (s, w) in sum.iter_mut().zip(row) {
+                    *s ^= w;
+                }
+            }
+            basis_unity[63 * 4..].copy_from_slice(&sum);
+            let (nib_rand, tab8_rand) = make_tables(&basis_rand);
+            let (nib_unity, tab8_unity) = make_tables(&basis_unity);
+            let eq_lo = words(1024 * 4);
+            let eq_hi = words(CHUNKS * 4);
+            let ones_where = |f: &dyn Fn(usize) -> bool| -> Vec<u32> {
+                let mut b = b_rand.clone();
+                for pair in 0..CHUNKS * LO {
+                    if f(pair % 128) {
+                        b[pair * 4..pair * 4 + 4].fill(u32::MAX);
+                    }
+                }
+                b
+            };
+            let b_head = ones_where(&|q| q < 8);
+            let b_mass = ones_where(&|q| q < 8 || (118..121).contains(&q));
+            let b_all = ones_where(&|_| true);
+            let b_sets: [(&str, &Vec<u32>); 4] =
+                [("random", &b_rand), ("head ones", &b_head), ("b == 1 mass", &b_mass), ("all ones", &b_all)];
+            let base_prefix = zc_r2_msl_source(false).into_owned();
+            let orig_src = format!("{base_prefix}{}", source_for(ZC_R2_CS_MSL_SOURCE, Some(OsStr::new("1")), None));
+            let c32_src = format!("{base_prefix}#define R2CS_CONST32 1\n{}", source_for(ZC_R2_CS_MSL_SOURCE, None, None));
+            unsafe {
+                let pool = gpu.pool_push();
+                let upload = |v: &[u32]| -> Id {
+                    let buf = gpu.new_buffer(v.len() * 4).unwrap();
+                    std::ptr::copy_nonoverlapping(v.as_ptr().cast::<u8>(), gpu.buffer_contents(buf), v.len() * 4);
+                    buf
+                };
+                let pso_orig = compile_supplemental_pipeline(gpu, &orig_src, "zc_r2_products_horner_cs").unwrap();
+                let pso_c32 = compile_supplemental_pipeline(gpu, &c32_src, "zc_r2_products_horner_cs").unwrap();
+                let (tg_mem, width, max_thr) = gpu.pipeline_resources(pso_c32);
+                assert!(tg_mem <= 2048, "R2CS_CONST32 TG SRAM {tg_mem} > 2048");
+                assert_eq!(width, gpu.pipeline_resources(pso_orig).1, "SIMD width");
+                assert!(max_thr >= 256, "threadgroup capacity");
+                let a_buf = upload(&a_in);
+                let eq_lo_buf = upload(&eq_lo);
+                let eq_hi_buf = upload(&eq_hi);
+                let blocks = CHUNKS * LO / 128;
+                let pads = [(127u32, 121u32), (63, 50), (127, 128), (4, 4)];
+                let layouts = [([1u32, 2568, 236, 16_448, 1920], &pads[..2]), ([0, 0, 256, 0, 2048], &pads[..])];
+                let mut runs = 0;
+                for (tname, nib, tab8) in [("linear-rand", &nib_rand, &tab8_rand), ("unity", &nib_unity, &tab8_unity)] {
+                    let nib_buf = upload(nib);
+                    let tab8_buf = upload(tab8);
+                    for (li, (l, pads)) in layouts.iter().enumerate() {
+                        let a_bytes = 16 * (l[1] as usize + blocks * l[2] as usize);
+                        let d_bytes = l[3] as usize + blocks * l[4] as usize;
+                        let anchors = gpu.new_buffer(a_bytes).unwrap();
+                        let deltas = gpu.new_buffer(d_bytes).unwrap();
+                        let parts = gpu.new_buffer(CHUNKS * 4 * 8 * 16).unwrap();
+                        let flag = gpu.new_buffer(16).unwrap();
+                        for &(mask, useful) in pads.iter() {
+                            for (b_name, b_in) in b_sets {
+                                let b_buf = upload(b_in);
+                                let params: [u32; 4] =
+                                    [LO as u32, 16 | if width == 32 { 0x8000_0000 } else { 0 }, mask, useful];
+                                let lp: [u32; 8] = [l[0], l[1], l[2], l[3], l[4], 0, 0, 0];
+                                let run_one = |pso: Id, tbuf: Id| -> Vec<u8> {
+                                    std::ptr::write_bytes(gpu.buffer_contents(anchors), 0x5a, a_bytes);
+                                    std::ptr::write_bytes(gpu.buffer_contents(deltas), 0xc3, d_bytes);
+                                    std::ptr::write_bytes(gpu.buffer_contents(parts), 0x3c, CHUNKS * 4 * 8 * 16);
+                                    std::ptr::write_bytes(gpu.buffer_contents(flag), 0, 16);
+                                    let cb = gpu.command_buffer().unwrap();
+                                    let enc = gpu.compute_encoder(cb).unwrap();
+                                    gpu.set_pipeline(enc, pso);
+                                    for (index, buffer) in [a_buf, b_buf, eq_lo_buf, eq_hi_buf, tbuf, parts].iter().enumerate() {
+                                        gpu.set_buffer(enc, *buffer, 0, index);
+                                    }
+                                    gpu.set_bytes(enc, core::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 16), 6);
+                                    gpu.set_buffer(enc, anchors, 0, 7);
+                                    gpu.set_buffer(enc, deltas, 0, 8);
+                                    gpu.set_bytes(enc, core::slice::from_raw_parts(lp.as_ptr().cast::<u8>(), 32), 9);
+                                    gpu.set_buffer(enc, flag, 0, 10);
+                                    gpu.dispatch(enc, (CHUNKS * 4) as u64, 256);
+                                    gpu.end_encoding(enc);
+                                    gpu.commit_and_wait(cb).unwrap();
+                                    let mut bytes = Vec::new();
+                                    for (buf, len) in [(parts, CHUNKS * 4 * 8 * 16), (anchors, a_bytes), (deltas, d_bytes), (flag, 4)] {
+                                        bytes.extend_from_slice(core::slice::from_raw_parts(gpu.buffer_contents(buf), len));
+                                    }
+                                    bytes
+                                };
+                                let want = run_one(pso_orig, nib_buf);
+                                let got = run_one(pso_c32, tab8_buf);
+                                assert!(
+                                    want == got,
+                                    "const32 mismatch: table {tname} layout {li} mask {mask} useful {useful} b {b_name}"
+                                );
+                                gpu.release(b_buf);
+                                runs += 1;
+                            }
+                        }
+                        for buffer in [anchors, deltas, parts, flag] {
+                            gpu.release(buffer);
+                        }
+                    }
+                    gpu.release(nib_buf);
+                    gpu.release(tab8_buf);
+                }
+                eprintln!("[r2cs-const32-oracle] {runs} launches equal to original (TG SRAM {tg_mem} B, SIMD width {width})");
+                for buffer in [a_buf, eq_lo_buf, eq_hi_buf] {
+                    gpu.release(buffer);
+                }
+                gpu.release(pso_orig);
+                gpu.release(pso_c32);
+                gpu.pool_pop(pool);
+            }
+        }
     }
 }

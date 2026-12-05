@@ -158,6 +158,10 @@ pub struct Commitment {
 pub struct ProverData {
     pub codeword: CodewordBuf,
     pub merkle_tree: MerkleTreeBuf,
+    /// Number of leading L0 leaves (`0` or a multiple of `64`) whose final 4
+    /// NTT layers were skipped on GPU writeback (`ntt_final_t3_leaf_nostore`)
+    /// and are materialized on demand per 16-row tile during L0 opening.
+    pub l0_lazy_prefix_leaves: usize,
 }
 
 /// Storage for the L0 codeword. Normally a pooled `Vec` (CPU commit); with
@@ -167,6 +171,15 @@ pub struct ProverData {
 pub enum CodewordBuf {
     Cpu(Vec<F128>),
     Gpu(crate::gpu_commit::GpuCodeword),
+}
+
+impl CodewordBuf {
+    pub(crate) fn lazy_prefix_leaves(&self) -> usize {
+        match self {
+            CodewordBuf::Cpu(_) => 0,
+            CodewordBuf::Gpu(g) => g.lazy_prefix_leaves(),
+        }
+    }
 }
 
 /// Storage for the L0 Merkle tree. Ranked GPU commitments leave the tree in
@@ -469,6 +482,7 @@ pub fn commit_from_streamed_first_pass(
         |cw| cpu_transform_and_tree(cw, params, Some(z_packed)),
     );
     let root = *merkle_tree.last().expect("merkle tree non-empty");
+    let l0_lazy_prefix_leaves = codeword.lazy_prefix_leaves();
     (
         Commitment {
             root,
@@ -477,6 +491,7 @@ pub fn commit_from_streamed_first_pass(
         ProverData {
             codeword,
             merkle_tree,
+            l0_lazy_prefix_leaves,
         },
     )
 }
@@ -769,6 +784,7 @@ fn finalize_commit_impl(
             cpu_transform_and_tree(cw, params, from_message.then_some(z_packed))
         });
     let root = *merkle_tree.last().expect("merkle tree non-empty");
+    let l0_lazy_prefix_leaves = codeword.lazy_prefix_leaves();
     (
         Commitment {
             root,
@@ -777,6 +793,7 @@ fn finalize_commit_impl(
         ProverData {
             codeword,
             merkle_tree,
+            l0_lazy_prefix_leaves,
         },
     )
 }
