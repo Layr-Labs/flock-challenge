@@ -115,7 +115,8 @@ static inline uint4 gf_reduce_u32(uint4 lo, uint4 hi) {
     return lo ^ t;
 }
 
-static inline uint4 gf_mul_u32(uint4 a, uint4 b) {
+__attribute__((noinline))
+static uint4 gf_mul_u32(uint4 a, uint4 b) {
     uint4 p0 = clmul64_u16(a.xy, b.xy);
     uint4 p2 = clmul64_u16(a.zw, b.zw);
     uint4 pm = clmul64_u16(a.xy ^ a.zw, b.xy ^ b.zw) ^ p0 ^ p2;
@@ -219,9 +220,6 @@ constant uint T0_IN = 8192u;
 constant uint T0_OUT = 1024u;
 
 // ctl[0] = chunks offered, ctl[1] = lowest chunk the CPU has taken.
-#ifdef T0_CONST32
-[[max_total_threads_per_threadgroup(256)]]
-#endif
 kernel void zc_t0_fold(
     device const uint4* a_in   [[buffer(0)]],
     device const uint4* b_in   [[buffer(1)]],
@@ -239,16 +237,16 @@ kernel void zc_t0_fold(
     uint lid [[thread_index_in_threadgroup]])
 {
 #ifdef T0_CONST32
-    // 8,192 B exact (4 TG/core occupancy, up from 32 KiB / 1 TG/core):
-    // all three challenges use 4x256 word-32 tables in constant cache.
-    threadgroup ulong4 red[256];
+    // 4,096 B exact (reduced 128-bit accumulators + high occupancy on Apple
+    // Silicon): all three challenges use 4x256 word-32 tables in constant cache.
+    threadgroup uint4 red[256];
     const uint chunk = tg_base + tg_rel;
     if (lid == 0u) {
         const uint lim = min(ctl[0], ctl[1]);
-        red[0] = ulong4(chunk >= lim ? 1ul : 0ul, 0ul, 0ul, 0ul);
+        red[0] = uint4(chunk >= lim ? 1u : 0u, 0u, 0u, 0u);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (red[0].x != 0ul) { return; }
+    if (red[0].x != 0u) { return; }
 #else
     threadgroup uint4 nib[2048];
     threadgroup ulong4* red = reinterpret_cast<threadgroup ulong4*>(nib);
@@ -282,10 +280,11 @@ kernel void zc_t0_fold(
     device uint4* bo = b_out + ulong(chunk) * T0_OUT;
 #ifdef T0_CONST32
     constant uint4* eq_odd = consts + 3072u;
+    uint4 acc_a = uint4(0u), acc_b = uint4(0u), acc_c = uint4(0u), acc_d = uint4(0u);
 #else
     device const uint4* eq_odd = consts + 1536u;
-#endif
     ulong4 acc_a = ulong4(0ul), acc_b = ulong4(0ul), acc_c = ulong4(0ul), acc_d = ulong4(0ul);
+#endif
     uint4 qa = uint4(0u), qb = uint4(0u);
     for (uint j = 0u; j < 4u; j++) {
         const uint o = (j << 8) + lid;
@@ -307,6 +306,15 @@ kernel void zc_t0_fold(
         const uint4 h1a = xor_lanes(ha, ushort(1)), h1b = xor_lanes(hb, ushort(1));
         const uint4 h2a = xor_lanes(ha, ushort(2)), h2b = xor_lanes(hb, ushort(2));
         const uint4 hha = xor_lanes(h1a, ushort(2)), hhb = xor_lanes(h1b, ushort(2));
+#ifdef T0_CONST32
+        acc_b ^= gf_mul_u32(sel_b ? pa : ea, sel_b ? pb : eb);
+        if ((l & 3u) == (j & 3u)) { qa = qsa; qb = qsb; }
+        const uint4 ca = l < 4u ? ha : (sel_b ? h1a : h2a);
+        const uint4 cb = l < 4u ? hb : (sel_b ? h1b : h2b);
+        acc_c ^= gf_mul_u32(ca, cb);
+        acc_a ^= gf_mul_u32(l == 0u ? hha : wa, l == 0u ? hhb : fb);
+        if ((j & 3u) == 3u) { acc_d ^= gf_mul_u32(qa, qb); }
+#else
         acc_b = acc_mul(acc_b, sel_b ? pa : ea, sel_b ? pb : eb);
         if ((l & 3u) == (j & 3u)) { qa = qsa; qb = qsb; }
         const uint4 ca = l < 4u ? ha : (sel_b ? h1a : h2a);
@@ -314,7 +322,37 @@ kernel void zc_t0_fold(
         acc_c = acc_mul(acc_c, ca, cb);
         acc_a = acc_mul(acc_a, l == 0u ? hha : wa, l == 0u ? hhb : fb);
         if ((j & 3u) == 3u) { acc_d = acc_mul(acc_d, qa, qb); }
+#endif
     }
+#ifdef T0_CONST32
+    acc_a = xor_lanes(acc_a, ushort(8));
+    acc_b = xor_lanes(acc_b, ushort(8));
+    acc_c = xor_lanes(acc_c, ushort(8));
+    acc_d = xor_lanes(acc_d, ushort(8));
+    acc_a = xor_lanes(acc_a, ushort(16));
+    acc_b = xor_lanes(acc_b, ushort(16));
+    acc_c = xor_lanes(acc_c, ushort(16));
+    acc_d = xor_lanes(acc_d, ushort(16));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((lid & 31u) < 8u) {
+        const uint base = (lid >> 5) * 32u + l;
+        red[base] = acc_a;
+        red[base + 8u] = acc_b;
+        red[base + 16u] = acc_c;
+        red[base + 24u] = acc_d;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid < 32u) {
+        uint4 s = red[lid];
+        for (uint k = 1u; k < 8u; k++) { s ^= red[(k << 5) + lid]; }
+        banks[(ulong(chunk) << 5) + lid] = ulong4(
+            (ulong(s.y) << 32) | ulong(s.x),
+            (ulong(s.w) << 32) | ulong(s.z),
+            0ul,
+            0ul
+        );
+    }
+#else
     acc_a = xor_lanes4(acc_a, ushort(8));
     acc_b = xor_lanes4(acc_b, ushort(8));
     acc_c = xor_lanes4(acc_c, ushort(8));
@@ -337,6 +375,7 @@ kernel void zc_t0_fold(
         for (uint k = 1u; k < 8u; k++) { s ^= red[(k << 5) + lid]; }
         banks[(ulong(chunk) << 5) + lid] = s;
     }
+#endif
 }
 "#;
 

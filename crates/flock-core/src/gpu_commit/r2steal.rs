@@ -5,6 +5,7 @@ mod r2steal {
     const ENTRY: &str = "kernel void zc_r2_products_horner_cs(";
     const FLAG: &str = "    device atomic_uint* cs_flag     [[buffer(10)]],\n";
     const HEAD: &str = "    nib[lid] = nib_tab_dev[lid];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n";
+    const HEAD_CONST: &str = "    threadgroup uint4 red[64];\n";
     const LOOP: &str = "    for (uint step = 0u; step < (p.xpt & 0x7fffffffu); step++) {\n";
 
     /// The steal source (`super::super::ENV_NO_R2_STEAL`): `source` (the
@@ -29,13 +30,22 @@ mod r2steal {
             return None;
         }
         let kernel = &source[start..];
-        if [FLAG, HEAD, LOOP].iter().any(|t| kernel.matches(t).count() != 1) {
+        if [FLAG, LOOP].iter().any(|t| kernel.matches(t).count() != 1) {
+            return None;
+        }
+        let has_head = kernel.matches(HEAD).count() == 1;
+        let has_const_head = !has_head && kernel.matches(HEAD_CONST).count() == 1;
+        if !has_head && !has_const_head {
             return None;
         }
         let flag = start + kernel.find(FLAG)? + FLAG.len();
-        let head = start + kernel.find(HEAD)?;
+        let (head, head_len) = if has_head {
+            (start + kernel.find(HEAD)?, HEAD.len())
+        } else {
+            (start + kernel.find(HEAD_CONST)?, HEAD_CONST.len())
+        };
         let step = start + kernel.find(LOOP)? + LOOP.len();
-        if !(flag <= head && head + HEAD.len() <= step) {
+        if !(flag <= head && head + head_len <= step) {
             return None;
         }
         let mut out = String::with_capacity(source.len() + 512);
@@ -44,10 +54,15 @@ mod r2steal {
         out.push_str(&source[start..flag]);
         out.push_str("    volatile coherent(system) device const uint* cs_cut [[buffer(11)]],\n");
         out.push_str(&source[flag..head]);
-        out.push_str("    threadgroup uint cs_cut_tg;\n    if (lid == 0u) { cs_cut_tg = cs_cut[0]; }\n");
-        out.push_str(HEAD);
-        out.push_str("    if ((tgid >> 2) >= cs_cut_tg) { return; }\n");
-        out.push_str(&source[head + HEAD.len()..step]);
+        if has_head {
+            out.push_str("    threadgroup uint cs_cut_tg;\n    if (lid == 0u) { cs_cut_tg = cs_cut[0]; }\n");
+            out.push_str(HEAD);
+            out.push_str("    if ((tgid >> 2) >= cs_cut_tg) { return; }\n");
+        } else {
+            out.push_str(HEAD_CONST);
+            out.push_str("    threadgroup uint cs_cut_tg;\n    if (lid == 0u) { cs_cut_tg = cs_cut[0]; }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if ((tgid >> 2) >= cs_cut_tg) { return; }\n");
+        }
+        out.push_str(&source[head + head_len..step]);
         out.push_str("        if (step != 0u && (step & 3u) == 0u && simd_any((tgid >> 2) >= cs_cut[0])) { break; }\n");
         out.push_str(&source[step..]);
         Some(out)
@@ -88,7 +103,18 @@ mod r2steal {
                     b_in[pair * 4..pair * 4 + 4].fill(u32::MAX);
                 }
             }
-            let nib = words(256 * 4);
+            let nib_raw = words(256 * 4);
+            let mut nib = Vec::with_capacity((256 + 2048) * 4);
+            nib.extend_from_slice(&nib_raw);
+            for b in 0..8 {
+                for v in 0..256 {
+                    let lo = v & 15;
+                    let hi = v >> 4;
+                    for w in 0..4 {
+                        nib.push(nib_raw[(b * 32 + lo) * 4 + w] ^ nib_raw[(b * 32 + 16 + hi) * 4 + w]);
+                    }
+                }
+            }
             let eq_lo = words(1024 * 4);
             let eq_hi = words(CHUNKS * 4);
             let base = zc_r2_msl_source(false).into_owned();

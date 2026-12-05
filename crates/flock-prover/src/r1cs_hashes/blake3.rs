@@ -1601,78 +1601,102 @@ fn expand_root_fold_with(plan: &RootPlan, v: &mut [F128]) {
     }
 
     let one = v[Z_CONST_POS];
-    let leaf = |v: &[F128], base: usize| -> W { std::array::from_fn(|i| v[base + i]) };
+    let leaf = |buf: &[F128], base: usize| -> W { std::array::from_fn(|i| buf[base + i]) };
     let constant = |value: u32| -> W {
         std::array::from_fn(|i| if (value >> i) & 1 == 1 { one } else { F128::ZERO })
     };
-    // sum[i] = x[i] + y[i] + carry[0] + ... + carry[i-1]  (as in `ReverseTranspose`).
-    let add = |v: &[F128], x: &W, y: &W, carry_base: usize| -> W {
+    #[inline(never)]
+    fn half_g<const D_ROT: usize, const B_ROT: usize>(
+        a: &mut W,
+        b: &W,
+        c: &mut W,
+        d: &W,
+        msg: &[F128],
+        c0: &[F128],
+        c1: &[F128],
+        c2: &[F128],
+        next_b: &mut W,
+        next_d: &mut W,
+    ) {
         let mut prefix = F128::ZERO;
-        std::array::from_fn(|i| {
-            let s = x[i] + y[i] + prefix;
+        for i in 0..WORD_BITS {
+            a[i] += (b[i] + msg[i]) + prefix;
+            next_d[(i + WORD_BITS - D_ROT) % WORD_BITS] = d[i] + a[i];
             if i < CARRY_BITS_PER_ADD {
-                prefix += v[carry_base + i];
+                prefix += c0[i] + c1[i];
             }
-            s
-        })
-    };
-    let xor_rot = |x: &W, y: &W, rotation: usize| -> W {
-        std::array::from_fn(|i| {
-            let s = (i + rotation) % WORD_BITS;
-            x[s] + y[s]
-        })
-    };
+        }
+        let mut prefix = F128::ZERO;
+        for i in 0..WORD_BITS {
+            c[i] += next_d[i] + prefix;
+            next_b[(i + WORD_BITS - B_ROT) % WORD_BITS] = b[i] + c[i];
+            if i < CARRY_BITS_PER_ADD {
+                prefix += c2[i];
+            }
+        }
+    }
 
-    let cv: [W; 8] = std::array::from_fn(|w| leaf(v, cv_bit(w, 0)));
-    let messages: [W; 16] = std::array::from_fn(|w| leaf(v, m_bit(w, 0)));
+    let (inputs, gs_and_hi) = v.split_at_mut(GS_BASE);
     let mut state: [W; 16] = [
-        cv[0],
-        cv[1],
-        cv[2],
-        cv[3],
-        cv[4],
-        cv[5],
-        cv[6],
-        cv[7],
+        leaf(inputs, cv_bit(0, 0)),
+        leaf(inputs, cv_bit(1, 0)),
+        leaf(inputs, cv_bit(2, 0)),
+        leaf(inputs, cv_bit(3, 0)),
+        leaf(inputs, cv_bit(4, 0)),
+        leaf(inputs, cv_bit(5, 0)),
+        leaf(inputs, cv_bit(6, 0)),
+        leaf(inputs, cv_bit(7, 0)),
         constant(BLAKE3_IV[0]),
         constant(BLAKE3_IV[1]),
         constant(BLAKE3_IV[2]),
         constant(BLAKE3_IV[3]),
-        leaf(v, T_LO_BASE),
-        leaf(v, T_HI_BASE),
-        leaf(v, BLEN_BASE),
-        leaf(v, FLAGS_BASE),
+        leaf(inputs, T_LO_BASE),
+        leaf(inputs, T_HI_BASE),
+        leaf(inputs, BLEN_BASE),
+        leaf(inputs, FLAGS_BASE),
     ];
+    let mut b_mid: W = [F128::ZERO; WORD_BITS];
+    let mut d_mid: W = [F128::ZERO; WORD_BITS];
+    let mut b_new: W = [F128::ZERO; WORD_BITS];
+    let mut d_new: W = [F128::ZERO; WORD_BITS];
     for r in 0..N_ROUNDS {
         for g_in_round in 0..N_G_PER_ROUND {
             let g = r * N_G_PER_ROUND + g_in_round;
             let [la, lb, lc, ld] = G_LANES[g_in_round];
             let [mx_idx, my_idx] = PER_ROUND_MSG_IDX[r][g_in_round];
-            let (a, b, c, d) = (state[la], state[lb], state[lc], state[ld]);
-            let tmp_0 = add(v, &a, &b, g_add_carry_bit(g, ADD_TMP0, 0));
-            let a_1 = add(v, &tmp_0, &messages[mx_idx], g_add_carry_bit(g, ADD_A1, 0));
-            let d_1 = xor_rot(&d, &a_1, 16);
-            let c_1 = add(v, &c, &d_1, g_add_carry_bit(g, ADD_C1, 0));
-            let b_1 = xor_rot(&b, &c_1, 12);
-            let tmp_1 = add(v, &a_1, &b_1, g_add_carry_bit(g, ADD_TMP1, 0));
-            let a_2 = add(v, &tmp_1, &messages[my_idx], g_add_carry_bit(g, ADD_A2, 0));
-            let d_2 = xor_rot(&d_1, &a_2, 8);
-            let c_2 = add(v, &c_1, &d_2, g_add_carry_bit(g, ADD_C2, 0));
-            let b_new = xor_rot(&b_1, &c_2, 7);
-            let (b_base, d_base) = (g_lin_bit(g, LIN_B_NEW, 0), g_lin_bit(g, LIN_D_NEW, 0));
-            v[b_base..b_base + WORD_BITS].copy_from_slice(&b_new);
-            v[d_base..d_base + WORD_BITS].copy_from_slice(&d_2);
-            state[la] = a_2;
+            let mut a = state[la];
+            let b = state[lb];
+            let mut c = state[lc];
+            let d = state[ld];
+            let g_off = G_STRIDE * g;
+            let c0 = &gs_and_hi[g_off + CARRY_BITS_PER_ADD * ADD_TMP0..g_off + CARRY_BITS_PER_ADD * (ADD_TMP0 + 1)];
+            let c1 = &gs_and_hi[g_off + CARRY_BITS_PER_ADD * ADD_A1..g_off + CARRY_BITS_PER_ADD * (ADD_A1 + 1)];
+            let c2 = &gs_and_hi[g_off + CARRY_BITS_PER_ADD * ADD_C1..g_off + CARRY_BITS_PER_ADD * (ADD_C1 + 1)];
+            let mx = &inputs[m_bit(mx_idx, 0)..m_bit(mx_idx, 0) + WORD_BITS];
+            half_g::<16, 12>(&mut a, &b, &mut c, &d, mx, c0, c1, c2, &mut b_mid, &mut d_mid);
+
+            let c3 = &gs_and_hi[g_off + CARRY_BITS_PER_ADD * ADD_TMP1..g_off + CARRY_BITS_PER_ADD * (ADD_TMP1 + 1)];
+            let c4 = &gs_and_hi[g_off + CARRY_BITS_PER_ADD * ADD_A2..g_off + CARRY_BITS_PER_ADD * (ADD_A2 + 1)];
+            let c5 = &gs_and_hi[g_off + CARRY_BITS_PER_ADD * ADD_C2..g_off + CARRY_BITS_PER_ADD * (ADD_C2 + 1)];
+            let my = &inputs[m_bit(my_idx, 0)..m_bit(my_idx, 0) + WORD_BITS];
+            half_g::<8, 7>(&mut a, &b_mid, &mut c, &d_mid, my, c3, c4, c5, &mut b_new, &mut d_new);
+
+            let b_off = g_lin_bit(g, LIN_B_NEW, 0) - GS_BASE;
+            let d_off = g_lin_bit(g, LIN_D_NEW, 0) - GS_BASE;
+            gs_and_hi[b_off..b_off + WORD_BITS].copy_from_slice(&b_new);
+            gs_and_hi[d_off..d_off + WORD_BITS].copy_from_slice(&d_new);
+            state[la] = a;
             state[lb] = b_new;
-            state[lc] = c_2;
-            state[ld] = d_2;
+            state[lc] = c;
+            state[ld] = d_new;
         }
     }
     for w in 0..8 {
-        let (lo_base, hi_base) = (out_lo_bit(w, 0), out_hi_bit(w, 0));
+        let (lo_base, hi_base, cv_b) = (out_lo_bit(w, 0), out_hi_bit(w, 0), cv_bit(w, 0));
         for i in 0..WORD_BITS {
+            let cv_i = v[cv_b + i];
             v[lo_base + i] = state[w][i] + state[w + 8][i];
-            v[hi_base + i] = state[w + 8][i] + cv[w][i];
+            v[hi_base + i] = state[w + 8][i] + cv_i;
         }
     }
 }
@@ -4219,73 +4243,76 @@ pub(crate) mod witgen_simd {
             store_nt_pair(tx.2, zero, z.add(2 * U32_PER_BLOCK + RANKED_SPARSE_TAIL_WORD));
             store_nt_pair(tx.3, zero, z.add(3 * U32_PER_BLOCK + RANKED_SPARSE_TAIL_WORD));
 
-            // Line 0 (`words 0..32`): `cv[0..8]`, `out_lo[0..8]`, `chain[0..16]`.
-            store_v4_pair::<0>(ring, load_word_opaque::<0>(cv_mem), load_word_opaque::<16>(cv_mem));
-            store_v4_pair::<2>(ring, load_word_opaque::<32>(cv_mem), load_word_opaque::<48>(cv_mem));
-            store_v4_pair::<4>(ring, load_word_opaque::<64>(cv_mem), load_word_opaque::<80>(cv_mem));
-            store_v4_pair::<6>(ring, load_word_opaque::<96>(cv_mem), load_word_opaque::<112>(cv_mem));
-            store_v4_pair::<8>(ring, veorq_u32(state[0], state[8]), veorq_u32(state[1], state[9]));
-            store_v4_pair::<10>(ring, veorq_u32(state[2], state[10]), veorq_u32(state[3], state[11]));
-            store_v4_pair::<12>(ring, veorq_u32(state[4], state[12]), veorq_u32(state[5], state[13]));
-            store_v4_pair::<14>(ring, veorq_u32(state[6], state[14]), veorq_u32(state[7], state[15]));
-            let one = vdupq_n_u32(1);
-            let m0 = load_word_opaque::<0>(m_mem);
-            let m1 = load_word_opaque::<16>(m_mem);
-            let m2 = load_word_opaque::<32>(m_mem);
-            let m3 = load_word_opaque::<48>(m_mem);
-            store_v4_pair::<16>(
-                ring,
-                vorrq_u32(one, vshlq_n_u32::<1>(m0)),
-                vorrq_u32(vshrq_n_u32::<31>(m0), vshlq_n_u32::<1>(m1)),
+            // Line 0 (`words 0..32`): emit `cv[0..8]`, `out_lo[0..8]`, and
+            // `chain[0..16]` directly in block order without bouncing 512 B
+            // through `ring` (eliminates 1,024 B/quad = 64 MiB/proof of stack
+            // scratch stores/reloads).
+            let d0 = z;
+            let d1 = z.add(U32_PER_BLOCK);
+            let d2 = z.add(2 * U32_PER_BLOCK);
+            let d3 = z.add(3 * U32_PER_BLOCK);
+
+            // Words 0..7: `cv[0..8]` deinterleaved directly into per-block vectors.
+            let cv0 = vld4q_u32(cv_mem);
+            let cv1 = vld4q_u32(cv_mem.add(16));
+            store_nt_pair_off::<0>(cv0.0, cv1.0, d0);
+            store_nt_pair_off::<0>(cv0.1, cv1.1, d1);
+            store_nt_pair_off::<0>(cv0.2, cv1.2, d2);
+            store_nt_pair_off::<0>(cv0.3, cv1.3, d3);
+
+            // Words 8..15: `out_lo[0..8] = state[0..8] ^ state[8..16]` via two
+            // 4x4 register transposes.
+            #[inline(always)]
+            unsafe fn transpose4x4(a: V4, b: V4, c: V4, d: V4) -> (V4, V4, V4, V4) {
+                unsafe {
+                    let t0 = vtrn1q_u32(a, b);
+                    let t1 = vtrn2q_u32(a, b);
+                    let t2 = vtrn1q_u32(c, d);
+                    let t3 = vtrn2q_u32(c, d);
+                    (
+                        vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2))),
+                        vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3))),
+                        vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2))),
+                        vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3))),
+                    )
+                }
+            }
+            let (ol0, ol1, ol2, ol3) = transpose4x4(
+                veorq_u32(state[0], state[8]),
+                veorq_u32(state[1], state[9]),
+                veorq_u32(state[2], state[10]),
+                veorq_u32(state[3], state[11]),
             );
-            store_v4_pair::<18>(
-                ring,
-                vorrq_u32(vshrq_n_u32::<31>(m1), vshlq_n_u32::<1>(m2)),
-                vorrq_u32(vshrq_n_u32::<31>(m2), vshlq_n_u32::<1>(m3)),
+            let (oh0, oh1, oh2, oh3) = transpose4x4(
+                veorq_u32(state[4], state[12]),
+                veorq_u32(state[5], state[13]),
+                veorq_u32(state[6], state[14]),
+                veorq_u32(state[7], state[15]),
             );
-            let m4 = load_word_opaque::<64>(m_mem);
-            let m5 = load_word_opaque::<80>(m_mem);
-            let m6 = load_word_opaque::<96>(m_mem);
-            let m7 = load_word_opaque::<112>(m_mem);
-            store_v4_pair::<20>(
-                ring,
-                vorrq_u32(vshrq_n_u32::<31>(m3), vshlq_n_u32::<1>(m4)),
-                vorrq_u32(vshrq_n_u32::<31>(m4), vshlq_n_u32::<1>(m5)),
-            );
-            store_v4_pair::<22>(
-                ring,
-                vorrq_u32(vshrq_n_u32::<31>(m5), vshlq_n_u32::<1>(m6)),
-                vorrq_u32(vshrq_n_u32::<31>(m6), vshlq_n_u32::<1>(m7)),
-            );
-            let m8 = load_word_opaque::<128>(m_mem);
-            let m9 = load_word_opaque::<144>(m_mem);
-            let m10 = load_word_opaque::<160>(m_mem);
-            let m11 = load_word_opaque::<176>(m_mem);
-            store_v4_pair::<24>(
-                ring,
-                vorrq_u32(vshrq_n_u32::<31>(m7), vshlq_n_u32::<1>(m8)),
-                vorrq_u32(vshrq_n_u32::<31>(m8), vshlq_n_u32::<1>(m9)),
-            );
-            store_v4_pair::<26>(
-                ring,
-                vorrq_u32(vshrq_n_u32::<31>(m9), vshlq_n_u32::<1>(m10)),
-                vorrq_u32(vshrq_n_u32::<31>(m10), vshlq_n_u32::<1>(m11)),
-            );
-            let m12 = load_word_opaque::<192>(m_mem);
-            let m13 = load_word_opaque::<208>(m_mem);
-            let m14 = load_word_opaque::<224>(m_mem);
-            let m15_e = load_word_opaque::<240>(m_mem);
-            store_v4_pair::<28>(
-                ring,
-                vorrq_u32(vshrq_n_u32::<31>(m11), vshlq_n_u32::<1>(m12)),
-                vorrq_u32(vshrq_n_u32::<31>(m12), vshlq_n_u32::<1>(m13)),
-            );
-            store_v4_pair::<30>(
-                ring,
-                vorrq_u32(vshrq_n_u32::<31>(m13), vshlq_n_u32::<1>(m14)),
-                vorrq_u32(vshrq_n_u32::<31>(m14), vshlq_n_u32::<1>(m15_e)),
-            );
-            flush_line128_nt(ring, z, 0);
+            store_nt_pair_off::<32>(ol0, oh0, d0);
+            store_nt_pair_off::<32>(ol1, oh1, d1);
+            store_nt_pair_off::<32>(ol2, oh2, d2);
+            store_nt_pair_off::<32>(ol3, oh3, d3);
+
+            // Words 16..31: packed `chain[0..16]` directly from deinterleaved
+            // message quartets with carry insertion (`prev >> 31 | cur << 1`).
+            #[inline(always)]
+            unsafe fn pack_chain4(prev: V4, cur: V4) -> V4 {
+                unsafe { vsliq_n_u32::<1>(vshrq_n_u32::<31>(vextq_u32::<3>(prev, cur)), cur) }
+            }
+            let ones = vdupq_n_u32(u32::MAX);
+            let mq0 = vld4q_u32(m_mem);
+            let mq1 = vld4q_u32(m_mem.add(16));
+            store_nt_pair_off::<64>(pack_chain4(ones, mq0.0), pack_chain4(mq0.0, mq1.0), d0);
+            store_nt_pair_off::<64>(pack_chain4(ones, mq0.1), pack_chain4(mq0.1, mq1.1), d1);
+            store_nt_pair_off::<64>(pack_chain4(ones, mq0.2), pack_chain4(mq0.2, mq1.2), d2);
+            store_nt_pair_off::<64>(pack_chain4(ones, mq0.3), pack_chain4(mq0.3, mq1.3), d3);
+            let mq2 = vld4q_u32(m_mem.add(32));
+            let mq3 = vld4q_u32(m_mem.add(48));
+            store_nt_pair_off::<96>(pack_chain4(mq1.0, mq2.0), pack_chain4(mq2.0, mq3.0), d0);
+            store_nt_pair_off::<96>(pack_chain4(mq1.1, mq2.1), pack_chain4(mq2.1, mq3.1), d1);
+            store_nt_pair_off::<96>(pack_chain4(mq1.2, mq2.2), pack_chain4(mq2.2, mq3.2), d2);
+            store_nt_pair_off::<96>(pack_chain4(mq1.3, mq2.3), pack_chain4(mq2.3, mq3.3), d3);
         }
     }
 
