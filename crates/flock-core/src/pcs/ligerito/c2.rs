@@ -24,6 +24,56 @@ fn dot(a: &[F128], b: &[F128]) -> F128 {
     }
 }
 
+/// Only the prefix indexed by the sampled queries contributes to the proof.
+fn query_weights(alpha: &[F128], count: usize) -> Vec<F128> {
+    if count == 0 {
+        return Vec::new();
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    // Small C2 shapes with at least one quarter of their full table unused.
+    if (6..=7).contains(&alpha.len()) {
+        let full = 1usize << alpha.len();
+        if count > full / 2 && count <= 3 * full / 4 {
+            let mut weights = vec![F128::ZERO; count];
+            let high_len = full / 4;
+            crate::lincheck::build_eq_table_optimized_into(&alpha[2..], &mut weights[..high_len]);
+            expand_query_quartets(&mut weights, alpha[0], alpha[1]);
+            return weights;
+        }
+    }
+    build_eq_table(alpha).into_iter().take(count).collect()
+}
+
+/// The high-coordinate weights occupy the prefix. Expand backwards so a
+/// quartet cannot overwrite a high-coordinate weight still needed as input.
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+fn expand_query_quartets(weights: &mut [F128], r: F128, s: F128) {
+    use crate::field::gf2_128::aarch64::{const_prep, mul_const_prep};
+    use core::{arch::aarch64::uint64x2_t, mem::transmute};
+
+    let both = r * s;
+    let factors = [F128::ONE + r + s + both, r + both, s + both, both];
+    let full_rows = weights.len() / 4;
+    let tail = weights.len() % 4;
+    if tail != 0 {
+        let high = weights[full_rows];
+        for (slot, &factor) in weights[4 * full_rows..].iter_mut().zip(&factors) {
+            *slot = high * factor;
+        }
+    }
+    // SAFETY: PMULL is enabled by the cfg gate and F128 has the same
+    // two little-endian lanes as the prepared multiplication primitive.
+    unsafe {
+        let prep = [1, 2, 3].map(|j| const_prep(transmute::<F128, uint64x2_t>(factors[j])));
+        for i in (0..full_rows).rev() {
+            let high = weights[i];
+            let v = transmute::<F128, uint64x2_t>(high);
+            let [a, b, c] = prep.map(|p| transmute::<uint64x2_t, F128>(mul_const_prep(p, v)));
+            weights[4 * i..4 * i + 4].copy_from_slice(&[high + a + b + c, a, b, c]);
+        }
+    }
+}
+
 /// Lanes of an L0 C2 row before the shared tail.
 const ROW_HEAD: usize = 57;
 
@@ -1537,14 +1587,7 @@ impl Dual {
         let mask = cache_len - 1;
         let inv_layers = depth + 1;
         let lane_weights = build_eq_table(lane_challenges);
-        let weights: Vec<F128> = if queries.is_empty() {
-            Vec::new()
-        } else {
-            build_eq_table(alpha)
-                .into_iter()
-                .take(queries.len())
-                .collect()
-        };
+        let weights = query_weights(alpha, queries.len());
         assert_eq!(queries.len(), weights.len());
         let ntt = AdditiveNttF128::standard(log_d);
         let mut stages = Vec::with_capacity(queries.len());
@@ -1752,14 +1795,7 @@ impl Dual {
                 [cache[j], cache[j + 1]] = dot_pair(row(base + j), row(base + j + 1));
             }
         };
-        let weights: Vec<F128> = if queries.is_empty() {
-            Vec::new()
-        } else {
-            build_eq_table(alpha)
-                .into_iter()
-                .take(queries.len())
-                .collect()
-        };
+        let weights = query_weights(alpha, queries.len());
         assert_eq!(queries.len(), weights.len());
         let ntt = AdditiveNttF128::standard(log_d);
         let tw_table_opt = if w6_c2_enabled() {
