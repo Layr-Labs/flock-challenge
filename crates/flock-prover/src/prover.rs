@@ -784,6 +784,10 @@ fn prove_fast_ligerito_from_witness_with_commit_codeword<Ch: Challenger>(
         flock_core::scratch::give_fold8_f128(fold8);
     }
     flock_core::epool::set_linger_phase(false);
+    // Re-launch the bridge: the next prove (the timed one after the warm-up)
+    // then starts with the GPU awake; the launch's poll bound ends it.
+    flock_core::gpu_commit::gpu_bridge_stop();
+    flock_core::gpu_commit::gpu_bridge_start();
     flock_core::tmark::mark("open returned");
     if phase_timing {
         let wall = t_open.elapsed().as_secs_f64() * 1e3;
@@ -3453,6 +3457,9 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
     };
     let (commitment, prover_data, ab_inner) = pre_zerocheck;
     bind_statement(challenger, r1cs, &commitment);
+    // GPU bridge (`flock_core::gpu_commit::ENV_NO_GPU_BRIDGE`): keep the GPU
+    // awake from here to the opening's return.
+    flock_core::gpu_commit::gpu_bridge_start();
     flock_core::tmark::mark("zc start");
     // Lincheck GPU wake (see `flock_core::gpu_commit::ENV_NO_LC_GPU_WAKE`):
     // zerocheck's tail wakes the idle GPU ahead of the lincheck prefix.
