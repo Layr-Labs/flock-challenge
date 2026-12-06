@@ -3,6 +3,10 @@ use crate::field::F128;
 #[allow(unused_imports)]
 use crate::field::F256Unreduced;
 
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[path = "aarch64_r2_bstatic.rs"]
+mod r2_bstatic;
+
 #[cfg(target_arch = "aarch64")]
 #[derive(Clone, Copy)]
 struct WideNeon {
@@ -4423,16 +4427,23 @@ fn r2_bounded_gather_enabled() -> bool {
 pub(crate) struct R2XbRankedAcc {
     sums: [TriNeon; 8],
     head_ok: bool,
+    static_b_certified: bool,
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 impl R2XbRankedAcc {
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) unsafe fn new() -> Self {
+        unsafe { Self::new_with_static_b(false) }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn new_with_static_b(static_b_certified: bool) -> Self {
         use core::arch::aarch64::vdupq_n_u64;
         let zero = unsafe { vdupq_n_u64(0) };
         let tri_zero = TriNeon { ll: zero, cross: zero, hh: zero };
-        Self { sums: [tri_zero; 8], head_ok: true }
+        Self { sums: [tri_zero; 8], head_ok: true, static_b_certified }
     }
 
     #[target_feature(enable = "aes")]
@@ -4451,6 +4462,29 @@ impl R2XbRankedAcc {
     ) {
         unsafe {
             let bounded = r2_bounded_gather_enabled();
+            if self.static_b_certified
+                && bounded
+                && r2_stream_acc_enabled()
+                && r2_p_opt_enabled()
+                && r2_bstatic::r2_bstatic_enabled()
+            {
+                if table7.is_null() {
+                    r2_bstatic::fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_bstatic_impl::<
+                        false,
+                    >(
+                        table_data, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size,
+                        &mut self.sums, &mut self.head_ok,
+                    );
+                } else {
+                    r2_bstatic::fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_bstatic_impl::<
+                        true,
+                    >(
+                        table7, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size,
+                        &mut self.sums, &mut self.head_ok,
+                    );
+                }
+                return;
+            }
             if table7.is_null() {
                 if !r2_stream_acc_enabled() {
                     fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_impl::<false, 0, false>(
@@ -4977,8 +5011,52 @@ pub(crate) unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb(
     out: *mut F128,
 ) {
     unsafe {
+        fold_round2_compact_chunk_neon_lookahead_8_xb_certified(
+            table_data,
+            table7,
+            a_packed,
+            b_packed,
+            anchors,
+            deltas,
+            eq_lo,
+            rho_prep,
+            lo_size,
+            degen,
+            tail_compact,
+            head_fail,
+            skip_pure,
+            false,
+            out,
+        );
+    }
+}
+
+/// As [`fold_round2_compact_chunk_neon_lookahead_8_xb`], additionally enabling
+/// the producer-certified BLAKE3 static-B ranked specialization when
+/// `static_b_certified` is true.
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[target_feature(enable = "aes")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_certified(
+    table_data: *const u8,
+    table7: *const u8,
+    a_packed: *const u8,
+    b_packed: *const u8,
+    anchors: *mut F128,
+    deltas: *mut u8,
+    eq_lo: *const F128,
+    rho_prep: *const F128,
+    lo_size: usize,
+    degen: bool,
+    tail_compact: bool,
+    head_fail: *const core::sync::atomic::AtomicBool,
+    skip_pure: bool,
+    static_b_certified: bool,
+    out: *mut F128,
+) {
+    unsafe {
         if r2_xb_ranked_eligible(table_data, table7, degen, tail_compact, head_fail, skip_pure) {
-            let mut acc = R2XbRankedAcc::new();
+            let mut acc = R2XbRankedAcc::new_with_static_b(static_b_certified);
             acc.fold_unit(
                 table_data, table7, a_packed, b_packed, anchors, deltas, eq_lo, rho_prep, lo_size,
             );
@@ -15320,6 +15398,139 @@ mod tests {
                 assert_eq!(ai, ac, "packed a outputs, case {case}");
                 assert_eq!(bi, bc, "packed b outputs, case {case}");
             }
+        }
+    }
+
+    /// Producer-certified BLAKE3 static-B ranked round-two walk (`F7=true` and
+    /// `F7=false`) must produce bit-identical `anchors`, `deltas`, `sums[0..8]`,
+    /// and `head_fail` to the rolled ranked walk across all groups `g=0..63`,
+    /// both `row 241 == 0` and `row 241 != 0`, and both `head_ok` states; and
+    /// uncertified random `b_packed` must stay bit-identical via the generic path.
+    #[cfg(target_feature = "sha3")]
+    #[test]
+    fn round2_xb_ranked_bstatic_matches_generic() {
+        const LO_SIZE: usize = 1024; // 8 blocks
+        let mut state = 0x5232_4253_5441_5431;
+        let n_groups = LO_SIZE / 2;
+        let n_blocks = LO_SIZE / 128;
+        let mut eq_lo: Vec<F128> = (0..LO_SIZE)
+            .map(|_| F128::new(splitmix64(&mut state), splitmix64(&mut state)))
+            .collect();
+        let rho = F128::new(splitmix64(&mut state), splitmix64(&mut state));
+        for first in (0..n_groups).step_by(32) {
+            eq_lo[2 * first + 3] = rho * eq_lo[2 * first + 1];
+            for t in 0..2 {
+                for b in 1..16 {
+                    eq_lo[2 * (first + 2 * b + t) + 1] =
+                        eq_lo[2 * (first + t) + 1] * F128::new(1u64 << b, 0);
+                }
+            }
+        }
+        let rho_prep = r2_full_xb_rho_prep(&eq_lo).expect("structured weights");
+        let mut singles: Vec<F128> =
+            (0..64).map(|_| F128::new(splitmix64(&mut state), splitmix64(&mut state))).collect();
+        let xor_63 = singles[..63].iter().fold(F128::ONE, |a, &x| a + x);
+        singles[63] = xor_63;
+        let table = linear_byte_banks(&singles);
+        let t7 = r2_fold7_table(&table).expect("linear banks");
+        let poison = F128::new(0xaaaa_aaaa_aaaa_aaaa, 0x5555_5555_5555_5555);
+
+        for row241_zero in [true, false] {
+            for bad_head in [false, true] {
+                let mut a_packed = vec![0u8; 16 * LO_SIZE];
+                let mut b_packed = vec![0u8; 16 * LO_SIZE];
+                for byte in a_packed.iter_mut().chain(b_packed.iter_mut()) {
+                    *byte = splitmix64(&mut state) as u8;
+                }
+                for blk in 0..n_blocks {
+                    for (r, &mask) in r2_bstatic::BLAKE3_ROW_ONE_MASK.iter().enumerate() {
+                        let off = blk * 2048 + r * 8;
+                        let mut word = u64::from_le_bytes(b_packed[off..off + 8].try_into().unwrap());
+                        word |= mask;
+                        b_packed[off..off + 8].copy_from_slice(&word.to_le_bytes());
+                    }
+                    if row241_zero {
+                        let off = blk * 2048 + 241 * 8;
+                        a_packed[off..off + 8].fill(0);
+                        b_packed[off..off + 8].fill(0);
+                    }
+                    if bad_head && blk == n_blocks - 1 {
+                        // Flip one bit in head group 0 so head_ok becomes false.
+                        b_packed[blk * 2048] &= !1;
+                    }
+                }
+                for pieces in [false, true] {
+                    let run = |certified: bool| {
+                        let mut anchors = vec![poison; n_blocks * HC_ANCHORS_PER_BLOCK];
+                        let mut deltas = vec![0xa5u8; n_blocks * HC_DELTA_BYTES_PER_BLOCK];
+                        let mut out = [poison; 8];
+                        let flag = core::sync::atomic::AtomicBool::new(false);
+                        unsafe {
+                            fold_round2_compact_chunk_neon_lookahead_8_xb_certified(
+                                table.as_ptr().cast::<u8>(),
+                                if pieces { t7.as_ptr().cast::<u8>() } else { core::ptr::null() },
+                                a_packed.as_ptr(),
+                                b_packed.as_ptr(),
+                                anchors.as_mut_ptr(),
+                                deltas.as_mut_ptr(),
+                                eq_lo.as_ptr(),
+                                rho_prep.as_ptr(),
+                                LO_SIZE,
+                                true,
+                                true,
+                                &flag,
+                                true,
+                                certified,
+                                out.as_mut_ptr(),
+                            );
+                        }
+                        (anchors, deltas, out, flag.into_inner())
+                    };
+                    let want = run(false);
+                    let got = run(true);
+                    let ctx = format!("row241_zero={row241_zero} bad_head={bad_head} pieces={pieces}");
+                    assert_eq!(got.0, want.0, "anchors: {ctx}");
+                    assert_eq!(got.1, want.1, "deltas: {ctx}");
+                    assert_eq!(got.2, want.2, "sums: {ctx}");
+                    assert_eq!(got.3, want.3, "head_fail: {ctx}");
+                    assert_eq!(got.3, bad_head, "head_fail expected: {ctx}");
+                }
+            }
+        }
+
+        // Uncertified random b_packed (violates BLAKE3_ROW_ONE_MASK) must fall back cleanly.
+        let mut a_rand = vec![0u8; 16 * LO_SIZE];
+        let mut b_rand = vec![0u8; 16 * LO_SIZE];
+        for byte in a_rand.iter_mut().chain(b_rand.iter_mut()) {
+            *byte = splitmix64(&mut state) as u8;
+        }
+        for pieces in [false, true] {
+            let mut a0 = vec![poison; n_blocks * HC_ANCHORS_PER_BLOCK];
+            let mut d0 = vec![0xa5u8; n_blocks * HC_DELTA_BYTES_PER_BLOCK];
+            let mut o0 = [poison; 8];
+            let f0 = core::sync::atomic::AtomicBool::new(false);
+            let mut a1 = vec![poison; n_blocks * HC_ANCHORS_PER_BLOCK];
+            let mut d1 = vec![0xa5u8; n_blocks * HC_DELTA_BYTES_PER_BLOCK];
+            let mut o1 = [poison; 8];
+            let f1 = core::sync::atomic::AtomicBool::new(false);
+            unsafe {
+                fold_round2_compact_chunk_neon_lookahead_8_xb(
+                    table.as_ptr().cast::<u8>(),
+                    if pieces { t7.as_ptr().cast::<u8>() } else { core::ptr::null() },
+                    a_rand.as_ptr(), b_rand.as_ptr(), a0.as_mut_ptr(), d0.as_mut_ptr(),
+                    eq_lo.as_ptr(), rho_prep.as_ptr(), LO_SIZE, true, true, &f0, true, o0.as_mut_ptr(),
+                );
+                fold_round2_compact_chunk_neon_lookahead_8_xb_certified(
+                    table.as_ptr().cast::<u8>(),
+                    if pieces { t7.as_ptr().cast::<u8>() } else { core::ptr::null() },
+                    a_rand.as_ptr(), b_rand.as_ptr(), a1.as_mut_ptr(), d1.as_mut_ptr(),
+                    eq_lo.as_ptr(), rho_prep.as_ptr(), LO_SIZE, true, true, &f1, true, false, o1.as_mut_ptr(),
+                );
+            }
+            assert_eq!(a0, a1, "uncertified anchors pieces={pieces}");
+            assert_eq!(d0, d1, "uncertified deltas pieces={pieces}");
+            assert_eq!(o0, o1, "uncertified sums pieces={pieces}");
+            assert_eq!(f0.into_inner(), f1.into_inner(), "uncertified head_fail pieces={pieces}");
         }
     }
 }
