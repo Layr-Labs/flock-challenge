@@ -423,5 +423,149 @@ mod r2cs_fast {
                 gpu.pool_pop(pool);
             }
         }
+
+        /// 10-pair Metal `GPUEndTime - GPUStartTime` micro-ABBA for `R2CS_CONST32`
+        /// (1,024 B TG SRAM, 32 KiB `constant uint4*` 8x256 table) vs legacy
+        /// `r2cs_fast2` (29,184 B TG SRAM) at ranked R2-CS geometry (`CHUNKS=128`,
+        /// `LO=16384`, head-compacted layout).
+        #[test]
+        #[ignore]
+        fn r2cs_const32_micro_abba() {
+            const CHUNKS: usize = 128;
+            const LO: usize = 16_384;
+            let gpu = gpu().expect("R2-CS const32 micro-ABBA requires Metal");
+            let mut seed = 0x517c_c1b7_2722_c032u64;
+            let mut next = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            let mut words = |n: usize| -> Vec<u32> { (0..n).map(|_| next() as u32).collect() };
+            let a_in = words(CHUNKS * LO * 4);
+            let mut b_in = words(CHUNKS * LO * 4);
+            // Ranked head-compacted layout: head pairs (pair_idx & 127) < 8 have b == !0.
+            for p in 0..CHUNKS * LO {
+                if (p & 127) < 8 {
+                    b_in[p * 4..p * 4 + 4].fill(!0u32);
+                }
+            }
+            let basis = words(64 * 4);
+            let mut nib = vec![0u32; 256 * 4];
+            for pos in 0..16usize {
+                for n in 0..16usize {
+                    for bit in 0..4usize {
+                        if (n >> bit) & 1 == 1 {
+                            for w in 0..4 {
+                                nib[(pos * 16 + n) * 4 + w] ^= basis[(pos * 4 + bit) * 4 + w];
+                            }
+                        }
+                    }
+                }
+            }
+            let mut tab8 = vec![0u32; 8 * 256 * 4];
+            for b in 0..8usize {
+                for v in 0..256usize {
+                    let lo = v & 15;
+                    let hi = v >> 4;
+                    for w in 0..4 {
+                        tab8[(b * 256 + v) * 4 + w] =
+                            nib[(b * 32 + lo) * 4 + w] ^ nib[(b * 32 + 16 + hi) * 4 + w];
+                    }
+                }
+            }
+            let eq_lo = words(1024 * 4);
+            let eq_hi = words(CHUNKS * 4);
+            let base = zc_r2_msl_source(false).into_owned();
+            let fast2 = source_for(ZC_R2_CS_MSL_SOURCE, None, None);
+            let src_a = format!("{base}{fast2}");
+            let src_b = format!("{base}#define R2CS_CONST32 1\n{fast2}");
+            let lp: [u32; 8] = [1, 2568, 236, 16_448, 1920, 1, 0, 0];
+            let blocks = CHUNKS * LO / 128;
+            let a_bytes = (lp[1] as usize + blocks * lp[2] as usize) * 16;
+            let d_bytes = (lp[3] as usize + blocks * lp[4] as usize) * 16;
+            unsafe {
+                let pool = gpu.pool_push();
+                let upload = |v: &[u32]| -> Id {
+                    let buf = gpu.new_buffer(v.len() * 4).unwrap();
+                    std::ptr::copy_nonoverlapping(v.as_ptr().cast::<u8>(), gpu.buffer_contents(buf), v.len() * 4);
+                    buf
+                };
+                let pso_a = compile_supplemental_pipeline(gpu, &src_a, "zc_r2_products_horner_cs").unwrap();
+                let pso_b = compile_supplemental_pipeline(gpu, &src_b, "zc_r2_products_horner_cs").unwrap();
+                let (tg_a, width, _) = gpu.pipeline_resources(pso_a);
+                let (tg_b, width_b, _) = gpu.pipeline_resources(pso_b);
+                assert_eq!(width, width_b);
+                let a_buf = upload(&a_in);
+                let b_buf = upload(&b_in);
+                let eq_lo_buf = upload(&eq_lo);
+                let eq_hi_buf = upload(&eq_hi);
+                let nib_buf = upload(&nib);
+                let tab8_buf = upload(&tab8);
+                let anchors = gpu.new_buffer(a_bytes).unwrap();
+                let deltas = gpu.new_buffer(d_bytes).unwrap();
+                let parts_a = gpu.new_buffer(CHUNKS * 4 * 8 * 16).unwrap();
+                let parts_b = gpu.new_buffer(CHUNKS * 4 * 8 * 16).unwrap();
+                let flag = gpu.new_buffer(16).unwrap();
+                let params: [u32; 4] = [LO as u32, 16 | if width == 32 { 0x8000_0000 } else { 0 }, 127, 121];
+                let run_once = |pso: Id, tbuf: Id, pbuf: Id| -> f64 {
+                    gpu.buffer_contents(flag).cast::<u32>().write_volatile(0);
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    gpu.set_pipeline(enc, pso);
+                    for (index, buffer) in [a_buf, b_buf, eq_lo_buf, eq_hi_buf, tbuf, pbuf].iter().enumerate() {
+                        gpu.set_buffer(enc, *buffer, 0, index);
+                    }
+                    gpu.set_bytes(enc, core::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 16), 6);
+                    gpu.set_buffer(enc, anchors, 0, 7);
+                    gpu.set_buffer(enc, deltas, 0, 8);
+                    gpu.set_bytes(enc, core::slice::from_raw_parts(lp.as_ptr().cast::<u8>(), 32), 9);
+                    gpu.set_buffer(enc, flag, 0, 10);
+                    gpu.dispatch(enc, (CHUNKS * 4) as u64, 256);
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb).unwrap();
+                    let (s, e) = cb_gpu_interval(gpu, cb);
+                    (e - s) * 1e3
+                };
+                for _ in 0..4 {
+                    let _ = run_once(pso_a, nib_buf, parts_a);
+                    let _ = run_once(pso_b, tab8_buf, parts_b);
+                }
+                assert_eq!(
+                    core::slice::from_raw_parts(gpu.buffer_contents(parts_a), CHUNKS * 4 * 8 * 16),
+                    core::slice::from_raw_parts(gpu.buffer_contents(parts_b), CHUNKS * 4 * 8 * 16),
+                    "R2CS_CONST32 micro-ABBA partials mismatch"
+                );
+                let mut ta = Vec::with_capacity(10);
+                let mut tb = Vec::with_capacity(10);
+                let mut ratios = Vec::with_capacity(10);
+                for p in 0..10usize {
+                    let (a, b) = if p % 2 == 0 {
+                        let a = run_once(pso_a, nib_buf, parts_a);
+                        let b = run_once(pso_b, tab8_buf, parts_b);
+                        (a, b)
+                    } else {
+                        let b = run_once(pso_b, tab8_buf, parts_b);
+                        let a = run_once(pso_a, nib_buf, parts_a);
+                        (a, b)
+                    };
+                    ta.push(a);
+                    tb.push(b);
+                    ratios.push((b - a) / a * 100.0);
+                }
+                let mut sa = ta.clone(); sa.sort_by(|x, y| x.total_cmp(y));
+                let mut sb = tb.clone(); sb.sort_by(|x, y| x.total_cmp(y));
+                let mut sr = ratios.clone(); sr.sort_by(|x, y| x.total_cmp(y));
+                let med = |v: &[f64]| 0.5 * (v[v.len() / 2 - 1] + v[v.len() / 2]);
+                eprintln!(
+                    "R2CS_CONST32 micro-ABBA (10 pairs, CHUNKS={CHUNKS}, tg_A={tg_a}B -> tg_B={tg_b}B): A_med={:.3} ms (min {:.3}), B_med={:.3} ms (min {:.3}), paired_delta_med={:+.2}%",
+                    med(&sa), sa[0], med(&sb), sb[0], med(&sr)
+                );
+                for buf in [a_buf, b_buf, eq_lo_buf, eq_hi_buf, nib_buf, tab8_buf, anchors, deltas, parts_a, parts_b, flag, pso_a, pso_b] {
+                    gpu.release(buf);
+                }
+                gpu.pool_pop(pool);
+            }
+        }
     }
 }

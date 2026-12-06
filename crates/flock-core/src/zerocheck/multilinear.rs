@@ -4310,6 +4310,25 @@ fn fold2_compact_and_round45_into_packed_b(
             crate::field::f128_slice::scale_slice_into(&mut *partials_base.ptr().add(x_hi), &outv, eq_h);
         }
     };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3"))]
+    let k_steal = gpu_job.as_ref().and_then(|j| j.steal());
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3"))]
+    if let Some(ref steal) = k_steal {
+        crate::epool::run_hetero_chunks_then(
+            hi_size - cpu_base,
+            &|i| chunk_body(cpu_base + i),
+            &|| {
+                while let Some(base) = steal.claim_quad() {
+                    for c in base..base + 4 {
+                        chunk_body(c);
+                    }
+                }
+            },
+        );
+    } else {
+        crate::epool::run_hetero_chunks(hi_size - cpu_base, |i| chunk_body(cpu_base + i));
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3")))]
     crate::epool::run_hetero_chunks(hi_size - cpu_base, |i| chunk_body(cpu_base + i));
 
     // Join the GPU prefix (it was submitted first and is normally done).
@@ -4319,6 +4338,7 @@ fn fold2_compact_and_round45_into_packed_b(
     if let Some(job) = gpu_job {
         let calibration = job.calibration();
         let chunks = job.chunks();
+        let gpu_done = k_steal.as_ref().map_or(chunks, |s| s.taken().0);
         match crate::gpu_commit::zc_k_wait(job, hi_size) {
             crate::gpu_commit::ZcKResult::Prefix { parts, a, b, len_a, len_b, b_ones } => {
                 if !b_ones {
@@ -4349,14 +4369,17 @@ fn fold2_compact_and_round45_into_packed_b(
                         }
                     }
                 } else {
-                    partials[..chunks].copy_from_slice(&parts);
-                    gpu_prefix = Some(KGpuPrefix { a, b, len_a, len_b });
+                    let done = parts.len();
+                    partials[..done].copy_from_slice(&parts);
+                    if done > 0 {
+                        gpu_prefix = Some(KGpuPrefix { a, b, len_a, len_b });
+                    }
                 }
             }
             crate::gpu_commit::ZcKResult::Failed => {
-                // The GPU failed after admission: the CPU folds the prefix
-                // chunks with the same kernel (the arm is now disabled).
-                crate::epool::run_hetero_chunks(cpu_base, &chunk_body);
+                // The GPU failed after admission: the CPU folds the un-stolen
+                // prefix chunks with the same kernel (the arm is now disabled).
+                crate::epool::run_hetero_chunks(gpu_done, &chunk_body);
             }
         }
     }

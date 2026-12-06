@@ -26,7 +26,7 @@
 use super::*;
 use crate::gpu_commit::zc_t56::{self, BANKS, CONSTS, CONSTS_B32, IN_A, IN_B, OUT, SLOTS};
 
-pub(super) const ZC_T56_MSL_SOURCE: &str = r#"
+const ZC_T56_MSL_SOURCE: &str = r#"
 #pragma METAL internals : enable
 #include <metal_stdlib>
 using namespace metal;
@@ -116,6 +116,17 @@ static inline uint4 gf_shl32(uint4 a) {
 }
 
 #ifdef T56_CONST32
+static inline uint4 mul_rho32_c(uint4 x, constant uint4* tab) {
+    uchar4 b3 = as_type<uchar4>(x.w);
+    uint4 a = tab[b3.x] ^ tab[256u + b3.y] ^ tab[512u + b3.z] ^ tab[768u + b3.w];
+    uchar4 b2 = as_type<uchar4>(x.z);
+    a = gf_shl32(a) ^ tab[b2.x] ^ tab[256u + b2.y] ^ tab[512u + b2.z] ^ tab[768u + b2.w];
+    uchar4 b1 = as_type<uchar4>(x.y);
+    a = gf_shl32(a) ^ tab[b1.x] ^ tab[256u + b1.y] ^ tab[512u + b1.z] ^ tab[768u + b1.w];
+    uchar4 b0 = as_type<uchar4>(x.x);
+    a = gf_shl32(a) ^ tab[b0.x] ^ tab[256u + b0.y] ^ tab[512u + b0.z] ^ tab[768u + b0.w];
+    return a;
+}
 #ifdef T56_TG8K
 static inline uint4 mul_rho16b_c(uint4 x, constant uint4* tab) {
     uchar4 b3 = as_type<uchar4>(x.w);
@@ -133,17 +144,6 @@ static inline uint4 mul_rho16b_c(uint4 x, constant uint4* tab) {
     return a;
 }
 #endif
-static inline uint4 mul_rho32_c(uint4 x, constant uint4* tab) {
-    uchar4 b3 = as_type<uchar4>(x.w);
-    uint4 a = tab[b3.x] ^ tab[256u + b3.y] ^ tab[512u + b3.z] ^ tab[768u + b3.w];
-    uchar4 b2 = as_type<uchar4>(x.z);
-    a = gf_shl32(a) ^ tab[b2.x] ^ tab[256u + b2.y] ^ tab[512u + b2.z] ^ tab[768u + b2.w];
-    uchar4 b1 = as_type<uchar4>(x.y);
-    a = gf_shl32(a) ^ tab[b1.x] ^ tab[256u + b1.y] ^ tab[512u + b1.z] ^ tab[768u + b1.w];
-    uchar4 b0 = as_type<uchar4>(x.x);
-    a = gf_shl32(a) ^ tab[b0.x] ^ tab[256u + b0.y] ^ tab[512u + b0.z] ^ tab[768u + b0.w];
-    return a;
-}
 #endif
 
 // Multiply by rho_a via 4 byte tables (word-32 Horner, 16 SRAM loads vs 32).
@@ -232,12 +232,10 @@ kernel void zc_t56_fold(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if ((tg >> 2) >= uint(red[0].x)) { return; }
 #ifdef T56_TG8K
-    // Stage rho_a byte-16 (8,192 B) into aliased red[256] (0 B extra TG SRAM,
-    // 4 TGs/core); rho_b uses 8 KiB byte-16 in L1 constant cache.
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    threadgroup uint4* tab = reinterpret_cast<threadgroup uint4*>(red);
-    tab[lid] = consts[lid];
-    tab[256u + lid] = consts[256u + lid];
+    threadgroup uint4* tab_a = reinterpret_cast<threadgroup uint4*>(red);
+    tab_a[lid] = consts[lid];
+    tab_a[256u + lid] = consts[256u + lid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 #endif
 #elif defined(T56_TAB_16K)
@@ -328,22 +326,20 @@ kernel void zc_t56_fold(
             b0 = bi[q]; b1 = bi[q + 1u]; b2 = bi[q + 2u];
             if (hsel != 0u && l == 6u) { b3 = one; } else { b3 = bi[q + 3u]; }
         }
-#ifdef T56_CONST32
 #ifdef T56_TG8K
-        const uint4 fa0 = a0 ^ mul_rho16b(a0 ^ a1, tab);
-        const uint4 fa1 = a2 ^ mul_rho16b(a2 ^ a3, tab);
+        const uint4 fa0 = a0 ^ mul_rho16b(a0 ^ a1, tab_a);
+        const uint4 fa1 = a2 ^ mul_rho16b(a2 ^ a3, tab_a);
         const uint4 fa = fa0 ^ mul_rho16b_c(fa0 ^ fa1, consts + 1024u);
-        const uint4 fb0 = b0 ^ mul_rho16b(b0 ^ b1, tab);
-        const uint4 fb1 = b2 ^ mul_rho16b(b2 ^ b3, tab);
+        const uint4 fb0 = b0 ^ mul_rho16b(b0 ^ b1, tab_a);
+        const uint4 fb1 = b2 ^ mul_rho16b(b2 ^ b3, tab_a);
         const uint4 fb = fb0 ^ mul_rho16b_c(fb0 ^ fb1, consts + 1024u);
-#else
+#elif defined(T56_CONST32)
         const uint4 fa0 = a0 ^ mul_rho32_c(a0 ^ a1, consts);
         const uint4 fa1 = a2 ^ mul_rho32_c(a2 ^ a3, consts);
         const uint4 fa = fa0 ^ mul_rho32_c(fa0 ^ fa1, consts + 1024u);
         const uint4 fb0 = b0 ^ mul_rho32_c(b0 ^ b1, consts);
         const uint4 fb1 = b2 ^ mul_rho32_c(b2 ^ b3, consts);
         const uint4 fb = fb0 ^ mul_rho32_c(fb0 ^ fb1, consts + 1024u);
-#endif
 #elif defined(T56_TAB_16K)
         const uint4 fa0 = a0 ^ mul_rho16b(a0 ^ a1, tab);
         const uint4 fa1 = a2 ^ mul_rho16b(a2 ^ a3, tab);
@@ -416,12 +412,13 @@ unsafe fn zc_t56_build_pso(gpu: &Gpu) -> Result<Id, String> {
     unsafe {
         let pool = gpu.pool_push();
         let use_const32 = !super::super::env_is_one("FLOCK_NO_T56_CONST32");
-        let use_tg8k = use_const32 && super::super::zc_tg8k_enabled();
         let built = (|| -> Result<Id, String> {
-            let msl = if use_tg8k {
-                std::borrow::Cow::Owned(format!("#define T56_CONST32 1\n#define T56_TG8K 1\n{ZC_T56_MSL_SOURCE}"))
-            } else if use_const32 {
-                std::borrow::Cow::Owned(format!("#define T56_CONST32 1\n{ZC_T56_MSL_SOURCE}"))
+            let msl = if use_const32 {
+                if !super::super::env_is_one("FLOCK_NO_T56_TG8K") {
+                    std::borrow::Cow::Owned(format!("#define T56_CONST32 1\n#define T56_TG8K 1\n{ZC_T56_MSL_SOURCE}"))
+                } else {
+                    std::borrow::Cow::Owned(format!("#define T56_CONST32 1\n{ZC_T56_MSL_SOURCE}"))
+                }
             } else if !super::super::env_is_one("FLOCK_NO_T56_16K") {
                 std::borrow::Cow::Owned(format!("#define T56_TAB_16K 1\n{ZC_T56_MSL_SOURCE}"))
             } else {
@@ -1039,5 +1036,90 @@ pub(super) fn zc_t56_out_bufs() -> Option<(Id, Id, *const F128, *const F128, usi
             gpu.buffer_contents(st.out_b).cast::<F128>().cast_const(),
             st.cap,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tg8k_tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn t56_tg8k_micro_abba() {
+        let gpu = super::super::gpu().expect("gpu");
+        let chunks = 192usize;
+        let in_a_f = chunks * 31232;
+        let in_b_f = chunks * 28672;
+        let out_f = chunks * 8192;
+        let banks_u = chunks * 4 * 32;
+        unsafe {
+            let pool = gpu.pool_push();
+            let src_old = format!("#define T56_CONST32 1\n{ZC_T56_MSL_SOURCE}");
+            let src_new = format!("#define T56_CONST32 1\n#define T56_TG8K 1\n{ZC_T56_MSL_SOURCE}");
+            let pso_old = super::super::compile_supplemental_pipeline(gpu, &src_old, "zc_t56_fold").unwrap();
+            let pso_new = super::super::compile_supplemental_pipeline(gpu, &src_new, "zc_t56_fold").unwrap();
+            eprintln!("[t56-tg8k] resources old={:?} new={:?}", gpu.pipeline_resources(pso_old), gpu.pipeline_resources(pso_new));
+
+            let ka = gpu.new_buffer(in_a_f * 16).unwrap();
+            let kb = gpu.new_buffer(in_b_f * 16).unwrap();
+            let oa = gpu.new_buffer(out_f * 16).unwrap();
+            let ob = gpu.new_buffer(out_f * 16).unwrap();
+            let cb_const = gpu.new_buffer(CONSTS_B32 * 16).unwrap();
+            let banks = gpu.new_buffer(banks_u * 32).unwrap();
+            let cut = gpu.new_buffer(16).unwrap();
+            std::ptr::write_bytes(gpu.buffer_contents(ka), 0x5A, in_a_f * 16);
+            std::ptr::write_bytes(gpu.buffer_contents(kb), 0xA5, in_b_f * 16);
+            gpu.buffer_contents(cut).cast::<u32>().write_volatile(u32::MAX);
+            let consts = std::slice::from_raw_parts_mut(gpu.buffer_contents(cb_const).cast::<F128>(), CONSTS_B32);
+            let eq_lo: Vec<F128> = (0..4096).map(|i| F128 { lo: (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, hi: (i as u64) ^ 0xA5A5 }).collect();
+            zc_t56::consts_b32_into(consts, F128 { lo: 0x1234_5678_9ABC_DEF1, hi: 0x0FED_CBA9_8765_4321 }, F128 { lo: 0xFEDC_BA98_7654_3211, hi: 0x1357_9BDF_2468_ACE1 }, &eq_lo);
+
+            let run = |pso: Id| -> f64 {
+                let cb = gpu.command_buffer().unwrap();
+                let enc = gpu.compute_encoder(cb).unwrap();
+                gpu.set_pipeline(enc, pso);
+                gpu.set_buffer(enc, ka, 0, 0);
+                gpu.set_buffer(enc, kb, 0, 1);
+                gpu.set_buffer(enc, oa, 0, 2);
+                gpu.set_buffer(enc, ob, 0, 3);
+                gpu.set_buffer(enc, cb_const, 0, 4);
+                gpu.set_buffer(enc, banks, 0, 5);
+                let params = [0u32; 4];
+                gpu.set_bytes(enc, core::slice::from_raw_parts(params.as_ptr().cast::<u8>(), 16), 6);
+                gpu.set_buffer(enc, cut, 0, 7);
+                gpu.dispatch(enc, (4 * chunks) as u64, 256);
+                gpu.end_encoding(enc);
+                gpu.commit_and_wait(cb).unwrap();
+                let (s, e) = super::super::cb_gpu_interval(gpu, cb);
+                (e - s) * 1e3
+            };
+            let _ = run(pso_old);
+            let ref_oa = std::slice::from_raw_parts(gpu.buffer_contents(oa), out_f * 16).to_vec();
+            let ref_bk = std::slice::from_raw_parts(gpu.buffer_contents(banks), banks_u * 32).to_vec();
+            let _ = run(pso_new);
+            let new_oa = std::slice::from_raw_parts(gpu.buffer_contents(oa), out_f * 16).to_vec();
+            let new_bk = std::slice::from_raw_parts(gpu.buffer_contents(banks), banks_u * 32).to_vec();
+            assert_eq!(ref_oa, new_oa, "T56_TG8K out_a mismatch!");
+            assert_eq!(ref_bk, new_bk, "T56_TG8K banks mismatch!");
+
+            for _ in 0..3 { let _ = run(pso_old); let _ = run(pso_new); }
+            let mut va = Vec::new();
+            let mut vb = Vec::new();
+            let mut diffs = Vec::new();
+            for p in 0..10 {
+                let (a, b) = if p % 2 == 0 { (run(pso_old), run(pso_new)) } else { let b = run(pso_new); let a = run(pso_old); (a, b) };
+                va.push(a); vb.push(b); diffs.push(b - a);
+                eprintln!("[t56-tg8k] p={p:02} const32={a:.3}ms tg8k={b:.3}ms delta={:+.3}ms ({:+.2}%)", b - a, 100.0*(b - a)/a);
+            }
+            let med = |v: &[f64]| { let mut s = v.to_vec(); s.sort_by(f64::total_cmp); (0.5*(s[4]+s[5]), s[0]) };
+            let (am, a0) = med(&va);
+            let (bm, b0) = med(&vb);
+            let (dm, _) = med(&diffs);
+            let wins = diffs.iter().filter(|&&d| d < 0.0).count();
+            eprintln!("[t56-tg8k] SUMMARY (192ch): CONST32={am:.3}ms(min {a0:.3}) | TG8K={bm:.3}ms(min {b0:.3}) | paired={dm:+.3}ms ({:+.2}%) wins={wins}/10", 100.0*dm/am);
+            for p in [pso_old, pso_new] { gpu.release(p); }
+            for b in [ka, kb, oa, ob, cb_const, banks, cut] { gpu.release(b); }
+            gpu.pool_pop(pool);
+        }
     }
 }

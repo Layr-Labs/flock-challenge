@@ -271,6 +271,10 @@ impl DeferredAb<'_> {
         self.n_quads
     }
 
+    pub(crate) fn spec_init(&self) -> Option<u64> {
+        self.spec_init
+    }
+
     /// Write the a and b rows of quad `q` (compressions `4q..4q+4`) into
     #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
     pub(crate) fn fill_quad(
@@ -5727,11 +5731,22 @@ pub(crate) mod witgen_simd {
         };
 
         let n_groups = n_total / 8;
+        let gpu_witgen_z_done = defer_ab
+            && n_total == (1 << 18)
+            && spec_init.is_some()
+            && flock_core::gpu_commit::gpu_witgen_z_enabled()
+            && stream
+                .as_mut()
+                .is_some_and(|s| s.submit_gpu_witgen_z_seeded(spec_init.unwrap()));
         // W-H1 engagement evidence (mirrors the generic driver): helper-pool
         // slab claims across the whole witness drain.
-        let claimed_before = super::super::common::witgen_hetero_trace()
+        let claimed_before = (!gpu_witgen_z_done && super::super::common::witgen_hetero_trace())
             .then(flock_core::epool::helper_chunks_claimed);
-        if let Some(stream) = &mut stream {
+        if gpu_witgen_z_done {
+            // GPU synthesizes all 2^18 seeded blocks into `z` interleaved in
+            // SLC-sized bands with Pass 0, freeing all CPU cores to start `Ab`
+            // immediately.
+        } else if let Some(stream) = &mut stream {
             const SEGMENTS: usize = 8;
             let groups_per_segment = n_groups / SEGMENTS;
             debug_assert_eq!(groups_per_segment, 4096);
@@ -6920,6 +6935,9 @@ impl Blake3Setup {
                         Some(flock_core::zerocheck::univariate_skip_optimized::Round1AbProducer {
                             unit_bytes: DeferredAb::UNIT_BYTES,
                             produce: &ab_produce,
+                            spec_init: deferred.spec_init(),
+                            r2_published_units: r2_published_quads,
+                            gpu_stripe: None,
                         })
                     }
                     Some(deferred) => {
@@ -6982,6 +7000,9 @@ impl Blake3Setup {
                                         flock_core::zerocheck::univariate_skip_optimized::Round1AbProducer {
                                             unit_bytes: DeferredAb::UNIT_BYTES,
                                             produce: &r2_rebuild_only_produce,
+                                            spec_init: None,
+                                            r2_published_units: 0,
+                                            gpu_stripe: None,
                                         },
                                     )
                                 }
@@ -8695,6 +8716,91 @@ mod tests {
     /// regenerated in place and by value (`FLOCK_NO_AB_SEED_INPUT_REUSE`):
     /// same a, b and scratch bytes for every quad, both a/b kernel input
     /// forms, without scratch, cold and primed scratch, several inits.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn ab_gpu_tail_matches_cpu_deferred_ab() {
+        use flock_core::field::gf2_8::F8;
+        use flock_core::ntt::InvNttTableByteSingleGf8;
+        fn gf8_reduce(x: u16) -> u8 {
+            let h = (x >> 8) as u32;
+            let r = (x & 0xff) as u32 ^ h ^ (h << 1) ^ (h << 3) ^ (h << 4);
+            let h2 = r >> 8;
+            ((r & 0xff) ^ h2 ^ (h2 << 1) ^ (h2 << 3) ^ (h2 << 4)) as u8
+        }
+
+        const U32S: usize = 4 * (K / 32);
+        let n_blks = 64usize;
+        let blocks: Vec<Compression> = vec![([0; 8], [0; 16], 0, 0, 0); n_blks];
+        let n_quads = n_blks / 4;
+        let init: u64 = 0x0123_4567_89ab_cdef;
+
+        // 1. CPU reference A, B via real DeferredAb
+        let mut a_u32 = vec![0u32; n_quads * U32S];
+        let mut b_u32 = vec![0u32; n_quads * U32S];
+        let handle = super::DeferredAb {
+            blocks: &blocks,
+            spec_init: Some(init),
+            gen_ilp: true,
+            a: a_u32.as_mut_ptr(),
+            b: b_u32.as_mut_ptr(),
+            n_quads,
+            primed_scratch: true,
+            copy_drain: true,
+            input_mem: true,
+            seed_in_place: true,
+            rebuild_only: false,
+            fast_seeded: true,
+            fast_mem_wide: true,
+            ab_lin_fold: true,
+        };
+        for q in 0..n_quads {
+            handle.fill_quad(q, std::ptr::null_mut(), std::ptr::null_mut(), false);
+        }
+        let a_bytes = unsafe {
+            std::slice::from_raw_parts(a_u32.as_ptr().cast::<u8>(), n_blks * 2048)
+        };
+        let b_bytes = unsafe {
+            std::slice::from_raw_parts(b_u32.as_ptr().cast::<u8>(), n_blks * 2048)
+        };
+
+        // 2. GPU Post-Cb3 Ab tail into page-aligned buffer
+        let len = n_blks * 2048; // 131,072 B (exact multiple of 16,384 B)
+        let layout = std::alloc::Layout::from_size_align(len, 16384).unwrap();
+        let out_ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!out_ptr.is_null());
+        let ok = unsafe {
+            flock_core::gpu_commit::run_ab_tail_on_gpu_for_parity(out_ptr, len, init, 0, n_blks)
+        };
+        assert!(ok, "GPU ab_tail failed");
+        let got_out = unsafe { std::slice::from_raw_parts(out_ptr, len) };
+
+        // 3. Bit-exact comparison across all 28 materialized rows per block
+        let inv_table = InvNttTableByteSingleGf8::cached_standard_k6();
+        let mut a_col = [F8::ZERO; 64];
+        let mut b_col = [F8::ZERO; 64];
+        for blk in 0..n_blks {
+            for row in 2..=29usize {
+                let k0 = if row == 2 { 2 } else { 0 };
+                let k1 = if row == 29 { 4 } else { 8 };
+                let mut acc = [0u16; 64];
+                let row_base = blk * 2048 + row * 64;
+                for k in k0..k1 {
+                    inv_table.apply_scalar(&a_bytes[row_base + k * 8..row_base + k * 8 + 8], &mut a_col);
+                    inv_table.apply_scalar(&b_bytes[row_base + k * 8..row_base + k * 8 + 8], &mut b_col);
+                    for lane in 0..64 {
+                        acc[lane] ^= ((a_col[lane] * b_col[lane]).0 as u16) << k;
+                    }
+                }
+                for lane in 0..64 {
+                    let want = gf8_reduce(acc[lane]);
+                    let got = got_out[row_base + lane];
+                    assert_eq!(got, want, "GPU vs CPU DeferredAb mismatch blk={blk} row={row} lane={lane}");
+                }
+            }
+        }
+        unsafe { std::alloc::dealloc(out_ptr, layout) };
+    }
+
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn deferred_ab_fill_quad_seed_in_place_is_byte_neutral() {
