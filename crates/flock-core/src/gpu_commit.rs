@@ -3376,16 +3376,12 @@ pub(crate) fn gpu_hybrid_final_leaf_enabled() -> bool {
     true
 }
 
-/// Opt-in gate for no-store fused final NTT + lazy CPU 4-layer L0 tile open:
-/// default OFF (uses storing `ntt_final_t3_leaf` and materialized L0 codeword,
-/// zero cross-TG `slot_pool` atomics risk). Set `FLOCK_L0_LAZY_OPEN=1` (and
-/// leave `FLOCK_NO_L0_LAZY_OPEN` unset) to opt in. Read once per process.
+/// Kill switch for no-store fused final NTT + lazy CPU 4-layer L0 tile open:
+/// `FLOCK_NO_L0_LAZY_OPEN` (any value) keeps the storing `ntt_final_t3_leaf`
+/// kernel and materialized L0 codeword. Read once per process.
 pub(crate) fn l0_lazy_open_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_L0_LAZY_OPEN").as_deref() == Some(std::ffi::OsStr::new("1"))
-            && std::env::var_os("FLOCK_NO_L0_LAZY_OPEN").is_none()
-    })
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_L0_LAZY_OPEN").is_none())
 }
 
 #[cfg(test)]
@@ -10452,8 +10448,8 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
         base
     }
 
-    const FINAL_LEAF_SLOT_WORDS: usize = 8;
-    const FINAL_LEAF_SLOTS: usize = FINAL_LEAF_SLOT_WORDS * 32; // 256 slots (> 4 TGs/core * 40 cores)
+    const FINAL_LEAF_SLOT_WORDS: usize = 20;
+    const FINAL_LEAF_SLOTS: usize = FINAL_LEAF_SLOT_WORDS * 32; // 640 slots (>= 16 TGs/core * 40 cores M3 Max ceiling)
     const FINAL_LEAF_SLOT_BYTES: usize = 64 * 1024; // 64 KiB (4 tiles * 16 rows * 64 lanes * 16 B)
 
     /// Minimal standalone MSL source for `ntt_final_t3_leaf_nostore` and
@@ -10461,7 +10457,9 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
     /// `ntt_final_t3` stripped so runtime compile covers only the nostore
     /// kernel while preserving all byte-table, sibling-table, and dead-lane
     /// splices, exact 8 KiB TG SRAM (`tabB[0]` broadcasts `my_slot`), and zero
-    /// DRAM codeword writeback.
+    /// DRAM codeword writeback. Uses Metal 3.2 `coherent(device)` on
+    /// `slot_pool` plus `thread_scope_device` `seq_cst` fences on slot acquire
+    /// and release so cross-core L1D caches never race when recycling a slot.
     pub(crate) fn final_leaf_nostore_msl_source() -> Option<String> {
         let full = final_leaf_pipeline_msl_source();
         let k_start = full.find("kernel void ntt_final_t3(")?;
@@ -10469,7 +10467,7 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
         if k_start >= b3_start {
             return None;
         }
-        let mut trimmed = String::with_capacity(full.len() - (b3_start - k_start) + 1024);
+        let mut trimmed = String::with_capacity(full.len() - (b3_start - k_start) + 1536);
         trimmed.push_str(&full[..k_start]);
         trimmed.push_str(&full[b3_start..]);
         splice_exact(
@@ -10477,11 +10475,11 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
             &[
                 (
                     "[[max_total_threads_per_threadgroup(64)]]\nkernel void ntt_final_t3_leaf(device uint4* data                [[buffer(0)]],\n                              device const uint4* twiddles      [[buffer(1)]],\n                              constant NttParams& P             [[buffer(2)]],\n                              device uint* leaves               [[buffer(3)]],\n                              device uint* parents1             [[buffer(4)]],\n                              device uint* parents2             [[buffer(5)]],\n                              device uint* parents3             [[buffer(6)]],\n                              uint tgid [[threadgroup_position_in_grid]],\n                              uint lid  [[thread_index_in_threadgroup]])",
-                    "kernel void reset_slot_mask(device uint* slot_mask [[buffer(0)]],\n                            uint lid [[thread_index_in_threadgroup]])\n{\n    if (lid < 8u) { slot_mask[lid] = 0u; }\n}\n\n[[max_total_threads_per_threadgroup(64)]]\nkernel void ntt_final_t3_leaf_nostore(device const uint4* data          [[buffer(0)]],\n                                      device const uint4* twiddles      [[buffer(1)]],\n                                      constant NttParams& P             [[buffer(2)]],\n                                      device uint* leaves               [[buffer(3)]],\n                                      device uint* parents1             [[buffer(4)]],\n                                      device uint* parents2             [[buffer(5)]],\n                                      device uint* parents3             [[buffer(6)]],\n                                      device uint4* slot_pool           [[buffer(7)]],\n                                      device atomic_uint* slot_mask     [[buffer(8)]],\n                                      uint tgid [[threadgroup_position_in_grid]],\n                                      uint lid  [[thread_index_in_threadgroup]])",
+                    "#if __METAL_VERSION__ < 320\n#error \"ntt_final_t3_leaf_nostore requires Metal 3.2 coherent(device)\"\n#endif\n\nkernel void reset_slot_mask(device uint* slot_mask [[buffer(0)]],\n                            uint lid [[thread_index_in_threadgroup]])\n{\n    if (lid < 20u) { slot_mask[lid] = 0u; }\n}\n\n[[max_total_threads_per_threadgroup(64)]]\nkernel void ntt_final_t3_leaf_nostore(device const uint4* data                   [[buffer(0)]],\n                                      device const uint4* twiddles               [[buffer(1)]],\n                                      constant NttParams& P                      [[buffer(2)]],\n                                      device uint* leaves                        [[buffer(3)]],\n                                      device uint* parents1                      [[buffer(4)]],\n                                      device uint* parents2                      [[buffer(5)]],\n                                      device uint* parents3                      [[buffer(6)]],\n                                      coherent(device) device uint4* slot_pool   [[buffer(7)]],\n                                      device atomic_uint* slot_mask              [[buffer(8)]],\n                                      uint tgid [[threadgroup_position_in_grid]],\n                                      uint lid  [[thread_index_in_threadgroup]])",
                 ),
                 (
                     "    const uint lane = lid & 63u;\n\n    for (uint tt = 0; tt < LEAF_TILES; tt++) {",
-                    "    const uint lane = lid & 63u;\n    if (lid == 0u) {\n        uint acquired = 0u;\n        bool got = false;\n        while (!got) {\n            for (uint w = 0u; w < 8u; w++) {\n                uint cur = atomic_load_explicit(&slot_mask[w], memory_order_relaxed);\n                while (cur != 0xFFFFFFFFu) {\n                    const uint bit = ctz(~cur);\n                    const uint mbit = 1u << bit;\n                    const uint prev = atomic_fetch_or_explicit(&slot_mask[w], mbit, memory_order_relaxed);\n                    if ((prev & mbit) == 0u) {\n                        acquired = (w << 5) | bit;\n                        got = true;\n                        break;\n                    }\n                    cur = prev | mbit;\n                }\n                if (got) { break; }\n            }\n        }\n        ((threadgroup uint*)tabB)[0] = acquired;\n    }\n    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n    const uint my_slot = ((threadgroup uint*)tabB)[0];\n    device uint4* slot_base = slot_pool + ulong(my_slot) * (16ul * LEAF_TILES * 64ul);\n\n    for (uint tt = 0; tt < LEAF_TILES; tt++) {",
+                    "    const uint lane = lid & 63u;\n    if (lid == 0u) {\n        uint acquired = 0u;\n        bool got = false;\n        while (!got) {\n            for (uint w = 0u; w < 20u; w++) {\n                uint cur = atomic_load_explicit(&slot_mask[w], memory_order_relaxed);\n                while (cur != 0xFFFFFFFFu) {\n                    const uint bit = ctz(~cur);\n                    const uint mbit = 1u << bit;\n                    const uint prev = atomic_fetch_or_explicit(&slot_mask[w], mbit, memory_order_relaxed);\n                    if ((prev & mbit) == 0u) {\n                        acquired = (w << 5) | bit;\n                        got = true;\n                        break;\n                    }\n                    cur = prev | mbit;\n                }\n                if (got) { break; }\n            }\n        }\n        ((threadgroup uint*)tabB)[0] = acquired;\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);\n    const uint my_slot = ((threadgroup uint*)tabB)[0];\n    coherent(device) device uint4* slot_base = slot_pool + ulong(my_slot) * (16ul * LEAF_TILES * 64ul);\n\n    for (uint tt = 0; tt < LEAF_TILES; tt++) {",
                 ),
                 (
                     "        for (uint e = 0; e < NF; e++) {\n            data[((pos_base + (e << P.s)) << 6) + lane] = elems[e];\n        }",
@@ -10489,11 +10487,11 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
                 ),
                 (
                     "        device const uint4* leaf4 = data + id * 64u;",
-                    "        device const uint4* leaf4 = slot_base + (n << 6);",
+                    "        coherent(device) device const uint4* leaf4 = slot_base + (n << 6);",
                 ),
                 (
                     "    LEAF_PARENT_LEVEL(level0, level1, parents1, NL / 2u)",
-                    "    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n    if (lid == 0u) {\n        atomic_fetch_and_explicit(&slot_mask[my_slot >> 5], ~(1u << (my_slot & 31u)), memory_order_relaxed);\n    }\n    LEAF_PARENT_LEVEL(level0, level1, parents1, NL / 2u)",
+                    "    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);\n    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n    if (lid == 0u) {\n        atomic_fetch_and_explicit(&slot_mask[my_slot >> 5], ~(1u << (my_slot & 31u)), memory_order_relaxed);\n    }\n    LEAF_PARENT_LEVEL(level0, level1, parents1, NL / 2u)",
                 ),
             ],
         )
