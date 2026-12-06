@@ -1288,15 +1288,43 @@ fn fill_parked_file(
 /// plain byte slice, or the zero-copy gather list).
 fn publish_through_preopened(
     proof_path: &Path,
-    mut preopened: PreopenedPublish,
+    preopened: PreopenedPublish,
     bytes: PublishBytes<'_>,
+) -> io::Result<()> {
+    publish_preopened_with(proof_path, preopened, |file, map| fill_parked_file(file, map, &bytes))
+}
+
+/// Encode into the shared mapping, then commit the exact file length.
+fn fill_mapped_encoding(
+    file: &std::fs::File,
+    map: &mut Option<PublishMap>,
+    encode: impl FnOnce(&mut [u8], &mut Vec<u8>) -> usize,
+) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mapping = map.as_mut().expect("mapped encoder needs a mapped file");
+    // SAFETY: this owner has exclusive access to the live mapping.
+    let head = unsafe { std::slice::from_raw_parts_mut(mapping.ptr, mapping.len) };
+    mapping.tail.clear();
+    let used = encode(head, &mut mapping.tail);
+    if used < mapping.len {
+        // Release the mapping before shrinking the temporary file.
+        drop(map.take());
+        return file.set_len(used as u64);
+    }
+    file.write_all_at(&mapping.tail, mapping.len as u64)
+}
+
+fn publish_preopened_with(
+    proof_path: &Path,
+    mut preopened: PreopenedPublish,
+    fill: impl FnOnce(&mut std::fs::File, &mut Option<PublishMap>) -> io::Result<()>,
 ) -> io::Result<()> {
     let file = preopened
         .file
         .take()
         .ok_or_else(|| io::Error::other("pre-opened publish fd already consumed"));
     let result = match file {
-        Ok(mut file) => fill_parked_file(&mut file, &mut preopened.map, &bytes).and_then(|()| {
+        Ok(mut file) => fill(&mut file, &mut preopened.map).and_then(|()| {
             flock_core::tmark::mark("written");
             // Every byte is in the file (and the shared buffer cache) at its
             // final length here, so the rename alone makes the complete proof
@@ -1344,20 +1372,25 @@ fn publish_speculative_result(out: &ProveOut, preopened: Option<PreopenedPublish
     // Tuple order is `(proof, commitment, claim)`. Borrowing preserves the
     // result for wrapper adoption and consumes the current pre-encoded prefix
     // only once, on the publication that the harness can observe first.
-    // Zero-copy arm: hand the kernel the proof's own buffers in one gather
-    // write instead of first copying ~430 kB into a single Vec. Same bytes
-    // in the same order (see `proof_io::GatherBundle`). Needs the pre-opened
-    // descriptor; any failure of that write leaves the stash consumed, so
-    // the fallback below re-encodes from scratch exactly as before.
     let mut preopened = preopened;
-    if preopened.is_some() {
-        if let Some(gather) = crate::proof_io::r1cs_parts_gather(&out.1, &out.0) {
-            flock_core::tmark::mark("encoded");
-            let pre = preopened.take().expect("checked above");
-            if publish_through_preopened(&proof_path, pre, PublishBytes::Gather(&gather)).is_ok()
-            {
-                return Ok(true);
+    if preopened.is_some() && let Some(prefix) = crate::proof_io::take_publish_prefix(&out.1) {
+        let pre = preopened.take().expect("checked above");
+        let open = &out.0.pcs_open;
+        let result = publish_preopened_with(&proof_path, pre, |file, map| {
+            if map.is_some() {
+                fill_mapped_encoding(file, map, |head, tail| {
+                    let used = crate::proof_io::encode_mapped_open(&prefix, open, head, tail);
+                    flock_core::tmark::mark("encoded");
+                    used
+                })
+            } else {
+                let gather = crate::proof_io::gather_open(prefix, open);
+                flock_core::tmark::mark("encoded");
+                fill_parked_file(file, map, &PublishBytes::Gather(&gather))
             }
+        });
+        if result.is_ok() {
+            return Ok(true);
         }
     }
     let bytes = crate::proof_io::r1cs_parts_to_bytes(&out.1, &out.0);
@@ -2270,6 +2303,27 @@ mod tests {
             assert!(!speculative_temporary_path(&proof_path).exists());
         }
         std::fs::remove_dir_all(&dir).expect("remove publication test directory");
+    }
+
+    #[test]
+    fn streamed_mapping_publishes_exact_length_and_contents() {
+        let dir = publication_test_dir("streamed-mapping");
+        for len in [0, 9, PUBLISH_MAP_BYTES - 1, PUBLISH_MAP_BYTES, PUBLISH_MAP_BYTES + 1, 440_079] {
+            let path = dir.join(format!("proof-{len}"));
+            let expected: Vec<u8> = (0..len).map(|i| (i * 31 + 3) as u8).collect();
+            let pre = preopen_publish_file_with(&path, true).unwrap();
+            publish_preopened_with(&path, pre, |file, map| {
+                fill_mapped_encoding(file, map, |head, tail| {
+                    let n = head.len().min(expected.len());
+                    head[..n].copy_from_slice(&expected[..n]);
+                    tail.extend_from_slice(&expected[n..]);
+                    n
+                })
+            }).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), expected);
+            assert!(!speculative_temporary_path(&path).exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
