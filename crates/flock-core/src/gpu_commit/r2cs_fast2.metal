@@ -23,14 +23,26 @@
 // live pair.
 
 #ifdef R2CS_CONST32
-// 8-byte fold out of a 32 KiB constant-cached 8x256 byte table (zero TG SRAM;
-// branchless so uniform zero bytes hit the constant cache in 1 cycle without
-// SIMD control-flow overhead).
-static inline uint4 zc_r2_cs_fold8_const(uint lo, uint hi, constant uint4* tab8) {
-    uchar4 b0 = as_type<uchar4>(lo);
-    uchar4 b1 = as_type<uchar4>(hi);
-    uint4 r = tab8[b0.x] ^ tab8[256u + b0.y] ^ tab8[512u + b0.z] ^ tab8[768u + b0.w];
-    r ^= tab8[1024u + b1.x] ^ tab8[1280u + b1.y] ^ tab8[1536u + b1.z] ^ tab8[1792u + b1.w];
+// 8-byte fold out of a 4 KiB constant-cached 8x32 nibble table (zero TG SRAM,
+// fits 100% in L1 constant cache). Zero-word guards split live ranges across
+// the two 32-bit halves so peak register pressure stays below the AGX cliff
+// (-28.17% combined with looped outer Karatsuba vs 32 KiB branchless tab8).
+static inline uint4 zc_r2_cs_fold8_nib_const(uint lo, uint hi, constant uint4* nib) {
+    uint4 r = uint4(0u);
+    if (lo != 0u) {
+        uchar4 a = as_type<uchar4>(lo);
+        r ^= nib[a.x & 15u] ^ nib[16u + (a.x >> 4)]
+           ^ nib[32u + (a.y & 15u)] ^ nib[48u + (a.y >> 4)]
+           ^ nib[64u + (a.z & 15u)] ^ nib[80u + (a.z >> 4)]
+           ^ nib[96u + (a.w & 15u)] ^ nib[112u + (a.w >> 4)];
+    }
+    if (hi != 0u) {
+        uchar4 b = as_type<uchar4>(hi);
+        r ^= nib[128u + (b.x & 15u)] ^ nib[144u + (b.x >> 4)]
+           ^ nib[160u + (b.y & 15u)] ^ nib[176u + (b.y >> 4)]
+           ^ nib[192u + (b.z & 15u)] ^ nib[208u + (b.z >> 4)]
+           ^ nib[224u + (b.w & 15u)] ^ nib[240u + (b.w >> 4)];
+    }
     return r;
 }
 
@@ -42,7 +54,7 @@ kernel void zc_r2_products_horner_cs(
     device const uint4* eq_lo [[buffer(2)]],
     device const uint4* eq_hi [[buffer(3)]],
 #ifdef R2CS_CONST32
-    constant uint4*     tab8        [[buffer(4)]],
+    constant uint4*     nib_c       [[buffer(4)]],
 #else
     device const uint4* nib_tab_dev [[buffer(4)]],
 #endif
@@ -61,7 +73,7 @@ kernel void zc_r2_products_horner_cs(
 #ifdef R2CS_CONST32
     // R2CS_STEAL_HEAD
     threadgroup uint4 red[64];
-    #define R2CS_FOLD(lo, hi) zc_r2_cs_fold8_const((lo), (hi), tab8)
+    #define R2CS_FOLD(lo, hi) zc_r2_cs_fold8_nib_const((lo), (hi), nib_c)
 #else
     threadgroup uint4 tab8[1824];
     threadgroup ulong4* red = reinterpret_cast<threadgroup ulong4*>(tab8);

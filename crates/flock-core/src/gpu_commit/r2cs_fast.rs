@@ -398,7 +398,7 @@ mod r2cs_fast {
                                     bytes
                                 };
                                 let want = run_one(pso_orig, nib_buf);
-                                let got = run_one(pso_c32, tab8_buf);
+                                let got = run_one(pso_c32, nib_buf);
                                 assert!(
                                     want == got,
                                     "const32 mismatch: table {tname} layout {li} mask {mask} useful {useful} b {b_name}"

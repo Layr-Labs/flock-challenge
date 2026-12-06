@@ -2380,7 +2380,7 @@ fn zc_k_premap_bytes(n_pairs: usize) -> usize {
     if n_pairs < 16 {
         return 0;
     }
-    let share = crate::gpu_commit::gpu_zc_k_share();
+    let share = crate::gpu_commit::zc_k_launch_share();
     if share == 0 {
         return 0;
     }
@@ -4312,14 +4312,42 @@ fn fold2_compact_and_round45_into_packed_b(
     };
     crate::epool::run_hetero_chunks(hi_size - cpu_base, |i| chunk_body(cpu_base + i));
 
-    // Join the GPU prefix (it was submitted first and is normally done).
+    // Join the GPU prefix (with late-GPU 4-chunk stealing when the CPU finishes
+    // its tail ahead of the GPU, keeping `taken` a multiple of 4 for 5+6).
     #[allow(unused_mut)]
     let mut gpu_prefix: Option<KGpuPrefix> = None;
     #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3"))]
     if let Some(job) = gpu_job {
         let calibration = job.calibration();
-        let chunks = job.chunks();
-        match crate::gpu_commit::zc_k_wait(job, hi_size) {
+        let offered = job.chunks();
+        let mut taken = offered;
+        if job.can_steal() && !job.is_done() {
+            let rem = std::sync::Mutex::new((offered, false));
+            crate::epool::run_hetero_chunks(offered / 4, |_| {
+                let Some(base) = ({
+                    let mut g = rem.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.1 || g.0 < 4 {
+                        None
+                    } else if job.is_done() {
+                        g.1 = true;
+                        None
+                    } else {
+                        let next = g.0 - 4;
+                        job.set_cut(next);
+                        g.0 = next;
+                        Some(next)
+                    }
+                }) else {
+                    return;
+                };
+                for c in base..base + 4 {
+                    chunk_body(c);
+                }
+            });
+            let (lo, _) = rem.into_inner().unwrap_or_else(|e| e.into_inner());
+            taken = lo;
+        }
+        match crate::gpu_commit::zc_k_wait(job, hi_size, taken) {
             crate::gpu_commit::ZcKResult::Prefix { parts, a, b, len_a, len_b, b_ones } => {
                 if !b_ones {
                     // A b output of the GPU's chunks that the pack skips is
@@ -4338,8 +4366,8 @@ fn fold2_compact_and_round45_into_packed_b(
                             && len_b <= b_out.len()
                             && ga == &a_out[..len_a]
                             && gb == &b_out[..len_b]
-                            && parts.as_slice() == &partials[..chunks];
-                        crate::gpu_commit::zc_k_verdict(equal, chunks, hi_size);
+                            && parts.as_slice() == &partials[..offered];
+                        crate::gpu_commit::zc_k_verdict(equal, offered, hi_size);
                         // With the 5+6 GPU arm on, an admitted probe hands its
                         // buffers (byte-equal to the CPU's outputs above) to
                         // the 5+6 pass, so that arm's own first launch, its
@@ -4348,15 +4376,17 @@ fn fold2_compact_and_round45_into_packed_b(
                             gpu_prefix = Some(KGpuPrefix { a, b, len_a, len_b });
                         }
                     }
-                } else {
-                    partials[..chunks].copy_from_slice(&parts);
+                } else if taken > 0 {
+                    partials[..taken].copy_from_slice(&parts);
                     gpu_prefix = Some(KGpuPrefix { a, b, len_a, len_b });
                 }
             }
             crate::gpu_commit::ZcKResult::Failed => {
-                // The GPU failed after admission: the CPU folds the prefix
-                // chunks with the same kernel (the arm is now disabled).
-                crate::epool::run_hetero_chunks(cpu_base, &chunk_body);
+                // The GPU failed after admission: the CPU folds any remaining
+                // prefix chunks not already stolen (the arm is now disabled).
+                if !calibration && taken > 0 {
+                    crate::epool::run_hetero_chunks(taken, &chunk_body);
+                }
             }
         }
     }

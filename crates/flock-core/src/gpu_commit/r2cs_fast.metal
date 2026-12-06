@@ -54,9 +54,18 @@ static inline uint4 zc_r2_cs_clmul64_u16(uint2 a, uint2 b) {
 }
 
 static inline U256u zc_r2_cs_clmul128_u16(uint4 a, uint4 b) {
-    uint4 p0 = zc_r2_cs_clmul64_u16(a.xy, b.xy);
-    uint4 p2 = zc_r2_cs_clmul64_u16(a.zw, b.zw);
-    uint4 pm = zc_r2_cs_clmul64_u16(a.xy ^ a.zw, b.xy ^ b.zw) ^ p0 ^ p2;
+    uint4 p0 = uint4(0u), p2 = uint4(0u), pm = uint4(0u);
+    // 3-iteration non-unrolled outer Karatsuba shrinks peak live registers and
+    // I-cache footprint so R2-CS jumps an Apple Silicon occupancy tier.
+    #pragma clang loop unroll(disable)
+    for (uint i = 0u; i < 3u; i++) {
+        uint2 xa = (i == 0u) ? a.xy : ((i == 1u) ? a.zw : (a.xy ^ a.zw));
+        uint2 xb = (i == 0u) ? b.xy : ((i == 1u) ? b.zw : (b.xy ^ b.zw));
+        uint4 r = zc_r2_cs_clmul64_u16(xa, xb);
+        if (i == 0u) { p0 = r; }
+        else if (i == 1u) { p2 = r; }
+        else { pm = r ^ p0 ^ p2; }
+    }
     return {
         uint4(p0.x, p0.y, p0.z ^ pm.x, p0.w ^ pm.y),
         uint4(p2.x ^ pm.z, p2.y ^ pm.w, p2.z, p2.w)
