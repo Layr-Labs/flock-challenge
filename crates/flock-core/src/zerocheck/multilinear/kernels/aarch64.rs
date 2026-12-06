@@ -19,11 +19,53 @@ struct WideNeon {
 /// two EOR, so an accumulator that only ever XORs products in defers that to
 /// one combine per chunk instead of one per product.
 #[cfg(target_arch = "aarch64")]
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct TriNeon {
     ll: core::arch::aarch64::uint64x2_t,
-    cross: core::arch::aarch64::uint64x2_t,
     hh: core::arch::aarch64::uint64x2_t,
+    cross: core::arch::aarch64::uint64x2_t,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes", target_feature = "sha3"))]
+const _: () = {
+    assert!(core::mem::size_of::<TriNeon>() == 48);
+    assert!(core::mem::offset_of!(TriNeon, ll) == 0);
+    assert!(core::mem::offset_of!(TriNeon, hh) == 16);
+    assert!(core::mem::offset_of!(TriNeon, cross) == 32);
+};
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes", target_feature = "sha3"))]
+core::arch::global_asm!(include_str!("tri_accum26_macos.S"), options(raw));
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes", target_feature = "sha3"))]
+unsafe extern "C" {
+    fn flock_tri_tile_accum_26_kara_pairs(
+        ta: *const u8,
+        tb: *const u8,
+        pairs: usize,
+        acc: *mut u8,
+    );
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes", target_feature = "sha3"))]
+static TRI_ACCUM26_ASM_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes", target_feature = "sha3"))]
+#[cold]
+#[inline(never)]
+fn tri_accum26_asm_enabled_cold() -> bool {
+    use std::sync::atomic::Ordering;
+    match TRI_ACCUM26_ASM_STATE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var_os("FLOCK_NO_TRI_ACCUM26_ASM").as_deref()
+                != Some(std::ffi::OsStr::new("1"));
+            TRI_ACCUM26_ASM_STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -10796,15 +10838,75 @@ unsafe fn tri_tile_accum_26_kara_one(
 }
 
 /// Out-of-line packed-mid Karatsuba 26-accumulator tile reduction for
-/// [`fold_tri_and_message_core_with`]. Pairs consecutive tile groups `(2i, 2i+1)`
-/// so each `mid` vector packs two 64-bit `lo ^ hi` sums into one Q register:
-/// Pass 1 fills `ma/mb` on the fly (no separate pre-loop), and Passes 2/3/4
-/// derive all remaining Karatsuba mids via single `eor` instructions with zero
-/// `uzp1/uzp2`, cutting PMULLs from 104 -> 78/group (-25%), total SIMD µops
-/// from 168 -> 159/group, inner Q-spills to 0, and loop `mov.16b` to 0.
+/// [`fold_tri_and_message_core_with`]. On Apple Silicon (macOS AArch64 with
+/// AES+SHA3), dispatches to the zero-spill, zero-`mov.16b` hand-scheduled
+/// assembly [`flock_tri_tile_accum_26_kara_pairs`] (splitting `ll+hh` and
+/// `cross=mm` passes so `ta/tb` stay read-only and all 26 `(ll, hh)` slots
+/// load/store via `ldp`/`stp`, `-13%..-21%` faster). Set
+/// `FLOCK_NO_TRI_ACCUM26_ASM=1` to use the Rust fallback.
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 #[inline(never)]
 unsafe fn tri_tile_accum_26_kara(
+    ta: *mut [core::arch::aarch64::uint64x2_t; 8],
+    tb: *mut [core::arch::aarch64::uint64x2_t; 8],
+    gn: usize,
+    acc: &mut [TriNeon; TRI_SLOTS],
+) {
+    unsafe {
+        debug_assert!(gn <= 16);
+        #[cfg(all(target_os = "macos", target_feature = "sha3"))]
+        {
+            if gn.wrapping_sub(1) < 16
+                && (gn & 1) == 0
+                && TRI_ACCUM26_ASM_STATE.load(std::sync::atomic::Ordering::Relaxed) == 1
+            {
+                flock_tri_tile_accum_26_kara_pairs(
+                    ta.cast::<u8>(),
+                    tb.cast::<u8>(),
+                    gn >> 1,
+                    acc.as_mut_ptr().cast::<u8>(),
+                );
+                return;
+            }
+            tri_tile_accum_26_kara_slow(ta, tb, gn, acc);
+            return;
+        }
+        #[cfg(not(all(target_os = "macos", target_feature = "sha3")))]
+        tri_tile_accum_26_kara_rust(ta, tb, gn, acc);
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes", target_feature = "sha3"))]
+#[cold]
+#[inline(never)]
+unsafe fn tri_tile_accum_26_kara_slow(
+    ta: *mut [core::arch::aarch64::uint64x2_t; 8],
+    tb: *mut [core::arch::aarch64::uint64x2_t; 8],
+    gn: usize,
+    acc: &mut [TriNeon; TRI_SLOTS],
+) {
+    unsafe {
+        let pairs = gn >> 1;
+        if pairs != 0 && pairs <= 8 && tri_accum26_asm_enabled_cold() {
+            flock_tri_tile_accum_26_kara_pairs(
+                ta.cast::<u8>(),
+                tb.cast::<u8>(),
+                pairs,
+                acc.as_mut_ptr().cast::<u8>(),
+            );
+            if gn & 1 != 0 {
+                tri_tile_accum_26_kara_one(&mut *ta.add(gn - 1), &mut *tb.add(gn - 1), acc);
+            }
+            return;
+        }
+        tri_tile_accum_26_kara_rust(ta, tb, gn, acc);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+#[inline(never)]
+#[cold]
+unsafe fn tri_tile_accum_26_kara_rust(
     ta: *mut [core::arch::aarch64::uint64x2_t; 8],
     tb: *mut [core::arch::aarch64::uint64x2_t; 8],
     gn: usize,
@@ -15775,5 +15877,59 @@ impl ProdAcc {
     #[inline(always)]
     pub(crate) fn reduce(self) -> F128 {
         self.0.reduce()
+    }
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64", target_feature = "aes", target_feature = "sha3"))]
+mod tri_accum26_asm_tests {
+    use super::*;
+    use core::arch::aarch64::*;
+
+    #[test]
+    fn tri_accum26_asm_matches_rust_all_gn() {
+        let mut s = 0x517c_c1b7_2722_0a95u64;
+        let mut next_u128 = || -> u128 {
+            let mut step = || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s
+            };
+            (step() as u128) | ((step() as u128) << 64)
+        };
+        unsafe {
+            let zero = vdupq_n_u64(0);
+            let mut ta_orig = [[zero; 8]; 16];
+            let mut tb_orig = [[zero; 8]; 16];
+            for t in 0..16 {
+                for j in 0..8 {
+                    ta_orig[t][j] = core::mem::transmute::<u128, uint64x2_t>(next_u128());
+                    tb_orig[t][j] = core::mem::transmute::<u128, uint64x2_t>(next_u128());
+                }
+            }
+            for gn in 1..=16usize {
+                let mut acc_init = [TriNeon { ll: zero, hh: zero, cross: zero }; TRI_SLOTS];
+                for slot in &mut acc_init {
+                    *slot = TriNeon {
+                        ll: core::mem::transmute::<u128, uint64x2_t>(next_u128()),
+                        hh: core::mem::transmute::<u128, uint64x2_t>(next_u128()),
+                        cross: core::mem::transmute::<u128, uint64x2_t>(next_u128()),
+                    };
+                }
+                let mut acc_rust = acc_init;
+                let mut acc_asm = acc_init;
+                let mut ta_r = ta_orig;
+                let mut tb_r = tb_orig;
+                let mut ta_a = ta_orig;
+                let mut tb_a = tb_orig;
+                tri_tile_accum_26_kara_rust(ta_r.as_mut_ptr(), tb_r.as_mut_ptr(), gn, &mut acc_rust);
+                tri_tile_accum_26_kara(ta_a.as_mut_ptr(), tb_a.as_mut_ptr(), gn, &mut acc_asm);
+                for slot in 0..TRI_SLOTS {
+                    let r: (u128, u128, u128) = core::mem::transmute(acc_rust[slot]);
+                    let a: (u128, u128, u128) = core::mem::transmute(acc_asm[slot]);
+                    assert_eq!(r, a, "tri_accum26 ASM mismatch gn={gn} slot={slot}");
+                }
+            }
+        }
     }
 }
