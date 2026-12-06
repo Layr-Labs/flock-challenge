@@ -549,6 +549,20 @@ pub const ENV_NO_LC_WAKE_POST: &str = "FLOCK_NO_LC_WAKE_POST";
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 static LC_WAKE_POSTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Keep-warm window (`FLOCK_NO_KEEPWARM=1`, exact `1`, kills): from zerocheck
+/// start until the PCS open returns, the wake poster submits one more
+/// lincheck-wake leaf dispatch per idle millisecond (at most
+/// `KEEPWARM_MAX_TICKS` per prove), so the post-root command buffers never
+/// start on a deep-idle GPU. Same private scratch pair as the wake: it
+/// touches no prove buffer and nothing waits on it, so proof bytes are
+/// unchanged. Timed proves only (same guard as the wake).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+static KEEPWARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+static KEEPWARM_TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const KEEPWARM_MAX_TICKS: u32 = 64;
+
 /// The wake poster thread, or `None` (kill switch, spawn failure), in which
 /// case the wake runs inline as before. A post is one counter increment and
 /// one `unpark`; the poster drains the counter, so a post that races its
@@ -573,7 +587,20 @@ fn lc_wake_poster() -> Option<&'static std::thread::Thread> {
                             imp::lc_gpu_wake();
                         }
                         if n == 0 {
-                            std::thread::park();
+                            if KEEPWARM.load(std::sync::atomic::Ordering::Relaxed)
+                                && KEEPWARM_TICKS.load(std::sync::atomic::Ordering::Relaxed)
+                                    < KEEPWARM_MAX_TICKS
+                            {
+                                std::thread::park_timeout(std::time::Duration::from_millis(1));
+                                if KEEPWARM.load(std::sync::atomic::Ordering::Relaxed)
+                                    && LC_WAKE_POSTED.load(std::sync::atomic::Ordering::Acquire) == 0
+                                {
+                                    KEEPWARM_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    imp::lc_gpu_wake();
+                                }
+                            } else {
+                                std::thread::park();
+                            }
                         }
                     }
                 })
@@ -581,6 +608,27 @@ fn lc_wake_poster() -> Option<&'static std::thread::Thread> {
                 .map(|handle| handle.thread().clone())
         })
         .as_ref()
+}
+
+/// Open (`true`) or close (`false`) the keep-warm window (see `KEEPWARM`).
+pub fn gpu_keepwarm(on: bool) {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        if on {
+            if !lc_gpu_wake_enabled() || std::env::var("FLOCK_NO_KEEPWARM").is_ok_and(|v| v == "1") {
+                return;
+            }
+            KEEPWARM_TICKS.store(0, std::sync::atomic::Ordering::Relaxed);
+            KEEPWARM.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(poster) = lc_wake_poster() {
+                poster.unpark();
+            }
+        } else {
+            KEEPWARM.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let _ = on;
 }
 
 /// Arm (or, with `false`, disarm) the lincheck GPU wake for this prove.

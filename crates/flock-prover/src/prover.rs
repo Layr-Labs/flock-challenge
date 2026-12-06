@@ -784,6 +784,7 @@ fn prove_fast_ligerito_from_witness_with_commit_codeword<Ch: Challenger>(
         flock_core::scratch::give_fold8_f128(fold8);
     }
     flock_core::epool::set_linger_phase(false);
+    flock_core::gpu_commit::gpu_keepwarm(false);
     flock_core::tmark::mark("open returned");
     if phase_timing {
         let wall = t_open.elapsed().as_secs_f64() * 1e3;
@@ -3457,6 +3458,9 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
     // Lincheck GPU wake (see `flock_core::gpu_commit::ENV_NO_LC_GPU_WAKE`):
     // zerocheck's tail wakes the idle GPU ahead of the lincheck prefix.
     flock_core::gpu_commit::lc_gpu_wake_arm(true);
+    // Keep-warm window (see `flock_core::gpu_commit::gpu_keepwarm`): until the
+    // PCS open returns, idle milliseconds post a one-threadgroup wake.
+    flock_core::gpu_commit::gpu_keepwarm(true);
     // Hetero-queue linger (see `flock_core::epool::set_linger_phase`): armed
     // from lincheck through the PCS open, whose many short queues sit between
     // short serial steps. Zerocheck's long bandwidth-bound kernels measured
