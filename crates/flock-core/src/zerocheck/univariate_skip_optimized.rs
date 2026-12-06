@@ -81,7 +81,6 @@ use kernels::x86_64::shift_reduce_inner_ab_x86_avx512;
 use kernels::x86_64::shift_reduce_inner_ab_x86_sse;
 
 pub use kernels::{StaticBCertScope, static_b_cert_scope};
-pub(crate) use kernels::is_static_b_certified;
 
 // ---------------------------------------------------------------------------
 // Protocol constants — fixed by the optimization design.

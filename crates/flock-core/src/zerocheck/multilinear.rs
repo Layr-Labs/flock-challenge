@@ -2190,7 +2190,7 @@ unsafe fn r2_rebuild_quad_walk(
     x_hi: usize, table: *const u8, fold7: usize, anchors: *mut F128,
     deltas: *mut u8, eq: *const F128, prep: *const F128, lo: usize,
     pair_base: usize, tail: bool, head: *const std::sync::atomic::AtomicBool,
-    xb_rho: *const F128, skip_pure: bool, static_b_certified: bool,
+    xb_rho: *const F128, skip_pure: bool,
 ) -> [F128; 8] {
     // R2 C capture: only the window-scaled walk leaves groups out.
     assert!(!skip_pure || !xb_rho.is_null());
@@ -2228,8 +2228,7 @@ unsafe fn r2_rebuild_quad_walk(
                     table, fold7 as *const u8, true, tail, head, skip_pure,
                 )
             } {
-                let mut acc =
-                    unsafe { kernels::aarch64::R2XbRankedAcc::new_with_static_b(static_b_certified) };
+                let mut acc = unsafe { kernels::aarch64::R2XbRankedAcc::new() };
                 for j in 0..units {
                     unsafe { r.produce_into(base_unit + j, a_mut, b_mut, primed) };
                     primed = true;
@@ -2307,9 +2306,9 @@ unsafe fn r2_rebuild_quad_walk(
             if !xb_rho.is_null() {
                 // Each unit contains whole 32-group windows. Their rho
                 // table is common; lambda comes from this unit's eq slice.
-                kernels::aarch64::fold_round2_compact_chunk_neon_lookahead_8_xb_certified(
+                kernels::aarch64::fold_round2_compact_chunk_neon_lookahead_8_xb(
                     table, fold7 as *const u8, a, b, ap, dp, ep, xb_rho,
-                    pairs, true, tail, head, skip_pure, static_b_certified, part.as_mut_ptr());
+                    pairs, true, tail, head, skip_pure, part.as_mut_ptr());
             } else if fold7 != 0 {
                 kernels::aarch64::fold_round2_compact_chunk_neon_lookahead_8_pieces7(
                     table, fold7 as *const u8, a, b, ap, dp, ep, pp,
@@ -2875,13 +2874,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
             if rebuild.is_some() { rebuild_from.to_string() } else { "off".to_string() },
         );
     }
-    #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
-    let static_b_certified = padding.k_log == 14
-        && padding.useful_bits_per_block == 15_409
-        && crate::zerocheck::univariate_skip_optimized::is_static_b_certified(
-            b_packed.as_ptr(),
-            b_packed.len(),
-        );
     let anchors_base = crate::epool::SyncPtr(unsafe { compact.anchors.as_mut_ptr().add(anchor_base) });
     let deltas_base = crate::epool::SyncPtr(unsafe { compact.deltas.full_overwrite_ptr().add(delta_base) });
     let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
@@ -2947,7 +2939,7 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
                         eq_lo.as_ptr(), eq_prep_addr as *const F128, lo_size,
                         pair_idx_base, tail_compact, head_fail_ptr,
                         if full_xb { xb_rho_addr as *const F128 } else { core::ptr::null() },
-                        skip_pure, static_b_certified);
+                        skip_pure);
                 }
                 if quad.is_none() {
                 let (ap, bp) = r2_rows(x_hi);
@@ -2956,7 +2948,7 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
                     // (`FLOCK_NO_R2_FULL_XB`): the seven-piece table on the
                     // performance-core workers, the byte banks on the helpers.
                     #[cfg(target_feature = "sha3")]
-                    kernels::aarch64::fold_round2_compact_chunk_neon_lookahead_8_xb_certified(
+                    kernels::aarch64::fold_round2_compact_chunk_neon_lookahead_8_xb(
                         t,
                         if fold7_addr != 0 && !kernels::aarch64::r2_on_efficiency_helper() {
                             fold7_addr as *const u8
@@ -2974,7 +2966,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
                         tail_compact,
                         head_fail_ptr,
                         skip_pure,
-                        static_b_certified,
                         out.as_mut_ptr(),
                     );
                 } else if full && fold7_addr != 0 && !kernels::aarch64::r2_on_efficiency_helper() {
