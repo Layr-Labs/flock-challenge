@@ -974,7 +974,7 @@ pub const ENV_NO_ZC_R2_CS_SHARE: &str = "FLOCK_NO_ZC_R2_CS_SHARE";
 /// faster in a timed prove than the record's), the GPU arm at the ceiling
 /// would end `(880 - 757) * 1.705` CPU chunks late, about 1.4 ms on the
 /// ranked machine; the gain at the ceiling is 123 CPU chunks, about 0.8 ms.
-pub(crate) const ZC_R2_CS_SHARE_CEIL_PCT: usize = 43;
+pub(crate) const ZC_R2_CS_SHARE_CEIL_PCT: usize = 41;
 
 /// Measured prices below this are taken as bad samples: a wall this small
 /// means the oracle dispatch did not run or its timestamps are broken.
@@ -1167,7 +1167,7 @@ pub(crate) fn gpu_zc_ab_completion_share() -> usize {
             return 0;
         }
         match std::env::var_os(ENV_ZC_AB_GPU_CHUNKS) {
-            None => ZC_AB_GPU_DEFAULT_CHUNKS,
+            None => crate::tmark::diag::ab_share(ZC_AB_GPU_DEFAULT_CHUNKS),
             Some(value) => value
                 .to_str()
                 .and_then(|text| text.trim().parse::<usize>().ok())
@@ -1280,7 +1280,7 @@ pub(crate) fn gpu_zc_k_share() -> usize {
         }
         match std::env::var_os(ENV_ZC_K_GPU_CHUNKS) {
             None if zc_k_v2_enabled() && std::env::var_os(ENV_NO_ZC_K_SHARE800).is_none() => {
-                ZC_K_GPU_V2_RUNNER_CHUNKS
+                crate::tmark::diag::k_share(ZC_K_GPU_V2_RUNNER_CHUNKS)
             }
             None if zc_k_v2_enabled() => ZC_K_GPU_V2_DEFAULT_CHUNKS,
             None => ZC_K_GPU_DEFAULT_CHUNKS,
@@ -4209,7 +4209,7 @@ pub(crate) fn tail_hash_reserve_pct() -> usize {
         std::env::var(ENV_TAIL_HASH_RESERVE_PCT)
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(TAIL_HASH_RESERVE_PCT_DEFAULT, |v| v.min(50))
+            .map_or(crate::tmark::diag::tail_pct(TAIL_HASH_RESERVE_PCT_DEFAULT), |v| v.min(50))
     });
     *PCT
 }
@@ -19938,6 +19938,7 @@ kernel void blake3_pow_seg_tail(
         };
 
         crate::tmark::mark("root ready");
+        crate::tmark::diag::root();
         let total_nodes = 2 * stream.n_leaves - 1;
         let codeword_len = params.codeword_len_f128();
         let tree = unsafe {
