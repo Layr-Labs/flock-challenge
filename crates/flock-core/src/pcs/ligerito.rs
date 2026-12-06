@@ -7768,6 +7768,19 @@ mod l1_l2_ntt {
     }
 
     #[inline(always)]
+    unsafe fn store_pair_q(ptr: *mut F128, a: uint64x2_t, b: uint64x2_t) {
+        unsafe {
+            core::arch::asm!(
+                "stp {a:q}, {b:q}, [{ptr}]",
+                ptr = in(reg) ptr,
+                a = in(vreg) a,
+                b = in(vreg) b,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    #[inline(always)]
     unsafe fn store_pair_q_adv(ptr: &mut *mut F128, a: uint64x2_t, b: uint64x2_t) {
         unsafe {
             core::arch::asm!(
@@ -7833,6 +7846,150 @@ mod l1_l2_ntt {
             let mid = fused_pmull_hi_acc(p, v, t);
             let fu = fold_x64_into(nu, mid);
             (fu, veorq_u64(v, fu))
+        }
+    }
+
+    #[inline]
+    fn l1l2_2lane_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("FLOCK_NO_L1L2_2LANE").as_deref() != Some(std::ffi::OsStr::new("1"))
+        })
+    }
+
+    /// Zero-spill 2-lane general 3-layer butterfly (`in_r` -> `out_r`, safe in-place).
+    /// Reloads `x4, x5` from L1D `in_r` for the bottom half to keep peak Q-reg pressure <= 26
+    /// (`0` Q-spills), using `ldp`/`stp` pairs and 2-lane interleaved PMULL ILP.
+    #[inline(always)]
+    unsafe fn fused3_2lane_zs(in_r: *const F128, out_r: *mut F128, t: &[Prep; 7]) {
+        unsafe {
+            let tp = t.as_ptr().cast::<F128>();
+            let t0 = load_pair_q(tp);
+            let (x0a, x0b) = load_pair_q(in_r);
+            let (x4a, x4b) = load_pair_q(in_r.add(32));
+            let u0a = fused_pmull_hi_acc(fused_pmull_lo_acc(x0a, x4a, t0.0), x4a, t0.0);
+            let p0a = cross_sum_q(x4a, t0.1);
+            let u0b = fused_pmull_hi_acc(fused_pmull_lo_acc(x0b, x4b, t0.0), x4b, t0.0);
+            let p0b = cross_sum_q(x4b, t0.1);
+            let (x1a, x1b) = load_pair_q(in_r.add(8));
+            let (x5a, x5b) = load_pair_q(in_r.add(40));
+            let u1a = fused_pmull_hi_acc(fused_pmull_lo_acc(x1a, x5a, t0.0), x5a, t0.0);
+            let p1a = cross_sum_q(x5a, t0.1);
+            let u1b = fused_pmull_hi_acc(fused_pmull_lo_acc(x1b, x5b, t0.0), x5b, t0.0);
+            let p1b = cross_sum_q(x5b, t0.1);
+            let (x2a, x2b) = load_pair_q(in_r.add(16));
+            let (x6a, x6b) = load_pair_q(in_r.add(48));
+            let (u2a, r6a) = three_fold_zero(x2a, x6a, t0);
+            let (u2b, r6b) = three_fold_zero(x2b, x6b, t0);
+            let (x3a, x3b) = load_pair_q(in_r.add(24));
+            let (x7a, x7b) = load_pair_q(in_r.add(56));
+            let (u3a, r7a) = three_fold_zero(x3a, x7a, t0);
+            let (u3b, r7b) = three_fold_zero(x3b, x7b, t0);
+
+            let t1 = load_pair_q(tp.add(2));
+            let u0_2a = fused_pmull_hi_acc(fused_pmull_lo_acc(u0a, u2a, t1.0), u2a, t1.0);
+            let q0a = fused_pmull_hi_acc(fused_pmull_lo_acc(p0a, u2a, t1.1), u2a, t1.1);
+            let u0_2b = fused_pmull_hi_acc(fused_pmull_lo_acc(u0b, u2b, t1.0), u2b, t1.0);
+            let q0b = fused_pmull_hi_acc(fused_pmull_lo_acc(p0b, u2b, t1.1), u2b, t1.1);
+            let (u1_2a, r3a) = three_fold(u1a, u3a, t1, p1a);
+            let (u1_2b, r3b) = three_fold(u1b, u3b, t1, p1b);
+
+            let t3 = load_pair_q(tp.add(6));
+            let (o0a, o1a) = three_fold(u0_2a, u1_2a, t3, q0a);
+            let (o0b, o1b) = three_fold(u0_2b, u1_2b, t3, q0b);
+            store_pair_q(out_r, o0a, o0b);
+            store_pair_q(out_r.add(8), o1a, o1b);
+
+            let t4 = load_pair_q(tp.add(8));
+            let l2a = fused_pmull_hi_acc(fused_pmull_lo_acc(u0_2a, r3a, t4.0), r3a, t4.0);
+            let m2a = fused_pmull_hi_acc(fused_pmull_lo_acc(q0a, r3a, t4.1), r3a, t4.1);
+            let o2a = fold_x64_plus_into(l2a, m2a, u2a);
+            let l2b = fused_pmull_hi_acc(fused_pmull_lo_acc(u0_2b, r3b, t4.0), r3b, t4.0);
+            let m2b = fused_pmull_hi_acc(fused_pmull_lo_acc(q0b, r3b, t4.1), r3b, t4.1);
+            let o2b = fold_x64_plus_into(l2b, m2b, u2b);
+            store_pair_q(out_r.add(16), o2a, o2b);
+            store_pair_q(out_r.add(24), veorq_u64(r3a, o2a), veorq_u64(r3b, o2b));
+
+            let (x4a, x4b) = load_pair_q(in_r.add(32));
+            let (x5a, x5b) = load_pair_q(in_r.add(40));
+            let t2 = load_pair_q(tp.add(4));
+            let u4pa = fused_pmull_hi_acc(fused_pmull_lo_acc(u0a, r6a, t2.0), r6a, t2.0);
+            let q4a = fused_pmull_hi_acc(fused_pmull_lo_acc(p0a, r6a, t2.1), r6a, t2.1);
+            let u4pb = fused_pmull_hi_acc(fused_pmull_lo_acc(u0b, r6b, t2.0), r6b, t2.0);
+            let q4b = fused_pmull_hi_acc(fused_pmull_lo_acc(p0b, r6b, t2.1), r6b, t2.1);
+            let r6_2a = xor3(r6a, u4pa, x4a);
+            let r6_2b = xor3(r6b, u4pb, x4b);
+            let l5a = fused_pmull_hi_acc(fused_pmull_lo_acc(u1a, r7a, t2.0), r7a, t2.0);
+            let m5a = fused_pmull_hi_acc(fused_pmull_lo_acc(p1a, r7a, t2.1), r7a, t2.1);
+            let u5ba = fold_x64_plus_into(l5a, m5a, x5a);
+            let l5b = fused_pmull_hi_acc(fused_pmull_lo_acc(u1b, r7b, t2.0), r7b, t2.0);
+            let m5b = fused_pmull_hi_acc(fused_pmull_lo_acc(p1b, r7b, t2.1), r7b, t2.1);
+            let u5bb = fold_x64_plus_into(l5b, m5b, x5b);
+            let r7_2a = veorq_u64(r7a, u5ba);
+            let r7_2b = veorq_u64(r7b, u5bb);
+
+            let t5 = load_pair_q(tp.add(10));
+            let l4a = fused_pmull_hi_acc(fused_pmull_lo_acc(u4pa, u5ba, t5.0), u5ba, t5.0);
+            let m4a = fused_pmull_hi_acc(fused_pmull_lo_acc(q4a, u5ba, t5.1), u5ba, t5.1);
+            let o4a = fold_x64_plus_into(l4a, m4a, x4a);
+            let l4b = fused_pmull_hi_acc(fused_pmull_lo_acc(u4pb, u5bb, t5.0), u5bb, t5.0);
+            let m4b = fused_pmull_hi_acc(fused_pmull_lo_acc(q4b, u5bb, t5.1), u5bb, t5.1);
+            let o4b = fold_x64_plus_into(l4b, m4b, x4b);
+            store_pair_q(out_r.add(32), o4a, o4b);
+            store_pair_q(out_r.add(40), veorq_u64(u5ba, o4a), veorq_u64(u5bb, o4b));
+
+            let t6 = load_pair_q(tp.add(12));
+            let (o6a, o7a) = three_fold(r6_2a, r7_2a, t6, q4a);
+            let (o6b, o7b) = three_fold(r6_2b, r7_2b, t6, q4b);
+            store_pair_q(out_r.add(48), o6a, o6b);
+            store_pair_q(out_r.add(56), o7a, o7b);
+        }
+    }
+
+    /// Zero-spill 2-lane zero-root 3-layer butterfly (`in_r` -> `out_r`, safe in-place).
+    #[inline(always)]
+    unsafe fn fused3_zr_2lane(
+        in_r: *const F128,
+        out_r: *mut F128,
+        t2: Prep,
+        t4: Prep,
+        t5: Prep,
+        t6: Prep,
+    ) {
+        unsafe {
+            let (x0a, x0b) = load_pair_q(in_r);
+            let (x1a, x1b) = load_pair_q(in_r.add(8));
+            let (x2a, x2b) = load_pair_q(in_r.add(16));
+            let (x3a, x3b) = load_pair_q(in_r.add(24));
+            let (x4a, x4b) = load_pair_q(in_r.add(32));
+            let (x5a, x5b) = load_pair_q(in_r.add(40));
+            let (x6a, x6b) = load_pair_q(in_r.add(48));
+            let (x7a, x7b) = load_pair_q(in_r.add(56));
+            store_pair_q(out_r, x0a, x0b);
+            store_pair_q(out_r.add(8), veorq_u64(x0a, x1a), veorq_u64(x0b, x1b));
+            let (o2a, o3a) = three_fold_zero(veorq_u64(x0a, x2a), veorq_u64(x1a, x3a), t4);
+            let (o2b, o3b) = three_fold_zero(veorq_u64(x0b, x2b), veorq_u64(x1b, x3b), t4);
+            store_pair_q(out_r.add(16), o2a, o2b);
+            store_pair_q(out_r.add(24), o3a, o3b);
+            let (v4a, v4b) = (veorq_u64(x0a, x4a), veorq_u64(x0b, x4b));
+            let (v5a, v5b) = (veorq_u64(x1a, x5a), veorq_u64(x1b, x5b));
+            let (v6a, v6b) = (veorq_u64(x2a, x6a), veorq_u64(x2b, x6b));
+            let (v7a, v7b) = (veorq_u64(x3a, x7a), veorq_u64(x3b, x7b));
+            let u4a = fused_pmull_hi_acc(fused_pmull_lo_acc(v4a, v6a, t2.0), v6a, t2.0);
+            let p4a = cross_sum_q(v6a, t2.1);
+            let u4b = fused_pmull_hi_acc(fused_pmull_lo_acc(v4b, v6b, t2.0), v6b, t2.0);
+            let p4b = cross_sum_q(v6b, t2.1);
+            let (r6a, r6b) = (veorq_u64(v6a, u4a), veorq_u64(v6b, u4b));
+            let (u5a, r7a) = three_fold_zero(v5a, v7a, t2);
+            let (u5b, r7b) = three_fold_zero(v5b, v7b, t2);
+            let (o4a, o5a) = three_fold(u4a, u5a, t5, p4a);
+            let (o4b, o5b) = three_fold(u4b, u5b, t5, p4b);
+            store_pair_q(out_r.add(32), o4a, o4b);
+            store_pair_q(out_r.add(40), o5a, o5b);
+            let (o6a, o7a) = three_fold(r6a, r7a, t6, p4a);
+            let (o6b, o7b) = three_fold(r6b, r7b, t6, p4b);
+            store_pair_q(out_r.add(48), o6a, o6b);
+            store_pair_q(out_r.add(56), o7a, o7b);
         }
     }
 
@@ -7928,7 +8085,24 @@ mod l1_l2_ntt {
             let t5 = three_coeffs(transmute(tw[5]));
             let t6 = three_coeffs(transmute(tw[6]));
             let mut buf = [core::mem::MaybeUninit::<F128>::uninit(); 64];
+            let bp = buf.as_mut_ptr().cast::<F128>();
             let step = eighth * 8;
+            if l1l2_2lane_enabled() {
+                for r in 0..eighth {
+                    let base = ptr.add(r * 8);
+                    for i in 0..8usize {
+                        copy_staged_row::<false>(base.add(i * step), bp.add(i * 8));
+                    }
+                    for pair in 0..4usize {
+                        let l = pair * 2;
+                        fused3_zr_2lane(bp.add(l), bp.add(l), t2, t4, t5, t6);
+                    }
+                    for i in 1..8usize {
+                        copy_staged_row::<false>(bp.add(i * 8), base.add(i * step));
+                    }
+                }
+                return;
+            }
             for r in 0..eighth {
                 let base = ptr.add(r * 8);
                 for i in 0..8usize {
@@ -7977,7 +8151,24 @@ mod l1_l2_ntt {
         unsafe {
             let p: [Prep; 7] = core::array::from_fn(|i| three_coeffs(transmute(tw[i])));
             let mut buf = [core::mem::MaybeUninit::<F128>::uninit(); 64];
+            let bp = buf.as_mut_ptr().cast::<F128>();
             let step = eighth * 8;
+            if l1l2_2lane_enabled() {
+                for r in 0..eighth {
+                    let base = ptr.add(r * 8);
+                    for i in 0..8usize {
+                        copy_staged_row::<false>(base.add(i * step), bp.add(i * 8));
+                    }
+                    for pair in 0..4usize {
+                        let l = pair * 2;
+                        fused3_2lane_zs(bp.add(l), bp.add(l), &p);
+                    }
+                    for i in 0..8usize {
+                        copy_staged_row::<false>(bp.add(i * 8), base.add(i * step));
+                    }
+                }
+                return;
+            }
             for r in 0..eighth {
                 let base = ptr.add(r * 8);
                 for i in 0..8usize {
@@ -11450,6 +11641,18 @@ fn zfold_launch_main_only() -> bool {
     *ON.get_or_init(|| std::env::var_os(ENV_NO_ZF_LAUNCH_MAIN).is_none())
 }
 
+/// Kill switch for the opening direct-basis head start on GPU-owned blocks:
+/// `FLOCK_NO_OPEN_BASIS_HEADSTART=1` restores the incumbent fused `fold8_b_only`
+/// path for every GPU-consumed block. Read once per process.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const ENV_NO_OPEN_BASIS_HEADSTART: &str = "FLOCK_NO_OPEN_BASIS_HEADSTART";
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn open_basis_headstart_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(ENV_NO_OPEN_BASIS_HEADSTART).is_none())
+}
+
 /// Diagnostic tuning knobs (unset in ranked runs).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn zfold_env_usize(name: &str, default: usize) -> usize {
@@ -12325,6 +12528,175 @@ fn materialize_direct_fold8(
         super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
         direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out)
     };
+    // Direct-basis-only evaluation for a GPU-owned opening block: writes
+    // `b_out` from the six known challenges and `block` alone, without waiting
+    // for Metal's `f_out`. When `f_out` arrives later, `super::round0_deferred`
+    // completes the exact same `(u_0, u_2)` partial.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let fold8_basis_only = |scratch: &mut Vec<F128>, block: usize, b_out: &mut [F128]| {
+        debug_assert!(!has_ordinary);
+        let (first_claim, rest_claims) = claims.split_first().unwrap();
+        let (first_table, rest_tables) = direct_tables.split_first().unwrap();
+        first_table.compose_into(first_claim.eq_hi[block], scratch);
+        super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
+        for (claim, table) in rest_claims.iter().zip(rest_tables.iter()) {
+            table.compose_into(claim.eq_hi[block], scratch);
+            super::ring_switch::fold_slots_add_assign(&claim.eq_lo, scratch, b_out);
+        }
+    };
+    // CPU witness fold ONLY (no basis write, no round-0): used only in the
+    // rare fallback where a CPU-stolen block already had its basis claimed by
+    // the head-start path, so `b_out` is never double-written or raced.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let fold8_cpu_f_only_range = |st: &mut (Vec<F128>, Vec<F128>),
+                                  block: usize,
+                                  slot_start: usize,
+                                  slot_end: usize,
+                                  f_out: &mut [F128]| {
+        let len = slot_end - slot_start;
+        debug_assert_eq!(f_out.len(), len);
+        if let Some(zr) = z_rebuild.as_ref() {
+            let helper = crate::epool::epool().is_some_and(|p| p.current_thread_index().is_some());
+            if !(z_rebuild_p_only && helper) {
+                if st.1.len() < 512 {
+                    st.1 = crate::alloc_uninit_f128_vec(512);
+                }
+                if slot_start == 0 {
+                    zr_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if helper {
+                        zr_helper_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                let zs = &mut st.1;
+                let q0 = (block * block_len + slot_start) / 8;
+                let mut s = 0usize;
+                if let Some(ref pw_soa) = prep_weight_soa {
+                    if w6_soa_il_enabled() && odd_slot_lo_tail {
+                        while s < len {
+                            unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
+                            crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, true>(
+                                pw_soa,
+                                &zs[..512],
+                                &mut f_out[s..s + 8],
+                            );
+                            s += 8;
+                        }
+                    } else if w6_soa_il_enabled() {
+                        while s < len {
+                            unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
+                            crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, false>(
+                                pw_soa,
+                                &zs[..512],
+                                &mut f_out[s..s + 8],
+                            );
+                            s += 8;
+                        }
+                    } else if odd_slot_lo_tail {
+                        while s < len {
+                            unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
+                            crate::field::f128_slice::fold_banked_slots8_soa_prep64_into::<57, true>(
+                                pw_soa,
+                                &zs[..512],
+                                &mut f_out[s..s + 8],
+                            );
+                            s += 8;
+                        }
+                    } else {
+                        while s < len {
+                            unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
+                            crate::field::f128_slice::fold_banked_slots8_soa_prep64_into::<57, false>(
+                                pw_soa,
+                                &zs[..512],
+                                &mut f_out[s..s + 8],
+                            );
+                            s += 8;
+                        }
+                    }
+                    return;
+                }
+                while s < len {
+                    unsafe { zr.produce_quad(q0 + s / 8, zs.as_mut_ptr()) };
+                    if let Some(ref pw) = prep_weight {
+                        if odd_slot_live == 57 && odd_slot_lo_tail {
+                            crate::field::f128_slice::fold_banked_slots4_prep64_into::<57, true>(
+                                pw,
+                                &zs[..512],
+                                &mut f_out[s..s + 8],
+                            );
+                        } else if odd_slot_live == 57 {
+                            crate::field::f128_slice::fold_banked_slots4_prep64_into::<57, false>(
+                                pw,
+                                &zs[..512],
+                                &mut f_out[s..s + 8],
+                            );
+                        } else {
+                            crate::field::f128_slice::fold_banked_slots4_prep64_into::<64, false>(
+                                pw,
+                                &zs[..512],
+                                &mut f_out[s..s + 8],
+                            );
+                        }
+                    } else {
+                        for half in 0..2 {
+                            let base = 256 * half;
+                            crate::field::f128_slice::fold_banked_slots4_whole_into::<64>(
+                                &fold_weight,
+                                &zs[base..base + 256],
+                                &mut f_out[s + 4 * half..s + 4 * half + 4],
+                                odd_slot_live,
+                                odd_slot_lo_tail,
+                            );
+                        }
+                    }
+                    s += 8;
+                }
+                return;
+            }
+        }
+        let start = 64 * (block * block_len + slot_start);
+        let f_in = &packed_witness[start..start + 64 * len];
+        let mut slot = 0usize;
+        if whole_fold64 && pcs_slice3_enabled() {
+            if let Some(ref pw) = prep_weight {
+                let aligned = len & !3;
+                if aligned >= 4 {
+                    if odd_slot_live == 57 && odd_slot_lo_tail {
+                        crate::field::f128_slice::fold_banked_slots4_prep64_into::<57, true>(
+                            pw,
+                            &f_in[..64 * aligned],
+                            &mut f_out[..aligned],
+                        );
+                    } else if odd_slot_live == 57 {
+                        crate::field::f128_slice::fold_banked_slots4_prep64_into::<57, false>(
+                            pw,
+                            &f_in[..64 * aligned],
+                            &mut f_out[..aligned],
+                        );
+                    } else {
+                        crate::field::f128_slice::fold_banked_slots4_prep64_into::<64, false>(
+                            pw,
+                            &f_in[..64 * aligned],
+                            &mut f_out[..aligned],
+                        );
+                    }
+                    slot = aligned;
+                }
+            }
+        }
+        while slot < len {
+            let base = 64 * slot;
+            f_out[slot] = if deferred_reduce {
+                crate::field::f128_slice::fold_banked_slot::<64>(&fold_weight, &f_in[base..base + 64])
+            } else {
+                let mut v = F128::ZERO;
+                for bank in 0..64 {
+                    v += fold_weight[bank] * f_in[base + bank];
+                }
+                v
+            };
+            slot += 1;
+        }
+    };
 
     let mut folded_f = crate::scratch::take_f128(out_len);
     let mut folded_b = crate::scratch::take_f128(out_len);
@@ -12363,10 +12735,36 @@ fn materialize_direct_fold8(
         let f_base = crate::epool::SyncPtr(folded_f.as_mut_ptr());
         let b_base = crate::epool::SyncPtr(folded_b.as_mut_ptr());
         let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
+        // Direct-basis head start on a small reserved low prefix of GPU-owned
+        // opening blocks (`0..basis_prefix`, default 64 = 2 GPU chunks = 2 MiB
+        // L2-resident). Main-pool (P-core) workers form `b_out[blk]` directly
+        // while Metal launches and warms up chunk 0; when `f_out[blk]` arrives,
+        // `WholeGpu` finishes in one fused `round0_copy_deferred` pass.
+        // CPU-owned and unreserved blocks retain the existing fused path.
+        // Per-block state: 0=Unclaimed, 1=InFlight, 2=Done (Release), 3=Fused.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        const BASIS_UNCLAIMED: u8 = 0;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        const BASIS_IN_FLIGHT: u8 = 1;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        const BASIS_DONE: u8 = 2;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        const BASIS_FUSED: u8 = 3;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let basis_prefix = if zf_want && !has_ordinary && open_basis_headstart_enabled() {
+            zfold_env_usize("FLOCK_OPEN_BASIS_PREFIX", 64).min(n_blocks)
+        } else {
+            0
+        };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let basis_states: Vec<std::sync::atomic::AtomicU8> = (0..basis_prefix)
+            .map(|_| std::sync::atomic::AtomicU8::new(BASIS_UNCLAIMED))
+            .collect();
         // GPU arm claim state. Blocks `[lo, hi)` are unclaimed; a claim takes
         // `lo` when its GPU chunk has completed, else takes a remaining quarter
-        // of the active tail-split block (`split_next_q < 4`), else steals
-        // `hi - 1` (splitting into 4 quarters once `hi - lo <= thresh`).
+        // of the active tail-split block (`split_next_q < 4`), else (on main
+        // pool while `basis_next < min(basis_prefix, hi)`) precomputes direct
+        // basis for a reserved low-prefix block, else steals `hi - 1`.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         struct ZfQueue {
             lo: usize,
@@ -12375,6 +12773,8 @@ fn materialize_direct_fold8(
             split_blk: usize,
             split_next_q: usize,
             split_blocks: usize,
+            split_basis_pre: bool,
+            basis_next: usize,
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let zf_claims = std::sync::Mutex::new(ZfQueue {
@@ -12384,6 +12784,8 @@ fn materialize_direct_fold8(
             split_blk: 0,
             split_next_q: 4,
             split_blocks: 0,
+            split_basis_pre: false,
+            basis_next: 0,
         });
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let zf_done = std::sync::atomic::AtomicBool::new(false);
@@ -12397,14 +12799,31 @@ fn materialize_direct_fold8(
         let zf_launch_main_only = zfold_launch_main_only();
         let zf_ns_full = std::sync::atomic::AtomicU64::new(0);
         let zf_ns_bonly = std::sync::atomic::AtomicU64::new(0);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let zf_ns_gpu_fast = std::sync::atomic::AtomicU64::new(0);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let zf_cnt_gpu_fast = std::sync::atomic::AtomicUsize::new(0);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let zf_ns_basis = std::sync::atomic::AtomicU64::new(0);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let zf_cnt_basis = std::sync::atomic::AtomicUsize::new(0);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let zf_cnt_cpu_reused = std::sync::atomic::AtomicUsize::new(0);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let zf_last_cpu_ns = std::sync::atomic::AtomicU64::new(0);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let zf_last_gpu_ns = std::sync::atomic::AtomicU64::new(0);
         let zf_launch_ns = std::sync::atomic::AtomicU64::new(0);
         let zf_t_drain = std::time::Instant::now();
         let zf_setup_ms = zf_t0.elapsed().as_secs_f64() * 1e3;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let n_queue_tasks = if tail_split_on {
-            n_blocks + 3 * tail_split_p.max(tail_split_e).min(n_blocks)
-        } else {
-            n_blocks
+        let n_queue_tasks = {
+            let base = if tail_split_on {
+                n_blocks + 3 * tail_split_p.max(tail_split_e).min(n_blocks)
+            } else {
+                n_blocks
+            };
+            base + basis_prefix
         };
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let n_queue_tasks = n_blocks;
@@ -12415,7 +12834,9 @@ fn materialize_direct_fold8(
             |st: &mut (Vec<F128>, Vec<F128>), block| {
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 if zf_want {
-                    if tail_split_on && zf_done.load(std::sync::atomic::Ordering::Acquire) {
+                    if (tail_split_on || basis_prefix > 0)
+                        && zf_done.load(std::sync::atomic::Ordering::Acquire)
+                    {
                         return;
                     }
                     let is_helper =
@@ -12442,28 +12863,49 @@ fn materialize_direct_fold8(
                     #[derive(Clone, Copy)]
                     enum ZfWork {
                         WholeGpu(usize),
+                        BasisPre(usize),
                         WholeCpu(usize),
-                        QuarterCpu(usize, usize),
+                        QuarterCpu(usize, usize, bool),
                         Done,
                     }
                     let work = {
                         let mut g = crate::lock_spin(&zf_claims).unwrap_or_else(|e| e.into_inner());
+                        let check_done = |g: &ZfQueue| {
+                            if g.lo == g.hi && g.split_next_q >= 4 {
+                                zf_done.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                        };
                         if g.lo < g.hi && job.is_some_and(|job| job.block_ready(g.lo)) {
                             let b = g.lo;
                             g.lo += 1;
                             g.from_gpu += 1;
-                            if g.lo == g.hi && g.split_next_q >= 4 {
-                                zf_done.store(true, std::sync::atomic::Ordering::Release);
-                            }
+                            check_done(&g);
                             ZfWork::WholeGpu(b)
                         } else if g.split_next_q < 4 {
                             let b = g.split_blk;
                             let q = g.split_next_q;
+                            let pre = g.split_basis_pre;
                             g.split_next_q += 1;
-                            if g.lo == g.hi && g.split_next_q >= 4 {
-                                zf_done.store(true, std::sync::atomic::Ordering::Release);
+                            check_done(&g);
+                            ZfWork::QuarterCpu(b, q, pre)
+                        } else if basis_prefix > 0 && !is_helper && job.is_some() && {
+                            if g.basis_next < g.lo {
+                                g.basis_next = g.lo;
                             }
-                            ZfWork::QuarterCpu(b, q)
+                            g.basis_next < basis_prefix.min(g.hi)
+                        } {
+                            let b = g.basis_next;
+                            g.basis_next += 1;
+                            let won = basis_states[b]
+                                .compare_exchange(
+                                    BASIS_UNCLAIMED,
+                                    BASIS_IN_FLIGHT,
+                                    std::sync::atomic::Ordering::AcqRel,
+                                    std::sync::atomic::Ordering::Acquire,
+                                )
+                                .is_ok();
+                            debug_assert!(won);
+                            ZfWork::BasisPre(b)
                         } else if g.lo < g.hi {
                             let rem = g.hi - g.lo;
                             g.hi -= 1;
@@ -12473,14 +12915,22 @@ fn materialize_direct_fold8(
                             }
                             let thresh = if is_helper { tail_split_e } else { tail_split_p };
                             if tail_split_on && rem <= thresh {
+                                let pre = b < basis_states.len()
+                                    && basis_states[b]
+                                        .compare_exchange(
+                                            BASIS_UNCLAIMED,
+                                            BASIS_FUSED,
+                                            std::sync::atomic::Ordering::AcqRel,
+                                            std::sync::atomic::Ordering::Acquire,
+                                        )
+                                        .is_err();
                                 g.split_blk = b;
                                 g.split_next_q = 1;
                                 g.split_blocks += 1;
-                                ZfWork::QuarterCpu(b, 0)
+                                g.split_basis_pre = pre;
+                                ZfWork::QuarterCpu(b, 0, pre)
                             } else {
-                                if g.lo == g.hi && g.split_next_q >= 4 {
-                                    zf_done.store(true, std::sync::atomic::Ordering::Release);
-                                }
+                                check_done(&g);
                                 ZfWork::WholeCpu(b)
                             }
                         } else {
@@ -12489,25 +12939,93 @@ fn materialize_direct_fold8(
                         }
                     };
                     // SAFETY: each claimed whole block or `(block, quarter)` owns
-                    // its disjoint output stripes and partial slot.
+                    // its disjoint output stripes and partial slot; `BasisPre(blk)`
+                    // exclusively owns `b_out[blk]` while `BASIS_IN_FLIGHT` and
+                    // publishes it via `BASIS_DONE` (Release) before any consumer
+                    // reads `b_out[blk]` after observing `BASIS_DONE` (Acquire).
                     unsafe {
                         let tb = zfold_debug_any().then(std::time::Instant::now);
                         match work {
+                            ZfWork::BasisPre(blk) => {
+                                let b_out = core::slice::from_raw_parts_mut(
+                                    b_base.ptr().add(blk * block_len),
+                                    block_len,
+                                );
+                                fold8_basis_only(&mut st.0, blk, b_out);
+                                basis_states[blk]
+                                    .store(BASIS_DONE, std::sync::atomic::Ordering::Release);
+                                if let Some(tb) = tb {
+                                    zf_ns_basis.fetch_add(
+                                        tb.elapsed().as_nanos() as u64,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                    zf_cnt_basis.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
                             ZfWork::WholeGpu(blk) => {
                                 let f_out = core::slice::from_raw_parts_mut(
                                     f_base.ptr().add(blk * block_len),
                                     block_len,
                                 );
-                                let b_out = core::slice::from_raw_parts_mut(
-                                    b_base.ptr().add(blk * block_len),
-                                    block_len,
-                                );
                                 let job = job.expect("WholeGpu requires active job");
-                                f_out.copy_from_slice(job.block_out(blk));
-                                let partial = fold8_b_only(&mut st.0, blk, b_out, f_out);
+                                let gpu_out = job.block_out(blk);
+                                let mut used_pre = false;
+                                let partial = if blk < basis_states.len() {
+                                    match basis_states[blk].compare_exchange(
+                                        BASIS_UNCLAIMED,
+                                        BASIS_FUSED,
+                                        std::sync::atomic::Ordering::AcqRel,
+                                        std::sync::atomic::Ordering::Acquire,
+                                    ) {
+                                        Ok(_) => {
+                                            f_out.copy_from_slice(gpu_out);
+                                            let b_out = core::slice::from_raw_parts_mut(
+                                                b_base.ptr().add(blk * block_len),
+                                                block_len,
+                                            );
+                                            fold8_b_only(&mut st.0, blk, b_out, f_out)
+                                        }
+                                        Err(mut state) => {
+                                            used_pre = true;
+                                            let b_ro = core::slice::from_raw_parts(
+                                                b_base.ptr().add(blk * block_len),
+                                                block_len,
+                                            );
+                                            if state == BASIS_DONE {
+                                                // Fast path: fused single-pass copy + round-0.
+                                                super::round0_copy_deferred(gpu_out, f_out, b_ro)
+                                            } else {
+                                                // Overlap `f_out` copy while `BasisPre` finishes.
+                                                f_out.copy_from_slice(gpu_out);
+                                                while state == BASIS_IN_FLIGHT {
+                                                    std::hint::spin_loop();
+                                                    state = basis_states[blk]
+                                                        .load(std::sync::atomic::Ordering::Acquire);
+                                                }
+                                                debug_assert_eq!(state, BASIS_DONE);
+                                                super::round0_deferred(f_out, b_ro)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    f_out.copy_from_slice(gpu_out);
+                                    let b_out = core::slice::from_raw_parts_mut(
+                                        b_base.ptr().add(blk * block_len),
+                                        block_len,
+                                    );
+                                    fold8_b_only(&mut st.0, blk, b_out, f_out)
+                                };
                                 if let Some(tb) = tb {
-                                    zf_ns_bonly.fetch_add(
-                                        tb.elapsed().as_nanos() as u64,
+                                    let ns = tb.elapsed().as_nanos() as u64;
+                                    zf_ns_bonly.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                                    if used_pre {
+                                        zf_ns_gpu_fast
+                                            .fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                                        zf_cnt_gpu_fast
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    zf_last_gpu_ns.fetch_max(
+                                        zf_t_drain.elapsed().as_nanos() as u64,
                                         std::sync::atomic::Ordering::Relaxed,
                                     );
                                 }
@@ -12518,41 +13036,96 @@ fn materialize_direct_fold8(
                                     f_base.ptr().add(blk * block_len),
                                     block_len,
                                 );
-                                let b_out = core::slice::from_raw_parts_mut(
-                                    b_base.ptr().add(blk * block_len),
-                                    block_len,
-                                );
-                                let partial = fold8_cpu(st, blk, b_out, f_out);
+                                let has_pre = blk < basis_states.len()
+                                    && basis_states[blk]
+                                        .compare_exchange(
+                                            BASIS_UNCLAIMED,
+                                            BASIS_FUSED,
+                                            std::sync::atomic::Ordering::AcqRel,
+                                            std::sync::atomic::Ordering::Acquire,
+                                        )
+                                        .is_err();
+                                let partial = if has_pre {
+                                    fold8_cpu_f_only_range(st, blk, 0, block_len, f_out);
+                                    while basis_states[blk]
+                                        .load(std::sync::atomic::Ordering::Acquire)
+                                        == BASIS_IN_FLIGHT
+                                    {
+                                        std::hint::spin_loop();
+                                    }
+                                    let b_ro = core::slice::from_raw_parts(
+                                        b_base.ptr().add(blk * block_len),
+                                        block_len,
+                                    );
+                                    if zfold_debug_any() {
+                                        zf_cnt_cpu_reused
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    super::round0_deferred(f_out, b_ro)
+                                } else {
+                                    let b_out = core::slice::from_raw_parts_mut(
+                                        b_base.ptr().add(blk * block_len),
+                                        block_len,
+                                    );
+                                    fold8_cpu(st, blk, b_out, f_out)
+                                };
                                 if let Some(tb) = tb {
                                     zf_ns_full.fetch_add(
                                         tb.elapsed().as_nanos() as u64,
                                         std::sync::atomic::Ordering::Relaxed,
                                     );
+                                    zf_last_cpu_ns.fetch_max(
+                                        zf_t_drain.elapsed().as_nanos() as u64,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
                                 }
                                 partials_base.ptr().add(blk * partials_stride).write(partial);
                             }
-                            ZfWork::QuarterCpu(blk, q) => {
+                            ZfWork::QuarterCpu(blk, q, has_pre) => {
                                 let s0 = q * qlen;
                                 let s1 = s0 + qlen;
                                 let f_out = core::slice::from_raw_parts_mut(
                                     f_base.ptr().add(blk * block_len + s0),
                                     qlen,
                                 );
-                                let b_out = core::slice::from_raw_parts_mut(
-                                    b_base.ptr().add(blk * block_len + s0),
-                                    qlen,
-                                );
-                                if q == 0 {
-                                    zr_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    if is_helper {
-                                        zr_helper_blocks
+                                let partial = if has_pre {
+                                    fold8_cpu_f_only_range(st, blk, s0, s1, f_out);
+                                    while basis_states[blk]
+                                        .load(std::sync::atomic::Ordering::Acquire)
+                                        == BASIS_IN_FLIGHT
+                                    {
+                                        std::hint::spin_loop();
+                                    }
+                                    let b_ro = core::slice::from_raw_parts(
+                                        b_base.ptr().add(blk * block_len + s0),
+                                        qlen,
+                                    );
+                                    if zfold_debug_any() && q == 0 {
+                                        zf_cnt_cpu_reused
                                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     }
-                                }
-                                let partial = fold8_cpu_range(st, blk, s0, s1, b_out, f_out);
+                                    super::round0_deferred(f_out, b_ro)
+                                } else {
+                                    let b_out = core::slice::from_raw_parts_mut(
+                                        b_base.ptr().add(blk * block_len + s0),
+                                        qlen,
+                                    );
+                                    if q == 0 {
+                                        zr_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        if is_helper {
+                                            zr_helper_blocks
+                                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        }
+                                    }
+                                    fold8_cpu_range(st, blk, s0, s1, b_out, f_out)
+                                };
                                 if let Some(tb) = tb {
                                     zf_ns_full.fetch_add(
                                         tb.elapsed().as_nanos() as u64,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                    zf_last_cpu_ns.fetch_max(
+                                        zf_t_drain.elapsed().as_nanos() as u64,
                                         std::sync::atomic::Ordering::Relaxed,
                                     );
                                 }
@@ -12600,7 +13173,7 @@ fn materialize_direct_fold8(
                 "z-fold claim queue incomplete: lo={} hi={} split_q={}",
                 g.lo,
                 g.hi,
-                g.split_next_q
+                g.split_next_q,
             );
             zf_used = g.from_gpu;
             let split_blks = g.split_blocks;
@@ -12642,6 +13215,27 @@ fn materialize_direct_fold8(
                 nf as f64 / 1e6,
                 nb as f64 / 1e6,
             );
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if zf_want {
+                let b_cnt = zf_cnt_basis.load(std::sync::atomic::Ordering::Relaxed);
+                let b_ns = zf_ns_basis.load(std::sync::atomic::Ordering::Relaxed);
+                let gf_cnt = zf_cnt_gpu_fast.load(std::sync::atomic::Ordering::Relaxed);
+                let gf_ns = zf_ns_gpu_fast.load(std::sync::atomic::Ordering::Relaxed);
+                let fused_cnt = zf_used.saturating_sub(gf_cnt);
+                let fused_ns = nb.saturating_sub(gf_ns);
+                let reused = zf_cnt_cpu_reused.load(std::sync::atomic::Ordering::Relaxed);
+                let last_cpu = zf_last_cpu_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+                let last_gpu = zf_last_gpu_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+                eprintln!(
+                    "    [zfold-basis] prefix={basis_prefix} basis={b_cnt} ({:.1} us/blk, {:.2} ms) \
+                     gpuFast={gf_cnt} ({:.1} us/blk) gpuFused={fused_cnt} ({:.1} us/blk) \
+                     cpuReused={reused} lastCpu={last_cpu:.3}ms lastGpu={last_gpu:.3}ms",
+                    b_ns as f64 / 1e3 / b_cnt.max(1) as f64,
+                    b_ns as f64 / 1e6,
+                    gf_ns as f64 / 1e3 / gf_cnt.max(1) as f64,
+                    fused_ns as f64 / 1e3 / fused_cnt.max(1) as f64,
+                );
+            }
         }
         partials
             .into_iter()
@@ -17090,4 +17684,77 @@ pub fn recursive_verifier<Ch: Challenger>(
     }
 
     unreachable!("loop should return at i = r - 1")
+}
+
+#[cfg(test)]
+mod open_basis_headstart_tests {
+    use super::*;
+
+    #[test]
+    fn basis_headstart_and_round0_copy_match_fused_b_only() {
+        let mut state = 0x51e7_a09c_3d12_8841_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut next_f = || F128::new(next(), next());
+
+        let block_len = 32usize;
+        let n_blocks = 4usize;
+        let make_claim = |next_f: &mut dyn FnMut() -> F128| super::super::ring_switch::DirectFold8Factors {
+            eq_lo: (0..block_len).map(|_| next_f()).collect(),
+            eq_hi: (0..n_blocks).map(|_| next_f()).collect(),
+            a_state: vec![F128::ZERO; 256],
+            w_state: (0..256).map(|_| next_f()).collect(),
+            round0: (F128::ZERO, F128::ZERO),
+        };
+        let claims = vec![make_claim(&mut next_f), make_claim(&mut next_f)];
+        let ch5 = next_f();
+        let tables: Vec<_> = claims
+            .iter()
+            .map(|c| {
+                let gens = direct_fold8_final_generators(c, ch5);
+                super::super::ring_switch::DirectFold8Table::from_generators(&gens)
+            })
+            .collect();
+        let (first_claim, rest_claims) = claims.split_first().unwrap();
+        let (first_table, rest_tables) = tables.split_first().unwrap();
+        let mut scratch = vec![F128::ZERO; super::super::ring_switch::FOLD_TABLE_LEN];
+
+        for blk in 0..n_blocks {
+            let gpu_out: Vec<F128> = (0..block_len).map(|_| next_f()).collect();
+
+            // Fused incumbent `fold8_b_only`
+            let mut f_fused = vec![F128::ZERO; block_len];
+            let mut b_fused = vec![F128::ZERO; block_len];
+            f_fused.copy_from_slice(&gpu_out);
+            first_table.compose_into(first_claim.eq_hi[blk], &mut scratch);
+            super::super::ring_switch::fold_slots_assign(&first_claim.eq_lo, &scratch, &mut b_fused);
+            let p_fused = direct_fold8_rest_claims_round0(
+                rest_claims,
+                rest_tables,
+                blk,
+                &mut scratch,
+                &mut b_fused,
+                &f_fused,
+            );
+
+            // Split head-start `fold8_basis_only` + `round0_copy_deferred`
+            let mut f_split = vec![F128::ZERO; block_len];
+            let mut b_split = vec![F128::ZERO; block_len];
+            first_table.compose_into(first_claim.eq_hi[blk], &mut scratch);
+            super::super::ring_switch::fold_slots_assign(&first_claim.eq_lo, &scratch, &mut b_split);
+            for (claim, table) in rest_claims.iter().zip(rest_tables.iter()) {
+                table.compose_into(claim.eq_hi[blk], &mut scratch);
+                super::super::ring_switch::fold_slots_add_assign(&claim.eq_lo, &scratch, &mut b_split);
+            }
+            let p_split = super::super::round0_copy_deferred(&gpu_out, &mut f_split, &b_split);
+
+            assert_eq!(f_split, f_fused, "blk={blk} f mismatch");
+            assert_eq!(b_split, b_fused, "blk={blk} b mismatch");
+            assert_eq!(p_split, p_fused, "blk={blk} partial mismatch");
+        }
+    }
 }
