@@ -4455,6 +4455,55 @@ impl R2XbRankedAcc {
         Self { sums: [tri_zero; 8], head_ok: true, static_b_certified }
     }
 
+    #[inline(always)]
+    pub(crate) fn bstatic_direct_kind(static_b_certified: bool, table7: *const u8) -> u8 {
+        static HOIST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let hoist = *HOIST.get_or_init(|| {
+            std::env::var_os("FLOCK_NO_R2_HOIST_FOLD_UNIT").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+        });
+        if hoist
+            && static_b_certified
+            && r2_bounded_gather_enabled()
+            && r2_stream_acc_enabled()
+            && r2_p_opt_enabled()
+            && r2_bstatic::r2_bstatic_enabled()
+        {
+            if table7.is_null() { 1 } else { 2 }
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn fold_unit_bstatic<const FOLD7: bool>(
+        &mut self,
+        table: *const u8,
+        a_packed: *const u8,
+        b_packed: *const u8,
+        anchors: *mut F128,
+        deltas: *mut u8,
+        eq_lo: *const F128,
+        rho_prep: *const F128,
+        lo_size: usize,
+    ) {
+        unsafe {
+            r2_bstatic::fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_bstatic_impl::<FOLD7>(
+                table,
+                a_packed,
+                b_packed,
+                anchors,
+                deltas,
+                eq_lo,
+                rho_prep,
+                lo_size,
+                &mut self.sums,
+                &mut self.head_ok,
+            );
+        }
+    }
+
     #[target_feature(enable = "aes")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn fold_unit(
@@ -11217,6 +11266,72 @@ fn fold_tri_and_message_core_with<
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+fn zc_t56_bweight_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static S: AtomicU8 = AtomicU8::new(0);
+    match S.load(Ordering::Relaxed) {
+        1 => true, 2 => false,
+        _ => { let on = std::env::var_os("FLOCK_NO_ZC_T56_BWEIGHT").as_deref() != Some(std::ffi::OsStr::new("1")); S.store(if on { 1 } else { 2 }, Ordering::Relaxed); on }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_tile_b_one_seeded_bweight<const NT: bool>(
+    a_ip: *const F128, b_ip: *const F128, a_op: *mut F128, b_op: *mut F128, eq_prep_p: *const F128,
+    g0: usize, gn: usize, pp: &Fold4KaraQ, op: (core::arch::aarch64::uint64x2_t, core::arch::aarch64::uint64x2_t),
+    ta: *mut [core::arch::aarch64::uint64x2_t; 8], tb: *mut [core::arch::aarch64::uint64x2_t; 8],
+) {
+    use core::arch::aarch64::*;
+    #[inline(always)]
+    unsafe fn sp<const NT: bool>(dst: *mut F128, x: uint64x2_t, y: uint64x2_t) {
+        unsafe {
+            if NT { core::arch::asm!("stnp {x:q}, {y:q}, [{dst}]", dst = in(reg) dst, x = in(vreg) x, y = in(vreg) y, options(nostack, preserves_flags)); }
+            else { vst1q_u64(dst.cast::<u64>(), x); vst1q_u64(dst.add(1).cast::<u64>(), y); }
+        }
+    }
+    unsafe {
+        let one_q = core::mem::transmute::<F128, uint64x2_t>(F128::ONE);
+        let ld = |p: *const F128| vld1q_u64(p.cast::<u64>());
+        for t in 0..gn {
+            let y = g0 + t;
+            let blk = y >> 1; let w = blk % PACK_BLOCKS;
+            let sup = a_ip.add(PACK_SUPER * (blk / PACK_BLOCKS));
+            let (main, bmain, a_dst, b_dst) = (sup.add(60 * w), b_ip.add(B_PACK_BLOCK * blk), a_op.add(8 * y), b_op.add(8 * y));
+            // Even groups have b[0]==1: weight b instead of a (bilinear symmetry of tri_tile_accum_26_kara)
+            // and recover eq_lo[4y+3] = vzip1q_u64(p0, p1) from const_prep (-5 PMULLs, 0 extra loads).
+            let (to_w, w_dst, skip0) = if y & 1 == 0 {
+                let (v0, v1) = fold4_kara_pair_q(main, pp); let (v2, v3) = fold4_kara_pair_q(main.add(8), pp);
+                let (v4, v5) = fold4_kara_pair_q(main.add(16), pp); let (v6, v7) = fold4_kara_pair_q(main.add(24), pp);
+                sp::<NT>(a_dst, v0, v1); sp::<NT>(a_dst.add(2), v2, v3); sp::<NT>(a_dst.add(4), v4, v5); sp::<NT>(a_dst.add(6), v6, v7);
+                ta.add(t).write([v0, v1, v2, v3, v4, v5, v6, v7]);
+                let bv1 = fold4_kara_one_q(ld(bmain), ld(bmain.add(1)), ld(bmain.add(2)), ld(bmain.add(3)), pp);
+                let (bv2, bv3) = fold4_kara_pair_q(bmain.add(4), pp); let (bv4, bv5) = fold4_kara_pair_q(bmain.add(12), pp); let (bv6, bv7) = fold4_kara_pair_q(bmain.add(20), pp);
+                sp::<NT>(b_dst, one_q, bv1); sp::<NT>(b_dst.add(2), bv2, bv3); sp::<NT>(b_dst.add(4), bv4, bv5); sp::<NT>(b_dst.add(6), bv6, bv7);
+                ([one_q, bv1, bv2, bv3, bv4, bv5, bv6, bv7], tb.add(t).cast::<uint64x2_t>(), true)
+            } else {
+                let s = main.add(32);
+                let (v0, v1) = fold4_kara_pair_q(s, pp); let (v2, v3) = fold4_kara_pair_q(s.add(8), pp); let (v4, v5) = fold4_kara_pair_q(s.add(16), pp);
+                let v6 = fold4_kara_one_q(ld(s.add(24)), ld(s.add(25)), ld(s.add(26)), ld(s.add(27)), pp);
+                let v7 = mul_prep86_seeded_q_3reg(op.0, op.1, ld(sup.add(60 * PACK_BLOCKS + w)), pp.k);
+                sp::<NT>(a_dst, v0, v1); sp::<NT>(a_dst.add(2), v2, v3); sp::<NT>(a_dst.add(4), v4, v5); sp::<NT>(a_dst.add(6), v6, v7);
+                let (bv0, bv1) = fold4_kara_pair_q(bmain.add(28), pp); let (bv2, bv3) = fold4_kara_pair_q(bmain.add(36), pp); let (bv4, bv5) = fold4_kara_pair_q(bmain.add(44), pp);
+                let bv6 = fold4_kara_one_q(ld(bmain.add(52)), ld(bmain.add(53)), ld(bmain.add(54)), one_q, pp);
+                let bv7 = mul_prep86_seeded_q_3reg(op.0, op.1, ld(bmain.add(55)), pp.k);
+                sp::<NT>(b_dst, bv0, bv1); sp::<NT>(b_dst.add(2), bv2, bv3); sp::<NT>(b_dst.add(4), bv4, bv5); sp::<NT>(b_dst.add(6), bv6, bv7);
+                tb.add(t).write([bv0, bv1, bv2, bv3, bv4, bv5, bv6, bv7]);
+                ([v0, v1, v2, v3, v4, v5, v6, v7], ta.add(t).cast::<uint64x2_t>(), false)
+            };
+            let p0 = vld1q_u64(eq_prep_p.add(4 * y + 2).cast::<u64>());
+            let p1 = vld1q_u64(eq_prep_p.add(4 * y + 3).cast::<u64>());
+            w_dst.write(if skip0 { vzip1q_u64(p0, p1) } else { mul_prep86_seeded_q_3reg(p0, p1, to_w[0], pp.k) });
+            for i in 1..8 { w_dst.add(i).write(mul_prep86_seeded_q_3reg(p0, p1, to_w[i], pp.k)); }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn fold_tri_and_message_core_with_mode<
@@ -11537,11 +11652,27 @@ fn fold_tri_and_message_core_with_mode<
         const TG: usize = 16;
         let ng = n_out / 8;
         let kara_reg = B_ONE_SEEDED || (OOL && tri_kara_reg_enabled());
+        let bweight_even = B_ONE_SEEDED && zc_t56_bweight_enabled();
         let mut ta = [core::mem::MaybeUninit::<[uint64x2_t; 8]>::uninit(); TG];
         let mut tb = [core::mem::MaybeUninit::<[uint64x2_t; 8]>::uninit(); TG];
         let mut g0 = 0usize;
         while g0 < ng {
             let gn = (ng - g0).min(TG);
+            if B_ONE_SEEDED && bweight_even {
+                fill_tile_b_one_seeded_bweight::<NT>(
+                    a_ip,
+                    b_ip,
+                    a_op,
+                    b_op,
+                    eq_prep.as_ptr(),
+                    g0,
+                    gn,
+                    &pp,
+                    op,
+                    ta.as_mut_ptr().cast::<[uint64x2_t; 8]>(),
+                    tb.as_mut_ptr().cast::<[uint64x2_t; 8]>(),
+                );
+            } else {
             for t in 0..gn {
                 let y = g0 + t;
                 let a = if INL {
@@ -11595,6 +11726,7 @@ fn fold_tri_and_message_core_with_mode<
                 }
                 if ABL & 1 != 0 { sink = veorq_u64(sink, b[7]); continue; }
                 tb[t].write(b);
+            }
             }
             g0 += gn;
             if ABL & 1 != 0 {

@@ -2322,6 +2322,14 @@ pub(super) unsafe fn fold_two_and_msg_with_deferred_basis_and_scaled_local_adden
     }
 }
 
+#[inline]
+fn deferred_1pass_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_DEFERRED_1PASS").as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn fold_two_and_msg_with_deferred_basis_and_scaled_local_addend_impl<const PREP: bool>(
@@ -2340,6 +2348,66 @@ unsafe fn fold_two_and_msg_with_deferred_basis_and_scaled_local_addend_impl<cons
     unsafe {
         let r_q = transmute::<F128, uint64x2_t>(r);
         let r_prep = const_prep(r_q);
+        if PREP && deferred_1pass_enabled() {
+            let alpha_q = transmute::<F128, uint64x2_t>(alpha);
+            let alpha_r_q = transmute::<F128, uint64x2_t>(alpha_r);
+            let gamma_q = transmute::<F128, uint64x2_t>(gamma);
+            let alpha_one_plus_r_prep = const_prep(veorq_u64(alpha_q, alpha_r_q));
+            let alpha_r_prep = const_prep(alpha_r_q);
+            let gamma_prep = const_prep(gamma_q);
+            let mut u0 = KaraNeon::zero();
+            let mut u2 = KaraNeon::zero();
+            let mut fp = f.as_ptr().add(2 * base);
+            let mut bp = b.as_ptr().add(2 * base);
+            let mut dp = deferred_basis.as_ptr().add(2 * base);
+            let mut ap = local_addend.as_ptr();
+            let mut nfp = nf.as_mut_ptr();
+            let mut nbp = nb.as_mut_ptr();
+            let mut rem = nf.len() / 2;
+            while rem != 0 {
+                let (f_e0, f_o0) = load_pair_post(&mut fp);
+                let (f_e1, f_o1) = load_pair_post(&mut fp);
+                let f0 = mul_const_prep_xor(r_prep, veorq_u64(f_e0, f_o0), f_e0);
+                let f1 = mul_const_prep_xor(r_prep, veorq_u64(f_e1, f_o1), f_e1);
+                store_pair_post(&mut nfp, f0, f1);
+                let f01 = veorq_u64(f0, f1);
+                let (a0, a1) = load_pair_post(&mut ap);
+                let (b_e0, b_o0) = load_pair_post(&mut bp);
+                let (d_e0, d_o0) = load_pair_post(&mut dp);
+                let b0 = mul_four_const_sum_prep_xor(
+                    r_prep,
+                    veorq_u64(b_e0, b_o0),
+                    alpha_one_plus_r_prep,
+                    d_e0,
+                    alpha_r_prep,
+                    d_o0,
+                    gamma_prep,
+                    a0,
+                    b_e0,
+                );
+                let (b_e1, b_o1) = load_pair_post(&mut bp);
+                let (d_e1, d_o1) = load_pair_post(&mut dp);
+                let b1 = mul_four_const_sum_prep_xor(
+                    r_prep,
+                    veorq_u64(b_e1, b_o1),
+                    alpha_one_plus_r_prep,
+                    d_e1,
+                    alpha_r_prep,
+                    d_o1,
+                    gamma_prep,
+                    a1,
+                    b_e1,
+                );
+                store_pair_post(&mut nbp, b0, b1);
+                kara_acc_pair(&mut u0, &mut u2, f0, b0, f01, veorq_u64(b0, b1));
+                rem -= 1;
+            }
+            let reduced = reduce_wide_pair(kara_to_wide(u0), kara_to_wide(u2));
+            return (
+                transmute::<uint64x2_t, F128>(reduced[0]),
+                transmute::<uint64x2_t, F128>(reduced[1]),
+            );
+        }
         let mut t = 0usize;
         while t < nf.len() {
             let source = 2 * (base + t);
