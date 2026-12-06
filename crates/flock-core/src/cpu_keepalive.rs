@@ -274,6 +274,7 @@ mod imp {
     fn pool_spin_body(deadline: Instant, leaves_at_witness: bool) {
         let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut idle: u32 = 0;
+        let yield_every = crate::tmark::diag::yield_every(HOT_PROVE_YIELD_EVERY);
         while POOL_SPIN.load(Ordering::Relaxed) {
             if let Some(rayon::Yield::Executed) = rayon::yield_now() {
                 idle = 0;
@@ -284,7 +285,7 @@ mod imp {
                     break;
                 }
                 idle = idle.wrapping_add(1);
-                if idle % HOT_PROVE_YIELD_EVERY == 0 {
+                if idle % yield_every == 0 {
                     std::thread::yield_now();
                     if Instant::now() >= deadline {
                         break;
