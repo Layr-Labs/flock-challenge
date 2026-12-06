@@ -1187,6 +1187,40 @@ fn multi_proof_sibling_bound(q: usize, d: usize) -> usize {
     s.saturating_sub(q)
 }
 
+/// Pack the occupancy of 32 sibling pairs into their parent word.
+#[inline]
+fn merkle_parent_bits(word: u64) -> u32 {
+    let mut pairs = (word | (word >> 1)) & 0x5555_5555_5555_5555;
+    pairs = (pairs | (pairs >> 1)) & 0x3333_3333_3333_3333;
+    pairs = (pairs | (pairs >> 2)) & 0x0f0f_0f0f_0f0f_0f0f;
+    pairs = (pairs | (pairs >> 4)) & 0x00ff_00ff_00ff_00ff;
+    pairs = (pairs | (pairs >> 8)) & 0x0000_ffff_0000_ffff;
+    (pairs | (pairs >> 16)) as u32
+}
+
+/// Finish the top of the tree with the active positions in a single word.
+fn append_dense_merkle_levels(
+    tree: &[Hash],
+    mut start: usize,
+    mut width: usize,
+    active: &[usize],
+    proof: &mut Vec<Hash>,
+) {
+    let mut word = active.iter().fold(0u64, |bits, &p| bits | (1 << p));
+    while width > 1 && (word.trailing_ones() as usize) < width {
+        const EVEN: u64 = 0x5555_5555_5555_5555;
+        let siblings = ((word & EVEN) << 1) | ((word >> 1) & EVEN);
+        let mut missing = siblings & !word;
+        while missing != 0 {
+            proof.push(tree[start + missing.trailing_zeros() as usize]);
+            missing &= missing - 1;
+        }
+        word = u64::from(merkle_parent_bits(word));
+        start += width;
+        width /= 2;
+    }
+}
+
 /// Bottom-up traversal shared by both entries; `active` is sorted-unique.
 fn multi_proof_from_active(tree: &[Hash], num_leaves: usize, mut active: Vec<usize>) -> Vec<Hash> {
     debug_assert!(active.iter().all(|&p| p < num_leaves));
@@ -1221,6 +1255,10 @@ fn multi_proof_from_active(tree: &[Hash], num_leaves: usize, mut active: Vec<usi
         // either; the remaining folds are skipped. The pushed sequence is
         // unchanged (it is empty from this level on).
         while level_len > 1 && active.len() < level_len {
+            if level_len <= 64 && active.len() >= 8 {
+                append_dense_merkle_levels(tree, level_start, level_len, &active, &mut proof);
+                break;
+            }
             let n = active.len();
             let mut i = 0;
             let mut w = 0;
@@ -2066,6 +2104,26 @@ mod tests {
             }
             let want = multi_proof_reference(&tree, n, &q);
             assert_eq!(merkle_multi_proof_sorted(&tree, n, &q), want, "round {round}");
+        }
+    }
+
+    #[test]
+    fn multi_proof_dense_frontier_word_boundaries() {
+        for n in [64usize, 128, 1024, 2048, 16384] {
+            let tree: Vec<Hash> = (0..2 * n - 1).map(|i| {
+                let mut h = [0; 32];
+                h[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                h
+            }).collect();
+            for stride in [2usize, 7, 8, 9, 31, 64] {
+                for offset in [0, 1, stride - 1] {
+                    let positions: Vec<_> = (offset..n).step_by(stride).collect();
+                    assert_eq!(
+                        merkle_multi_proof_sorted(&tree, n, &positions),
+                        multi_proof_reference(&tree, n, &positions),
+                    );
+                }
+            }
         }
     }
 
