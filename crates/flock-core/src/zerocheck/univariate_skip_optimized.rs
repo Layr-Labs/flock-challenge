@@ -56,8 +56,7 @@ mod kernels;
 
 #[cfg(all(test, target_arch = "aarch64"))]
 use kernels::aarch64::{
-    bit_transpose_64bytes_neon, shift_reduce_inner_ab_fused_neon,
-    shift_reduce_inner_ab_fused_neon_checked, shift_reduce_inner_ab_neon,
+    bit_transpose_64bytes_neon, shift_reduce_inner_ab_fused_neon, shift_reduce_inner_ab_neon,
 };
 #[cfg(all(test, target_arch = "aarch64"))]
 use kernels::bit_transpose_64bytes_scalar;
@@ -1211,7 +1210,7 @@ fn round2_ab_rebuild_geometry(total_bytes: usize) -> Option<(usize, usize, usize
     if hi_size * chunk_bytes != total_bytes {
         return None;
     }
-    let cap = hi_size * crate::gpu_commit::ZC_R2_CS_SHARE_CEIL_PCT / 100;
+    let cap = crate::gpu_commit::zc_r2_offer_ceil_chunks(hi_size);
     (cap > 0 && cap < hi_size).then_some((cap, hi_size, chunk_bytes))
 }
 
@@ -3703,6 +3702,137 @@ fn ab_k7_b6_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_K7_B6").is_none())
 }
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn ab_k7_lin_build_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_K7_LIN_BUILD").as_deref() != Some(std::ffi::OsStr::new("1")))
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn store_f128_pair_q(
+    p: *mut F128,
+    a: core::arch::aarch64::uint64x2_t,
+    b: core::arch::aarch64::uint64x2_t,
+) {
+    unsafe {
+        core::arch::asm!(
+            "stp {a:q}, {b:q}, [{p}]",
+            p = in(reg) p,
+            a = in(vreg) a,
+            b = in(vreg) b,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn mul_by_x_pair_q(
+    a: core::arch::aarch64::uint64x2_t,
+    b: core::arch::aarch64::uint64x2_t,
+    red: core::arch::aarch64::uint64x2_t,
+) -> (core::arch::aarch64::uint64x2_t, core::arch::aarch64::uint64x2_t) {
+    use core::arch::aarch64::*;
+    unsafe {
+        let mut lo = vzip1q_u64(a, b);
+        let mut hi = vzip2q_u64(a, b);
+        let top = vandq_u64(
+            vreinterpretq_u64_s64(vshrq_n_s64::<63>(vreinterpretq_s64_u64(hi))),
+            red,
+        );
+        let carry = vshrq_n_u64::<63>(lo);
+        hi = vsliq_n_u64::<1>(carry, hi);
+        lo = veorq_u64(vshlq_n_u64::<1>(lo), top);
+        (vzip1q_u64(lo, hi), vzip2q_u64(lo, hi))
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(never)]
+unsafe fn build_ab_eq_fold_k7_slot_linear(
+    output: &mut [F128; CONVERT_TABLE_K7_SIZE],
+    scale: F128,
+    convert: &[F128],
+) {
+    use core::arch::aarch64::*;
+    unsafe {
+        let mut b0 = core::mem::transmute::<F128, uint64x2_t>(scale);
+        let mut b1 = core::mem::transmute::<F128, uint64x2_t>(convert[2] * scale);
+        let mut b2 = core::mem::transmute::<F128, uint64x2_t>(convert[4] * scale);
+        let mut b3 = core::mem::transmute::<F128, uint64x2_t>(convert[8] * scale);
+        let mut b4 = core::mem::transmute::<F128, uint64x2_t>(convert[16] * scale);
+        let mut b5 = core::mem::transmute::<F128, uint64x2_t>(convert[32] * scale);
+        let mut b6 = core::mem::transmute::<F128, uint64x2_t>(convert[64] * scale);
+        let mut b7 = core::mem::transmute::<F128, uint64x2_t>(convert[128] * scale);
+        let red = vdupq_n_u64(0x87);
+        let z = vdupq_n_u64(0);
+        let mut dst = output.as_mut_ptr();
+        for bank in 0..7usize {
+            let l0 = z;
+            let l1 = b0;
+            let l2 = b1;
+            let l3 = veorq_u64(l1, b1);
+            let l4 = b2;
+            let l5 = veorq_u64(l1, b2);
+            let l6 = veorq_u64(l2, b2);
+            let l7 = veorq_u64(l3, b2);
+            let l8 = b3;
+            let l9 = veorq_u64(l1, b3);
+            let l10 = veorq_u64(l2, b3);
+            let l11 = veorq_u64(l3, b3);
+            let l12 = veorq_u64(l4, b3);
+            let l13 = veorq_u64(l5, b3);
+            let l14 = veorq_u64(l6, b3);
+            let l15 = veorq_u64(l7, b3);
+
+            store_f128_pair_q(dst, l0, l1);
+            store_f128_pair_q(dst.add(2), l2, l3);
+            store_f128_pair_q(dst.add(4), l4, l5);
+            store_f128_pair_q(dst.add(6), l6, l7);
+            store_f128_pair_q(dst.add(8), l8, l9);
+            store_f128_pair_q(dst.add(10), l10, l11);
+            store_f128_pair_q(dst.add(12), l12, l13);
+            store_f128_pair_q(dst.add(14), l14, l15);
+
+            let h1 = b4;
+            let h2 = b5;
+            let h3 = veorq_u64(h1, b5);
+            let h4 = b6;
+            let h5 = veorq_u64(h1, b6);
+            let h6 = veorq_u64(h2, b6);
+            let h7 = veorq_u64(h3, b6);
+            let h8 = b7;
+            let h9 = veorq_u64(h1, b7);
+            let h10 = veorq_u64(h2, b7);
+            let h11 = veorq_u64(h3, b7);
+            let h12 = veorq_u64(h4, b7);
+            let h13 = veorq_u64(h5, b7);
+            let h14 = veorq_u64(h6, b7);
+            let h15 = veorq_u64(h7, b7);
+            let his = [h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15];
+            for (idx, &hv) in his.iter().enumerate() {
+                let p = dst.add((idx + 1) * 16);
+                store_f128_pair_q(p, hv, veorq_u64(l1, hv));
+                store_f128_pair_q(p.add(2), veorq_u64(l2, hv), veorq_u64(l3, hv));
+                store_f128_pair_q(p.add(4), veorq_u64(l4, hv), veorq_u64(l5, hv));
+                store_f128_pair_q(p.add(6), veorq_u64(l6, hv), veorq_u64(l7, hv));
+                store_f128_pair_q(p.add(8), veorq_u64(l8, hv), veorq_u64(l9, hv));
+                store_f128_pair_q(p.add(10), veorq_u64(l10, hv), veorq_u64(l11, hv));
+                store_f128_pair_q(p.add(12), veorq_u64(l12, hv), veorq_u64(l13, hv));
+                store_f128_pair_q(p.add(14), veorq_u64(l14, hv), veorq_u64(l15, hv));
+            }
+            dst = dst.add(256);
+            if bank < 6 {
+                (b0, b1) = mul_by_x_pair_q(b0, b1, red);
+                (b2, b3) = mul_by_x_pair_q(b2, b3, red);
+                (b4, b5) = mul_by_x_pair_q(b4, b5, red);
+                (b6, b7) = mul_by_x_pair_q(b6, b7, red);
+            }
+        }
+    }
+}
+
 /// 7-bank twin of [`build_ab_eq_fold_tables`]: builds only banks `0..7`
 /// (`28 KiB` per `w`) because `convert[b] = x^b * convert[0]` lets the sweep
 /// evaluate a 14-row span as two 7-row halves bridged by one `mul_by_x7`.
@@ -3714,12 +3844,17 @@ fn build_ab_eq_fold_tables_k7(eq_top_scaled: &[F128], convert: &[F128]) -> Vec<F
     let derive_rows = CONVERT_TABLE_CACHE
         .get()
         .is_some_and(|table| core::ptr::eq(convert, table.as_slice()));
+    let use_lin = derive_rows && ab_k7_lin_build_enabled();
     let mut tables = crate::scratch::take_f128(eq_top_scaled.len() * CONVERT_TABLE_K7_SIZE);
     tables
         .par_chunks_mut(CONVERT_TABLE_K7_SIZE)
         .zip(eq_top_scaled.par_iter())
         .for_each(|(slot, scale)| {
-            if derive_rows {
+            if use_lin {
+                let output: &mut [F128; CONVERT_TABLE_K7_SIZE] =
+                    slot.try_into().expect("complete 7-bank convert image");
+                unsafe { build_ab_eq_fold_k7_slot_linear(output, *scale, convert) };
+            } else if derive_rows {
                 let deltas = [
                     *scale,
                     convert[3] * *scale,

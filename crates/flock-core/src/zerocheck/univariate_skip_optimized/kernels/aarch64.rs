@@ -4152,70 +4152,6 @@ unsafe fn accumulate_raw_one_k<const R: i32, const MUL_X2: bool>(
     }
 }
 
-/// Low-instruction twin of [`fused_apply_one_k`]. `a_table`/`a_table_sw`
-/// select the plain or the `x^4`-scaled inverse-NTT image.
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn fused_apply_one_k_fast<const R: i32, const MUL_X2: bool>(
-    a_table: *const u8,
-    a_table_sw: *const u8,
-    b_table: *const u8,
-    b_table_sw: *const u8,
-    a_row: *const u8,
-    b_row: *const u8,
-    acc0_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc0_hi: &mut core::arch::aarch64::uint16x8_t,
-    acc1_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc1_hi: &mut core::arch::aarch64::uint16x8_t,
-    acc2_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc2_hi: &mut core::arch::aarch64::uint16x8_t,
-    acc3_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc3_hi: &mut core::arch::aarch64::uint16x8_t,
-) {
-    unsafe {
-        let a_word = u64::from_le(core::ptr::read_unaligned(a_row.cast::<u64>()));
-        let b_word = u64::from_le(core::ptr::read_unaligned(b_row.cast::<u64>()));
-        let (da0, da1, da2, da3) = apply_word_into_4_regs(a_table, a_table_sw, a_word);
-        let (db0, db1, db2, db3) = apply_word_into_4_regs(b_table, b_table_sw, b_word);
-        accumulate_raw_one_k::<R, MUL_X2>(
-            da0, da1, da2, da3, db0, db1, db2, db3, acc0_lo, acc0_hi, acc1_lo, acc1_hi, acc2_lo,
-            acc2_hi, acc3_lo, acc3_hi,
-        );
-    }
-}
-
-/// Low-instruction twin of [`fused_apply_one_k_with_b`].
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn fused_apply_one_k_with_b_fast<const R: i32, const MUL_X2: bool>(
-    a_table: *const u8,
-    a_table_sw: *const u8,
-    a_row: *const u8,
-    db0: core::arch::aarch64::uint8x16_t,
-    db1: core::arch::aarch64::uint8x16_t,
-    db2: core::arch::aarch64::uint8x16_t,
-    db3: core::arch::aarch64::uint8x16_t,
-    acc0_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc0_hi: &mut core::arch::aarch64::uint16x8_t,
-    acc1_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc1_hi: &mut core::arch::aarch64::uint16x8_t,
-    acc2_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc2_hi: &mut core::arch::aarch64::uint16x8_t,
-    acc3_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc3_hi: &mut core::arch::aarch64::uint16x8_t,
-) {
-    unsafe {
-        let a_word = u64::from_le(core::ptr::read_unaligned(a_row.cast::<u64>()));
-        let (da0, da1, da2, da3) = apply_word_into_4_regs(a_table, a_table_sw, a_word);
-        accumulate_raw_one_k::<R, MUL_X2>(
-            da0, da1, da2, da3, db0, db1, db2, db3, acc0_lo, acc0_hi, acc1_lo, acc1_hi, acc2_lo,
-            acc2_hi, acc3_lo, acc3_hi,
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Karatsuba form of the collapsed inverse-NTT table apply.
 //
@@ -5572,45 +5508,6 @@ fn ab_sparse_x4_apply_matches_scaled_apply() {
     assert_eq!(checked, 256 * 20 + 8 * 4000);
 }
 
-/// Test access: one static-B word `(blk, k)` of a plan whose varying bytes
-/// are `0..NB`, through the partial path (per-byte rows) and through the
-/// partial image plus [`apply_word_z_low`]; `w` must match the plan's
-/// static bytes.
-#[cfg(all(test, target_arch = "aarch64"))]
-pub(crate) fn ab_bstatic_z_low_forms<const NB: u32>(
-    inv_table: &InvNttTableByteSingleGf8,
-    blk: usize,
-    k: usize,
-    w: u64,
-) -> ([u8; 64], [u8; 64]) {
-    use core::arch::aarch64::*;
-    let partials = bstatic_partials(inv_table);
-    let kara = ab_kara_tables(inv_table);
-    let plain = inv_table.data_ptr();
-    let mut out = ([0u8; 64], [0u8; 64]);
-    unsafe {
-        let pp = partials[blk * 8 + k].as_ptr();
-        let mut d = [vld1q_u8(pp), vld1q_u8(pp.add(16)), vld1q_u8(pp.add(32)), vld1q_u8(pp.add(48))];
-        {
-            let [d0, d1, d2, d3] = &mut d;
-            xor_vary_ext::<0, 1>(plain, w, [d0, d1, d2, d3]);
-            if NB == 3 {
-                xor_vary_ext::<2, 8>(plain, w, [d0, d1, d2, d3]);
-            }
-            if NB == 4 {
-                xor_vary_ext::<2, 3>(plain, w, [d0, d1, d2, d3]);
-            }
-        }
-        let z = apply_word_z_low::<NB>(plain, kara, w);
-        let e = [veorq_u8(vld1q_u8(pp), z.0), veorq_u8(vld1q_u8(pp.add(16)), z.1), veorq_u8(vld1q_u8(pp.add(32)), z.2), veorq_u8(vld1q_u8(pp.add(48)), z.3)];
-        for i in 0..4 {
-            vst1q_u8(out.0.as_mut_ptr().add(16 * i), d[i]);
-            vst1q_u8(out.1.as_mut_ptr().add(16 * i), e[i]);
-        }
-    }
-    out
-}
-
 /// Row-body variant bit (with [`ABV_Z`]): the `x^4` image uses it too.
 #[cfg(target_arch = "aarch64")]
 pub(crate) const ABV_Z_SCALED: u32 = 16;
@@ -6081,54 +5978,6 @@ pub(crate) fn ab_mixed_hz_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os(ENV_NO_ZC_AB_MIXED_HZ).is_none()) && ab_hz_helper_enabled()
 }
 
-/// Test access: one mixed const-one row (`window 0, b_med 2` mask `0x03`
-/// when `w0`, else `window 1, b_med 13` mask `0xf0`) through the plain apply
-/// and through the half-pair z apply.
-#[cfg(all(test, target_arch = "aarch64"))]
-pub(crate) fn ab_mixed_row_plain_and_hz(
-    a_packed: &[u8],
-    b_packed: &[u8],
-    inv_table: &InvNttTableByteSingleGf8,
-    byte_base_b: usize,
-    w0: bool,
-) -> ([u8; 64], [u8; 64]) {
-    let mut out = ([0u8; 64], [0u8; 64]);
-    if w0 {
-        shift_reduce_inner_mixed_const_b_h4::<0x03, false, 0x03, 0>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.0, false);
-        shift_reduce_inner_mixed_const_b_h4::<0x03, false, 0x03, { ABV_HZ }>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.1, false);
-    } else {
-        shift_reduce_inner_mixed_const_b_h4::<0xf0, false, 0, 0>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.0, false);
-        shift_reduce_inner_mixed_const_b_h4::<0xf0, false, 0, { ABV_HZ }>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.1, false);
-    }
-    out
-}
-
-/// Test access: one mixed const-one row (as [`ab_mixed_row_plain_and_hz`])
-/// through the incumbent production z form (`AB_Z_VARIANT | ABV_KARA_XOR16`)
-/// and through the same form with [`ABV_KARA_SLOT`] and [`ABV_Z_MT`]. (The
-/// plain form of window 0's row drops A K0/K1 bytes 5..7, which the z forms
-/// keep, so it is compared only on rows of the ranked shape.)
-#[cfg(all(test, target_arch = "aarch64"))]
-pub(crate) fn ab_mixed_row_incumbent_and_slot_mt(
-    a_packed: &[u8],
-    b_packed: &[u8],
-    inv_table: &InvNttTableByteSingleGf8,
-    byte_base_b: usize,
-    w0: bool,
-) -> ([u8; 64], [u8; 64]) {
-    const V0: u32 = AB_Z_VARIANT | ABV_KARA_XOR16;
-    const V: u32 = V0 | ABV_KARA_SLOT | ABV_Z_MT;
-    let mut out = ([0u8; 64], [0u8; 64]);
-    if w0 {
-        shift_reduce_inner_mixed_const_b_h4::<0x03, false, 0x03, V0>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.0, false);
-        shift_reduce_inner_mixed_const_b_h4::<0x03, false, 0x03, V>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.1, false);
-    } else {
-        shift_reduce_inner_mixed_const_b_h4::<0xf0, false, 0, V0>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.0, false);
-        shift_reduce_inner_mixed_const_b_h4::<0xf0, false, 0, V>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.1, false);
-    }
-    out
-}
-
 /// Bytes of one image's sigma table (256 x 32).
 #[cfg(target_arch = "aarch64")]
 pub(crate) const AB_HZ_IMAGE_BYTES: usize = 256 * 32;
@@ -6460,62 +6309,6 @@ unsafe fn apply_word_into_4_regs_v<const V: u32, const SCALED: bool>(
     }
 }
 
-/// Test access: one word through the plain apply and through the Karatsuba
-/// apply of the plain (`scaled = false`) or `x^4`-scaled image.
-#[cfg(all(test, target_arch = "aarch64"))]
-pub(crate) fn ab_apply_word_forms<const V: u32>(
-    inv_table: &InvNttTableByteSingleGf8,
-    scaled: bool,
-    word: u64,
-) -> ([u8; 64], [u8; 64]) {
-    use core::arch::aarch64::*;
-    let kara = ab_kara_tables(inv_table);
-    let (t, s, k) = if scaled {
-        (
-            inv_table.scaled_x4_data_ptr(),
-            inv_table.scaled_x4_half_swapped_data_ptr(),
-            kara.wrapping_add(AB_KARA_IMAGE_BYTES),
-        )
-    } else {
-        (inv_table.data_ptr(), inv_table.half_swapped_data_ptr(), kara)
-    };
-    let mut out = ([0u8; 64], [0u8; 64]);
-    // SAFETY: both applies read inside their table images only.
-    unsafe {
-        let p = apply_word_into_4_regs(t, s, word);
-        let q = if scaled { apply_word_kara::<V, true>(k, word) } else { apply_word_kara::<V, false>(k, word) };
-        for (dst, v) in [(&mut out.0, p), (&mut out.1, q)] {
-            vst1q_u8(dst.as_mut_ptr(), v.0);
-            vst1q_u8(dst.as_mut_ptr().add(16), v.1);
-            vst1q_u8(dst.as_mut_ptr().add(32), v.2);
-            vst1q_u8(dst.as_mut_ptr().add(48), v.3);
-        }
-    }
-    out
-}
-
-/// Test access: one word through the half-pair z apply of the plain
-/// (`scaled = false`) or `x^4`-scaled image.
-#[cfg(all(test, target_arch = "aarch64"))]
-pub(crate) fn ab_apply_word_hz_form(inv_table: &InvNttTableByteSingleGf8, scaled: bool, word: u64) -> [u8; 64] {
-    use core::arch::aarch64::*;
-    let hz = ab_hz_tables(inv_table);
-    let mut out = [0u8; 64];
-    // SAFETY: the apply reads inside the table image and its sigma table only.
-    unsafe {
-        let v = if scaled {
-            apply_word_hz(inv_table.scaled_x4_data_ptr(), hz.add(AB_HZ_IMAGE_BYTES), word)
-        } else {
-            apply_word_hz(inv_table.data_ptr(), hz, word)
-        };
-        vst1q_u8(out.as_mut_ptr(), v.0);
-        vst1q_u8(out.as_mut_ptr().add(16), v.1);
-        vst1q_u8(out.as_mut_ptr().add(32), v.2);
-        vst1q_u8(out.as_mut_ptr().add(48), v.3);
-    }
-    out
-}
-
 /// Pre-resolved state shared by every static-B kernel call in one AB
 /// precompute. The references are process-stable because the partials live in
 /// `OnceLock`s; carrying them here removes both hot-path acquires from each
@@ -6612,45 +6405,6 @@ pub(crate) fn bstatic_horner_window_run<const FAST_POLICY: u8>(
         StaticBContext::LegacyPerCall => bstatic_partials(inv_table),
     };
     Some((lo, hi, partials))
-}
-
-/// Checked static-structure dispatcher. Sniffs the 8 b-words (8 scalar loads
-/// vs 512 table loads) and routes to a fast path when the block matches the
-/// BLAKE3 static structure; generic otherwise. Output is bit-identical for
-/// any witness.
-///
-/// `bstatic_w` is the BLAKE3 outer-window index (0 or 1) for the byte-level
-/// static-B path, or `usize::MAX` to disable it. Block-level sniffs run first.
-#[cfg(all(test, target_arch = "aarch64"))]
-#[inline(always)]
-pub(crate) fn shift_reduce_inner_ab_fused_neon_checked(
-    a_packed: &[u8],
-    b_packed: &[u8],
-    inv_table: &InvNttTableByteSingleGf8,
-    chunk_byte_base: usize,
-    b_med: usize,
-    out: &mut [u8; 64],
-    check_all_ones: bool,
-    check_single_k0: bool,
-    const_one_mask: u8,
-    bstatic_w: usize,
-    static_b_context: Option<StaticBContext>,
-    nt_store: bool,
-) {
-    shift_reduce_inner_ab_fused_neon_checked_with_fast_policy::<{ super::AB_FAST_POLICY_PROCESS }>(
-        a_packed,
-        b_packed,
-        inv_table,
-        chunk_byte_base,
-        b_med,
-        out,
-        check_all_ones,
-        check_single_k0,
-        const_one_mask,
-        bstatic_w,
-        static_b_context,
-        nt_store,
-    );
 }
 
 #[cfg(target_arch = "aarch64")]
