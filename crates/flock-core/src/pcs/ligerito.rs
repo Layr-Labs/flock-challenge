@@ -4990,6 +4990,9 @@ fn densify_c2_windows_prepared_first_3layer(
             butterfly_pair_pmull(values, [0, 1], [4, 5], [tw[0], tw[0]]);
             butterfly_pair_pmull(values, [2, 3], [6, 7], [tw[0], tw[0]]);
         }
+        if prefix_k == 8 {
+            return densify_c2_windows_2row_masked_impl(ntt, arena, groups, log_d, kept);
+        }
         return densify_active_windows_fused_first_3layer_with(
             ntt,
             arena,
@@ -5040,6 +5043,183 @@ fn densify_c2_windows_prepared_first_3layer(
             }
         },
     )
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[inline(never)]
+#[target_feature(enable = "aes")]
+unsafe fn densify_block_2row_masked(
+    srcs: [*const F128; 8],
+    mask: u8,
+    tw: &[crate::field::gf2_128::aarch64::ConstPrep; 7],
+    dst: *mut F128,
+) {
+    use core::arch::aarch64::{uint64x2_t, vdupq_n_u64, veorq_u64, vld1q_u64, vst1q_u64};
+    use crate::field::gf2_128::aarch64::{mul_const_prep, mul_const_prep_xor, ConstPrep};
+    type P = (uint64x2_t, uint64x2_t);
+    #[inline(always)]
+    unsafe fn ld2(p: *const F128, r: usize) -> P {
+        unsafe { (vld1q_u64(p.add(r).cast()), vld1q_u64(p.add(r + 1).cast())) }
+    }
+    #[inline(always)]
+    unsafe fn st2(p: *mut F128, r: usize, v: P) {
+        unsafe { vst1q_u64(p.add(r).cast(), v.0); vst1q_u64(p.add(r + 1).cast(), v.1); }
+    }
+    #[inline(always)]
+    unsafe fn bf2(a: P, b: P, t: ConstPrep) -> (P, P) {
+        unsafe {
+            let (s0, s1) = (veorq_u64(a.0, b.0), veorq_u64(a.1, b.1));
+            ((s0, s1), (mul_const_prep_xor(t, s0, b.0), mul_const_prep_xor(t, s1, b.1)))
+        }
+    }
+    #[inline(always)]
+    unsafe fn bf2_b0(a: P, t: ConstPrep) -> (P, P) {
+        unsafe { (a, (mul_const_prep(t, a.0), mul_const_prep(t, a.1))) }
+    }
+    #[inline(always)]
+    unsafe fn bf2_a0(b: P, t: ConstPrep) -> (P, P) {
+        unsafe { (b, (mul_const_prep_xor(t, b.0, b.0), mul_const_prep_xor(t, b.1, b.1))) }
+    }
+    #[inline(always)]
+    unsafe fn l1_pair(s0: *const F128, s1: *const F128, m2: u8, t: ConstPrep, r: usize, z: P) -> (P, P) {
+        unsafe {
+            match m2 {
+                0 => (z, z),
+                1 => bf2_b0(ld2(s0, r), t),
+                2 => bf2_a0(ld2(s1, r), t),
+                _ => bf2(ld2(s0, r), ld2(s1, r), t),
+            }
+        }
+    }
+    unsafe {
+        let z = (vdupq_n_u64(0), vdupq_n_u64(0));
+        let (m0, m1, m2, m3) = (mask & 3, (mask >> 2) & 3, (mask >> 4) & 3, (mask >> 6) & 3);
+        let (lh, rh) = ((mask & 0x0f) != 0, (mask & 0xf0) != 0);
+        for row in (0..256).step_by(2) {
+            let (mut v0, mut v1) = l1_pair(srcs[0], srcs[1], m0, tw[3], row, z);
+            let (mut v2, mut v3) = l1_pair(srcs[2], srcs[3], m1, tw[4], row, z);
+            let (mut v4, mut v5) = l1_pair(srcs[4], srcs[5], m2, tw[5], row, z);
+            let (mut v6, mut v7) = l1_pair(srcs[6], srcs[7], m3, tw[6], row, z);
+            if m0 != 0 && m1 != 0 { (v0, v2) = bf2(v0, v2, tw[1]); (v1, v3) = bf2(v1, v3, tw[1]); }
+            else if m0 != 0 { (v0, v2) = bf2_b0(v0, tw[1]); (v1, v3) = bf2_b0(v1, tw[1]); }
+            else if m1 != 0 { (v0, v2) = bf2_a0(v2, tw[1]); (v1, v3) = bf2_a0(v3, tw[1]); }
+            if m2 != 0 && m3 != 0 { (v4, v6) = bf2(v4, v6, tw[2]); (v5, v7) = bf2(v5, v7, tw[2]); }
+            else if m2 != 0 { (v4, v6) = bf2_b0(v4, tw[2]); (v5, v7) = bf2_b0(v5, tw[2]); }
+            else if m3 != 0 { (v4, v6) = bf2_a0(v6, tw[2]); (v5, v7) = bf2_a0(v7, tw[2]); }
+            if lh && rh {
+                (v0, v4) = bf2(v0, v4, tw[0]); (v1, v5) = bf2(v1, v5, tw[0]);
+                (v2, v6) = bf2(v2, v6, tw[0]); (v3, v7) = bf2(v3, v7, tw[0]);
+            } else if lh {
+                (v0, v4) = bf2_b0(v0, tw[0]); (v1, v5) = bf2_b0(v1, tw[0]);
+                (v2, v6) = bf2_b0(v2, tw[0]); (v3, v7) = bf2_b0(v3, tw[0]);
+            } else {
+                (v0, v4) = bf2_a0(v4, tw[0]); (v1, v5) = bf2_a0(v5, tw[0]);
+                (v2, v6) = bf2_a0(v6, tw[0]); (v3, v7) = bf2_a0(v7, tw[0]);
+            }
+            for (i, v) in [v0, v1, v2, v3, v4, v5, v6, v7].into_iter().enumerate() {
+                st2(dst.add(i * 256), row, v);
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+fn densify_c2_windows_2row_masked_impl(
+    ntt: &AdditiveNttF128,
+    arena: &[F128],
+    groups: &[ActiveWindow],
+    log_d: usize,
+    kept: Option<&[[crate::field::gf2_128::aarch64::ConstPrep; 7]]>,
+) -> Vec<F128> {
+    use core::arch::aarch64::uint64x2_t;
+    use crate::field::gf2_128::aarch64::{const_prep, ConstPrep};
+    use rayon::prelude::*;
+
+    assert!(log_d >= 11, "fused densification requires a complete three-layer suffix group");
+    let (n, first_layer) = (1usize << log_d, log_d - 11);
+    let num_blocks = 1usize << first_layer;
+    debug_assert_eq!(arena.len(), groups.len() * 256);
+
+    let window_to_arena = active_window_to_arena(groups, num_blocks << 3);
+    let built: Vec<[ConstPrep; 7]>;
+    let twiddles: &[[ConstPrep; 7]] = match kept {
+        Some(kept) => kept,
+        None => {
+            built = (0..num_blocks)
+                .map(|block| {
+                    let tw = [
+                        ntt.twiddle(first_layer, block),
+                        ntt.twiddle(first_layer + 1, 2 * block),
+                        ntt.twiddle(first_layer + 1, 2 * block + 1),
+                        ntt.twiddle(first_layer + 2, 4 * block),
+                        ntt.twiddle(first_layer + 2, 4 * block + 1),
+                        ntt.twiddle(first_layer + 2, 4 * block + 2),
+                        ntt.twiddle(first_layer + 2, 4 * block + 3),
+                    ];
+                    unsafe { tw.map(|t| const_prep(core::mem::transmute::<F128, uint64x2_t>(t))) }
+                })
+                .collect();
+            &built
+        }
+    };
+    let mut data = crate::scratch::take_sparse_ntt_data(n);
+    unsafe { data.set_len(0); }
+    let data_ptr = data.as_mut_ptr() as usize;
+    let run_block = |block: usize| {
+        let output_ptr = (data_ptr as *mut F128).wrapping_add(block * 2048);
+        let (mut mask, mut srcs) = (0u8, [core::ptr::null::<F128>(); 8]);
+        for i in 0..8 {
+            let ai = window_to_arena[8 * block + i];
+            if ai != INACTIVE_WINDOW {
+                mask |= 1u8 << i;
+                srcs[i] = unsafe { arena.as_ptr().add(ai * 256) };
+            }
+        }
+        unsafe {
+            if mask == 0 { core::ptr::write_bytes(output_ptr, 0, 2048); }
+            else { densify_block_2row_masked(srcs, mask, &twiddles[block], output_ptr); }
+        }
+    };
+    if pcs_slice4_enabled() && num_blocks <= 4 {
+        for block in 0..num_blocks { run_block(block); }
+    } else if pcs_slice4_enabled() {
+        (0..num_blocks).into_par_iter().with_min_len((num_blocks / 16).max(4)).for_each(run_block);
+    } else {
+        (0..num_blocks).into_par_iter().for_each(run_block);
+    }
+    unsafe { data.set_len(n); }
+    data
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[test]
+fn densify_block_2row_masked_matches_reference_all_masks() {
+    use core::arch::aarch64::uint64x2_t;
+    use crate::field::gf2_128::aarch64::const_prep;
+    let mut st = 0xD351_F128_2026_0001u64;
+    let mut rf = || {
+        let mut n = || { st ^= st << 13; st ^= st >> 7; st ^= st << 17; st };
+        F128::new(n(), n())
+    };
+    let zwin = [F128::ZERO; 256];
+    let wins: Vec<[F128; 256]> = (0..8).map(|_| core::array::from_fn(|_| rf())).collect();
+    let tw_f: [F128; 7] = core::array::from_fn(|_| rf());
+    let tw = unsafe { tw_f.map(|t| const_prep(core::mem::transmute::<F128, uint64x2_t>(t))) };
+    let mut out_opt = [F128::ZERO; 2048];
+    for mask in 1..=255u8 {
+        let srcs: [*const F128; 8] = core::array::from_fn(|i| if (mask >> i) & 1 != 0 { wins[i].as_ptr() } else { zwin.as_ptr() });
+        unsafe { densify_block_2row_masked(srcs, mask, &tw, out_opt.as_mut_ptr()); }
+        for row in 0..256 {
+            let mut v: [F128; 8] = core::array::from_fn(|i| if (mask >> i) & 1 != 0 { wins[i][row] } else { F128::ZERO });
+            let bf = |v: &mut [F128; 8], a: usize, b: usize, t: F128| {
+                let s = v[a] + v[b]; v[a] = s; v[b] = t * s + v[b];
+            };
+            for p in 0..4 { bf(&mut v, 2 * p, 2 * p + 1, tw_f[3 + p]); }
+            for h in 0..2 { bf(&mut v, 4 * h, 4 * h + 2, tw_f[1 + h]); bf(&mut v, 4 * h + 1, 4 * h + 3, tw_f[1 + h]); }
+            for top in 0..4 { bf(&mut v, top, top + 4, tw_f[0]); }
+            for i in 0..8 { assert_eq!(out_opt[row + i * 256], v[i], "mask={mask:#04x} row={row} i={i}"); }
+        }
+    }
 }
 
 #[inline]
