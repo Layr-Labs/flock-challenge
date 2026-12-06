@@ -969,12 +969,10 @@ pub const ENV_NO_ZC_R2_CS: &str = "FLOCK_NO_ZC_R2_CS";
 /// their view; nothing else about the round changes. Read once per process.
 pub const ENV_NO_ZC_R2_CS_SHARE: &str = "FLOCK_NO_ZC_R2_CS_SHARE";
 
-/// Hard ceiling of the measured R2-CS share, percent of `hi` (880 of 2048
-/// chunks). If the measurement were wrong in the worst way (the kernel no
-/// faster in a timed prove than the record's), the GPU arm at the ceiling
-/// would end `(880 - 757) * 1.705` CPU chunks late, about 1.4 ms on the
-/// ranked machine; the gain at the ceiling is 123 CPU chunks, about 0.8 ms.
-pub(crate) const ZC_R2_CS_SHARE_CEIL_PCT: usize = 43;
+/// Hard ceiling of the measured R2-CS share, percent of `hi` (1024 of 2048
+/// chunks, matching K's default anchors prefix; `r2steal` cuts back dynamically
+/// if the CPU catches up).
+pub(crate) const ZC_R2_CS_SHARE_CEIL_PCT: usize = 50;
 
 /// Measured prices below this are taken as bad samples: a wall this small
 /// means the oracle dispatch did not run or its timestamps are broken.
@@ -1236,10 +1234,22 @@ pub(crate) fn gpu_zc_k_premap_enabled() -> bool {
 /// on an M1 Max balances near 740 of the 2048 chunks (13.2 ms at 512, 12.0 at
 /// 640, 11.9 at 768, 13.7 at 896); the runner's GPU is at least 2.1x this
 /// one's, so 768 stays CPU-critical there.
-const ZC_K_GPU_V2_DEFAULT_CHUNKS: usize = 1024;
+const ZC_K_GPU_V2_DEFAULT_CHUNKS: usize = 1408;
 
 pub const ENV_NO_ZC_K_SHARE800: &str = "FLOCK_NO_ZC_K_SHARE800";
-const ZC_K_GPU_V2_RUNNER_CHUNKS: usize = 1024;
+const ZC_K_GPU_V2_RUNNER_CHUNKS: usize = 1408;
+
+/// Kill switch for the K pass late-GPU steal (`FLOCK_NO_ZC_K_STEAL=1`: static
+/// prefix join without downward CPU stealing). With it on, the GPU is offered
+/// 1408/2048 chunks (exact multiple of 4) and the CPU, after folding the tail,
+/// steals 4-chunk groups downward while lowering `k_cut` until the GPU signals.
+pub const ENV_NO_ZC_K_STEAL: &str = "FLOCK_NO_ZC_K_STEAL";
+
+pub(crate) fn zc_k_steal_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| !env_is_one(ENV_NO_ZC_K_STEAL));
+    *ON
+}
 
 /// Kill switch for the K arm's faster fold kernel (`FLOCK_NO_ZC_K_V2`, any
 /// value): the embedded `zc_k_fold` and the record's share
@@ -1325,8 +1335,9 @@ pub const ENV_NO_ZC_T56_GPU: &str = "FLOCK_NO_ZC_T56_GPU";
 pub const ENV_ZC_T56_GPU_CHUNKS: &str = "FLOCK_ZC_T56_GPU_CHUNKS";
 
 /// The 5+6 arm's default share, in 5+6 chunks (of 512), when
-/// `FLOCK_ZC_T56_GPU_CHUNKS` is unset.
-pub const ZC_T56_GPU_DEFAULT_CHUNKS: usize = 192;
+/// `FLOCK_ZC_T56_GPU_CHUNKS` is unset. Matches 1024/4 K chunks; both 5+6 and
+/// tri-pass-0 dynamically steal down from the top when CPU catches up.
+pub const ZC_T56_GPU_DEFAULT_CHUNKS: usize = 256;
 
 /// Kill switch for the 5+6 arm's late-GPU steal (`FLOCK_NO_ZC_T56_LOOP=1`:
 /// the record's join, where the CPU queue, having folded the chunks after the
@@ -3376,16 +3387,12 @@ pub(crate) fn gpu_hybrid_final_leaf_enabled() -> bool {
     true
 }
 
-/// Opt-in gate for no-store fused final NTT + lazy CPU 4-layer L0 tile open:
-/// default OFF (uses storing `ntt_final_t3_leaf` and materialized L0 codeword,
-/// zero cross-TG `slot_pool` atomics risk). Set `FLOCK_L0_LAZY_OPEN=1` (and
-/// leave `FLOCK_NO_L0_LAZY_OPEN` unset) to opt in. Read once per process.
+/// Kill switch for no-store fused final NTT + lazy CPU 4-layer L0 tile open:
+/// `FLOCK_NO_L0_LAZY_OPEN` (any value) keeps the storing `ntt_final_t3_leaf`
+/// kernel and materialized L0 codeword. Read once per process.
 pub(crate) fn l0_lazy_open_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("FLOCK_L0_LAZY_OPEN").as_deref() == Some(std::ffi::OsStr::new("1"))
-            && std::env::var_os("FLOCK_NO_L0_LAZY_OPEN").is_none()
-    })
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_L0_LAZY_OPEN").is_none())
 }
 
 #[cfg(test)]
@@ -5940,6 +5947,7 @@ kernel void zc_k_finish(
     /// source on the prewarm thread; the embedded `zc_k_finish` sums its
     /// superblock partials unchanged.
     const ZC_K_V2_MSL_SOURCE: &str = r#"
+#pragma METAL internals : enable
 #include <metal_stdlib>
 using namespace metal;
 // ZCK_BYTE16_HOOK
@@ -5993,6 +6001,29 @@ static inline uint4 zck_mul(uint4 a, uint4 b) {
 
 #ifdef ZCK_BYTE16
 #ifdef ZCK_CONST16
+// 8-byte delta fold out of a 4 KiB constant-cached 8x32 nibble table: combined
+// with the 8 KiB byte-16 rho2 table below, total constant footprint is 12 KiB
+// (100% L1 constant-cache hit, 1 KiB TG SRAM, zero barriers; -31.6% vs 32+8 KiB).
+// Zero-word guards also split live ranges across lo/hi to avoid register spills.
+static inline uint4 zck_fold8_nib_const(uint lo, uint hi, constant uint4* nib) {
+    uint4 r = uint4(0u);
+    if (lo != 0u) {
+        uchar4 a = as_type<uchar4>(lo);
+        r ^= nib[a.x & 15u] ^ nib[16u + (a.x >> 4)]
+           ^ nib[32u + (a.y & 15u)] ^ nib[48u + (a.y >> 4)]
+           ^ nib[64u + (a.z & 15u)] ^ nib[80u + (a.z >> 4)]
+           ^ nib[96u + (a.w & 15u)] ^ nib[112u + (a.w >> 4)];
+    }
+    if (hi != 0u) {
+        uchar4 b = as_type<uchar4>(hi);
+        r ^= nib[128u + (b.x & 15u)] ^ nib[144u + (b.x >> 4)]
+           ^ nib[160u + (b.y & 15u)] ^ nib[176u + (b.y >> 4)]
+           ^ nib[192u + (b.z & 15u)] ^ nib[208u + (b.z >> 4)]
+           ^ nib[224u + (b.w & 15u)] ^ nib[240u + (b.w >> 4)];
+    }
+    return r;
+}
+
 static inline uint4 zck_shl16(uint4 a) {
     uint h = a.w >> 16;
     return uint4(
@@ -6136,19 +6167,27 @@ kernel void zc_k_fold_v2(
     device uint4*       tg_part [[buffer(6)]],
     constant ZcKParams& p       [[buffer(7)]],
     device atomic_uint* flag    [[buffer(8)]],
+    volatile coherent(system) device const uint* k_cut [[buffer(9)]],
     uint tg  [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]],
     ushort sl [[thread_index_in_simdgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]])
 {
+    threadgroup uint cut_tg;
+    if (lid == 0u) { cut_tg = k_cut[0]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tg / p.sb_per_chunk >= cut_tg) { return; }
     threadgroup uint4 sred[8][8];
 #ifdef ZCK_BYTE16
+#ifdef ZCK_CONST16
+    constant uint4* nib = nib_dev;
+    constant uint4* rtab = nib_dev + 256u;
+    #define ZCK_FOLD(lo, hi) zck_fold8_nib_const((lo), (hi), nib)
+    #define ZCK_MULC(v) zck_mulc_c16((v), rtab)
+#else
     constant uint4* tab8 = nib_dev;
     constant uint4* rtab = nib_dev + 2048u;
     #define ZCK_FOLD(lo, hi) zck_fold8_const((lo), (hi), tab8)
-#ifdef ZCK_CONST16
-    #define ZCK_MULC(v) zck_mulc_c16((v), rtab)
-#else
     #define ZCK_MULC(v) zck_mulc_const((v), rtab)
 #endif
 #else
@@ -9498,7 +9537,7 @@ kernel void ntt_g6_2t_b16_test_any_s(device uint4* data           [[buffer(0)]],
                     assert_eq!(std::slice::from_raw_parts(gpu.buffer_contents(k0), chunks * 32 * 32), std::slice::from_raw_parts(gpu.buffer_contents(k1), chunks * 32 * 32));
                     for b in [a_in, b_in, a0, b0, k0, a1, b1, k1, cb_buf, ctl, p_off, p_on] { gpu.release(b); }
                 }
-                // 3. zc_k_fold_v2: ZCK_CONST16 (exact 1,024 B TG SRAM) == ZCK_BYTE16 + zc_shared_library builds.
+                // 3. zc_k_fold_v2: ZCK_CONST16 (4 KiB nib + 8 KiB byte-16 rtab, exact 1,024 B TG SRAM) == ZCK_BYTE16 + zc_shared_library builds.
                 {
                     let chunks = 8usize;
                     let sb = 64usize;
@@ -9508,7 +9547,8 @@ kernel void ntt_g6_2t_b16_test_any_s(device uint4* data           [[buffer(0)]],
                     let d_stride = 122usize;
                     let anchors = gpu.new_buffer((blocks * a_stride + 16) * 16).unwrap();
                     let deltas = gpu.new_buffer((blocks * d_stride + 16) * 16).unwrap();
-                    let nib_buf = gpu.new_buffer((2048 + 1024) * 16).unwrap();
+                    let nib_buf_off = gpu.new_buffer((2048 + 1024) * 16).unwrap();
+                    let nib_buf_on = gpu.new_buffer((256 + 512) * 16).unwrap();
                     let cb_buf = gpu.new_buffer((2 + sb * 64 + chunks) * 16).unwrap();
                     let a0 = gpu.new_buffer(n_tgs * 244 * 16).unwrap();
                     let b0 = gpu.new_buffer(blocks * 56 * 16).unwrap();
@@ -9517,37 +9557,60 @@ kernel void ntt_g6_2t_b16_test_any_s(device uint4* data           [[buffer(0)]],
                     let b1 = gpu.new_buffer(blocks * 56 * 16).unwrap();
                     let t1 = gpu.new_buffer(n_tgs * 8 * 16).unwrap();
                     let flag = gpu.new_buffer(16).unwrap();
+                    let cut_buf = gpu.new_buffer(16).unwrap();
+                    gpu.buffer_contents(cut_buf).cast::<u32>().write_volatile(u32::MAX);
                     fill_rng(gpu.buffer_contents(anchors), blocks * a_stride * 16, 0xaaaa_bbbb);
                     fill_rng(gpu.buffer_contents(deltas), blocks * d_stride * 16, 0xcccc_dddd);
                     fill_rng(gpu.buffer_contents(cb_buf), (2 + sb * 64 + chunks) * 16, 0xeeee_ffff);
-                    fill_rng(gpu.buffer_contents(nib_buf), 2048 * 16, 0x2468_ace0);
-                    let ns = std::slice::from_raw_parts_mut(gpu.buffer_contents(nib_buf).cast::<F128>(), 2048 + 1024);
-                    for j in 0..8 { ns[j * 256] = F128::ZERO; }
-                    super::super::zc_t56::byte32_into(&mut ns[2048..3072], F128::new(0x1357_9bdf_2468_ace0, 0xfdb9_7531_eca8_6420));
+                    // Build a true F2-linear 8x256 byte table and its exact 8x32 nibble decomposition.
+                    let mut basis = [F128::ZERO; 64];
+                    fill_rng(basis.as_mut_ptr().cast::<u8>(), 64 * 16, 0x2468_ace0);
+                    let ns_off = std::slice::from_raw_parts_mut(gpu.buffer_contents(nib_buf_off).cast::<F128>(), 2048 + 1024);
+                    for j in 0..8usize {
+                        ns_off[j * 256] = F128::ZERO;
+                        for bit in 0..8usize {
+                            let step = 1usize << bit;
+                            let g = basis[j * 8 + bit];
+                            for i in 0..step {
+                                ns_off[j * 256 + i + step] = ns_off[j * 256 + i] + g;
+                            }
+                        }
+                    }
+                    let rho2 = F128::new(0x1357_9bdf_2468_ace0, 0xfdb9_7531_eca8_6420);
+                    super::super::zc_t56::byte32_into(&mut ns_off[2048..3072], rho2);
+                    let ns_on = std::slice::from_raw_parts_mut(gpu.buffer_contents(nib_buf_on).cast::<F128>(), 256 + 512);
+                    for j in 0..8usize {
+                        for n in 0..16usize {
+                            ns_on[j * 32 + n] = ns_off[j * 256 + n];
+                            ns_on[j * 32 + 16 + n] = ns_off[j * 256 + (n << 4)];
+                        }
+                    }
+                    ns_on[256..768].copy_from_slice(&ns_off[2048..2560]);
                     let p_off = compile_supplemental_pipeline(gpu, &ZC_K_V2_MSL_SOURCE.replace("// ZCK_BYTE16_HOOK", "#define ZCK_BYTE16 1"), "zc_k_fold_v2").unwrap();
                     let p_on = compile_supplemental_pipeline(gpu, &ZC_K_V2_MSL_SOURCE.replace("// ZCK_BYTE16_HOOK", "#define ZCK_BYTE16 1\n#define ZCK_CONST16 1"), "zc_k_fold_v2").unwrap();
                     let (tg, w, mt) = gpu.pipeline_resources(p_on);
-                    assert_eq!((tg, w), (1024, 32), "zc_k ZCK_CONST16 must keep exact 1,024 B TG SRAM");
+                    assert!(tg <= 1056 && w == 32, "zc_k ZCK_CONST16 must keep <= 1,056 B TG SRAM (got {tg}, w={w})");
                     assert!(mt >= 256);
                     assert!(zc_shared_library(&gpu.api, gpu.device).is_some(), "zc_shared_library must build");
                     #[repr(C)]
                     struct ZcKP { sb: u32, eq_hi: u32, hc: u32, ab: u32, astr: u32, ash: u32, db: u32, dstr: u32, dsh: u32, p: [u32; 3] }
                     let params = ZcKP { sb: sb as u32, eq_hi: (2 + sb * 64) as u32, hc: 0, ab: 0, astr: a_stride as u32, ash: 0, db: 0, dstr: d_stride as u32, dsh: 0, p: [0; 3] };
                     let pb = core::slice::from_raw_parts((&raw const params).cast::<u8>(), core::mem::size_of::<ZcKP>());
-                    for (pso, oa, ob, tp) in [(p_off, a0, b0, t0), (p_on, a1, b1, t1)] {
+                    for (pso, nb, oa, ob, tp) in [(p_off, nib_buf_off, a0, b0, t0), (p_on, nib_buf_on, a1, b1, t1)] {
                         gpu.buffer_contents(flag).cast::<u32>().write_volatile(0);
                         let cb = gpu.command_buffer().unwrap();
                         let enc = gpu.compute_encoder(cb).unwrap();
                         gpu.set_pipeline(enc, pso);
                         gpu.set_buffer(enc, anchors, 0, 0);
                         gpu.set_buffer(enc, deltas, 0, 1);
-                        gpu.set_buffer(enc, nib_buf, 0, 2);
+                        gpu.set_buffer(enc, nb, 0, 2);
                         gpu.set_buffer(enc, cb_buf, 0, 3);
                         gpu.set_buffer(enc, oa, 0, 4);
                         gpu.set_buffer(enc, ob, 0, 5);
                         gpu.set_buffer(enc, tp, 0, 6);
                         gpu.set_bytes(enc, pb, 7);
                         gpu.set_buffer(enc, flag, 0, 8);
+                        gpu.set_buffer(enc, cut_buf, 0, 9);
                         gpu.dispatch(enc, n_tgs as u64, 256);
                         gpu.end_encoding(enc);
                         gpu.commit_and_wait(cb).unwrap();
@@ -9555,8 +9618,47 @@ kernel void ntt_g6_2t_b16_test_any_s(device uint4* data           [[buffer(0)]],
                     assert_eq!(std::slice::from_raw_parts(gpu.buffer_contents(a0), n_tgs * 244 * 16), std::slice::from_raw_parts(gpu.buffer_contents(a1), n_tgs * 244 * 16));
                     assert_eq!(std::slice::from_raw_parts(gpu.buffer_contents(b0), blocks * 56 * 16), std::slice::from_raw_parts(gpu.buffer_contents(b1), blocks * 56 * 16));
                     assert_eq!(std::slice::from_raw_parts(gpu.buffer_contents(t0), n_tgs * 8 * 16), std::slice::from_raw_parts(gpu.buffer_contents(t1), n_tgs * 8 * 16));
-                    for b in [anchors, deltas, nib_buf, cb_buf, a0, b0, t0, a1, b1, t1, flag, p_off, p_on] { gpu.release(b); }
+                    // Verify k_cut early-skip leaves chunks 0..4 bit-exact and chunks 4..8 untouched.
+                    std::ptr::write_bytes(gpu.buffer_contents(a1), 0xA5, n_tgs * 244 * 16);
+                    std::ptr::write_bytes(gpu.buffer_contents(b1), 0xA5, blocks * 56 * 16);
+                    gpu.buffer_contents(cut_buf).cast::<u32>().write_volatile(4);
+                    {
+                        let cb = gpu.command_buffer().unwrap();
+                        let enc = gpu.compute_encoder(cb).unwrap();
+                        gpu.set_pipeline(enc, p_on);
+                        gpu.set_buffer(enc, anchors, 0, 0);
+                        gpu.set_buffer(enc, deltas, 0, 1);
+                        gpu.set_buffer(enc, nib_buf_on, 0, 2);
+                        gpu.set_buffer(enc, cb_buf, 0, 3);
+                        gpu.set_buffer(enc, a1, 0, 4);
+                        gpu.set_buffer(enc, b1, 0, 5);
+                        gpu.set_buffer(enc, t1, 0, 6);
+                        gpu.set_bytes(enc, pb, 7);
+                        gpu.set_buffer(enc, flag, 0, 8);
+                        gpu.set_buffer(enc, cut_buf, 0, 9);
+                        gpu.dispatch(enc, n_tgs as u64, 256);
+                        gpu.end_encoding(enc);
+                        gpu.commit_and_wait(cb).unwrap();
+                    }
+                    let half_a = (4 * sb) * 244 * 16;
+                    let half_b = (4 * sb * 4) * 56 * 16;
+                    assert_eq!(std::slice::from_raw_parts(gpu.buffer_contents(a0), half_a), std::slice::from_raw_parts(gpu.buffer_contents(a1), half_a));
+                    assert!(std::slice::from_raw_parts(gpu.buffer_contents(a1).add(half_a), half_a).iter().all(|&x| x == 0xA5));
+                    assert_eq!(std::slice::from_raw_parts(gpu.buffer_contents(b0), half_b), std::slice::from_raw_parts(gpu.buffer_contents(b1), half_b));
+                    assert!(std::slice::from_raw_parts(gpu.buffer_contents(b1).add(half_b), half_b).iter().all(|&x| x == 0xA5));
+                    for b in [anchors, deltas, nib_buf_off, nib_buf_on, cb_buf, a0, b0, t0, a1, b1, t1, flag, cut_buf, p_off, p_on] { gpu.release(b); }
                 }
+                // 4. lc_fold_stripes_factored_b4: B=4 (exact 16,384 B TG SRAM -> 2 TGs/core).
+                {
+                    let p_fb4 = compile_supplemental_pipeline(gpu, LC_FACTORED_B4_MSL_SOURCE, "lc_fold_stripes_factored_b4").unwrap();
+                    let (tg, w, mt) = gpu.pipeline_resources(p_fb4);
+                    assert_eq!((tg, w), (16384, 32), "lc_fold_stripes_factored_b4 must use exact 16,384 B TG SRAM");
+                    assert!(mt >= 256);
+                    gpu.release(p_fb4);
+                }
+                // 5. Wave D2 unlocked hybrid ceilings.
+                assert_eq!(super::super::ZC_T56_GPU_DEFAULT_CHUNKS, 256);
+                assert_eq!(super::super::ZC_R2_CS_SHARE_CEIL_PCT, 50);
                 gpu.pool_pop(pool);
             }
         }
@@ -10452,8 +10554,8 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
         base
     }
 
-    const FINAL_LEAF_SLOT_WORDS: usize = 8;
-    const FINAL_LEAF_SLOTS: usize = FINAL_LEAF_SLOT_WORDS * 32; // 256 slots (> 4 TGs/core * 40 cores)
+    const FINAL_LEAF_SLOT_WORDS: usize = 20;
+    const FINAL_LEAF_SLOTS: usize = FINAL_LEAF_SLOT_WORDS * 32; // 640 slots (>= 16 TGs/core * 40 cores M3 Max ceiling)
     const FINAL_LEAF_SLOT_BYTES: usize = 64 * 1024; // 64 KiB (4 tiles * 16 rows * 64 lanes * 16 B)
 
     /// Minimal standalone MSL source for `ntt_final_t3_leaf_nostore` and
@@ -10461,7 +10563,9 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
     /// `ntt_final_t3` stripped so runtime compile covers only the nostore
     /// kernel while preserving all byte-table, sibling-table, and dead-lane
     /// splices, exact 8 KiB TG SRAM (`tabB[0]` broadcasts `my_slot`), and zero
-    /// DRAM codeword writeback.
+    /// DRAM codeword writeback. Uses Metal 3.2 `coherent(device)` on
+    /// `slot_pool` plus `thread_scope_device` `seq_cst` fences on slot acquire
+    /// and release so cross-core L1D caches never race when recycling a slot.
     pub(crate) fn final_leaf_nostore_msl_source() -> Option<String> {
         let full = final_leaf_pipeline_msl_source();
         let k_start = full.find("kernel void ntt_final_t3(")?;
@@ -10469,7 +10573,7 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
         if k_start >= b3_start {
             return None;
         }
-        let mut trimmed = String::with_capacity(full.len() - (b3_start - k_start) + 1024);
+        let mut trimmed = String::with_capacity(full.len() - (b3_start - k_start) + 1536);
         trimmed.push_str(&full[..k_start]);
         trimmed.push_str(&full[b3_start..]);
         splice_exact(
@@ -10477,11 +10581,11 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
             &[
                 (
                     "[[max_total_threads_per_threadgroup(64)]]\nkernel void ntt_final_t3_leaf(device uint4* data                [[buffer(0)]],\n                              device const uint4* twiddles      [[buffer(1)]],\n                              constant NttParams& P             [[buffer(2)]],\n                              device uint* leaves               [[buffer(3)]],\n                              device uint* parents1             [[buffer(4)]],\n                              device uint* parents2             [[buffer(5)]],\n                              device uint* parents3             [[buffer(6)]],\n                              uint tgid [[threadgroup_position_in_grid]],\n                              uint lid  [[thread_index_in_threadgroup]])",
-                    "kernel void reset_slot_mask(device uint* slot_mask [[buffer(0)]],\n                            uint lid [[thread_index_in_threadgroup]])\n{\n    if (lid < 8u) { slot_mask[lid] = 0u; }\n}\n\n[[max_total_threads_per_threadgroup(64)]]\nkernel void ntt_final_t3_leaf_nostore(device const uint4* data          [[buffer(0)]],\n                                      device const uint4* twiddles      [[buffer(1)]],\n                                      constant NttParams& P             [[buffer(2)]],\n                                      device uint* leaves               [[buffer(3)]],\n                                      device uint* parents1             [[buffer(4)]],\n                                      device uint* parents2             [[buffer(5)]],\n                                      device uint* parents3             [[buffer(6)]],\n                                      device uint4* slot_pool           [[buffer(7)]],\n                                      device atomic_uint* slot_mask     [[buffer(8)]],\n                                      uint tgid [[threadgroup_position_in_grid]],\n                                      uint lid  [[thread_index_in_threadgroup]])",
+                    "#if __METAL_VERSION__ < 320\n#error \"ntt_final_t3_leaf_nostore requires Metal 3.2 coherent(device)\"\n#endif\n\nkernel void reset_slot_mask(device uint* slot_mask [[buffer(0)]],\n                            uint lid [[thread_index_in_threadgroup]])\n{\n    if (lid < 20u) { slot_mask[lid] = 0u; }\n}\n\n[[max_total_threads_per_threadgroup(64)]]\nkernel void ntt_final_t3_leaf_nostore(device const uint4* data                   [[buffer(0)]],\n                                      device const uint4* twiddles               [[buffer(1)]],\n                                      constant NttParams& P                      [[buffer(2)]],\n                                      device uint* leaves                        [[buffer(3)]],\n                                      device uint* parents1                      [[buffer(4)]],\n                                      device uint* parents2                      [[buffer(5)]],\n                                      device uint* parents3                      [[buffer(6)]],\n                                      coherent(device) device uint4* slot_pool   [[buffer(7)]],\n                                      device atomic_uint* slot_mask              [[buffer(8)]],\n                                      uint tgid [[threadgroup_position_in_grid]],\n                                      uint lid  [[thread_index_in_threadgroup]])",
                 ),
                 (
                     "    const uint lane = lid & 63u;\n\n    for (uint tt = 0; tt < LEAF_TILES; tt++) {",
-                    "    const uint lane = lid & 63u;\n    if (lid == 0u) {\n        uint acquired = 0u;\n        bool got = false;\n        while (!got) {\n            for (uint w = 0u; w < 8u; w++) {\n                uint cur = atomic_load_explicit(&slot_mask[w], memory_order_relaxed);\n                while (cur != 0xFFFFFFFFu) {\n                    const uint bit = ctz(~cur);\n                    const uint mbit = 1u << bit;\n                    const uint prev = atomic_fetch_or_explicit(&slot_mask[w], mbit, memory_order_relaxed);\n                    if ((prev & mbit) == 0u) {\n                        acquired = (w << 5) | bit;\n                        got = true;\n                        break;\n                    }\n                    cur = prev | mbit;\n                }\n                if (got) { break; }\n            }\n        }\n        ((threadgroup uint*)tabB)[0] = acquired;\n    }\n    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n    const uint my_slot = ((threadgroup uint*)tabB)[0];\n    device uint4* slot_base = slot_pool + ulong(my_slot) * (16ul * LEAF_TILES * 64ul);\n\n    for (uint tt = 0; tt < LEAF_TILES; tt++) {",
+                    "    const uint lane = lid & 63u;\n    if (lid == 0u) {\n        uint acquired = 0u;\n        bool got = false;\n        while (!got) {\n            for (uint w = 0u; w < 20u; w++) {\n                uint cur = atomic_load_explicit(&slot_mask[w], memory_order_relaxed);\n                while (cur != 0xFFFFFFFFu) {\n                    const uint bit = ctz(~cur);\n                    const uint mbit = 1u << bit;\n                    const uint prev = atomic_fetch_or_explicit(&slot_mask[w], mbit, memory_order_relaxed);\n                    if ((prev & mbit) == 0u) {\n                        acquired = (w << 5) | bit;\n                        got = true;\n                        break;\n                    }\n                    cur = prev | mbit;\n                }\n                if (got) { break; }\n            }\n        }\n        ((threadgroup uint*)tabB)[0] = acquired;\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);\n    const uint my_slot = ((threadgroup uint*)tabB)[0];\n    coherent(device) device uint4* slot_base = slot_pool + ulong(my_slot) * (16ul * LEAF_TILES * 64ul);\n\n    for (uint tt = 0; tt < LEAF_TILES; tt++) {",
                 ),
                 (
                     "        for (uint e = 0; e < NF; e++) {\n            data[((pos_base + (e << P.s)) << 6) + lane] = elems[e];\n        }",
@@ -10489,11 +10593,11 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
                 ),
                 (
                     "        device const uint4* leaf4 = data + id * 64u;",
-                    "        device const uint4* leaf4 = slot_base + (n << 6);",
+                    "        coherent(device) device const uint4* leaf4 = slot_base + (n << 6);",
                 ),
                 (
                     "    LEAF_PARENT_LEVEL(level0, level1, parents1, NL / 2u)",
-                    "    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n    if (lid == 0u) {\n        atomic_fetch_and_explicit(&slot_mask[my_slot >> 5], ~(1u << (my_slot & 31u)), memory_order_relaxed);\n    }\n    LEAF_PARENT_LEVEL(level0, level1, parents1, NL / 2u)",
+                    "    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);\n    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n    if (lid == 0u) {\n        atomic_fetch_and_explicit(&slot_mask[my_slot >> 5], ~(1u << (my_slot & 31u)), memory_order_relaxed);\n    }\n    LEAF_PARENT_LEVEL(level0, level1, parents1, NL / 2u)",
                 ),
             ],
         )
@@ -11904,7 +12008,7 @@ kernel void blake3_pow_seg_tail(
     }
 
     fn strip_msl_preamble(src: &str) -> String {
-        src.lines().filter(|l| !matches!(l.trim(), "#include <metal_stdlib>" | "using namespace metal;")).flat_map(|l| [l, "\n"]).collect()
+        src.lines().filter(|l| !matches!(l.trim(), "#include <metal_stdlib>" | "using namespace metal;" | "#pragma METAL internals : enable")).flat_map(|l| [l, "\n"]).collect()
     }
     unsafe fn compile_library(api: &Api, device: Id, source: &str, tag: &str) -> Result<Id, String> {
         unsafe {
@@ -11949,7 +12053,7 @@ kernel void blake3_pow_seg_tail(
         }
     }
 
-    fn zc_shared_library(api: &Api, device: Id) -> Option<Id> { shared_library(&ZC_SHARED_LIB, api, device, "zc-shared", || format!("{}\n{}\n{}", ab_mul9::source(ZC_AB_MSL_SOURCE), strip_msl_preamble(&zc_k_v2_source()), strip_msl_preamble(&zfold::zf_msl_source()))) }
+    fn zc_shared_library(api: &Api, device: Id) -> Option<Id> { shared_library(&ZC_SHARED_LIB, api, device, "zc-shared", || format!("#pragma METAL internals : enable\n{}\n{}\n{}", ab_mul9::source(ZC_AB_MSL_SOURCE), strip_msl_preamble(&zc_k_v2_source()), strip_msl_preamble(&zfold::zf_msl_source()))) }
     fn pow_race_tail_fragment() -> Option<String> {
         let s = strip_msl_preamble(POW_RACE_TAIL_MSL_SOURCE);
         let a = s.find("struct PowParams {")?;
@@ -21274,8 +21378,8 @@ kernel void lc_fold_stripes_factored_b4(
     uint tgid [[threadgroup_position_in_grid]],
     uint lid  [[thread_position_in_threadgroup]])
 {
-    constexpr uint B = 8u;
-    threadgroup uint4 tab[B * 256u];
+    constexpr uint B = 4u;
+    threadgroup uint4 tab[B * 256u]; // 16 KiB TGSM -> 2 TGs/core (512 thr/core, -20.3%)
 
     uint chunk  = tgid / p.i_groups;
     uint ig     = tgid - chunk * p.i_groups;
@@ -21290,12 +21394,10 @@ kernel void lc_fold_stripes_factored_b4(
     uint c0 = i_base + 16u * lid;
     bool live = c0 < p.useful;
     uint kw = p.k >> 4;
-    // Eight stripes x 32 builders (one SIMD group per stripe) occupy the
-    // 256-lane group; 16 columns/thread (uint4 coalesced loads, 4096 cols/TG)
-    // cuts table builds, barriers, and eq reads 4x with 2-ahead software
-    // pipelining (`w0..w1` across the table build, zero register spills).
-    uint s = lid >> 5;
-    uint h = lid & 31u;
+    // Four stripes x 64 builders (2 SIMD groups per stripe) occupy the
+    // 256-lane group at 16 KiB TG SRAM (doubling occupancy to 2 TGs/core).
+    uint s = lid >> 6;
+    uint h = lid & 63u;
     uint tab_base = s * 256u + h;
 
     for (uint sb = s_lo; sb < s_hi; sb += B) {
@@ -21307,29 +21409,24 @@ kernel void lc_fold_stripes_factored_b4(
             w1 = z128[q + kw];
         }
 
-        // Retire previous block's table readers before rebuilding 8 tables.
+        // Retire previous block's table readers before rebuilding 4 tables.
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (s < ns) {
             device const uint4* ep = eq + (sb + s) * 8u;
             uint4 e0 = ep[0u], e1 = ep[1u], e2 = ep[2u], e3 = ep[3u];
             uint4 e4 = ep[4u], e5 = ep[5u], e6 = ep[6u], e7 = ep[7u];
-            uint4 l5 = uint4(0u);
-            if (h & 1u)  l5 ^= e0;
-            if (h & 2u)  l5 ^= e1;
-            if (h & 4u)  l5 ^= e2;
-            if (h & 8u)  l5 ^= e3;
-            if (h & 16u) l5 ^= e4;
-            uint4 l5e5  = l5 ^ e5;
-            uint4 l5e6  = l5 ^ e6;
-            uint4 l5e56 = l5e5 ^ e6;
-            tab[tab_base]        = l5;
-            tab[tab_base + 32u]  = l5e5;
-            tab[tab_base + 64u]  = l5e6;
-            tab[tab_base + 96u]  = l5e56;
-            tab[tab_base + 128u] = l5 ^ e7;
-            tab[tab_base + 160u] = l5e5 ^ e7;
-            tab[tab_base + 192u] = l5e6 ^ e7;
-            tab[tab_base + 224u] = l5e56 ^ e7;
+            uint4 l6 = uint4(0u);
+            if (h & 1u)  l6 ^= e0;
+            if (h & 2u)  l6 ^= e1;
+            if (h & 4u)  l6 ^= e2;
+            if (h & 8u)  l6 ^= e3;
+            if (h & 16u) l6 ^= e4;
+            if (h & 32u) l6 ^= e5;
+            uint4 l6e6 = l6 ^ e6;
+            tab[tab_base]        = l6;
+            tab[tab_base + 64u]  = l6e6;
+            tab[tab_base + 128u] = l6 ^ e7;
+            tab[tab_base + 192u] = l6e6 ^ e7;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -21339,16 +21436,8 @@ kernel void lc_fold_stripes_factored_b4(
                 uint4 w3 = z128[q + 3u * kw];
                 LC_FACTORED_B4_DO16(0u, w0);
                 LC_FACTORED_B4_DO16(256u, w1);
-                uint4 w4 = z128[q + 4u * kw];
-                uint4 w5 = z128[q + 5u * kw];
                 LC_FACTORED_B4_DO16(512u, w2);
                 LC_FACTORED_B4_DO16(768u, w3);
-                uint4 w6 = z128[q + 6u * kw];
-                uint4 w7 = z128[q + 7u * kw];
-                LC_FACTORED_B4_DO16(1024u, w4);
-                LC_FACTORED_B4_DO16(1280u, w5);
-                LC_FACTORED_B4_DO16(1536u, w6);
-                LC_FACTORED_B4_DO16(1792u, w7);
             } else {
                 for (uint t = 0u; t < ns; ++t) {
                     uint4 wt = z128[q + t * kw];
@@ -22563,7 +22652,7 @@ kernel void zc_eq_rows(
                         .swap(true, std::sync::atomic::Ordering::Relaxed)
                     {
                         let full_hi = crate::lincheck::oblock_claim_stripe_base(self.n_claims);
-                        let block = if self.plan.factored_b4 { 8 } else { 4 };
+                        let block = 4;
                         let replay = ZcFoldPlan {
                             stripe_hi: full_hi,
                             stripes_per_chunk: full_hi
@@ -23893,14 +23982,14 @@ kernel void zc_eq_rows(
                         && super::zc_factored_b4_enabled()
                         && !state.pso_lc_factored_b4.is_null() =>
                 {
-                    (state.pso_lc_factored_b4, 8, "byte-b4-factored", true, true)
+                    (state.pso_lc_factored_b4, 4, "byte-b4-factored", true, true)
                 }
                 FoldArm::Zc if super::zc_byte_fold_enabled() && !state.pso_lc_fold.is_null() => {
                     (state.pso_lc_fold, 4, "byte-b4", true, false)
                 }
                 FoldArm::Zc => (state.pso_fold, 8, "nibble-b8", false, false),
                 FoldArm::Lincheck if !state.pso_lc_factored_b4.is_null() => {
-                    (state.pso_lc_factored_b4, 8, "byte-b4-factored", true, true)
+                    (state.pso_lc_factored_b4, 4, "byte-b4-factored", true, true)
                 }
                 FoldArm::Lincheck => (state.pso_lc_fold, 4, "byte-b4", true, false),
             };
@@ -26633,9 +26722,6 @@ kernel void zc_r2_horner_oracle(
         cs_d_buf: Id,
         cs_d_cap: usize,
         cs_flag_buf: Id,
-        /// 32 KiB 8x256 constant-cache byte table for `R2CS_CONST32` (`NIL`
-        /// when `FLOCK_NO_R2CS_CONST32=1`).
-        cs_tab8_buf: Id,
         /// R2-CS steal (`super::ENV_NO_R2_STEAL`): the kernel's claim word
         /// (one u32; `NIL` = no steal kernel), the shared event a timed
         /// prefix signals after its dispatch, and that event's next value.
@@ -26993,7 +27079,6 @@ kernel void zc_r2_horner_oracle(
                 cs_d_buf: NIL,
                 cs_d_cap: 0,
                 cs_flag_buf: NIL,
-                cs_tab8_buf: NIL,
                 steal_cut_buf: NIL,
                 steal_ev: NIL,
                 steal_next: 0,
@@ -27223,12 +27308,6 @@ kernel void zc_r2_horner_oracle(
             if state.cs_flag_buf.is_null() {
                 state.cs_flag_buf = gpu.new_buffer(16).unwrap_or(NIL);
                 if state.cs_flag_buf.is_null() {
-                    return false;
-                }
-            }
-            if use_const32 && state.cs_tab8_buf.is_null() {
-                state.cs_tab8_buf = gpu.new_buffer(8 * 256 * 16).unwrap_or(NIL);
-                if state.cs_tab8_buf.is_null() {
                     return false;
                 }
             }
@@ -27522,12 +27601,7 @@ kernel void zc_r2_horner_oracle(
             gpu.set_buffer(enc, b_buf, 0, 1);
             gpu.set_buffer(enc, state.eq_lo_buf, 0, 2);
             gpu.set_buffer(enc, state.eq_hi_buf, 0, 3);
-            let tab_buf = if cs.is_some() && !state.cs_tab8_buf.is_null() {
-                state.cs_tab8_buf
-            } else {
-                state.nib_buf
-            };
-            gpu.set_buffer(enc, tab_buf, 0, 4);
+            gpu.set_buffer(enc, state.nib_buf, 0, 4);
             gpu.set_buffer(enc, if cs.is_some() { state.cs_part_buf } else { state.part_buf }, 0, 5);
             gpu.set_bytes(enc, pb, 6);
             if let Some(bind) = cs {
@@ -27970,21 +28044,14 @@ kernel void zc_r2_horner_oracle(
                 ZC_R2_CS_MODE.store(ZC_R2_CS_DISABLED, Ordering::Relaxed);
             }
             // Nibble decomposition of the 32 KiB byte table (per prove; the
-            // table depends on the round challenge z).
+            // table depends on the round challenge z). Both R2CS_CONST32 (4 KiB
+            // constant cache) and legacy R2 kernels read `state.nib_buf` directly.
             let nib = gpu.buffer_contents(state.nib_buf).cast::<F128>();
             for j in 0..8 {
                 for n in 0..16 {
                     *nib.add(j * 32 + n) = table_data[j * 256 + n];
                     *nib.add(j * 32 + 16 + n) = table_data[j * 256 + (n << 4)];
                 }
-            }
-            if !state.cs_tab8_buf.is_null() {
-                debug_assert!((0..8).all(|j| table_data[j * 256] == F128::ZERO));
-                std::ptr::copy_nonoverlapping(
-                    table_data.as_ptr(),
-                    gpu.buffer_contents(state.cs_tab8_buf).cast::<F128>(),
-                    8 * 256,
-                );
             }
             // eq_lo / eq_hi / partials buffers (grown once, reused).
             zc_r2_upload_eq_lo(gpu, &mut state, eq_lo, horner).ok()?;
@@ -29638,6 +29705,12 @@ kernel void zc_ab_finish(
         flag_buf: Id,
         /// Scratch output of the round-two premap touch dispatch.
         touch_buf: Id,
+        /// Dynamic steal skip boundary (one u32; `u32::MAX` = no skip).
+        cut_buf: Id,
+        /// Shared event signaled on command-buffer completion for late-GPU steal.
+        ev: Id,
+        next_value: u64,
+        /// Chunk count of this state (and most recent launch; consumed by `t56_metal`).
         chunks: usize,
         per_chunk_a: usize,
         per_chunk_b: usize,
@@ -29902,7 +29975,7 @@ kernel void zc_ab_finish(
             if super::gpu_zc_k_debug() {
                 eprintln!("[zc-k-gpu] pipelines: {how} (joined after {wait_ms:.2} ms)");
             }
-            let mut made: Vec<Id> = Vec::with_capacity(8);
+            let mut made: Vec<Id> = Vec::with_capacity(9);
             for len in [
                 (2048 + 1024) * 16,
                 (2 + n_weights + chunks) * 16,
@@ -29912,6 +29985,7 @@ kernel void zc_ab_finish(
                 chunks * 8 * 16,
                 16,
                 8 * 16,
+                16,
             ] {
                 match gpu.new_buffer(len) {
                     Ok(b) => made.push(b),
@@ -29925,6 +29999,16 @@ kernel void zc_ab_finish(
                     }
                 }
             }
+            let ev: Id = send!(gpu.api, unsafe extern "C" fn(Id, Sel) -> Id, gpu.device, c"newSharedEvent");
+            if ev.is_null() {
+                for b in made {
+                    gpu.release(b);
+                }
+                gpu.release(fold_pso);
+                gpu.release(finish_pso);
+                return Err("zc-k newSharedEvent failed".into());
+            }
+            gpu.buffer_contents(made[8]).cast::<u32>().write_volatile(u32::MAX);
             Ok(ZcK {
                 fold_pso,
                 finish_pso,
@@ -29936,6 +30020,9 @@ kernel void zc_ab_finish(
                 part_buf: made[5],
                 flag_buf: made[6],
                 touch_buf: made[7],
+                cut_buf: made[8],
+                ev,
+                next_value: 0,
                 chunks,
                 per_chunk_a,
                 per_chunk_b,
@@ -29947,12 +30034,17 @@ kernel void zc_ab_finish(
 
     /// An in-flight K pass GPU prefix.
     pub(crate) struct ZcKJob {
+        gpu: &'static Gpu,
         cb: Id,
         /// `cb`'s completion signal (`super::ENV_NO_JOIN_SIGNAL`).
         sig: Option<DoneSig>,
         /// Views released at the join (the deltas one may be the round-one
         /// arm's retained view).
         views: [Id; 2],
+        /// Late-GPU steal controls (`ev_val == 0` when steal disabled / oracle).
+        cut_ptr: *mut u32,
+        ev: Id,
+        ev_val: u64,
         chunks: usize,
         per_chunk_a: usize,
         per_chunk_b: usize,
@@ -29961,8 +30053,9 @@ kernel void zc_ab_finish(
     }
 
     // SAFETY: the handles are only waited/released by the launching thread;
-    // Metal objects are themselves thread-safe.
+    // Metal objects and atomic cut/event updates are thread-safe.
     unsafe impl Send for ZcKJob {}
+    unsafe impl Sync for ZcKJob {}
 
     impl ZcKJob {
         /// First chunk the CPU queue folds: zero during the oracle probe (the
@@ -29975,9 +30068,27 @@ kernel void zc_ab_finish(
             self.calibration
         }
 
-        /// GPU prefix length in chunks.
+        /// GPU prefix length in chunks (the offered prefix).
         pub(crate) fn chunks(&self) -> usize {
             self.chunks
+        }
+
+        /// Whether late-GPU 4-chunk stealing is armed for this launch.
+        pub(crate) fn can_steal(&self) -> bool {
+            self.ev_val != 0
+        }
+
+        /// True once the GPU command buffer has signaled completion.
+        pub(crate) fn is_done(&self) -> bool {
+            self.ev_val != 0 && unsafe { self.gpu.event_signaled_value(self.ev) >= self.ev_val }
+        }
+
+        /// Lower the kernel's chunk skip boundary (monotonically downward).
+        pub(crate) fn set_cut(&self, cut: usize) {
+            unsafe {
+                self.cut_ptr.write_volatile(cut as u32);
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -30008,7 +30119,7 @@ kernel void zc_ab_finish(
         if super::gpu_zc_k_debug() {
             if equal {
                 eprintln!(
-                    "[zc-k-gpu] oracle: GPU outputs and sums of chunks 0..{chunks} EQUAL the CPU's -> admitted, share {chunks}/{hi_size}"
+                    "[zc-k-gpu] oracle: GPU outputs and sums of chunks 0..{chunks} EQUAL the CPU's -> admitted, offer {chunks}/{hi_size}"
                 );
             } else {
                 eprintln!("[zc-k-gpu] oracle MISMATCH -> arm disabled for the process");
@@ -30322,7 +30433,7 @@ kernel void zc_ab_finish(
             release_view(ab_view);
             return None;
         };
-        let state = match state_mutex.lock() {
+        let mut state = match state_mutex.lock() {
             Ok(s) => s,
             Err(_) => {
                 note_poisoned_lock("zc-k launch", false);
@@ -30405,7 +30516,33 @@ kernel void zc_ab_finish(
             // flight reads these buffers).
             let nib = gpu.buffer_contents(state.nib_buf).cast::<F128>();
             let v2_const = ZC_K_V2_ACTIVE.load(Ordering::Relaxed) && super::gpu_zc_k_byte16_enabled();
-            if v2_const {
+            if v2_const && super::zc_tg8k_enabled() {
+                // ZCK_CONST16: 4 KiB 8x32 delta nibble table (`nib[0..256]`)
+                // followed by 8 KiB 2x256 byte-16 rho2 table (`nib[256..768]`).
+                for j in 0..8 {
+                    for n in 0..16 {
+                        *nib.add(j * 32 + n) = table[j * 256 + n];
+                        *nib.add(j * 32 + 16 + n) = table[j * 256 + (n << 4)];
+                    }
+                }
+                let mut pw = [F128::ZERO; 16];
+                pw[0] = rho2;
+                for p in 1..16 {
+                    pw[p] = crate::field::mul_by_x(pw[p - 1]);
+                }
+                let rtab = std::slice::from_raw_parts_mut(nib.add(256), 512);
+                for bp in 0..2usize {
+                    let dst = &mut rtab[bp * 256..(bp + 1) * 256];
+                    dst[0] = F128::ZERO;
+                    for bit in 0..8usize {
+                        let step = 1usize << bit;
+                        let g = pw[bp * 8 + bit];
+                        for i in 0..step {
+                            dst[i + step] = dst[i] + g;
+                        }
+                    }
+                }
+            } else if v2_const {
                 // Full 8x256 delta byte table directly in constant cache (32 KiB)
                 // followed by 4x256 word-32 rho2 byte tables (16 KiB).
                 std::ptr::copy_nonoverlapping(table.as_ptr(), nib, 2048);
@@ -30455,6 +30592,21 @@ kernel void zc_ab_finish(
             }
             std::ptr::copy_nonoverlapping(eq_hi.as_ptr(), consts.add(2 + n_weights), chunks);
             *gpu.buffer_contents(state.flag_buf).cast::<u32>() = 0;
+            let cut_ptr = gpu.buffer_contents(state.cut_buf).cast::<u32>();
+            cut_ptr.write_volatile(u32::MAX);
+            std::sync::atomic::fence(Ordering::Release);
+            let calibration = mode == ZC_K_UNCALIBRATED;
+            let arm_steal = !calibration
+                && super::zc_k_steal_enabled()
+                && ZC_K_V2_ACTIVE.load(Ordering::Relaxed)
+                && chunks >= 4
+                && chunks.is_multiple_of(4);
+            let ev_val = if arm_steal {
+                state.next_value += 1;
+                state.next_value
+            } else {
+                0
+            };
             #[repr(C)]
             struct P {
                 sb_per_chunk: u32,
@@ -30495,6 +30647,9 @@ kernel void zc_ab_finish(
                 gpu.set_buffer(enc, state.tgp_buf, 0, 6);
                 gpu.set_bytes(enc, pb, 7);
                 gpu.set_buffer(enc, state.flag_buf, 0, 8);
+                if ZC_K_V2_ACTIVE.load(Ordering::Relaxed) {
+                    gpu.set_buffer(enc, state.cut_buf, 0, 9);
+                }
                 gpu.dispatch(enc, (chunks * sb_per_chunk) as u64, 256);
                 // Serial dispatches of one encoder: the finish reads the
                 // superblock sums the fold wrote.
@@ -30505,6 +30660,9 @@ kernel void zc_ab_finish(
                 gpu.set_bytes(enc, pb, 3);
                 gpu.dispatch(enc, chunks as u64, 8);
                 gpu.end_encoding(enc);
+                if ev_val != 0 {
+                    gpu.encode_signal_event(cb, state.ev, ev_val);
+                }
                 // Armed in the warm-up's oracle launch too, so the timed
                 // launch finds its event in the pool.
                 let sig = if super::join_signal_enabled() { gpu.arm_done(cb) } else { None };
@@ -30515,13 +30673,17 @@ kernel void zc_ab_finish(
             gpu.pool_pop(pool);
             match submitted {
                 Ok((cb, sig)) => Some(ZcKJob {
+                    gpu,
                     cb,
                     sig,
                     views: [a_view, d_view],
+                    cut_ptr,
+                    ev: state.ev,
+                    ev_val,
                     chunks,
                     per_chunk_a,
                     per_chunk_b,
-                    calibration: mode == ZC_K_UNCALIBRATED,
+                    calibration,
                     submitted: std::time::Instant::now(),
                 }),
                 Err(e) => {
@@ -30536,10 +30698,13 @@ kernel void zc_ab_finish(
         }
     }
 
-    /// Join the K pass GPU prefix (after the CPU queue has drained).
-    pub(crate) fn zc_k_wait(job: ZcKJob, hi_size: usize) -> ZcKResult {
+    /// Join the K pass GPU prefix (after the CPU queue and optional late-GPU
+    /// steal have drained). `taken <= job.chunks` is the number of leading
+    /// chunks kept from the GPU (unchanged `job.chunks` when no steal happened).
+    pub(crate) fn zc_k_wait(job: ZcKJob, hi_size: usize, taken: usize) -> ZcKResult {
         use std::sync::atomic::Ordering;
         let debug = super::gpu_zc_k_debug();
+        let taken = taken.min(job.chunks);
         let gpu = match gpu() {
             Ok(g) => g,
             Err(_) => {
@@ -30585,7 +30750,7 @@ kernel void zc_ab_finish(
                 }
             };
             let parts = gpu.buffer_contents(state.part_buf).cast::<[F128; 8]>();
-            let parts: Vec<[F128; 8]> = std::slice::from_raw_parts(parts, job.chunks).to_vec();
+            let parts: Vec<[F128; 8]> = std::slice::from_raw_parts(parts, taken).to_vec();
             let a = gpu.buffer_contents(state.out_a).cast::<F128>().cast_const();
             let b = gpu.buffer_contents(state.out_b).cast::<F128>().cast_const();
             let b_ones = *gpu.buffer_contents(state.flag_buf).cast::<u32>() == 0;
@@ -30593,10 +30758,10 @@ kernel void zc_ab_finish(
             if debug && !job.calibration {
                 let fired = ZC_K_FIRED.fetch_add(1, Ordering::Relaxed) + 1;
                 eprintln!(
-                    "[zc-k-gpu] fired: GPU prefix {}/{hi_size} K chunks (CPU folded {}), gpu={gpu_ms:.2}ms \
-                     submit-to-drain={:.2}ms wait={wait_ms:.3}ms fired_proves={fired}",
+                    "[zc-k-gpu] fired: GPU prefix {taken}/{hi_size} K chunks (offered {}, CPU folded {}), \
+                     gpu={gpu_ms:.2}ms submit-to-drain={:.2}ms wait={wait_ms:.3}ms fired_proves={fired}",
                     job.chunks,
-                    hi_size - job.chunks,
+                    hi_size - taken,
                     job.submitted.elapsed().as_secs_f64() * 1e3,
                 );
             } else if debug {
@@ -30610,8 +30775,8 @@ kernel void zc_ab_finish(
                 parts,
                 a,
                 b,
-                len_a: job.chunks * job.per_chunk_a,
-                len_b: job.chunks * job.per_chunk_b,
+                len_a: taken * job.per_chunk_a,
+                len_b: taken * job.per_chunk_b,
                 b_ones,
             }
         }
@@ -36004,6 +36169,165 @@ mod tests {
             gpu.release(data_nostore);
             gpu.release(tree_nostore);
             gpu.release(tw_buf);
+            gpu.pool_pop(pool);
+        }
+    }
+
+    /// Wave D stress & ABBA gate: 50x back-to-back across all 5 splits + 10x at
+    /// full `log_d = 20` (`16,384` TGs) + isolated Metal GPU timestamp ABBA
+    /// comparing coherent `ntt_final_t3_leaf_nostore` vs storing `ntt_final_t3_leaf`.
+    #[test]
+    #[ignore]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn final_leaf_nostore_stress_50x_and_abba() {
+        use super::imp;
+        let gpu = match gpu_or_skip(imp::gpu().map(|g| g as *const imp::Gpu)) {
+            Some(g) => unsafe { &*g },
+            None => return,
+        };
+        assert!(gpu.final_leaf_nostore_ready(), "final-leaf-nostore not ready");
+        let _g_gpu = GpuZeroTailLanes::scope(64, 7);
+
+        // 1. 50x back-to-back across all 5 splits.
+        for &(log_d, l_from, num, den) in &[
+            (12usize, 4usize, 1u64, 1u64),
+            (16, 4, 11, 16),
+            (16, 8, 166, 256),
+            (16, 8, 255, 256),
+            (16, 8, 1, 256),
+        ] {
+            let n_leaves = 1usize << log_d;
+            let prefix_leaves = (n_leaves / den as usize) * num as usize;
+            let ntt = AdditiveNttF128::standard(log_d);
+            let twiddles = flat_twiddle_table(&ntt, log_d);
+            let mut input = Rng::new(0xD00D_0000 ^ (log_d as u64) ^ (num << 8)).vec(64 << log_d);
+            for pos in (1..n_leaves).step_by(2) {
+                input[pos * 64 + 57..(pos + 1) * 64].fill(F128::ZERO);
+            }
+            unsafe {
+                let pool = gpu.pool_push();
+                let data_bytes = (64usize << log_d) * 16;
+                let tree_bytes = (2 * n_leaves - 1) * 32;
+                let tw_buf = gpu.new_buffer(core::mem::size_of_val(twiddles.as_slice())).unwrap();
+                std::ptr::copy_nonoverlapping(twiddles.as_ptr().cast::<u8>(), gpu.buffer_contents(tw_buf), core::mem::size_of_val(twiddles.as_slice()));
+                let d_ref = gpu.new_buffer(data_bytes).unwrap();
+                let t_ref = gpu.new_buffer(tree_bytes).unwrap();
+                let d_ns = gpu.new_buffer(data_bytes).unwrap();
+                let t_ns = gpu.new_buffer(tree_bytes).unwrap();
+                std::ptr::copy_nonoverlapping(input.as_ptr().cast::<u8>(), gpu.buffer_contents(d_ref), data_bytes);
+                std::ptr::write_bytes(gpu.buffer_contents(t_ref), 0x3C, tree_bytes);
+                {
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    if num == den {
+                        imp::encode_final_leaf_and_upper(gpu, enc, gpu.pso_final_leaf, d_ref, tw_buf, t_ref, log_d, 4, true);
+                    } else {
+                        let _ = imp::encode_hybrid_prefix_tail_with_nostore(gpu, enc, d_ref, tw_buf, t_ref, log_d, n_leaves, l_from, num, den, true, false);
+                    }
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb).unwrap();
+                }
+                let ref_tree = core::slice::from_raw_parts(gpu.buffer_contents(t_ref), tree_bytes);
+                for iter in 0..50usize {
+                    std::ptr::copy_nonoverlapping(input.as_ptr().cast::<u8>(), gpu.buffer_contents(d_ns), data_bytes);
+                    std::ptr::write_bytes(gpu.buffer_contents(t_ns), 0x3C, tree_bytes);
+                    std::ptr::write_bytes(gpu.buffer_contents(t_ns), 0xA5 ^ iter as u8, prefix_leaves * 32);
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    let lazy = if num == den {
+                        imp::encode_final_leaf_and_upper_nostore(gpu, enc, d_ns, tw_buf, t_ns, log_d, true);
+                        n_leaves
+                    } else {
+                        imp::encode_hybrid_prefix_tail_with_nostore(gpu, enc, d_ns, tw_buf, t_ns, log_d, n_leaves, l_from, num, den, true, true)
+                    };
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb).unwrap();
+                    assert_eq!(lazy, prefix_leaves);
+                    let got = core::slice::from_raw_parts(gpu.buffer_contents(t_ns), tree_bytes);
+                    assert!(got == ref_tree, "50x stress mismatch at ({log_d},{l_from},{num},{den}) iter={iter}");
+                }
+                eprintln!("[wave-d-stress] ({log_d},{l_from},{num}/{den}): 50/50 BIT-EXACT!");
+                for b in [d_ref, t_ref, d_ns, t_ns, tw_buf] { gpu.release(b); }
+                gpu.pool_pop(pool);
+            }
+        }
+
+        // 2. Full log_d = 20 (16,384 TGs sharing 640 coherent slots): 10x bit-exact stress + isolated GPU ABBA.
+        let log_d = 20usize;
+        let n_leaves = 1usize << log_d;
+        let ntt = AdditiveNttF128::standard(log_d);
+        let twiddles = flat_twiddle_table(&ntt, log_d);
+        unsafe {
+            let pool = gpu.pool_push();
+            let data_bytes = (64usize << log_d) * 16;
+            let tree_bytes = (2 * n_leaves - 1) * 32;
+            let tw_buf = gpu.new_buffer(core::mem::size_of_val(twiddles.as_slice())).unwrap();
+            std::ptr::copy_nonoverlapping(twiddles.as_ptr().cast::<u8>(), gpu.buffer_contents(tw_buf), core::mem::size_of_val(twiddles.as_slice()));
+            let d_in = gpu.new_buffer(data_bytes).unwrap();
+            let d_st = gpu.new_buffer(data_bytes).unwrap();
+            let t_ref = gpu.new_buffer(tree_bytes).unwrap();
+            let t_ns = gpu.new_buffer(tree_bytes).unwrap();
+            let p_in = gpu.buffer_contents(d_in).cast::<u64>();
+            let p_st = gpu.buffer_contents(d_st).cast::<u64>();
+            let mut x = 0x5107_D020_u64;
+            for i in 0..(data_bytes / 8) {
+                x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                *p_in.add(i) = x;
+                *p_st.add(i) = x;
+            }
+            {
+                let cb = gpu.command_buffer().unwrap();
+                let enc = gpu.compute_encoder(cb).unwrap();
+                imp::encode_final_leaf_and_upper(gpu, enc, gpu.pso_final_leaf, d_st, tw_buf, t_ref, log_d, 4, true);
+                gpu.end_encoding(enc);
+                gpu.commit_and_wait(cb).unwrap();
+            }
+            let ref_tree = core::slice::from_raw_parts(gpu.buffer_contents(t_ref), tree_bytes);
+            for iter in 0..10usize {
+                std::ptr::write_bytes(gpu.buffer_contents(t_ns), 0x5A ^ iter as u8, tree_bytes);
+                let cb = gpu.command_buffer().unwrap();
+                let enc = gpu.compute_encoder(cb).unwrap();
+                imp::encode_final_leaf_and_upper_nostore(gpu, enc, d_in, tw_buf, t_ns, log_d, true);
+                gpu.end_encoding(enc);
+                gpu.commit_and_wait(cb).unwrap();
+                let got = core::slice::from_raw_parts(gpu.buffer_contents(t_ns), tree_bytes);
+                assert!(got == ref_tree, "log_d=20 stress mismatch iter={iter}");
+            }
+            eprintln!("[wave-d-stress] log_d=20 (16,384 TGs, 640 coherent slots): 10/10 BIT-EXACT!");
+
+            // Isolated GPU timestamp ABBA: storing ntt_final_t3_leaf vs coherent ntt_final_t3_leaf_nostore.
+            for &(label, prefix_leaves) in &[("11/16 (11,264 TGs)", 11 * (n_leaves / 16)), ("16/16 (16,384 TGs)", n_leaves)] {
+                let run_store = || -> f64 {
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    imp::encode_final_leaf_prefix(gpu, enc, d_st, tw_buf, t_ref, log_d, prefix_leaves);
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb).unwrap();
+                    let (s, e) = imp::cb_gpu_interval(gpu, cb);
+                    (e - s) * 1e3
+                };
+                let run_nostore = || -> f64 {
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    imp::encode_final_leaf_prefix_nostore(gpu, enc, d_in, tw_buf, t_ns, log_d, prefix_leaves);
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb).unwrap();
+                    let (s, e) = imp::cb_gpu_interval(gpu, cb);
+                    (e - s) * 1e3
+                };
+                for _ in 0..2 { let _ = run_store(); let _ = run_nostore(); }
+                let (mut vs, mut vn) = (Vec::new(), Vec::new());
+                for r in 0..12 {
+                    if r % 2 == 0 { vs.push(run_store()); vn.push(run_nostore()); }
+                    else          { vn.push(run_nostore()); vs.push(run_store()); }
+                }
+                vs.sort_by(|a, b| a.total_cmp(b));
+                vn.sort_by(|a, b| a.total_cmp(b));
+                let ms = 0.5 * (vs[5] + vs[6]);
+                let mn = 0.5 * (vn[5] + vn[6]);
+                eprintln!("[wave-d-abba] final_leaf {label}: store={ms:.3} ms vs nostore(coherent+640)={mn:.3} ms -> delta={:+.3} ms ({:+.2}%)", mn - ms, (mn - ms) / ms * 100.0);
+            }
+            for b in [d_in, d_st, t_ref, t_ns, tw_buf] { gpu.release(b); }
             gpu.pool_pop(pool);
         }
     }

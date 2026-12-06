@@ -157,7 +157,8 @@ mod r2steal {
                         assert!(gpu.pipeline_resources(psos[0]).0 <= 2048, "{name}: plain TG SRAM <= 2048");
                         assert!(gpu.pipeline_resources(psos[1]).0 <= 2048, "{name}: steal TG SRAM <= 2048");
                     }
-                    let tab_buf = if const32 { tab8_buf } else { nib_buf };
+                    // R2CS_CONST32 reads the 4 KiB nibble table directly from constant cache.
+                    let tab_buf = nib_buf;
                     let params: [u32; 4] = [LO as u32, 16 | if width == 32 { 0x8000_0000 } else { 0 }, 127, 121];
                     // (pipeline, claim word) -> parts, anchors, deltas, flag.
                     let run = |pso: Id, word: u32| -> [Vec<u8>; 4] {

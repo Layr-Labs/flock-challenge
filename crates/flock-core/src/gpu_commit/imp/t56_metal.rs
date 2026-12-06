@@ -670,7 +670,8 @@ pub(crate) fn launch_zc_t56_prefix(
         }
     };
     if slot.is_none() {
-        match unsafe { zc_t56_alloc(gpu, chunks) } {
+        let alloc_cap = chunks.max(super::gpu_zc_t56_cap()).min(zc_t56::HI);
+        match unsafe { zc_t56_alloc(gpu, alloc_cap) } {
             Ok(s) => *slot = Some(s),
             Err(e) => {
                 if debug {
