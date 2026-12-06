@@ -1834,6 +1834,7 @@ impl Dual {
             }
         };
         struct LazyTileCache {
+            folded: Option<(usize, [F128; 16])>,
             tile_base: usize,
             buf64: core::mem::MaybeUninit<[F128; 16 * 64]>,
             buf_dyn: Vec<F128>,
@@ -1842,6 +1843,7 @@ impl Dual {
             #[inline]
             fn new() -> Self {
                 Self {
+                    folded: None,
                     tile_base: usize::MAX,
                     buf64: core::mem::MaybeUninit::uninit(),
                     buf_dyn: Vec::new(),
@@ -1937,22 +1939,36 @@ impl Dual {
          -> crate::field::F256Unreduced {
             let base = q & !mask;
             let qoff = q - base;
-            let mut cache = [F128::ZERO; 16];
-            if lazy_prefix_leaves > 0 && q < lazy_prefix_leaves {
+            let mut scratch = [F128::ZERO; 16];
+            let cache = if lazy_prefix_leaves > 0 && q < lazy_prefix_leaves {
                 let tile_base = q & !15;
                 let tile = tile_cache.materialize(&ntt, log_d, num_lanes, tile_base, &row);
                 let sub_off = (base - tile_base) * num_lanes;
-                fill_cache_slice(&tile[sub_off..sub_off + cache_len * num_lanes], &mut cache);
+                fill_cache_slice(&tile[sub_off..sub_off + cache_len * num_lanes], &mut scratch);
                 if let Some(dst) = row_out {
                     let row_off = (q - tile_base) * num_lanes;
                     *dst = tile[row_off..row_off + num_lanes].to_vec();
                 }
+                &mut scratch
             } else {
-                fill_cache(base, &mut cache);
                 if let Some(dst) = row_out {
                     *dst = row(q).to_vec();
                 }
-            }
+                if num_lanes == 8 && !use_par && log_d <= 12 {
+                    // Folding depends on the aligned row group. Each query still
+                    // opens its own row and follows its own inversion path.
+                    let (previous, rows) = tile_cache.folded
+                        .get_or_insert_with(|| (usize::MAX, [F128::ZERO; 16]));
+                    if *previous != base {
+                        fill_cache(base, rows);
+                        *previous = base;
+                    }
+                    rows
+                } else {
+                    fill_cache(base, &mut scratch);
+                    &mut scratch
+                }
+            };
             let enf = w.mul_unreduced(cache[qoff]);
             #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
             if let Some(tw_table) = tw_table_opt
@@ -1963,7 +1979,7 @@ impl Dual {
             {
                 unsafe {
                     neon_c2::invert_local_staged_16_direct(
-                        tw_table, log_d, base, qoff, &cache, stage_out,
+                        tw_table, log_d, base, qoff, cache, stage_out,
                     );
                     let tw_p = tw_table.as_ptr();
                     for s in 0..=depth {
@@ -1986,8 +2002,10 @@ impl Dual {
                 cache_len,
                 base,
                 qoff,
-                &mut cache,
+                cache,
             );
+            // The generic inverse overwrites its input.
+            tile_cache.folded = None;
             for s in 0..=depth {
                 scale_out[s] = one_plus_scale(&ntt, log_d, s, q);
             }
@@ -2723,6 +2741,37 @@ mod shared_tail_tests {
             *state ^ (*state >> 29)
         };
         F128::new(next(), next())
+    }
+
+    #[test]
+    fn recursive_group_reuse_matches_scalar_queries() {
+        let mut seed = 359;
+        let rows: Vec<_> = (0..256 * 8).map(|_| rng_f128(&mut seed)).collect();
+        let lane_challenges: Vec<_> = (0..3).map(|_| rng_f128(&mut seed)).collect();
+        let alpha: Vec<_> = (0..4).map(|_| rng_f128(&mut seed)).collect();
+        // Include a group revisit, repeated position, and both domain ends.
+        let queries = [0, 1, 15, 16, 17, 2, 255, 254, 254];
+        let row = |q: usize| &rows[q * 8..(q + 1) * 8];
+        for depth in [2, 3] {
+            let (expected, sum) = Dual::new_with_depth(
+                depth, 8, 1, &lane_challenges, &queries, &alpha, row,
+            );
+            for capture in [false, true] {
+                let (actual, enforced, opened) = Dual::new_sync_inner(
+                    depth, 8, 1, &lane_challenges, &queries, &alpha, row, capture, 0,
+                );
+                assert_eq!(sum, enforced);
+                assert_eq!(expected.stages, actual.stages);
+                assert_eq!(expected.scales, actual.scales);
+                assert_eq!(expected.positions, actual.positions);
+                assert_eq!(expected.w2_pows, actual.w2_pows);
+                if capture {
+                    assert!(opened.iter().map(Vec::as_slice).eq(queries.map(row)));
+                } else {
+                    assert!(opened.is_empty());
+                }
+            }
+        }
     }
 
     /// A rate-1/2 codeword of 64-lane rows whose message is zero at every odd
