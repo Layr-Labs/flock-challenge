@@ -255,6 +255,18 @@ pub(crate) struct DeferredAb<'a> {
     fast_mem_wide: bool,
     #[cfg(target_arch = "aarch64")]
     ab_lin_fold: bool,
+    /// Proof-local compact seed-quad cache (`CompactQuadSoa`, 400 B/quad)
+    /// populated during R1 A/B for the unpublished R2 suffix (`38,688` quads =
+    /// `14.76 MiB`) and read directly by R2 and Opening (`q >= start_quad`).
+    seed_cache: Option<crate::seed_pipe::SeedQuadCache>,
+    /// Precomputed fast-path gate for R1/R2 primed compact-cache dispatch
+    /// (`fast_mem_wide && primed_scratch && copy_drain && input_mem && spec_init.is_some() && gen_ilp && seed_in_place`).
+    #[cfg(target_arch = "aarch64")]
+    seed_cache_r2_fast: bool,
+    /// Precomputed fast-path gate for Opening compact-cache dispatch
+    /// (`fast_seeded && spec_init.is_some() && gen_ilp && seed_in_place`).
+    #[cfg(target_arch = "aarch64")]
+    seed_cache_open_fast: bool,
 }
 
 // SAFETY: `fill_quad` writes only the four blocks of its own quad; distinct
@@ -290,6 +302,131 @@ impl DeferredAb<'_> {
         self.copy_drain
     }
 
+    /// Whether this handle runs on the lazy word-major seed generator path and
+    /// can populate/read a compact [`crate::seed_pipe::SeedQuadCache`].
+    pub(crate) fn can_use_seed_cache(&self) -> bool {
+        self.spec_init.is_some() && self.gen_ilp && self.seed_in_place
+    }
+
+    /// Attach a proof-local [`crate::seed_pipe::SeedQuadCache`] covering
+    /// `start_quad..self.n_quads` to be populated by R1 (`fill_quad_to_r1`) and
+    /// read by R2 (`fill_quad_to_r2`) and Opening (`fill_z_quad*`).
+    pub(crate) fn attach_r1_seed_cache(&mut self, start_quad: usize) {
+        if start_quad >= self.n_quads || !self.can_use_seed_cache() {
+            return;
+        }
+        self.seed_cache = Some(crate::seed_pipe::SeedQuadCache::take(
+            start_quad,
+            self.n_quads - start_quad,
+        ));
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.seed_cache_r2_fast = self.fast_mem_wide
+                && self.primed_scratch
+                && self.copy_drain
+                && self.input_mem;
+            self.seed_cache_open_fast = self.fast_seeded;
+        }
+    }
+
+    /// Round-1 A/B producer entry: writes any unpublished suffix quad in
+    /// `seed_cache` directly in place (zero stack copy, hot in L1 for immediate
+    /// consumption by the A/B kernel) and falls back cleanly elsewhere.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+    pub(crate) fn fill_quad_to_r1(
+        &self,
+        q: usize,
+        a_scratch: *mut u8,
+        b_scratch: *mut u8,
+        scratch_primed: bool,
+        publish: bool,
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        if self.seed_cache_r2_fast
+            && scratch_primed
+            && !publish
+            && !a_scratch.is_null()
+            && !b_scratch.is_null()
+            && q < self.n_quads
+        {
+            if let Some(cache) = self.seed_cache.as_ref().filter(|c| c.contains(q)) {
+                if let Some(init) = self.spec_init {
+                    // SAFETY: In R1 each unit `q` is visited exclusively by one worker.
+                    let compact = unsafe { cache.write_quad(q, init) };
+                    unsafe {
+                        if self.ab_lin_fold {
+                            witgen_simd::build_quad_split_neon_mem_primed_wide_compact_seeded::<true>(
+                                compact,
+                                core::ptr::null_mut(),
+                                core::ptr::null_mut(),
+                                a_scratch.cast::<u32>(),
+                                b_scratch.cast::<u32>(),
+                            );
+                        } else {
+                            witgen_simd::build_quad_split_neon_mem_primed_wide_compact_seeded::<false>(
+                                compact,
+                                core::ptr::null_mut(),
+                                core::ptr::null_mut(),
+                                a_scratch.cast::<u32>(),
+                                b_scratch.cast::<u32>(),
+                            );
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        self.fill_quad_to_inner(q, a_scratch, b_scratch, scratch_primed, publish, true);
+    }
+
+    /// Round-2 rebuild entry: zero-frame tail-call fast path reading directly
+    /// from `seed_cache` with zero `gen_quad_soa_into` recomputation.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+    pub(crate) fn fill_quad_to_r2(
+        &self,
+        q: usize,
+        a_scratch: *mut u8,
+        b_scratch: *mut u8,
+        scratch_primed: bool,
+        publish: bool,
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        if self.seed_cache_r2_fast
+            && scratch_primed
+            && !publish
+            && !a_scratch.is_null()
+            && !b_scratch.is_null()
+            && q < self.n_quads
+        {
+            if let Some(cache) = self.seed_cache.as_ref().filter(|c| c.contains(q)) {
+                // SAFETY: R2 runs strictly after the commit/AB join barrier;
+                // only shared reads occur.
+                let compact = unsafe { cache.get_unchecked(q) };
+                unsafe {
+                    if self.ab_lin_fold {
+                        witgen_simd::build_quad_split_neon_mem_primed_wide_compact_seeded::<true>(
+                            compact,
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            a_scratch.cast::<u32>(),
+                            b_scratch.cast::<u32>(),
+                        );
+                    } else {
+                        witgen_simd::build_quad_split_neon_mem_primed_wide_compact_seeded::<false>(
+                            compact,
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            a_scratch.cast::<u32>(),
+                            b_scratch.cast::<u32>(),
+                        );
+                    }
+                }
+                return;
+            }
+        }
+        self.fill_quad_to_inner(q, a_scratch, b_scratch, scratch_primed, publish, false);
+    }
+
     /// [`Self::fill_quad`]; with `publish == false` and a scratch pair the
     /// rows go to the scratch only and the buffers' rows of quad `q` are not
     /// written (round-two A/B rebuild,
@@ -304,6 +441,20 @@ impl DeferredAb<'_> {
         b_scratch: *mut u8,
         scratch_primed: bool,
         publish: bool,
+    ) {
+        self.fill_quad_to_inner(q, a_scratch, b_scratch, scratch_primed, publish, false);
+    }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+    #[inline(never)]
+    fn fill_quad_to_inner(
+        &self,
+        q: usize,
+        a_scratch: *mut u8,
+        b_scratch: *mut u8,
+        scratch_primed: bool,
+        publish: bool,
+        populate_cache: bool,
     ) {
         assert!(q < self.n_quads);
         assert_eq!(a_scratch.is_null(), b_scratch.is_null());
@@ -362,6 +513,46 @@ impl DeferredAb<'_> {
                 && self.input_mem;
             match self.spec_init {
                 Some(init) if self.gen_ilp && self.seed_in_place => {
+                    if let Some(cache) = self.seed_cache.as_ref().filter(|c| c.contains(q)) {
+                        // SAFETY: In R1 (`populate_cache`), each unit `q` is
+                        // visited by a single worker exclusively; in R2, all
+                        // R1 writes completed before the join barrier and only
+                        // shared reads occur.
+                        let compact = if populate_cache {
+                            unsafe { cache.write_quad(q, init) }
+                        } else {
+                            unsafe { cache.get_unchecked(q) }
+                        };
+                        if use_fast_mem_wide {
+                            let (a, b) = if publish {
+                                unsafe { (self.a.add(q * words), self.b.add(q * words)) }
+                            } else {
+                                (core::ptr::null_mut(), core::ptr::null_mut())
+                            };
+                            unsafe {
+                                if self.ab_lin_fold {
+                                    witgen_simd::build_quad_split_neon_mem_primed_wide_compact_seeded::<true>(
+                                        compact,
+                                        a,
+                                        b,
+                                        a_scratch.cast::<u32>(),
+                                        b_scratch.cast::<u32>(),
+                                    );
+                                } else {
+                                    witgen_simd::build_quad_split_neon_mem_primed_wide_compact_seeded::<false>(
+                                        compact,
+                                        a,
+                                        b,
+                                        a_scratch.cast::<u32>(),
+                                        b_scratch.cast::<u32>(),
+                                    );
+                                }
+                            }
+                        } else {
+                            emit(QuadInput::CompactSeeded(compact));
+                        }
+                        return;
+                    }
                     let mut slot = std::mem::MaybeUninit::uninit();
                     let seeded = crate::seed_pipe::gen_quad_soa_into(init, first, &mut slot);
                     if use_fast_mem_wide {
@@ -461,6 +652,13 @@ impl DeferredAb<'_> {
             // `process_group`).
             match self.spec_init {
                 Some(init) if self.gen_ilp && self.seed_in_place => {
+                    if let Some(cache) = self.seed_cache.as_ref().filter(|c| c.contains(q)) {
+                        // SAFETY: Opening runs strictly after the commit/AB
+                        // join barrier; only shared reads occur.
+                        let compact = unsafe { cache.get_unchecked(q) };
+                        emit(QuadInput::CompactSeeded(compact));
+                        return;
+                    }
                     let mut slot = std::mem::MaybeUninit::uninit();
                     emit(QuadInput::Seeded(crate::seed_pipe::gen_quad_soa_into(init, first, &mut slot)));
                 }
@@ -502,6 +700,26 @@ impl DeferredAb<'_> {
     #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
     #[inline(always)]
     unsafe fn fill_z_quad_soa_inner<const IL: bool>(&self, q: usize, zs: *mut u32) {
+        #[cfg(target_arch = "aarch64")]
+        if self.seed_cache_open_fast && q < self.n_quads {
+            if let Some(cache) = self.seed_cache.as_ref().filter(|c| c.contains(q)) {
+                // SAFETY: Opening runs strictly after the commit/AB join
+                // barrier; only shared reads occur.
+                let compact = unsafe { cache.get_unchecked(q) };
+                if IL {
+                    unsafe { witgen_simd::build_quad_z_rows_soa_il_compact_seeded(compact, zs) };
+                } else {
+                    unsafe { witgen_simd::build_quad_z_rows_soa_compact_seeded(compact, zs) };
+                }
+                return;
+            }
+        }
+        unsafe { self.fill_z_quad_soa_cold::<IL>(q, zs) };
+    }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+    #[inline(never)]
+    unsafe fn fill_z_quad_soa_cold<const IL: bool>(&self, q: usize, zs: *mut u32) {
         assert!(q < self.n_quads);
         #[cfg(target_arch = "aarch64")]
         {
@@ -517,6 +735,21 @@ impl DeferredAb<'_> {
             };
             match self.spec_init {
                 Some(init) if self.gen_ilp && self.seed_in_place => {
+                    if let Some(cache) = self.seed_cache.as_ref().filter(|c| c.contains(q)) {
+                        // SAFETY: Opening runs strictly after the commit/AB
+                        // join barrier; only shared reads occur.
+                        let compact = unsafe { cache.get_unchecked(q) };
+                        if self.fast_seeded {
+                            if IL {
+                                unsafe { witgen_simd::build_quad_z_rows_soa_il_compact_seeded(compact, zs) };
+                            } else {
+                                unsafe { witgen_simd::build_quad_z_rows_soa_compact_seeded(compact, zs) };
+                            }
+                        } else {
+                            emit(QuadInput::CompactSeeded(compact));
+                        }
+                        return;
+                    }
                     let mut slot = std::mem::MaybeUninit::uninit();
                     let seeded = crate::seed_pipe::gen_quad_soa_into(init, first, &mut slot);
                     if self.fast_seeded {
@@ -2338,7 +2571,7 @@ pub(crate) mod witgen_simd {
     use flock_core::field::F128;
     use std::sync::LazyLock;
 
-    use crate::seed_pipe::CompressionQuadSoa;
+    use crate::seed_pipe::{CompactQuadSoa, CompressionQuadSoa};
 
     const U32_PER_BLOCK: usize = K / 32; // 512
     const F128_PER_BLOCK: usize = K / 128;
@@ -2624,6 +2857,7 @@ pub(crate) mod witgen_simd {
     pub(crate) enum QuadInput<'a> {
         Blocks([&'a Compression; 4]),
         Seeded(&'a CompressionQuadSoa),
+        CompactSeeded(&'a CompactQuadSoa),
     }
 
     /// Fixed 4x4 u32 transpose. Both orientations use the same network:
@@ -3255,6 +3489,18 @@ pub(crate) mod witgen_simd {
                         vld1q_u32(inputs.counter_hi.as_ptr()),
                         vld1q_u32(inputs.block_len.as_ptr()),
                         vld1q_u32(inputs.flags.as_ptr()),
+                    )
+                }
+                QuadInput::CompactSeeded(inputs) => {
+                    let cv_v = std::array::from_fn(|w| vld1q_u32(inputs.cv[w].as_ptr()));
+                    let m = std::array::from_fn(|w| vld1q_u32(inputs.message[w].as_ptr()));
+                    (
+                        cv_v,
+                        m,
+                        vld1q_u32(inputs.counter_lo.as_ptr()),
+                        vdupq_n_u32(0),
+                        vdupq_n_u32(64),
+                        vdupq_n_u32(11),
                     )
                 }
             };
@@ -4417,6 +4663,26 @@ pub(crate) mod witgen_simd {
     }
 
     #[inline(never)]
+    pub(super) unsafe fn build_quad_split_neon_mem_primed_wide_compact_seeded<const LIN_FOLD: bool>(
+        inputs: &CompactQuadSoa,
+        a: *mut u32,
+        b: *mut u32,
+        sa: *mut u32,
+        sb: *mut u32,
+    ) {
+        unsafe {
+            build_quad_split_neon_impl::<false, true, true, true, true, true, true, true, false, true, false, LIN_FOLD>(
+                QuadInput::CompactSeeded(inputs),
+                core::ptr::null_mut(),
+                a,
+                b,
+                sa,
+                sb,
+            )
+        }
+    }
+
+    #[inline(never)]
     unsafe fn build_quad_split_neon_mem_primed_wide(
         inputs: QuadInput<'_>,
         a: *mut u32,
@@ -4657,6 +4923,40 @@ pub(crate) mod witgen_simd {
         }
     }
 
+    #[inline(never)]
+    pub(super) unsafe fn build_quad_z_rows_soa_compact_seeded(
+        inputs: &CompactQuadSoa,
+        zs: *mut u32,
+    ) {
+        unsafe {
+            build_quad_split_neon_core::<true, false, false, false, true, false, true, false, true, false, true, false, false>(
+                QuadInput::CompactSeeded(inputs),
+                zs,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        }
+    }
+
+    #[inline(never)]
+    pub(super) unsafe fn build_quad_z_rows_soa_il_compact_seeded(
+        inputs: &CompactQuadSoa,
+        zs: *mut u32,
+    ) {
+        unsafe {
+            build_quad_split_neon_core::<true, false, false, false, true, false, true, false, true, false, true, true, false>(
+                QuadInput::CompactSeeded(inputs),
+                zs,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        }
+    }
+
     #[inline(always)]
     unsafe fn store_v4_pair<const WORD: usize>(stage: *mut V4, a: V4, b: V4) {
         const {
@@ -4807,6 +5107,9 @@ pub(crate) mod witgen_simd {
                 QuadInput::Seeded(q) => {
                     Some((q.cv.as_ptr().cast::<u32>(), q.message.as_ptr().cast::<u32>()))
                 }
+                QuadInput::CompactSeeded(q) => {
+                    Some((q.cv.as_ptr().cast::<u32>(), q.message.as_ptr().cast::<u32>()))
+                }
                 QuadInput::Blocks(_) => None,
             };
             let (cv_v, m, tlo, thi, blen, flags) = match inputs {
@@ -4878,6 +5181,18 @@ pub(crate) mod witgen_simd {
                         vld1q_u32(inputs.counter_hi.as_ptr()),
                         vld1q_u32(inputs.block_len.as_ptr()),
                         vld1q_u32(inputs.flags.as_ptr()),
+                    )
+                }
+                QuadInput::CompactSeeded(inputs) => {
+                    let cv_v = std::array::from_fn(|w| vld1q_u32(inputs.cv[w].as_ptr()));
+                    let m = std::array::from_fn(|w| vld1q_u32(inputs.message[w].as_ptr()));
+                    (
+                        cv_v,
+                        m,
+                        vld1q_u32(inputs.counter_lo.as_ptr()),
+                        vdupq_n_u32(0),
+                        vdupq_n_u32(64),
+                        vdupq_n_u32(11),
                     )
                 }
             };
@@ -6033,6 +6348,9 @@ pub(crate) mod witgen_simd {
                 fast_seeded: outline_on,
                 fast_mem_wide: outline_on && ab_rebuild_enabled() && wide_stores_enabled(),
                 ab_lin_fold: ab_lin_zero_spill_enabled(),
+                seed_cache: None,
+                seed_cache_r2_fast: false,
+                seed_cache_open_fast: false,
             }
         });
         (z, a, b, z_lincheck, stream, deferred)
@@ -6882,7 +7200,7 @@ impl Blake3Setup {
                 flock_core::tmark::mark("witgen end");
                 // A rebuild-only handle (complete rows; round-two A/B
                 // rebuild) is not a deferral.
-                let (deferred_ab, r2_rebuild_only) = match deferred_ab {
+                let (mut deferred_ab, r2_rebuild_only) = match deferred_ab {
                     Some(handle) if handle.rebuild_only => (None, Some(handle)),
                     handle => (handle, None),
                 };
@@ -6908,10 +7226,25 @@ impl Blake3Setup {
                     Some(deferred) => deferred.n_quads(),
                     None => 0,
                 };
+                if let Some(deferred) = deferred_ab.as_mut() {
+                    if gpu_first_pass.is_some()
+                        && z_packed_lincheck.is_none()
+                        && r2_published_quads < deferred.n_quads()
+                        && deferred.can_use_seed_cache()
+                        && crate::seed_pipe::r2_seed_reuse_enabled()
+                    {
+                        deferred.attach_r1_seed_cache(r2_published_quads);
+                    }
+                }
                 let ab_produce = |unit: usize, a_scratch: *mut u8, b_scratch: *mut u8, primed: bool| {
                     if let Some(deferred) = &deferred_ab {
                         // A null scratch always publishes (see `fill_quad_to`).
-                        deferred.fill_quad_to(unit, a_scratch, b_scratch, primed, unit < r2_published_quads);
+                        deferred.fill_quad_to_r1(unit, a_scratch, b_scratch, primed, unit < r2_published_quads);
+                    }
+                };
+                let r2_produce = |unit: usize, a_scratch: *mut u8, b_scratch: *mut u8, primed: bool| {
+                    if let Some(deferred) = &deferred_ab {
+                        deferred.fill_quad_to_r2(unit, a_scratch, b_scratch, primed, unit < r2_published_quads);
                     }
                 };
                 let ab_producer = match &deferred_ab {
@@ -6945,15 +7278,16 @@ impl Blake3Setup {
                 // Round two takes this registration (matched by the buffers'
                 // addresses); it is withdrawn when the prove returns.
                 let _r2_ab_rebuild = match (&ab_producer, &deferred_ab, &r2_rebuild_only) {
-                    (Some(producer), Some(deferred), _) if r2_published_quads < deferred.n_quads() => {
+                    (Some(_), Some(deferred), _) if r2_published_quads < deferred.n_quads() => {
                         let published = r2_published_quads * DeferredAb::UNIT_BYTES;
                         // SAFETY: both buffers live until the prove below
                         // returns, before this scope drops, and only the
                         // producer writes them; `ab_produce` leaves the
                         // quads past the prefix unpublished exactly when it
                         // is handed a scratch pair, and the AB arm publishes
-                        // the prefix before round two (the fused precompute
-                        // calls the producer once per unit).
+                        // the prefix (and populates any R1 seed cache) before
+                        // round two (the fused precompute calls `ab_produce`
+                        // once per unit before the commit/AB join completes).
                         Some(unsafe {
                             flock_core::zerocheck::univariate_skip_optimized::round2_ab_rebuild_scope(
                                 a_packed_f128.as_ptr().cast::<u8>(),
@@ -6961,7 +7295,10 @@ impl Blake3Setup {
                                 ab_bytes,
                                 published,
                                 flock_core::zerocheck::univariate_skip_optimized::round2_ab_rebuild_cpu_from(published),
-                                *producer,
+                                flock_core::zerocheck::univariate_skip_optimized::Round1AbProducer {
+                                    unit_bytes: DeferredAb::UNIT_BYTES,
+                                    produce: &r2_produce,
+                                },
                             )
                         })
                     }
@@ -8674,6 +9011,9 @@ mod tests {
                 fast_seeded: true,
                 fast_mem_wide: true,
                 ab_lin_fold: true,
+                seed_cache: None,
+                seed_cache_r2_fast: false,
+                seed_cache_open_fast: false,
             };
             for q in 0..n_quads {
                 let sa = scratch.as_mut_ptr().cast::<u8>();
@@ -8722,6 +9062,9 @@ mod tests {
                 fast_seeded: true,
                 fast_mem_wide: true,
                 ab_lin_fold: true,
+                seed_cache: None,
+                seed_cache_r2_fast: false,
+                seed_cache_open_fast: false,
             };
             for q in 0..n_quads {
                 if scratch_mode == 0 {
@@ -8835,6 +9178,9 @@ mod tests {
                     fast_seeded: true,
                     fast_mem_wide: true,
                     ab_lin_fold: true,
+                    seed_cache: None,
+                    seed_cache_r2_fast: false,
+                    seed_cache_open_fast: false,
                 };
                 for q in 0..N_QUADS {
                     let mut zs = vec![0xA5A5_A5A5u32; U32S];
@@ -8919,6 +9265,9 @@ mod tests {
             fast_seeded: true,
             fast_mem_wide: true,
             ab_lin_fold: true,
+            seed_cache: None,
+            seed_cache_r2_fast: false,
+            seed_cache_open_fast: false,
         };
         let mut checked = 0usize;
         for (case, init) in [0u64, 0x0123_4567_89ab_cdef, 0x9e37_79b9_7f4a_7c15].into_iter().enumerate() {
@@ -9558,6 +9907,112 @@ mod chain_e2e_tests {
                 assert_eq!(opt_sa, ref_sa, "sa mismatch at init={init:#x} q={q}");
                 assert_eq!(opt_sb, ref_sb, "sb mismatch at init={init:#x} q={q}");
             }
+        }
+    }
+
+    /// Cross-phase compact seed-quad cache (`SeedQuadCache`): R1 populate ->
+    /// R2 read -> Opening (`fill_z_quad`, `fill_z_quad_soa`, `fill_z_quad_soa_il`)
+    /// AND Witgen compact stream produce bit-identical bytes to incumbent
+    /// per-phase `gen_quad_soa_into` across all scratch modes and inits.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn deferred_ab_seed_cache_r1_r2_open_bit_exact() {
+        const U32S: usize = 4 * (K / 32);
+        const N_QUADS: usize = 16;
+        const PUBLISHED: usize = 6;
+        let blocks: Vec<Compression> = vec![([0; 8], [0; 16], 0, 0, 0); 4 * N_QUADS];
+        for init in [0u64, 42, u64::MAX, 0x0123_4567_89ab_cdef] {
+            let (mut ref_a, mut ref_b) = (vec![0x1111_1111u32; N_QUADS * U32S], vec![0x2222_2222u32; N_QUADS * U32S]);
+            let (mut opt_a, mut opt_b) = (ref_a.clone(), ref_b.clone());
+            let ref_h = super::DeferredAb {
+                blocks: &blocks,
+                spec_init: Some(init),
+                gen_ilp: true,
+                a: ref_a.as_mut_ptr(),
+                b: ref_b.as_mut_ptr(),
+                n_quads: N_QUADS,
+                primed_scratch: true,
+                copy_drain: true,
+                input_mem: true,
+                seed_in_place: true,
+                rebuild_only: false,
+                fast_seeded: true,
+                fast_mem_wide: true,
+                ab_lin_fold: true,
+                seed_cache: None,
+                seed_cache_r2_fast: false,
+                seed_cache_open_fast: false,
+            };
+            let mut opt_h = super::DeferredAb {
+                blocks: &blocks,
+                spec_init: Some(init),
+                gen_ilp: true,
+                a: opt_a.as_mut_ptr(),
+                b: opt_b.as_mut_ptr(),
+                n_quads: N_QUADS,
+                primed_scratch: true,
+                copy_drain: true,
+                input_mem: true,
+                seed_in_place: true,
+                rebuild_only: false,
+                fast_seeded: true,
+                fast_mem_wide: true,
+                ab_lin_fold: true,
+                seed_cache: None,
+                seed_cache_r2_fast: false,
+                seed_cache_open_fast: false,
+            };
+            opt_h.attach_r1_seed_cache(PUBLISHED);
+            // Phase 1 (R1): populate cache for q >= PUBLISHED.
+            let mut ref_unit = vec![0x3333_3333u32; 2 * U32S];
+            let mut opt_unit = ref_unit.clone();
+            for q in 0..N_QUADS {
+                let (rsa, rsb) = unsafe { (ref_unit.as_mut_ptr().cast::<u8>(), ref_unit.as_mut_ptr().add(U32S).cast::<u8>()) };
+                let (osa, osb) = unsafe { (opt_unit.as_mut_ptr().cast::<u8>(), opt_unit.as_mut_ptr().add(U32S).cast::<u8>()) };
+                ref_h.fill_quad_to_r1(q, rsa, rsb, q > 0, q < PUBLISHED);
+                opt_h.fill_quad_to_r1(q, osa, osb, q > 0, q < PUBLISHED);
+                assert_eq!(opt_unit, ref_unit, "R1 scratch mismatch init={init:#x} q={q}");
+            }
+            assert_eq!(opt_a, ref_a, "R1 global a mismatch init={init:#x}");
+            assert_eq!(opt_b, ref_b, "R1 global b mismatch init={init:#x}");
+            // Phase 2 (R2): read suffix from cache (both cold and primed scratch, plus null-scratch complete_globals).
+            let mut ref_r2 = vec![0x4444_4444u32; 2 * U32S];
+            let mut opt_r2 = ref_r2.clone();
+            for q in PUBLISHED..N_QUADS {
+                let (rsa, rsb) = unsafe { (ref_r2.as_mut_ptr().cast::<u8>(), ref_r2.as_mut_ptr().add(U32S).cast::<u8>()) };
+                let (osa, osb) = unsafe { (opt_r2.as_mut_ptr().cast::<u8>(), opt_r2.as_mut_ptr().add(U32S).cast::<u8>()) };
+                ref_h.fill_quad_to_r2(q, rsa, rsb, q > PUBLISHED, false);
+                opt_h.fill_quad_to_r2(q, osa, osb, q > PUBLISHED, false);
+                assert_eq!(opt_r2, ref_r2, "R2 scratch mismatch init={init:#x} q={q}");
+            }
+            // Phase 3 (Opening): z rows (plain, soa, soa_il) across both uncached (< PUBLISHED) and cached (>= PUBLISHED).
+            for q in 0..N_QUADS {
+                let (mut rz, mut oz) = (vec![0x5555_5555u32; U32S], vec![0x5555_5555u32; U32S]);
+                unsafe {
+                    ref_h.fill_z_quad(q, rz.as_mut_ptr());
+                    opt_h.fill_z_quad(q, oz.as_mut_ptr());
+                }
+                assert_eq!(oz, rz, "open fill_z_quad mismatch init={init:#x} q={q}");
+                let (mut rz, mut oz) = (vec![0x6666_6666u32; U32S], vec![0x6666_6666u32; U32S]);
+                unsafe {
+                    ref_h.fill_z_quad_soa(q, rz.as_mut_ptr());
+                    opt_h.fill_z_quad_soa(q, oz.as_mut_ptr());
+                }
+                assert_eq!(oz, rz, "open fill_z_quad_soa mismatch init={init:#x} q={q}");
+                let (mut rz, mut oz) = (vec![0x7777_7777u32; U32S], vec![0x7777_7777u32; U32S]);
+                unsafe {
+                    ref_h.fill_z_quad_soa_il(q, rz.as_mut_ptr());
+                    opt_h.fill_z_quad_soa_il(q, oz.as_mut_ptr());
+                }
+                assert_eq!(oz, rz, "open fill_z_quad_soa_il mismatch init={init:#x} q={q}");
+            }
+            // Null-scratch fallback (complete_globals) also reads from cache bit-identically.
+            for q in PUBLISHED..N_QUADS {
+                ref_h.fill_quad_to_r2(q, core::ptr::null_mut(), core::ptr::null_mut(), false, false);
+                opt_h.fill_quad_to_r2(q, core::ptr::null_mut(), core::ptr::null_mut(), false, false);
+            }
+            assert_eq!(opt_a, ref_a, "complete_globals a mismatch init={init:#x}");
+            assert_eq!(opt_b, ref_b, "complete_globals b mismatch init={init:#x}");
         }
     }
 }

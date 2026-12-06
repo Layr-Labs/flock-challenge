@@ -297,6 +297,225 @@ pub(crate) struct CompressionQuadSoa {
     pub(crate) flags: [u32; 4],
 }
 
+/// Compact word-major quad of only the 25 variable `u32` words per compression
+/// (`cv[8]`, `message[16]`, `counter_lo[1]`, 400 bytes total).
+///
+/// The protected generator's three remaining rows (`counter_hi = 0`,
+/// `block_len = 64`, `flags = 11`) are fixed constants synthesized as NEON
+/// immediates on read rather than stored in the cross-phase seed cache.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub(crate) struct CompactQuadSoa {
+    pub(crate) cv: [[u32; 4]; 8],
+    pub(crate) message: [[u32; 4]; 16],
+    pub(crate) counter_lo: [u32; 4],
+}
+
+/// Write the 25 variable word-major rows for blocks `first_block..first_block + 4`
+/// directly into `dst` (400 bytes). Exact same RNG states and draw order as
+/// [`gen_quad_soa_into`], omitting the three constant rows.
+///
+/// # Safety
+/// `dst` must be valid for writing one `CompactQuadSoa` (16-byte aligned,
+/// 400 bytes) with exclusive write access for the duration of the call.
+#[inline(always)]
+pub(crate) unsafe fn gen_compact_quad_soa_ptr(
+    init: u64,
+    first_block: usize,
+    dst: *mut CompactQuadSoa,
+) -> *const CompactQuadSoa {
+    let first_state =
+        init.wrapping_add(((DRAWS_PER_BLOCK * first_block) as u64).wrapping_mul(GOLDEN));
+    let block_stride = (DRAWS_PER_BLOCK as u64).wrapping_mul(GOLDEN);
+    let mut s0 = first_state;
+    let mut s1 = first_state.wrapping_add(block_stride);
+    let mut s2 = first_state.wrapping_add(block_stride.wrapping_mul(2));
+    let mut s3 = first_state.wrapping_add(block_stride.wrapping_mul(3));
+    let mut draw_row = || {
+        s0 = s0.wrapping_add(GOLDEN);
+        s1 = s1.wrapping_add(GOLDEN);
+        s2 = s2.wrapping_add(GOLDEN);
+        s3 = s3.wrapping_add(GOLDEN);
+        [mix(s0), mix(s1), mix(s2), mix(s3)]
+    };
+    let cv_rows = std::hint::black_box(8usize);
+    debug_assert_eq!(cv_rows, 8);
+    // SAFETY: `black_box` returns 8, so the first loop writes all 8 rows of
+    // `cv`, the second writes all 16 rows of `message`, and the final write
+    // initializes `counter_lo` (all 400 bytes).
+    unsafe {
+        let cv = std::ptr::addr_of_mut!((*dst).cv).cast::<[u32; 4]>();
+        for w in 0..cv_rows {
+            cv.add(w).write(draw_row());
+        }
+        for w in 0..16 {
+            std::ptr::addr_of_mut!((*dst).message[w]).write(draw_row());
+        }
+        std::ptr::addr_of_mut!((*dst).counter_lo).write(draw_row());
+    }
+    dst.cast_const()
+}
+
+/// Kill switch for cross-phase compact seed-quad reuse (`r2-seedreuse`):
+/// set `FLOCK_NO_R2_SEED_REUSE=1` to restore incumbent per-phase
+/// `gen_quad_soa_into` recomputation unchanged. Read once per process.
+pub(crate) fn r2_seed_reuse_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_R2_SEED_REUSE").as_deref() != Some(OsStr::new("1"))
+    })
+}
+
+/// Process-global reusable backing for [`SeedQuadCache`], pre-faulted during
+/// untimed warm-up ([`arm`]) so steady-state and ranked trials pay zero
+/// `mmap`/`munmap` page-fault overhead.
+static SEED_QUAD_CACHE_POOL: Mutex<Option<Vec<std::cell::UnsafeCell<CompactQuadSoa>>>> =
+    Mutex::new(None);
+
+fn alloc_prefaulted_seed_quads(count: usize) -> Vec<std::cell::UnsafeCell<CompactQuadSoa>> {
+    let mut v: Vec<std::cell::UnsafeCell<CompactQuadSoa>> = Vec::with_capacity(count);
+    if count > 0 {
+        // SAFETY: `UnsafeCell<CompactQuadSoa>` is `#[repr(transparent)]` over
+        // `CompactQuadSoa`, whose all-zero bit pattern is valid. Writing zeroes
+        // initializes all `count` entries AND faults in every physical page.
+        unsafe {
+            std::ptr::write_bytes(v.as_mut_ptr(), 0, count);
+            v.set_len(count);
+        }
+    }
+    v
+}
+
+/// Pre-allocate and prefault the reusable [`SeedQuadCache`] backing during
+/// untimed warm-up so the timed prove takes a warm resident buffer in O(1).
+pub(crate) fn prefault_seed_quad_cache(log2_size: u32) {
+    if !r2_seed_reuse_enabled() || log2_size < 2 {
+        return;
+    }
+    let n_quads = 1usize << (log2_size - 2);
+    let ab_bytes = (1usize << log2_size) * (crate::r1cs_hashes::blake3::K / 8);
+    let unit_bytes = crate::r1cs_hashes::blake3::DeferredAb::UNIT_BYTES;
+    let needed = flock_core::zerocheck::univariate_skip_optimized::round2_ab_rebuild_published_bytes(
+        ab_bytes,
+    )
+    .map_or(0, |bytes| n_quads.saturating_sub((bytes / unit_bytes).min(n_quads)));
+    if needed == 0 {
+        return;
+    }
+    let mut pool = SEED_QUAD_CACHE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.as_ref().is_some_and(|v| v.len() >= needed) {
+        return;
+    }
+    *pool = Some(alloc_prefaulted_seed_quads(needed));
+}
+
+/// Proof-local, index-addressed buffer of generated [`CompactQuadSoa`] quads
+/// covering quad indices `start_quad..start_quad + len` (the unpublished
+/// round-two suffix: `38,688` quads = `14.76 MiB` at ranked `2^18` scale).
+///
+/// # Concurrency & Safety Contract
+/// - Exclusively owned by one prove (checked out from [`SEED_QUAD_CACHE_POOL`]
+///   and returned on `Drop`), so concurrent proves never alias.
+/// - During the R1 A/B precompute, each suffix quad `q` in
+///   `start_quad..start_quad + len` is written once by a single worker via
+///   [`Self::write_quad`].
+/// - The existing commit/AB `rayon::join` separates R1 from R2 and Opening,
+///   which then only perform shared reads via [`Self::get_unchecked`].
+pub(crate) struct SeedQuadCache {
+    entries: Vec<std::cell::UnsafeCell<CompactQuadSoa>>,
+    start_quad: usize,
+    len: usize,
+    #[cfg(debug_assertions)]
+    written: Vec<AtomicBool>,
+}
+
+// SAFETY: Exclusively owned by a single prove; writers touch disjoint quad
+// indices through `UnsafeCell::get`, and readers only run after the producer
+// phase's join barrier.
+unsafe impl Send for SeedQuadCache {}
+unsafe impl Sync for SeedQuadCache {}
+
+impl SeedQuadCache {
+    pub(crate) fn take(start_quad: usize, len: usize) -> Self {
+        let entries = {
+            let mut pool = SEED_QUAD_CACHE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.as_ref().is_some_and(|v| v.len() >= len) {
+                pool.take().unwrap()
+            } else {
+                drop(pool);
+                alloc_prefaulted_seed_quads(len)
+            }
+        };
+        debug_assert!(entries.len() >= len);
+        Self {
+            entries,
+            start_quad,
+            len,
+            #[cfg(debug_assertions)]
+            written: (0..len).map(|_| AtomicBool::new(false)).collect(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn contains(&self, q: usize) -> bool {
+        q >= self.start_quad && q < self.start_quad + self.len
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_ptr(&self) -> *const CompactQuadSoa {
+        self.entries.as_ptr().cast::<CompactQuadSoa>()
+    }
+
+    /// Generate and store quad `q` in place, returning a shared reference to
+    /// the freshly written [`CompactQuadSoa`] (hot in L1 for immediate consumption).
+    ///
+    /// # Safety
+    /// - `self.contains(q)` must hold.
+    /// - No other thread may read or write slot `q` concurrently.
+    #[inline(always)]
+    pub(crate) unsafe fn write_quad(&self, q: usize, init: u64) -> &CompactQuadSoa {
+        debug_assert!(self.contains(q));
+        let idx = q - self.start_quad;
+        let dst = unsafe { self.entries.get_unchecked(idx).get() };
+        let out = unsafe { &*gen_compact_quad_soa_ptr(init, 4 * q, dst) };
+        #[cfg(debug_assertions)]
+        self.written[idx].store(true, Ordering::Release);
+        out
+    }
+
+    /// Read previously generated quad `q` from the cache.
+    ///
+    /// # Safety
+    /// - `self.contains(q)` must hold.
+    /// - `write_quad(q, ..)` must have completed before a happens-before barrier
+    ///   preceding this read, with no concurrent writers to slot `q`.
+    #[inline(always)]
+    pub(crate) unsafe fn get_unchecked(&self, q: usize) -> &CompactQuadSoa {
+        debug_assert!(self.contains(q));
+        let idx = q - self.start_quad;
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            self.written[idx].load(Ordering::Acquire),
+            "SeedQuadCache read before write for quad {q} (start={})",
+            self.start_quad
+        );
+        unsafe { &*self.entries.get_unchecked(idx).get() }
+    }
+}
+
+impl Drop for SeedQuadCache {
+    fn drop(&mut self) {
+        let entries = std::mem::take(&mut self.entries);
+        if entries.is_empty() {
+            return;
+        }
+        let mut pool = SEED_QUAD_CACHE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.as_ref().map_or(true, |old| entries.len() >= old.len()) {
+            *pool = Some(entries);
+        }
+    }
+}
+
 /// Generate blocks `first_block..first_block + 4` directly in word-major
 /// form. The four RNG states are independent counter streams separated by
 /// exactly `25 * GOLDEN`; stepping them together exposes the same four-way ILP
@@ -1466,6 +1685,9 @@ pub(crate) fn arm(log2_size: u32, setup_addr: usize, run: fn(usize, &[Compressio
     crate::prover::prewarm_ab_stripe_programs();
     // Committed here, in the warm-up, so the timed expansion never faults.
     let scratch = prefaulted_blocks(1usize << log2_size);
+    // Pre-fault the cross-phase compact seed-quad cache during untimed warm-up
+    // so the timed prove takes a warm resident buffer with zero page faults.
+    prefault_seed_quad_cache(log2_size);
     // The seed-pipe thread reports once it has pre-opened the publication
     // target and is about to poll stdin; `arm` waits for that report below.
     let (parked_tx, parked_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -2096,6 +2318,37 @@ mod tests {
                 check(init, first);
             }
         }
+    }
+
+    #[test]
+    fn gen_compact_quad_soa_matches_gen_quad_soa_and_pool_reuses() {
+        assert_eq!(std::mem::size_of::<CompactQuadSoa>(), 25 * 16);
+        assert_eq!(std::mem::align_of::<CompactQuadSoa>(), 16);
+        let init = generator_init(18, 0x0123_4567_89AB_CDEF);
+        let cache = SeedQuadCache::take(1024, 64);
+        let first_ptr = cache.as_ptr();
+        assert!(!cache.contains(1023));
+        assert!(cache.contains(1024));
+        assert!(cache.contains(1087));
+        assert!(!cache.contains(1088));
+        for q in 1024..1088 {
+            let want = gen_quad_soa(init, 4 * q);
+            let written = unsafe { cache.write_quad(q, init) };
+            assert_eq!(written.cv, want.cv);
+            assert_eq!(written.message, want.message);
+            assert_eq!(written.counter_lo, want.counter_lo);
+        }
+        for q in 1024..1088 {
+            let want = gen_quad_soa(init, 4 * q);
+            let got = unsafe { cache.get_unchecked(q) };
+            assert_eq!(got.cv, want.cv);
+            assert_eq!(got.message, want.message);
+            assert_eq!(got.counter_lo, want.counter_lo);
+        }
+        drop(cache);
+        // Taking again with <= length must reuse the exact same allocation (zero realloc/mmap).
+        let cache2 = SeedQuadCache::take(2048, 32);
+        assert_eq!(cache2.as_ptr(), first_ptr, "SeedQuadCache must reuse pooled buffer");
     }
 
     /// Slices that are not the live lazy buffer must take the ordinary read
