@@ -7079,6 +7079,7 @@ pub(crate) fn ligero_commit(
         ntt,
         kind,
         false,
+        None,
     )
 }
 
@@ -7107,6 +7108,7 @@ fn ligero_commit_select(
     ntt: &AdditiveNttF128,
     kind: HashKind,
     allow_tree_view: bool,
+    preseeded: Option<(Vec<F128>, bool)>,
 ) -> LigeroWitness {
     let level_opt_out = match (log_msg_cols, log_num_interleaved, log_inv_rate) {
         (16, 3, 2) => Some("FLOCK_NO_RECURSIVE_FROM_MESSAGE_L1"),
@@ -7131,6 +7133,7 @@ fn ligero_commit_select(
         kind,
         fuse_from_message,
         allow_tree_view,
+        preseeded,
     )
 }
 
@@ -7155,6 +7158,16 @@ fn recursive_subtree_merkle_enabled() -> bool {
 /// Same codeword, same tree bytes, same root; only where the nodes live
 /// differs. Callers must read the tree through [`LigeroWitness::nodes`] and
 /// drop the witness before the next L1-shape commit.
+/// Kill switch for Post-ZC Open Pipelining (`FLOCK_NO_OPEN_PIPELINE=1`):
+/// fuses `L1` top-pass seeding into `materialize_direct_fold8` and overlaps
+/// `L0` `c2::Dual::materialize` on `epool` during `L2` commit.
+fn open_pipeline_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_OPEN_PIPELINE").as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
 pub(crate) fn ligero_commit_with_tree_view(
     poly: &[F128],
     log_msg_cols: usize,
@@ -7171,6 +7184,28 @@ pub(crate) fn ligero_commit_with_tree_view(
         ntt,
         kind,
         l1_tree_view_env_on(),
+        None,
+    )
+}
+
+fn ligero_commit_with_tree_view_preseeded(
+    poly: &[F128],
+    log_msg_cols: usize,
+    log_num_interleaved: usize,
+    log_inv_rate: usize,
+    ntt: &AdditiveNttF128,
+    kind: HashKind,
+    preseeded: Option<(Vec<F128>, bool)>,
+) -> LigeroWitness {
+    ligero_commit_select(
+        poly,
+        log_msg_cols,
+        log_num_interleaved,
+        log_inv_rate,
+        ntt,
+        kind,
+        l1_tree_view_env_on(),
+        preseeded,
     )
 }
 
@@ -7196,6 +7231,7 @@ fn ligero_commit_impl(
         kind,
         fuse_from_message,
         false,
+        None,
     )
 }
 
@@ -7209,6 +7245,7 @@ fn ligero_commit_impl_view(
     kind: HashKind,
     fuse_from_message: bool,
     allow_tree_view: bool,
+    preseeded: Option<(Vec<F128>, bool)>,
 ) -> LigeroWitness {
     let msg_cols = 1usize << log_msg_cols;
     let num_interleaved = 1usize << log_num_interleaved;
@@ -7226,7 +7263,13 @@ fn ligero_commit_impl_view(
     // recursive shapes fuse that logical state into their first radix-8 pass.
     let codeword_len = block_len * num_interleaved;
     let alloc_start = timing.then(std::time::Instant::now);
-    let mut mat = crate::scratch::take_f128(codeword_len);
+    let (mut mat, top_done) = match preseeded {
+        Some((m, td)) => {
+            debug_assert_eq!(m.len(), codeword_len);
+            (m, td)
+        }
+        None => (crate::scratch::take_f128(codeword_len), false),
+    };
     let alloc_elapsed = alloc_start.map_or(std::time::Duration::ZERO, |t| t.elapsed());
     let mut fill_elapsed = std::time::Duration::ZERO;
     // L1 NTT/Merkle-leaf overlap: the transform fires a per-finalized-chunk
@@ -7271,12 +7314,13 @@ fn ligero_commit_impl_view(
             race_ran = true;
         }
         Some(session) => {
-            if !recursive_l1_l2_ntt_from_message_and_then(
+            if !recursive_l1_l2_ntt_from_message_and_then_top_done(
                 ntt,
                 poly,
                 &mut mat,
                 num_interleaved,
                 log_inv_rate,
+                top_done,
                 |offset, chunk| session.chunk_ready(offset, chunk.len()),
             ) {
                 ntt.forward_transform_interleaved_from_message_fused3_and_then(
@@ -7307,12 +7351,13 @@ fn ligero_commit_impl_view(
                 );
             }
             if fused_merkle_tree.is_none()
-                && !recursive_l1_l2_ntt_from_message_and_then(
+                && !recursive_l1_l2_ntt_from_message_and_then_top_done(
                     ntt,
                     poly,
                     &mut mat,
                     num_interleaved,
                     log_inv_rate,
+                    top_done,
                     |_, _| {},
                 )
             {
@@ -8471,12 +8516,96 @@ mod l1_l2_ntt {
         }
     }
 
+    pub(super) struct L1TopPassSeed {
+        preps: Vec<[Prep; 7]>,
+        eighth: usize,
+        block_elems: usize,
+        num_blocks: usize,
+        rows_per_tile: usize,
+        pub(super) n_tiles: usize,
+    }
+
+    pub(super) fn l1_top_pass_seed(
+        ntt: &AdditiveNttF128,
+        msg_len: usize,
+        mat_len: usize,
+    ) -> Option<L1TopPassSeed> {
+        if !pcs_l1l2_ntt_enabled() || ntt.shared_standard_dim() != Some(18) {
+            return None;
+        }
+        let tw_table = ntt.precomputed_twiddle_table()?;
+        if tw_table.len() < (1usize << 18) - 1 {
+            return None;
+        }
+        const NUM_BLOCKS: usize = 4;
+        const BLOCK_POS: usize = 65536;
+        const BLOCK_ELEMS: usize = BLOCK_POS * 8;
+        if msg_len != BLOCK_ELEMS || mat_len != NUM_BLOCKS * BLOCK_ELEMS {
+            return None;
+        }
+        let eighth = BLOCK_POS >> 3;
+        let preps: Vec<[Prep; 7]> = (0..NUM_BLOCKS)
+            .map(|b| unsafe {
+                let tw = tw7(tw_table, 2, b);
+                core::array::from_fn(|i| three_coeffs(transmute(tw[i])))
+            })
+            .collect();
+        let rows_per_tile = 128usize;
+        let n_tiles = eighth / rows_per_tile;
+        Some(L1TopPassSeed {
+            preps,
+            eighth,
+            block_elems: BLOCK_ELEMS,
+            num_blocks: NUM_BLOCKS,
+            rows_per_tile,
+            n_tiles,
+        })
+    }
+
+    #[inline]
+    pub(super) unsafe fn run_l1_top_tile(
+        seed: &L1TopPassSeed,
+        src: *const F128,
+        dst_base: *mut F128,
+        tile: usize,
+    ) {
+        let row_start = tile * seed.rows_per_tile;
+        let row_end = row_start + seed.rows_per_tile;
+        unsafe {
+            from_src_staged_8rows_8lanes(
+                src,
+                dst_base,
+                seed.eighth,
+                seed.block_elems,
+                seed.num_blocks,
+                row_start,
+                row_end,
+                &seed.preps,
+            );
+        }
+    }
+
     pub(super) fn try_run<F>(
         ntt: &AdditiveNttF128,
         msg: &[F128],
         data: &mut [F128],
         num_ntts: usize,
         start_layer: usize,
+        finish_chunk: F,
+    ) -> bool
+    where
+        F: Fn(usize, &[F128]) + Sync + Send,
+    {
+        try_run_with_top_done(ntt, msg, data, num_ntts, start_layer, false, finish_chunk)
+    }
+
+    pub(super) fn try_run_with_top_done<F>(
+        ntt: &AdditiveNttF128,
+        msg: &[F128],
+        data: &mut [F128],
+        num_ntts: usize,
+        start_layer: usize,
+        top_done: bool,
         finish_chunk: F,
     ) -> bool
     where
@@ -8517,44 +8646,46 @@ mod l1_l2_ntt {
             std::env::var_os("FLOCK_TRACE_RECURSIVE_NTT_EPOOL").is_some()
         });
         let t_top = trace.then(std::time::Instant::now);
-        let eighth = block_positions >> 3;
-        let preps: Vec<[Prep; 7]> = (0..num_blocks)
-            .map(|b| unsafe {
-                let tw = tw7(tw_table, start_layer, b);
-                core::array::from_fn(|i| three_coeffs(transmute(tw[i])))
-            })
-            .collect();
-        // 128 rows x 128 B = 16 KiB (exact Apple Silicon VM page!) on L1 (`64` tiles);
-        // 32 rows on L2 (`32` tiles) to keep P+E load balance fine-grained.
-        let rows_per_tile: usize = if num_blocks == 4 { 128 } else { 32 };
-        let n_tiles = eighth / rows_per_tile;
-        debug_assert_eq!(n_tiles * rows_per_tile, eighth);
-        let src_addr = msg.as_ptr() as usize;
-        let dst_addr = data.as_mut_ptr() as usize;
-        let top_tile = |tile: usize| {
-            let row_start = tile * rows_per_tile;
-            let row_end = row_start + rows_per_tile;
-            let src = src_addr as *const F128;
-            let dst_base = dst_addr as *mut F128;
-            // SAFETY: each tile owns disjoint rows `row_start..row_end` across all blocks.
-            unsafe {
-                from_src_staged_8rows_8lanes(
-                    src,
-                    dst_base,
-                    eighth,
-                    block_elems,
-                    num_blocks,
-                    row_start,
-                    row_end,
-                    &preps,
-                );
-            }
-        };
         let helper = crate::epool::epool();
-        if helper.is_some() {
-            crate::epool::run_hetero_chunks(n_tiles, top_tile);
-        } else {
-            (0..n_tiles).into_par_iter().for_each(top_tile);
+        if !(top_done && log_d == 18) {
+            let eighth = block_positions >> 3;
+            let preps: Vec<[Prep; 7]> = (0..num_blocks)
+                .map(|b| unsafe {
+                    let tw = tw7(tw_table, start_layer, b);
+                    core::array::from_fn(|i| three_coeffs(transmute(tw[i])))
+                })
+                .collect();
+            // 128 rows x 128 B = 16 KiB (exact Apple Silicon VM page!) on L1 (`16` tiles);
+            // 32 rows on L2 (`32` tiles) to keep P+E load balance fine-grained.
+            let rows_per_tile: usize = if num_blocks == 4 { 128 } else { 32 };
+            let n_tiles = eighth / rows_per_tile;
+            debug_assert_eq!(n_tiles * rows_per_tile, eighth);
+            let src_addr = msg.as_ptr() as usize;
+            let dst_addr = data.as_mut_ptr() as usize;
+            let top_tile = |tile: usize| {
+                let row_start = tile * rows_per_tile;
+                let row_end = row_start + rows_per_tile;
+                let src = src_addr as *const F128;
+                let dst_base = dst_addr as *mut F128;
+                // SAFETY: each tile owns disjoint rows `row_start..row_end` across all blocks.
+                unsafe {
+                    from_src_staged_8rows_8lanes(
+                        src,
+                        dst_base,
+                        eighth,
+                        block_elems,
+                        num_blocks,
+                        row_start,
+                        row_end,
+                        &preps,
+                    );
+                }
+            };
+            if helper.is_some() {
+                crate::epool::run_hetero_chunks(n_tiles, top_tile);
+            } else {
+                (0..n_tiles).into_par_iter().for_each(top_tile);
+            }
         }
 
         // 2. Deep pass (`start_layer + 3 .. log_d`).
@@ -9173,13 +9304,45 @@ fn recursive_l1_l2_ntt_from_message_and_then<F>(
 where
     F: Fn(usize, &[F128]) + Sync + Send,
 {
+    recursive_l1_l2_ntt_from_message_and_then_top_done(
+        ntt,
+        msg,
+        data,
+        num_ntts,
+        start_layer,
+        false,
+        finish_chunk,
+    )
+}
+
+#[inline]
+fn recursive_l1_l2_ntt_from_message_and_then_top_done<F>(
+    ntt: &AdditiveNttF128,
+    msg: &[F128],
+    data: &mut [F128],
+    num_ntts: usize,
+    start_layer: usize,
+    top_done: bool,
+    finish_chunk: F,
+) -> bool
+where
+    F: Fn(usize, &[F128]) + Sync + Send,
+{
     #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
     {
-        l1_l2_ntt::try_run(ntt, msg, data, num_ntts, start_layer, finish_chunk)
+        l1_l2_ntt::try_run_with_top_done(
+            ntt,
+            msg,
+            data,
+            num_ntts,
+            start_layer,
+            top_done,
+            finish_chunk,
+        )
     }
     #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
     {
-        let _ = (ntt, msg, data, num_ntts, start_layer, finish_chunk);
+        let _ = (ntt, msg, data, num_ntts, start_layer, top_done, finish_chunk);
         false
     }
 }
@@ -11656,6 +11819,28 @@ fn materialize_direct_fold8(
     claims: &[super::ring_switch::DirectFold8Factors],
     challenges: [F128; 6],
 ) -> (Vec<F128>, Vec<F128>, SumcheckMessage) {
+    let (f8, b8, msg, _) = materialize_direct_fold8_with_l1_seed(
+        packed_witness,
+        ordinary_basis,
+        claims,
+        challenges,
+        None,
+    );
+    (f8, b8, msg)
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+type L1SeedArg<'a> = Option<(&'a mut [F128], &'a l1_l2_ntt::L1TopPassSeed)>;
+#[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
+type L1SeedArg<'a> = Option<(&'a mut [F128], &'a ())>;
+
+fn materialize_direct_fold8_with_l1_seed(
+    packed_witness: Vec<F128>,
+    ordinary_basis: Vec<F128>,
+    claims: &[super::ring_switch::DirectFold8Factors],
+    challenges: [F128; 6],
+    l1_seed: L1SeedArg<'_>,
+) -> (Vec<F128>, Vec<F128>, SumcheckMessage, bool) {
     use rayon::prelude::*;
 
     assert!(!claims.is_empty());
@@ -12401,6 +12586,61 @@ fn materialize_direct_fold8(
         let zf_t_drain = std::time::Instant::now();
         let zf_setup_ms = zf_t0.elapsed().as_secs_f64() * 1e3;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let l1_seed_active = if let Some((mat, seed)) = l1_seed.as_ref()
+            && zf_want
+            && n_blocks == 256
+            && block_len == 2048
+            && seed.n_tiles == 64
+        {
+            Some((crate::epool::SyncPtr(mat.as_ptr().cast_mut()), *seed))
+        } else {
+            None
+        };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let blk_q_done: [std::sync::atomic::AtomicU8; 256] =
+            std::array::from_fn(|_| std::sync::atomic::AtomicU8::new(0));
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let k_rem: [std::sync::atomic::AtomicU8; 32] =
+            std::array::from_fn(|_| std::sync::atomic::AtomicU8::new(8));
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let tiles_ready = std::sync::atomic::AtomicU64::new(0);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let mark_blk_done = |blk: usize| {
+            if l1_seed_active.is_some() {
+                let k = blk & 31;
+                if k_rem[k].fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                    tiles_ready.fetch_or(3u64 << (2 * k), std::sync::atomic::Ordering::Release);
+                }
+            }
+        };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let drain_ready_tiles = || {
+            if let Some((mat_base, seed)) = l1_seed_active {
+                loop {
+                    let mask = tiles_ready.load(std::sync::atomic::Ordering::Acquire);
+                    if mask == 0 {
+                        break;
+                    }
+                    let tile = mask.trailing_zeros() as usize;
+                    if tiles_ready
+                        .compare_exchange_weak(
+                            mask,
+                            mask & !(1u64 << tile),
+                            std::sync::atomic::Ordering::AcqRel,
+                            std::sync::atomic::Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        // SAFETY: all 8 input blocks for `tile` completed before its bit was set,
+                        // and `mat_base` writes are disjoint across `tile = 0..64`.
+                        unsafe {
+                            l1_l2_ntt::run_l1_top_tile(seed, f_base.ptr(), mat_base.ptr(), tile);
+                        }
+                    }
+                }
+            }
+        };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let n_queue_tasks = if tail_split_on {
             n_blocks + 3 * tail_split_p.max(tail_split_e).min(n_blocks)
         } else {
@@ -12512,6 +12752,7 @@ fn materialize_direct_fold8(
                                     );
                                 }
                                 partials_base.ptr().add(blk * partials_stride).write(partial);
+                                mark_blk_done(blk);
                             }
                             ZfWork::WholeCpu(blk) => {
                                 let f_out = core::slice::from_raw_parts_mut(
@@ -12530,6 +12771,7 @@ fn materialize_direct_fold8(
                                     );
                                 }
                                 partials_base.ptr().add(blk * partials_stride).write(partial);
+                                mark_blk_done(blk);
                             }
                             ZfWork::QuarterCpu(blk, q) => {
                                 let s0 = q * qlen;
@@ -12557,9 +12799,19 @@ fn materialize_direct_fold8(
                                     );
                                 }
                                 partials_base.ptr().add(blk * partials_stride + q).write(partial);
+                                if l1_seed_active.is_some()
+                                    && blk_q_done[blk].fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 3
+                                {
+                                    mark_blk_done(blk);
+                                }
                             }
-                            ZfWork::Done => {}
+                            ZfWork::Done => {
+                                drain_ready_tiles();
+                            }
                         }
+                    }
+                    if zf_done.load(std::sync::atomic::Ordering::Acquire) {
+                        drain_ready_tiles();
                     }
                     return;
                 }
@@ -12643,13 +12895,27 @@ fn materialize_direct_fold8(
                 nb as f64 / 1e6,
             );
         }
-        partials
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let l1_top_done = if l1_seed_active.is_some() {
+            let rem = tiles_ready.load(std::sync::atomic::Ordering::Acquire);
+            if rem != 0 {
+                crate::epool::run_hetero_chunks(rem.count_ones() as usize, |_| drain_ready_tiles());
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let l1_top_done = false;
+        let msg_stats = partials
             .into_iter()
             .fold((F128::ZERO, F128::ZERO), |(x0, x2), (y0, y2)| {
                 (x0 + y0, x2 + y2)
-            })
+            });
+        (msg_stats, l1_top_done)
     } else {
-        folded_b
+        let _ = l1_seed;
+        let msg_stats = folded_b
             .par_chunks_mut(block_len)
             .zip(folded_f.par_chunks_mut(block_len))
             .enumerate()
@@ -12660,7 +12926,8 @@ fn materialize_direct_fold8(
             .reduce(
                 || (F128::ZERO, F128::ZERO),
                 |(x0, x2), (y0, y2)| (x0 + y0, x2 + y2),
-            )
+            );
+        (msg_stats, false)
     };
 
     crate::scratch::give_f128(packed_witness);
@@ -12669,9 +12936,10 @@ fn materialize_direct_fold8(
         folded_f,
         folded_b,
         SumcheckMessage {
-            u_0: stats.0,
-            u_2: stats.1,
+            u_0: stats.0 .0,
+            u_2: stats.0 .1,
         },
+        stats.1,
     )
 }
 
@@ -14469,6 +14737,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     let mut direct_fold2 = direct_fold2;
     let mut direct_fold4 = direct_fold4;
     let mut direct_fold8 = direct_fold8;
+    let mut preseeded_l1: Option<(AdditiveNttF128, Vec<F128>, bool)> = None;
     let direct_fold4_mode = direct_fold4.is_some();
     let direct_fold8_mode = direct_fold8.is_some();
     let direct_mode = direct_fold2.is_some() || direct_fold4_mode || direct_fold8_mode;
@@ -14554,6 +14823,52 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                     // path does zero extra work — and mirrors the counter's
                     // documented "prove E-core engagement for that window" use.
                     let helper_before = trace.then(crate::epool::helper_chunks_claimed);
+                    let n1_pre = log_n - initial_k;
+                    let l1_k = config.recursive_ks[0];
+                    let l1_r = config.log_inv_rates[1];
+                    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+                    let (f8, b8, msg) = if open_pipeline_enabled()
+                        && config.merkle_hash == HashKind::Blake3
+                        && n1_pre == 19
+                        && l1_k == 3
+                        && l1_r == 2
+                        && crate::epool::epool().is_some()
+                    {
+                        let ntt_1_pre = AdditiveNttF128::standard(n1_pre - l1_k + l1_r);
+                        let mut mat_1 = crate::scratch::take_f128(1usize << 21);
+                        let seed = l1_l2_ntt::l1_top_pass_seed(&ntt_1_pre, 1usize << 19, 1usize << 21);
+                        let (f8, b8, msg, top_done) = materialize_direct_fold8_with_l1_seed(
+                            packed_witness.take().unwrap(),
+                            b_initial.take().unwrap(),
+                            direct_fold8.take().unwrap().as_slice(),
+                            [
+                                fold4_challenges[0],
+                                fold4_challenges[1],
+                                fold4_challenges[2],
+                                fold4_challenges[3],
+                                fold4_challenges[4],
+                                r,
+                            ],
+                            seed.as_ref().map(|s| (mat_1.as_mut_slice(), s)),
+                        );
+                        preseeded_l1 = Some((ntt_1_pre, mat_1, top_done));
+                        (f8, b8, msg)
+                    } else {
+                        materialize_direct_fold8(
+                            packed_witness.take().unwrap(),
+                            b_initial.take().unwrap(),
+                            direct_fold8.take().unwrap().as_slice(),
+                            [
+                                fold4_challenges[0],
+                                fold4_challenges[1],
+                                fold4_challenges[2],
+                                fold4_challenges[3],
+                                fold4_challenges[4],
+                                r,
+                            ],
+                        )
+                    };
+                    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
                     let (f8, b8, msg) = materialize_direct_fold8(
                         packed_witness.take().unwrap(),
                         b_initial.take().unwrap(),
@@ -14735,19 +15050,18 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     let log_msg_cols_1 = n1 - log_num_interleaved_1;
     let log_inv_rate_1 = config.log_inv_rates[1];
     let _t = std::time::Instant::now();
-    let ntt_1 = AdditiveNttF128::standard(log_msg_cols_1 + log_inv_rate_1);
-    // Borrow the folded evaluations directly: `ligero_commit` copies its
-    // input into its own scratch codeword (`replicate_message_fill`), so the
-    // previous `sc_prover.f().to_vec()` materialized a second 2^(n1) copy
-    // (8 MiB at the ranked shape) on the timed path only to drop it after
-    // the commit.
-    let wtns_1 = ligero_commit_with_tree_view(
+    let (ntt_1, preseeded_mat_1) = match preseeded_l1.take() {
+        Some((ntt, mat, top_done)) => (ntt, Some((mat, top_done))),
+        None => (AdditiveNttF128::standard(log_msg_cols_1 + log_inv_rate_1), None),
+    };
+    let wtns_1 = ligero_commit_with_tree_view_preseeded(
         sc_prover.f(),
         log_msg_cols_1,
         log_num_interleaved_1,
         log_inv_rate_1,
         &ntt_1,
         config.merkle_hash,
+        preseeded_mat_1,
     );
     if trace {
         t_commits += _t.elapsed();
@@ -15026,8 +15340,14 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     // The L0 induction consumed the lane-fold challenges. Recursive levels
     // borrow their own challenges only until the end of the same iteration.
     let mut level_rs = r_lane_fold;
+    let mut pending_l0_basis: Option<PendingEpoolValue<'static, Vec<F128>>> = None;
 
     for i in 0..r {
+        if let Some(bg) = pending_l0_basis.take() {
+            let basis = bg.take();
+            c2::xor_slice_add_assign_par(&mut sc_prover.combined_basis, &basis);
+            crate::scratch::give_sparse_ntt_data(basis);
+        }
         if i + 3 == r || (r < 3 && i == 0) {
             // Publish-path warm-up (x86 fd1b67de item 20): fire the
             // publisher's hook three levels before the end. From the last
@@ -15057,6 +15377,20 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                 if i + 1 == r && j + 1 == k_i && c2::terminal_skip_enabled() {
                     let msg = pending.fold_terminal(ri, &mut sc_prover);
                     pending_c2 = None;
+                    msg
+                } else if i == 0
+                    && j + 1 == k_i
+                    && i + 1 < r
+                    && defer_epool
+                    && open_pipeline_enabled()
+                    && sc_prover.f().len() > 32_768
+                    && let Some(ep) = crate::epool::epool()
+                {
+                    let p = pending_c2.take().unwrap();
+                    let (msg, mut dual, challenges) = p.fold_split(ri, &mut sc_prover);
+                    pending_l0_basis = Some(PendingEpoolValue::spawn(ep, move || {
+                        dual.materialize(&challenges)
+                    }));
                     msg
                 } else {
                     let (msg, complete) = pending.fold(ri, &mut sc_prover);
@@ -15239,6 +15573,15 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             direct_fold8_mode,
         );
         debug_assert!((use_lazy_l2_ood as u8 + use_lazy_l3_ood as u8 + use_lazy_l4_ood as u8) <= 1);
+        if !use_lazy_l2_ood
+            && !use_lazy_l3_ood
+            && !use_lazy_l4_ood
+            && let Some(bg) = pending_l0_basis.take()
+        {
+            let basis = bg.take();
+            c2::xor_slice_add_assign_par(&mut sc_prover.combined_basis, &basis);
+            crate::scratch::give_sparse_ntt_data(basis);
+        }
         {
             let _t = std::time::Instant::now();
             for _ in 0..ood_count(i + 2) {
@@ -17090,4 +17433,76 @@ pub fn recursive_verifier<Ch: Challenger>(
     }
 
     unreachable!("loop should return at i = r - 1")
+}
+
+#[cfg(test)]
+mod open_pipeline_tests {
+    use super::*;
+    use crate::challenger::Challenger;
+
+    #[test]
+    fn open_pipeline_l1_top_seed_and_c2_split_match_incumbent() {
+        // 1. L1 top-pass seed matches `l1_l2_ntt::try_run` bit-for-bit on `log_d=18, start_layer=2`.
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+        {
+            let mut ch = crate::challenger::RandomChallenger::new(0x09E4_1177);
+            let msg = ch.sample_f128_vec(1 << 19);
+            let ntt = AdditiveNttF128::standard(18);
+            let mut mat_ref = vec![F128::ZERO; 1 << 21];
+            let mut mat_piped = vec![F128::ZERO; 1 << 21];
+            assert!(l1_l2_ntt::try_run(&ntt, &msg, &mut mat_ref, 8, 2, |_, _| {}));
+            let seed = l1_l2_ntt::l1_top_pass_seed(&ntt, msg.len(), mat_piped.len()).unwrap();
+            for tile in 0..seed.n_tiles {
+                unsafe { l1_l2_ntt::run_l1_top_tile(&seed, msg.as_ptr(), mat_piped.as_mut_ptr(), tile) };
+            }
+            assert!(l1_l2_ntt::try_run_with_top_done(&ntt, &msg, &mut mat_piped, 8, 2, true, |_, _| {}));
+            assert_eq!(mat_ref, mat_piped, "L1 preseeded top-pass + deep-only must match incumbent");
+        }
+
+        // 2. `c2::Pending::fold_split` + `dual.materialize` + `xor_slice_add_assign_par` matches `fold`.
+        let mut ch = crate::challenger::RandomChallenger::new(0xC2_5917);
+        let (log_msg, log_rate, log_lanes, depth) = (10usize, 2usize, 3usize, 3usize);
+        let poly = ch.sample_f128_vec((1usize << log_msg) << log_lanes);
+        let lanes = ch.sample_f128_vec(log_lanes);
+        let f = partial_eval_lsb(&poly, &lanes);
+        let n = 1usize << (log_msg + log_rate);
+        let mut codeword = vec![F128::ZERO; n << log_lanes];
+        codeword[..poly.len()].copy_from_slice(&poly);
+        AdditiveNttF128::standard(log_msg + log_rate).forward_transform_interleaved(&mut codeword, 1 << log_lanes);
+        let queries = vec![0, 1, 2, 3, 6, 7, 8, 9, n / 2 - 1, n / 2, n - 2, n - 1];
+        let alpha = ch.sample_f128_vec(ceil_log2(queries.len()));
+        let initial = ch.sample_f128_vec(f.len());
+        let h = f.iter().zip(&initial).fold(F128::ZERO, |s, (&a, &b)| s + a * b);
+        let beta = ch.sample_f128();
+        let rs = ch.sample_f128_vec(depth);
+        let make = || {
+            let (mut sc, _) = SumcheckProver::new(f.clone(), initial.clone(), h);
+            let (dual, enforced) = c2::Dual::new_with_depth(
+                depth, log_msg + log_rate, log_rate, &lanes, &queries, &alpha,
+                |q| &codeword[q << log_lanes..(q + 1) << log_lanes],
+            );
+            let (mut pending, _) = c2::Pending::introduce(dual, enforced, &mut sc);
+            pending.glue(beta, &mut sc);
+            (sc, pending)
+        };
+        let (mut sc_ref, mut p_ref) = make();
+        let (mut sc_sp, p_sp) = make();
+        let mut p_sp = Some(p_sp);
+        for (idx, &r) in rs.iter().enumerate() {
+            let (m0, done0) = p_ref.fold(r, &mut sc_ref);
+            assert_eq!(done0, idx + 1 == depth);
+            if idx + 1 < depth {
+                let (m1, done1) = p_sp.as_mut().unwrap().fold(r, &mut sc_sp);
+                assert!(!done1);
+                assert_eq!((m0.u_0, m0.u_2), (m1.u_0, m1.u_2));
+            } else {
+                let (m1, mut dual, challenges) = p_sp.take().unwrap().fold_split(r, &mut sc_sp);
+                assert_eq!((m0.u_0, m0.u_2), (m1.u_0, m1.u_2));
+                let basis = dual.materialize(&challenges);
+                c2::xor_slice_add_assign_par(&mut sc_sp.combined_basis, &basis);
+            }
+        }
+        assert_eq!(sc_ref.f(), sc_sp.f());
+        assert_eq!(sc_ref.combined_basis, sc_sp.combined_basis);
+    }
 }
