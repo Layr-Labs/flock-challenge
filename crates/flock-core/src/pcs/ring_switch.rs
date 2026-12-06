@@ -1705,36 +1705,11 @@ pub fn claim_check(weights: &[F128], s_hat_v: &[F128]) -> F128 {
 /// Standard inner product `Σ_i a[i] · b[i]` over F_{2^128}.
 pub fn inner_product(a: &[F128], b: &[F128]) -> F128 {
     assert_eq!(a.len(), b.len());
-    // A transposed packing block uses every basis coordinate. Accumulate its
-    // polynomial products before reducing the single claim into the field.
-    if let Ok(weights) = <&[F128; 1 << LOG_PACKING]>::try_from(b) {
-        return crate::field::f128_slice::fold_banked_slot(weights, a);
-    }
     let mut acc = F128::ZERO;
     for (&x, &y) in a.iter().zip(b.iter()) {
         acc += x * y;
     }
     acc
-}
-
-#[test]
-fn packing_dot_matches_termwise_reduction() {
-    let make_value = |i: u64| F128::new(i.wrapping_mul(0xa9fc_6bbd_2981_a723), !i.rotate_left(31));
-    let width = 1 << LOG_PACKING;
-    let values: Vec<_> = (0..width + 2).map(|i| make_value(i as u64)).collect();
-    let weights: Vec<_> = (0..width + 2).map(|i| make_value(7 + 3 * i as u64)).collect();
-    for len in [0, 1, width - 1, width, width + 1] {
-        let a = &values[1..1 + len];
-        let b = &weights[..len];
-        let expected = a.iter().zip(b).fold(F128::ZERO, |sum, (&x, &y)| sum + x * y);
-        assert_eq!(inner_product(a, b), expected);
-    }
-    // Two identical high-degree products cancel, including their high halves.
-    let high = F128::new(0, 1 << 63);
-    let mut sparse = vec![F128::ZERO; width];
-    sparse[0] = high;
-    sparse[width - 1] = high;
-    assert_eq!(inner_product(&sparse, &sparse), F128::ZERO);
 }
 
 /// **TensorAlgebra transpose** (a.k.a. "bit transpose" of `s_hat_v`).

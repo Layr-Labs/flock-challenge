@@ -976,6 +976,20 @@ pub const ENV_NO_ZC_R2_CS_SHARE: &str = "FLOCK_NO_ZC_R2_CS_SHARE";
 /// ranked machine; the gain at the ceiling is 123 CPU chunks, about 0.8 ms.
 pub(crate) const ZC_R2_CS_SHARE_CEIL_PCT: usize = 41;
 
+/// Kill switch for the compact-seed-cache R2 publication/offer cap (`11/32` =
+/// `704/2048` chunks at ranked scale, aligned to 44 of 128 AB-precompute
+/// stripes; saves 67.5 MiB of A+B DRAM writes before L0 root while staying
+/// above the M3 Max GPU equilibrium with late-GPU steal). Set
+/// `FLOCK_NO_R2_PUB_CAP=1` to restore the legacy `41%` (`839/2048`) ceiling.
+pub const ENV_NO_R2_PUB_CAP: &str = "FLOCK_NO_R2_PUB_CAP";
+
+pub(crate) fn r2_pub_cap_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os(ENV_NO_R2_PUB_CAP).as_deref() != Some(std::ffi::OsStr::new("1"))
+    });
+    *ON
+}
+
 /// Measured prices below this are taken as bad samples: a wall this small
 /// means the oracle dispatch did not run or its timestamps are broken.
 pub(crate) const ZC_R2_CS_PRICE_FLOOR: f64 = 0.15;
@@ -1003,9 +1017,8 @@ pub const ENV_NO_R2_OFFER_CEIL: &str = "FLOCK_NO_R2_OFFER_CEIL";
 /// measured share's ceiling. Never above the A/B rebuild's published prefix
 /// (the same expression, `zerocheck::univariate_skip_optimized`) nor above
 /// the anchors view ([`zc_r2_cs_view_chunks`]); a unit test holds both.
-#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn zc_r2_offer_ceil_chunks(hi: usize) -> usize {
-    hi * ZC_R2_CS_SHARE_CEIL_PCT / 100
+    if r2_pub_cap_enabled() { hi * 11 / 32 } else { hi * ZC_R2_CS_SHARE_CEIL_PCT / 100 }
 }
 
 pub(crate) fn zc_r2_offer_ceil_enabled() -> bool {
@@ -1024,7 +1037,14 @@ pub(crate) fn zc_r2_cs_measured_share_enabled() -> bool {
 /// measured share's ceiling (0 when the item is off: the K share's prefix
 /// covers the record's cap).
 pub(crate) fn zc_r2_cs_view_chunks(hi: usize) -> usize {
-    if zc_r2_cs_measured_share_enabled() { (hi * ZC_R2_CS_SHARE_CEIL_PCT).div_ceil(100) } else { 0 }
+    if !zc_r2_cs_measured_share_enabled() {
+        return 0;
+    }
+    if r2_pub_cap_enabled() {
+        (hi * 11).div_ceil(32)
+    } else {
+        (hi * ZC_R2_CS_SHARE_CEIL_PCT).div_ceil(100)
+    }
 }
 
 pub(crate) fn zc_r2_cs_enabled() -> bool {
@@ -28325,7 +28345,7 @@ kernel void zc_r2_horner_oracle(
         // whose own measurement never moves it can exercise the longer
         // prefix. Other builds have no such path.
         if on && let Some(n) = option_env!("FLOCK_ZC_R2_CS_TEST_SHARE").and_then(|v| v.parse::<usize>().ok()) {
-            return n.clamp(hi_size / 8, hi_size * super::ZC_R2_CS_SHARE_CEIL_PCT / 100);
+            return n.clamp(hi_size / 8, super::zc_r2_offer_ceil_chunks(hi_size));
         }
         if !on || record != cap || cap == 0 || !(p.is_finite() && m.is_finite()) || m <= 0.0 {
             return record;
@@ -28338,19 +28358,19 @@ kernel void zc_r2_horner_oracle(
         if !(rho.is_finite()) || rho <= 0.0 {
             return record;
         }
-        let ceil = hi_size * super::ZC_R2_CS_SHARE_CEIL_PCT / 100;
+        let ceil = super::zc_r2_offer_ceil_chunks(hi_size);
         ((hi_size as f64 / (1.0 + rho)).floor() as usize).clamp(record, ceil.max(record))
     }
 
-    /// The record's cap on the R2-CS prefix.
+    /// The record's cap on the R2-CS prefix, bounded by the active publication/offer cap.
     fn zc_r2_cs_record_max_share(hi_size: usize) -> usize {
-        hi_size * 37 / 100
+        (hi_size * 37 / 100).min(super::zc_r2_offer_ceil_chunks(hi_size))
     }
 
     /// The largest prefix R2-CS is ever handed (the share clamp's ceiling).
     fn zc_r2_cs_max_share(hi_size: usize) -> usize {
         if super::zc_r2_cs_measured_share_enabled() {
-            hi_size * super::ZC_R2_CS_SHARE_CEIL_PCT / 100
+            super::zc_r2_offer_ceil_chunks(hi_size)
         } else {
             zc_r2_cs_record_max_share(hi_size)
         }
@@ -28396,11 +28416,13 @@ kernel void zc_r2_horner_oracle(
                 // Ceiling offer (`super::ENV_NO_R2_OFFER_CEIL`): with the
                 // steal kernel built, the timed prefix is the ceiling and
                 // the steal settles the split.
+                let ceil = super::zc_r2_offer_ceil_chunks(hi_size);
                 if super::zc_r2_offer_ceil_enabled()
                     && ZC_R2_STEAL_KERNEL.load(Ordering::Relaxed)
                 {
-                    share = share.max(super::zc_r2_offer_ceil_chunks(hi_size));
+                    share = share.max(ceil);
                 }
+                share = share.min(ceil);
                 ZC_R2_TUNED.store(share, Ordering::Relaxed);
             }
         }
@@ -34633,6 +34655,23 @@ mod tests {
         assert_eq!(zc_r2_gate_share(f64::NAN, 2048), 0);
         assert_eq!(zc_r2_gate_share(0.0, 2048), 0);
         assert_eq!(zc_r2_gate_share(-1.0, 2048), 0);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn zc_r2_pub_cap_invariants() {
+        let cap = zc_r2_offer_ceil_chunks(2048);
+        let expected = if r2_pub_cap_enabled() { 704 } else { 839 };
+        assert_eq!(cap, expected);
+        assert!(cap <= zc_r2_cs_view_chunks(2048));
+        assert!(imp::zc_r2_cs_measured_share(cap, 2048, 0.5, 0.57, true) <= cap);
+        let total_bytes = 1usize << 29; // m = 32 ranked A/B buffer size (512 MiB)
+        let pub_bytes =
+            crate::zerocheck::univariate_skip_optimized::round2_ab_rebuild_published_bytes(
+                total_bytes,
+            )
+            .expect("R2 A/B rebuild must stay enabled at ranked m=32");
+        assert_eq!(pub_bytes, cap * (total_bytes / 2048));
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

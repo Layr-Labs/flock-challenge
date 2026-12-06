@@ -56,8 +56,7 @@ mod kernels;
 
 #[cfg(all(test, target_arch = "aarch64"))]
 use kernels::aarch64::{
-    bit_transpose_64bytes_neon, shift_reduce_inner_ab_fused_neon,
-    shift_reduce_inner_ab_fused_neon_checked, shift_reduce_inner_ab_neon,
+    bit_transpose_64bytes_neon, shift_reduce_inner_ab_fused_neon, shift_reduce_inner_ab_neon,
 };
 #[cfg(all(test, target_arch = "aarch64"))]
 use kernels::bit_transpose_64bytes_scalar;
@@ -1211,7 +1210,7 @@ fn round2_ab_rebuild_geometry(total_bytes: usize) -> Option<(usize, usize, usize
     if hi_size * chunk_bytes != total_bytes {
         return None;
     }
-    let cap = hi_size * crate::gpu_commit::ZC_R2_CS_SHARE_CEIL_PCT / 100;
+    let cap = crate::gpu_commit::zc_r2_offer_ceil_chunks(hi_size);
     (cap > 0 && cap < hi_size).then_some((cap, hi_size, chunk_bytes))
 }
 
