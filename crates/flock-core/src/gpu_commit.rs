@@ -13337,6 +13337,27 @@ kernel void blake3_pow_seg_tail(
             }
         }
 
+        /// Runner diagnostic: report a buffer seen complete (its scheduling,
+        /// GPU start and GPU end times, and now) after the commit root of a
+        /// ranked trial. Reads only; a no-op otherwise.
+        #[inline]
+        unsafe fn diag_seen(&self, cb: Id) {
+            if !crate::tmark::diag::active() {
+                return;
+            }
+            unsafe extern "C" {
+                fn mach_absolute_time() -> u64;
+            }
+            unsafe {
+                // Apple silicon timebase: 125/3 ns per tick (as host_media_seconds).
+                let now = mach_absolute_time() as f64 * (125.0 / 3.0) * 1e-9;
+                let ke: f64 = send!(self.api, unsafe extern "C" fn(Id, Sel) -> f64, cb, c"kernelEndTime");
+                let gs: f64 = send!(self.api, unsafe extern "C" fn(Id, Sel) -> f64, cb, c"GPUStartTime");
+                let ge: f64 = send!(self.api, unsafe extern "C" fn(Id, Sel) -> f64, cb, c"GPUEndTime");
+                crate::tmark::diag::seen(ke, gs, ge, now);
+            }
+        }
+
         /// Raw `MTLCommandBufferStatus` of a committed buffer.
         pub(crate) unsafe fn cb_status(&self, cb: Id) -> u64 {
             unsafe { send!(self.api, unsafe extern "C" fn(Id, Sel) -> u64, cb, c"status") }
@@ -13363,6 +13384,7 @@ kernel void blake3_pow_seg_tail(
                     cb,
                     c"waitUntilCompleted"
                 );
+                self.diag_seen(cb);
                 let status: u64 = send!(
                     self.api,
                     unsafe extern "C" fn(Id, Sel) -> u64,
@@ -13455,6 +13477,7 @@ kernel void blake3_pow_seg_tail(
                         self.api.error_string(err)
                     ));
                 }
+                self.diag_seen(cb);
                 Ok(())
             }
         }
@@ -13499,6 +13522,7 @@ kernel void blake3_pow_seg_tail(
                     );
                     if status >= 4 {
                         if status == 4 {
+                            self.diag_seen(cb);
                             return Ok(());
                         }
                         let err: Id =
@@ -13549,6 +13573,7 @@ kernel void blake3_pow_seg_tail(
                     );
                     if status >= 4 {
                         if status == 4 {
+                            self.diag_seen(cb);
                             return Ok(());
                         }
                         let err: Id =
@@ -13630,6 +13655,7 @@ kernel void blake3_pow_seg_tail(
                     );
                     if status >= 4 {
                         if status == 4 {
+                            self.diag_seen(cb);
                             return Ok(());
                         }
                         let err: Id =
@@ -13656,6 +13682,7 @@ kernel void blake3_pow_seg_tail(
                     cb,
                     c"waitUntilCompleted"
                 );
+                self.diag_seen(cb);
                 let status: u64 = send!(
                     self.api,
                     unsafe extern "C" fn(Id, Sel) -> u64,
@@ -19938,6 +19965,7 @@ kernel void blake3_pow_seg_tail(
         };
 
         crate::tmark::mark("root ready");
+        crate::tmark::diag::root();
         let total_nodes = 2 * stream.n_leaves - 1;
         let codeword_len = params.codeword_len_f128();
         let tree = unsafe {
