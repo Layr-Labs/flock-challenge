@@ -2476,6 +2476,20 @@ fn xor_slice_add_assign(dst: &mut [F128], src: &[F128]) {
     }
 }
 
+pub(super) fn xor_slice_add_assign_par(dst: &mut [F128], src: &[F128]) {
+    assert_eq!(dst.len(), src.len());
+    if dst.len() >= 16_384 {
+        use rayon::prelude::*;
+        dst.par_chunks_mut(4096)
+            .zip(src.par_chunks(4096))
+            .for_each(|(dst_chunk, src_chunk)| {
+                xor_slice_add_assign(dst_chunk, src_chunk);
+            });
+    } else {
+        xor_slice_add_assign(dst, src);
+    }
+}
+
 /// Largest prover state whose C2 fold skips the Rayon join (see
 /// [`Pending::fold`]).
 const C2_SEQ_MAX_STATE: usize = 1 << 15;
@@ -2577,17 +2591,7 @@ impl Pending {
             message.u_2 += correction.u_2;
             *sc.transcript.last_mut().expect("fold records a message") = message;
             assert_eq!(basis.len(), sc.combined_basis.len());
-            if sc.combined_basis.len() >= 16_384 {
-                use rayon::prelude::*;
-                sc.combined_basis
-                    .par_chunks_mut(4096)
-                    .zip(basis.par_chunks(4096))
-                    .for_each(|(dst_chunk, src_chunk)| {
-                        xor_slice_add_assign(dst_chunk, src_chunk);
-                    });
-            } else {
-                xor_slice_add_assign(&mut sc.combined_basis, &basis);
-            }
+            xor_slice_add_assign_par(&mut sc.combined_basis, &basis);
             crate::scratch::give_sparse_ntt_data(basis);
             (message, true)
         } else {
@@ -2600,6 +2604,27 @@ impl Pending {
             *sc.transcript.last_mut().expect("fold records a message") = message;
             (message, false)
         }
+    }
+
+    /// Completing fold that defers `dual.materialize` so the caller can run it
+    /// in the background (e.g. on `epool` while P-cores run the next commit).
+    pub(super) fn fold_split(mut self, r: F128, sc: &mut SumcheckProver) -> (SumcheckMessage, Dual, Vec<F128>) {
+        let d = self.dual.depth;
+        assert!(self.glued && self.challenges.len() + 1 == d);
+        self.challenges.push(r);
+        assert!(
+            sc.pending_glue.is_none()
+                && sc.pending_fold_basis.is_none()
+                && sc.pending_ood_eq.is_none()
+        );
+        let dual = &mut self.dual;
+        let challenges = &self.challenges;
+        let (mut message, correction) =
+            rayon::join(|| sc.fold(r), || dual.message(challenges));
+        message.u_0 += correction.u_0;
+        message.u_2 += correction.u_2;
+        *sc.transcript.last_mut().expect("fold records a message") = message;
+        (message, self.dual, self.challenges)
     }
 
     /// The completing fold when it is the last fold of the open
