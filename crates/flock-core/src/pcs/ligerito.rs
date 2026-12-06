@@ -12189,6 +12189,8 @@ fn materialize_direct_fold8(
         fold8_block(&mut st.0, block, b_out, f_out)
     };
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let quarter_unit_map = std::sync::OnceLock::new();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let fold8_cpu_range = |st: &mut (Vec<F128>, Vec<F128>),
                            block: usize,
                            slot_start: usize,
@@ -12291,8 +12293,9 @@ fn materialize_direct_fold8(
                 s += 8;
             }
         }
-        first_table.compose_into(first_claim.eq_hi[block], scratch);
-        super::ring_switch::fold_slots_assign(
+        first_table.assign_quarter(
+            &quarter_unit_map,
+            first_claim.eq_hi[block],
             &first_claim.eq_lo[slot_start..slot_end],
             scratch,
             b_out,

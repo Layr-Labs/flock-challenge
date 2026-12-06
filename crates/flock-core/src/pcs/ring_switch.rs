@@ -2948,6 +2948,56 @@ impl DirectFold8Table {
             Self::Dual(rows) => compose_fold8_dual(e_hi, rows, out),
         }
     }
+
+    /// A split worker owns only a quarter block. Reuse the claim's unscaled
+    /// byte map and apply the block multiplier to those input slots.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn assign_quarter(
+        &self,
+        unit_map: &std::sync::OnceLock<Vec<F128>>,
+        scale: F128,
+        slots: &[F128],
+        scratch: &mut [F128],
+        out: &mut [F128],
+    ) {
+        let table = unit_map.get_or_init(|| {
+            let mut table = vec![F128::ZERO; FOLD_TABLE_LEN];
+            self.compose_into(F128::ONE, &mut table);
+            table
+        });
+        let scaled = &mut scratch[..slots.len()];
+        crate::field::f128_slice::scale_slice_into(scaled, slots, scale);
+        fold_slots_assign(scaled, table, out);
+    }
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn split_quarter_map_matches_composed_lookup() {
+    let mut x = 364u64;
+    let mut draw = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let mut field = || F128::new(draw(), draw());
+    let generators: [F128; 128] = std::array::from_fn(|_| field());
+    let slots: Vec<_> = (0..512).map(|_| field()).collect();
+    let table = DirectFold8Table::from_generators(&generators);
+    let unit_map = std::sync::OnceLock::new();
+    let mut scratch = vec![F128::ZERO; FOLD_TABLE_LEN];
+    let mut composed = scratch.clone();
+    for scale in [F128::ZERO, F128::ONE, F128::new(0, 1 << 63), field()] {
+        table.compose_into(scale, &mut composed);
+        for n in [0, 1, 3, 511, 512] {
+            let mut got = vec![F128::ONE; n];
+            let mut expected = vec![F128::ZERO; n];
+            table.assign_quarter(&unit_map, scale, &slots[..n], &mut scratch, &mut got);
+            fold_slots_assign(&slots[..n], &composed, &mut expected);
+            assert_eq!(got, expected);
+        }
+    }
 }
 
 // For a field value z, let h_i be bit 127 of x^i * z. For 0 <= i < 128,
