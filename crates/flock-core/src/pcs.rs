@@ -378,6 +378,26 @@ pub(crate) fn round0_deferred(witness: &[F128], basis: &[F128]) -> (F128, F128) 
     round0_scalar(witness, basis)
 }
 
+/// Fused copy `witness_src -> witness_dst` + [`round0_deferred`] for GPU-owned
+/// opening blocks whose direct basis `basis` was precomputed ahead of arrival.
+#[inline]
+pub(crate) fn round0_copy_deferred(
+    witness_src: &[F128],
+    witness_dst: &mut [F128],
+    basis: &[F128],
+) -> (F128, F128) {
+    assert_eq!(witness_src.len(), witness_dst.len());
+    assert_eq!(witness_src.len(), basis.len());
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    if use_fold_deferred_reduce() && witness_src.len().is_multiple_of(2) {
+        return crate::field::f128_slice::round0_copy(witness_src, witness_dst, basis);
+    }
+
+    witness_dst.copy_from_slice(witness_src);
+    round0_scalar(witness_dst, basis)
+}
+
 /// Round-0 message `(u_0, u_2)` over paired slots, without the round-1
 /// lookahead coefficients. Sums the same pair products as
 /// [`round0_and_round1_lookahead_scalar`], so the values agree with it
