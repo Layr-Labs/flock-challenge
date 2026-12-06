@@ -974,7 +974,12 @@ pub const ENV_NO_ZC_R2_CS_SHARE: &str = "FLOCK_NO_ZC_R2_CS_SHARE";
 /// faster in a timed prove than the record's), the GPU arm at the ceiling
 /// would end `(880 - 757) * 1.705` CPU chunks late, about 1.4 ms on the
 /// ranked machine; the gain at the ceiling is 123 CPU chunks, about 0.8 ms.
-pub(crate) const ZC_R2_CS_SHARE_CEIL_PCT: usize = 43;
+pub(crate) const ZC_R2_CS_SHARE_CEIL_PCT_RECORD: usize = 43;
+
+/// Runner diagnostic: the ceiling of this process (the record's outside a ranked trial).
+pub(crate) fn zc_r2_cs_share_ceil_pct() -> usize {
+    crate::tmark::diag::r2_ceil(ZC_R2_CS_SHARE_CEIL_PCT_RECORD)
+}
 
 /// Measured prices below this are taken as bad samples: a wall this small
 /// means the oracle dispatch did not run or its timestamps are broken.
@@ -1005,7 +1010,7 @@ pub const ENV_NO_R2_OFFER_CEIL: &str = "FLOCK_NO_R2_OFFER_CEIL";
 /// the anchors view ([`zc_r2_cs_view_chunks`]); a unit test holds both.
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn zc_r2_offer_ceil_chunks(hi: usize) -> usize {
-    hi * ZC_R2_CS_SHARE_CEIL_PCT / 100
+    hi * zc_r2_cs_share_ceil_pct() / 100
 }
 
 pub(crate) fn zc_r2_offer_ceil_enabled() -> bool {
@@ -1024,7 +1029,7 @@ pub(crate) fn zc_r2_cs_measured_share_enabled() -> bool {
 /// measured share's ceiling (0 when the item is off: the K share's prefix
 /// covers the record's cap).
 pub(crate) fn zc_r2_cs_view_chunks(hi: usize) -> usize {
-    if zc_r2_cs_measured_share_enabled() { (hi * ZC_R2_CS_SHARE_CEIL_PCT).div_ceil(100) } else { 0 }
+    if zc_r2_cs_measured_share_enabled() { (hi * zc_r2_cs_share_ceil_pct()).div_ceil(100) } else { 0 }
 }
 
 pub(crate) fn zc_r2_cs_enabled() -> bool {
@@ -28325,7 +28330,7 @@ kernel void zc_r2_horner_oracle(
         // whose own measurement never moves it can exercise the longer
         // prefix. Other builds have no such path.
         if on && let Some(n) = option_env!("FLOCK_ZC_R2_CS_TEST_SHARE").and_then(|v| v.parse::<usize>().ok()) {
-            return n.clamp(hi_size / 8, hi_size * super::ZC_R2_CS_SHARE_CEIL_PCT / 100);
+            return n.clamp(hi_size / 8, hi_size * super::zc_r2_cs_share_ceil_pct() / 100);
         }
         if !on || record != cap || cap == 0 || !(p.is_finite() && m.is_finite()) || m <= 0.0 {
             return record;
@@ -28338,7 +28343,7 @@ kernel void zc_r2_horner_oracle(
         if !(rho.is_finite()) || rho <= 0.0 {
             return record;
         }
-        let ceil = hi_size * super::ZC_R2_CS_SHARE_CEIL_PCT / 100;
+        let ceil = hi_size * super::zc_r2_cs_share_ceil_pct() / 100;
         ((hi_size as f64 / (1.0 + rho)).floor() as usize).clamp(record, ceil.max(record))
     }
 
@@ -28350,7 +28355,7 @@ kernel void zc_r2_horner_oracle(
     /// The largest prefix R2-CS is ever handed (the share clamp's ceiling).
     fn zc_r2_cs_max_share(hi_size: usize) -> usize {
         if super::zc_r2_cs_measured_share_enabled() {
-            hi_size * super::ZC_R2_CS_SHARE_CEIL_PCT / 100
+            hi_size * super::zc_r2_cs_share_ceil_pct() / 100
         } else {
             zc_r2_cs_record_max_share(hi_size)
         }

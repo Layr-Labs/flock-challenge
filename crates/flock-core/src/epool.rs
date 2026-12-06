@@ -840,9 +840,33 @@ pub(crate) fn drain_hetero(
 /// `FLOCK_NO_EPOOL_TAIL_GUARD=1` restores unconditional helper claims.
 struct TailGuard {
     on: bool,
+    /// Runner diagnostic: round two's helper mode (see `DiagR2Mode`), 0 = the record.
+    diag_mode: u8,
     main_threads: u64,
     main_ns: AtomicU64,
     main_cnt: AtomicU64,
+}
+
+thread_local! {
+    /// Runner diagnostic: the helper mode the next drain built on this thread
+    /// gives its tail guard (0 = the record).
+    static DIAG_R2_MODE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Runner diagnostic: sets this thread's helper mode for the drains it starts
+/// until dropped (round two's CPU queue only).
+pub(crate) struct DiagR2Mode(u8);
+
+impl DiagR2Mode {
+    pub(crate) fn enter(mode: u8) -> Self {
+        Self(DIAG_R2_MODE.with(|m| m.replace(mode)))
+    }
+}
+
+impl Drop for DiagR2Mode {
+    fn drop(&mut self) {
+        DIAG_R2_MODE.with(|m| m.set(self.0));
+    }
 }
 
 fn tail_guard_enabled() -> bool {
@@ -856,6 +880,7 @@ impl TailGuard {
     fn new(main_threads: usize, has_helper: bool) -> Self {
         Self {
             on: has_helper && tail_guard_enabled(),
+            diag_mode: DIAG_R2_MODE.with(|m| m.get()),
             main_threads: main_threads as u64,
             main_ns: AtomicU64::new(0),
             main_cnt: AtomicU64::new(0),
@@ -880,6 +905,9 @@ impl TailGuard {
     /// should still claim, given the queue cursor `next`.
     #[inline]
     fn helper_may_claim(&self, own_ns: u64, next: usize, n_chunks: usize) -> bool {
+        if self.diag_mode == 3 {
+            return true;
+        }
         if !self.on || own_ns == 0 {
             return true;
         }
