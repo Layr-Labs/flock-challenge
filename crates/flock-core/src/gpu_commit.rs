@@ -13357,12 +13357,34 @@ kernel void blake3_pow_seg_tail(
         /// Wait for a previously `commit_async`ed buffer and check status.
         pub(crate) unsafe fn wait_cb(&self, cb: Id) -> Result<(), String> {
             unsafe {
+                let (diag_budget, diag_yield) = crate::tmark::diag::pre_wait_budget();
+                if diag_budget > 0 {
+                    let diag_p0 = crate::tmark::now_ns();
+                    loop {
+                        let st: u64 = send!(
+                            self.api,
+                            unsafe extern "C" fn(Id, Sel) -> u64,
+                            cb,
+                            c"status"
+                        );
+                        if st >= 4 || crate::tmark::now_ns().saturating_sub(diag_p0) > diag_budget {
+                            break;
+                        }
+                        if diag_yield {
+                            std::thread::yield_now();
+                        } else {
+                            std::hint::spin_loop();
+                        }
+                    }
+                }
+                let diag_t0 = crate::tmark::now_ns();
                 send!(
                     self.api,
                     unsafe extern "C" fn(Id, Sel),
                     cb,
                     c"waitUntilCompleted"
                 );
+                crate::tmark::diag::gpu_wait(diag_t0);
                 let status: u64 = send!(
                     self.api,
                     unsafe extern "C" fn(Id, Sel) -> u64,
@@ -13650,12 +13672,14 @@ kernel void blake3_pow_seg_tail(
         pub(crate) unsafe fn commit_and_wait(&self, cb: Id) -> Result<(), String> {
             unsafe {
                 send!(self.api, unsafe extern "C" fn(Id, Sel), cb, c"commit");
+                let diag_t0 = crate::tmark::now_ns();
                 send!(
                     self.api,
                     unsafe extern "C" fn(Id, Sel),
                     cb,
                     c"waitUntilCompleted"
                 );
+                crate::tmark::diag::gpu_wait(diag_t0);
                 let status: u64 = send!(
                     self.api,
                     unsafe extern "C" fn(Id, Sel) -> u64,
@@ -19938,6 +19962,7 @@ kernel void blake3_pow_seg_tail(
         };
 
         crate::tmark::mark("root ready");
+        crate::tmark::diag::root();
         let total_nodes = 2 * stream.n_leaves - 1;
         let codeword_len = params.codeword_len_f128();
         let tree = unsafe {
