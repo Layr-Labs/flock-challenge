@@ -5439,7 +5439,14 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
     let eq_hi = &eq.hi;
 
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-    let nt_stores = out_n >= (1usize << 20) && /* FLOCK_ZC_NT_LEGACY unset under the ranked harness */ true;
+    let nt_stores = {
+        static T0_NT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let t0_nt = *T0_NT.get_or_init(|| {
+            std::env::var_os("FLOCK_NO_ZC_T0_NT").as_deref() != Some(std::ffi::OsStr::new("1"))
+        });
+        let floor = if t0_nt { 1usize << 19 } else { 1usize << 20 };
+        out_n >= floor
+    };
     let rho_c = if depth == 3 { rhos[2] } else { F128::ZERO };
     // The group weights `eq_lo[4y + 3]` as prepared pairs, one table per
     // pass shared by every chunk.
