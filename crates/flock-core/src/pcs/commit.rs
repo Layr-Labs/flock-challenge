@@ -668,7 +668,10 @@ fn ranked_ntt_with_pipelined_leaves(
 
     // Two queued subtrees per helper keep all four E-cores fed while bounding
     // not-yet-hashed input to 8 MiB on the ranked 4-E-core host.
-    let queue_capacity = (4 * helper.current_num_threads()).max(1);
+    // Deeper queue: decouple the NTT producer from the E-core hashers so the
+    // producer is not parked on a full channel while helpers idle. Memory
+    // bound doubles (8 MiB -> 16 MiB), which the 36 GB runner absorbs.
+    let queue_capacity = (8 * helper.current_num_threads()).max(1);
     let (sender, receiver) = sync_channel::<RankedLeafJob>(queue_capacity);
     let receiver = Mutex::new(receiver);
 
