@@ -995,6 +995,105 @@ mod neon_c2 {
         stages
     }
 
+    pub(super) fn c2_invert_v2_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_C2_INVERT_V2").is_none())
+    }
+
+    #[inline(always)]
+    unsafe fn store_pair(p: *mut F128, a: uint64x2_t, b: uint64x2_t) {
+        unsafe { core::arch::asm!("stp {a:q}, {b:q}, [{p}]", p = in(reg) p, a = in(vreg) a, b = in(vreg) b, options(nostack, preserves_flags)); }
+    }
+
+    #[inline(always)]
+    unsafe fn mul_low64_vec_xor(d: uint64x2_t, t: uint64x2_t, k87: uint64x2_t, acc: uint64x2_t) -> uint64x2_t {
+        unsafe {
+            let lo = fused_pmull_lo_acc(acc, d, t);
+            let mid = transmute::<u128, uint64x2_t>(vmull_high_p64(vreinterpretq_p64_u64(d), vreinterpretq_p64_u64(t)));
+            let s = veorq_u64(lo, vextq_u64::<1>(vdupq_n_u64(0), mid));
+            let out: uint64x2_t;
+            core::arch::asm!(
+                "pmull2 {o:v}.1q, {m:v}.2d, {k:v}.2d", "eor {o:v}.16b, {o:v}.16b, {s:v}.16b",
+                m = in(vreg) mid, k = in(vreg) k87, s = in(vreg) s, o = out(vreg) out,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+            out
+        }
+    }
+
+    /// Branchless NEON `vbsl` stage-capture + fused `scale_out` + `stp`-pair
+    /// variant of [`invert_local_staged_16_direct`] (`FLOCK_NO_C2_INVERT_V2=1`).
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn invert_local_staged_16_direct_v2(
+        tw_table: &[F128], log_d: usize, base: usize, qoff: usize,
+        cache: &[F128; 16], stage_out: &mut [F128; 30], scale_out: &mut [F128; 4],
+    ) {
+        debug_assert!(log_d >= 4 && tw_table.len() >= (1usize << log_d) - 1 && base & 15 == 0 && qoff < 16);
+        unsafe {
+            let tw_p = tw_table.as_ptr();
+            let tw0 = tw_p.add((1usize << (log_d - 1)) - 1 + (base >> 1));
+            let tw1 = tw_p.add((1usize << (log_d - 2)) - 1 + (base >> 2));
+            let tw2 = tw_p.add((1usize << (log_d - 3)) - 1 + (base >> 3));
+            let tw3_val = *tw_p.add((1usize << (log_d - 4)) - 1 + (base >> 4));
+            let mut sc0 = *tw0.add(qoff >> 1); sc0.lo ^= (qoff as u64 & 1) ^ 1;
+            let mut sc1 = *tw1.add(qoff >> 2); sc1.lo ^= ((qoff as u64 >> 1) & 1) ^ 1;
+            let mut sc2 = *tw2.add(qoff >> 3); sc2.lo ^= ((qoff as u64 >> 2) & 1) ^ 1;
+            let mut sc3 = tw3_val; sc3.lo ^= ((qoff as u64 >> 3) & 1) ^ 1;
+            *scale_out = [sc0, sc1, sc2, sc3];
+
+            let hi_or = (*tw0).hi | (*tw0.add(1)).hi | (*tw0.add(2)).hi | (*tw0.add(3)).hi
+                | (*tw0.add(4)).hi | (*tw0.add(5)).hi | (*tw0.add(6)).hi | (*tw0.add(7)).hi
+                | (*tw1).hi | (*tw1.add(1)).hi | (*tw1.add(2)).hi | (*tw1.add(3)).hi
+                | (*tw2).hi | (*tw2.add(1)).hi;
+            if hi_or != 0 || !c2_msg_low_enabled() {
+                invert_local_staged_16_direct(tw_table, log_d, base, qoff, cache, stage_out);
+                return;
+            }
+            let cp = cache.as_ptr();
+            let (mut v0, mut v1) = load_pair(cp);
+            let (mut v2, mut v3) = load_pair(cp.add(2));
+            let (mut v4, mut v5) = load_pair(cp.add(4));
+            let (mut v6, mut v7) = load_pair(cp.add(6));
+            let (mut v8, mut v9) = load_pair(cp.add(8));
+            let (mut v10, mut v11) = load_pair(cp.add(10));
+            let (mut v12, mut v13) = load_pair(cp.add(12));
+            let (mut v14, mut v15) = load_pair(cp.add(14));
+            let out_p = stage_out.as_mut_ptr();
+            let m0 = vdupq_n_u64(0u64.wrapping_sub(((qoff >> 1) & 1) as u64));
+            let m1 = vdupq_n_u64(0u64.wrapping_sub(((qoff >> 2) & 1) as u64));
+            let m2 = vdupq_n_u64(0u64.wrapping_sub(((qoff >> 3) & 1) as u64));
+            let k87 = vdupq_n_u64(0x87);
+
+            macro_rules! st0_lo { ($a:ident, $b:ident, $i:expr) => {{ let d = veorq_u64($a, $b); $a = mul_low64_vec_xor(d, vdupq_n_u64((*tw0.add($i)).lo), k87, $a); $b = d; }}; }
+            st0_lo!(v0, v1, 0); st0_lo!(v2, v3, 1); st0_lo!(v4, v5, 2); st0_lo!(v6, v7, 3);
+            st0_lo!(v8, v9, 4); st0_lo!(v10, v11, 5); st0_lo!(v12, v13, 6); st0_lo!(v14, v15, 7);
+            let a01 = vbslq_u64(m0, v2, v0); let b01 = vbslq_u64(m0, v3, v1);
+            let a23 = vbslq_u64(m0, v6, v4); let b23 = vbslq_u64(m0, v7, v5);
+            let a45 = vbslq_u64(m0, v10, v8); let b45 = vbslq_u64(m0, v11, v9);
+            let a67 = vbslq_u64(m0, v14, v12); let b67 = vbslq_u64(m0, v15, v13);
+            store_pair(out_p, vbslq_u64(m2, vbslq_u64(m1, a67, a45), vbslq_u64(m1, a23, a01)), vbslq_u64(m2, vbslq_u64(m1, b67, b45), vbslq_u64(m1, b23, b01)));
+
+            macro_rules! st1_lo { ($a0:ident, $a1:ident, $b0:ident, $b1:ident, $i:expr) => {{ let t = vdupq_n_u64((*tw1.add($i)).lo); let d0 = veorq_u64($a0, $b0); let d1 = veorq_u64($a1, $b1); $a0 = mul_low64_vec_xor(d0, t, k87, $a0); $a1 = mul_low64_vec_xor(d1, t, k87, $a1); $b0 = d0; $b1 = d1; }}; }
+            st1_lo!(v0, v1, v2, v3, 0); st1_lo!(v4, v5, v6, v7, 1);
+            st1_lo!(v8, v9, v10, v11, 2); st1_lo!(v12, v13, v14, v15, 3);
+            store_pair(out_p.add(2), vbslq_u64(m2, vbslq_u64(m1, v12, v8), vbslq_u64(m1, v4, v0)), vbslq_u64(m2, vbslq_u64(m1, v13, v9), vbslq_u64(m1, v5, v1)));
+            store_pair(out_p.add(4), vbslq_u64(m2, vbslq_u64(m1, v14, v10), vbslq_u64(m1, v6, v2)), vbslq_u64(m2, vbslq_u64(m1, v15, v11), vbslq_u64(m1, v7, v3)));
+
+            macro_rules! st2_lo { ($a0:ident, $a1:ident, $a2:ident, $a3:ident, $b0:ident, $b1:ident, $b2:ident, $b3:ident, $i:expr) => {{ let t = vdupq_n_u64((*tw2.add($i)).lo); let d0 = veorq_u64($a0, $b0); $a0 = mul_low64_vec_xor(d0, t, k87, $a0); $b0 = d0; let d1 = veorq_u64($a1, $b1); $a1 = mul_low64_vec_xor(d1, t, k87, $a1); $b1 = d1; let d2 = veorq_u64($a2, $b2); $a2 = mul_low64_vec_xor(d2, t, k87, $a2); $b2 = d2; let d3 = veorq_u64($a3, $b3); $a3 = mul_low64_vec_xor(d3, t, k87, $a3); $b3 = d3; }}; }
+            st2_lo!(v0, v1, v2, v3, v4, v5, v6, v7, 0); st2_lo!(v8, v9, v10, v11, v12, v13, v14, v15, 1);
+            store_pair(out_p.add(6), vbslq_u64(m2, v8, v0), vbslq_u64(m2, v9, v1));
+            store_pair(out_p.add(8), vbslq_u64(m2, v10, v2), vbslq_u64(m2, v11, v3));
+            store_pair(out_p.add(10), vbslq_u64(m2, v12, v4), vbslq_u64(m2, v13, v5));
+            store_pair(out_p.add(12), vbslq_u64(m2, v14, v6), vbslq_u64(m2, v15, v7));
+
+            let p3 = const_prep(transmute::<F128, uint64x2_t>(tw3_val));
+            macro_rules! st3_pair { ($a0:ident, $b0:ident, $a1:ident, $b1:ident, $j:expr) => {{ let d0 = veorq_u64($a0, $b0); let d1 = veorq_u64($a1, $b1); store_pair(out_p.add(14 + $j), mul_const_prep_xor(p3, d0, $a0), mul_const_prep_xor(p3, d1, $a1)); store_pair(out_p.add(22 + $j), d0, d1); }}; }
+            st3_pair!(v0, v8, v1, v9, 0); st3_pair!(v2, v10, v3, v11, 2);
+            st3_pair!(v4, v12, v5, v13, 4); st3_pair!(v6, v14, v7, v15, 6);
+        }
+    }
+
     /// Direct twiddle-table, zero-`bl`, register-resident 16-element (`inv_layers == 4`)
     /// inverse local NTT + stage capture written directly into `stage_out` (eliminating
     /// 15 out-of-line `ntt.twiddle` calls, runtime array indexing spills, and 480 B return copy).
@@ -1962,17 +2061,23 @@ impl Dual {
                 && cache_len == 16
             {
                 unsafe {
-                    neon_c2::invert_local_staged_16_direct(
-                        tw_table, log_d, base, qoff, &cache, stage_out,
-                    );
-                    let tw_p = tw_table.as_ptr();
-                    for s in 0..=depth {
-                        let layer = log_d - 1 - s;
-                        let mut val = *tw_p.add((1usize << layer) - 1 + (q >> (s + 1)));
-                        if (q >> s) & 1 == 0 {
-                            val += F128::ONE;
+                    if neon_c2::c2_invert_v2_enabled() {
+                        neon_c2::invert_local_staged_16_direct_v2(
+                            tw_table, log_d, base, qoff, &cache, stage_out, scale_out,
+                        );
+                    } else {
+                        neon_c2::invert_local_staged_16_direct(
+                            tw_table, log_d, base, qoff, &cache, stage_out,
+                        );
+                        let tw_p = tw_table.as_ptr();
+                        for s in 0..=depth {
+                            let layer = log_d - 1 - s;
+                            let mut val = *tw_p.add((1usize << layer) - 1 + (q >> (s + 1)));
+                            if (q >> s) & 1 == 0 {
+                                val += F128::ONE;
+                            }
+                            scale_out[s] = val;
                         }
-                        scale_out[s] = val;
                     }
                 }
                 *pos_out = q >> depth;
@@ -2040,6 +2145,32 @@ impl Dual {
                                         p = in(reg) p,
                                         options(nostack, preserves_flags),
                                     );
+                                }
+                                #[cfg(all(target_feature = "aes", target_endian = "little"))]
+                                if let Some(tw_table) = tw_table_opt
+                                    && inv_layers == 4
+                                    && log_d >= 4
+                                    && neon_c2::c2_invert_v2_enabled()
+                                {
+                                    let nb = next_q & !15;
+                                    let tp = tw_table.as_ptr();
+                                    unsafe {
+                                        let t0 = tp.add((1usize << (log_d - 1)) - 1 + (nb >> 1)).cast::<u8>();
+                                        let t1 = tp.add((1usize << (log_d - 2)) - 1 + (nb >> 2)).cast::<u8>();
+                                        let t2 = tp.add((1usize << (log_d - 3)) - 1 + (nb >> 3)).cast::<u8>();
+                                        let t3 = tp.add((1usize << (log_d - 4)) - 1 + (nb >> 4)).cast::<u8>();
+                                        core::arch::asm!(
+                                            "prfm pldl1keep, [{t0}]",
+                                            "prfm pldl1keep, [{t1}]",
+                                            "prfm pldl1keep, [{t2}]",
+                                            "prfm pldl1keep, [{t3}]",
+                                            t0 = in(reg) t0,
+                                            t1 = in(reg) t1,
+                                            t2 = in(reg) t2,
+                                            t3 = in(reg) t3,
+                                            options(nostack, preserves_flags),
+                                        );
+                                    }
                                 }
                             }
                             acc ^= eval_one_query(
