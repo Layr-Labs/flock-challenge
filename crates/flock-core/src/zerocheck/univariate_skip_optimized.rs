@@ -4313,16 +4313,49 @@ impl AbGpuPrefix {
         self.job.gpu_chunks()
     }
 
-    /// Join the GPU. Admitted prove: writes the GPU's partials into
-    /// `partials[..cpu_base()]` and returns `true`. Oracle probe: compares
-    /// the GPU's partials with the CPU's complete `partials` (verdict kept for
-    /// the process) and returns `true`. `false` = the GPU failed after
-    /// admission: the caller must CPU-compute `partials[..cpu_base()]`.
-    fn finish(self, partials: &mut [[F128; ELL]]) -> bool {
+    fn steal_armed(&self) -> bool {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            self.job.steal_armed()
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            false
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            self.job.is_done()
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            true
+        }
+    }
+
+    fn set_cut(&self, cut: usize) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            self.job.set_cut(cut);
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = cut;
+        }
+    }
+
+    /// Join the GPU. Admitted prove: writes the GPU's `0..taken` partials into
+    /// `partials[..taken]` and returns `true`. Oracle probe: compares the
+    /// GPU's partials with the CPU's complete `partials` (verdict kept for the
+    /// process) and returns `true`. `false` = the GPU failed after admission:
+    /// the caller must CPU-compute `partials[..taken]`.
+    fn finish(self, partials: &mut [[F128; ELL]], taken: usize) -> bool {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             let hi_size = partials.len();
-            match crate::gpu_commit::zc_ab_wait(self.job, partials, hi_size) {
+            match crate::gpu_commit::zc_ab_wait(self.job, partials, hi_size, taken) {
                 crate::gpu_commit::ZcAbResult::Prefix(gpu) => {
                     partials[..gpu.len()].copy_from_slice(&gpu);
                     true
@@ -4333,7 +4366,7 @@ impl AbGpuPrefix {
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
-            let _ = partials;
+            let _ = (partials, taken);
             true
         }
     }
@@ -4762,9 +4795,14 @@ where
             let cpu_chunks = hi_size - cpu_base;
             // C fold tune fix: this prove's CPU queue length against an
             // admitted prove's (the warm-up probe drains every chunk).
+            // Cap the reported GPU chunk reduction at 40 (`ab_frac >= 88/128`):
+            // `gpu-zc` is submitted during the commit tail (`stage_c_prelude_for_tail_fill`)
+            // and already overlaps ~3–4 ms before `ab_start`, which `head_ab_ms`
+            // omits; shrinking `ab_frac` below 88/128 when `ZC-AB` grows above 40
+            // chunks would falsely demote `gpu-zc` below 64/64 on the timed prove.
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             crate::gpu_commit::zc_fold_tune_note_ab_chunks(
-                hi_size - gpu_prefix.as_ref().map_or(0, AbGpuPrefix::gpu_chunks),
+                hi_size - gpu_prefix.as_ref().map_or(0, AbGpuPrefix::gpu_chunks).min(40),
                 cpu_chunks,
             );
             // Tail split (`FLOCK_NO_ZC_AB_TAIL_SPLIT=1` kills): the last
@@ -4887,11 +4925,58 @@ where
                     // The oracle probe compares against the CPU's complete
                     // per-chunk partials, so reassemble before joining.
                     reassemble(&mut partials);
-                    if !prefix.finish(&mut partials) {
-                        // GPU failed after admission: CPU computes its chunks
-                        // with the same kernel (the arm is now disabled).
+                    let mut taken = cpu_base;
+                    // Late-GPU dynamic stealing (`absteal`): if the GPU has not
+                    // signaled done yet, steal 8-chunk slabs (matching C_PER_TG=8)
+                    // from `offered` downward to `floor` (64 = 4.00 exact waves on
+                    // 40-core M3 Max), publishing `cut` to skip unstarted GPU TGs
+                    // while draining every opened 8-chunk slab at 1-chunk grain
+                    // across all P+E cores (zero ragged tail, zero GPU starvation).
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    let floor = crate::gpu_commit::zc_ab_steal_floor(cpu_base);
+                    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                    let floor = cpu_base;
+                    let stealable = cpu_base.saturating_sub(floor);
+                    if prefix.steal_armed() && stealable >= 8 && !prefix.is_done() {
+                        let offered = cpu_base;
+                        let state = std::sync::Mutex::new((offered, offered, false));
+                        crate::epool::run_hetero_chunks(stealable, |_| {
+                            let Some(c) = ({
+                                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.1 > g.0 {
+                                    g.1 -= 1;
+                                    Some(g.1)
+                                } else if g.2 || g.0 < floor + 8 || prefix.is_done() {
+                                    g.2 = true;
+                                    None
+                                } else {
+                                    g.0 -= 8;
+                                    prefix.set_cut(g.0);
+                                    g.1 = g.0 + 7;
+                                    Some(g.1)
+                                }
+                            }) else {
+                                return;
+                            };
+                            let partial = fold_chunk(c, 0..big_lo_size);
+                            // SAFETY: each `c` in `floor..offered` is popped at most
+                            // once and is disjoint from `[offered..hi_size)` and
+                            // `[0..taken)`.
+                            unsafe { *partials_base.ptr().add(c) = partial };
+                        });
+                        let (final_cut, rem_in_slab, _) =
+                            state.into_inner().unwrap_or_else(|e| e.into_inner());
+                        debug_assert_eq!(
+                            final_cut, rem_in_slab,
+                            "every opened 8-chunk absteal slab must drain completely"
+                        );
+                        taken = final_cut;
+                    }
+                    if !prefix.finish(&mut partials, taken) {
+                        // GPU failed after admission: CPU computes its un-stolen
+                        // prefix chunks with the same kernel (arm now disabled).
                         crate::epool::run_hetero_chunks_caller_tail(
-                            cpu_base,
+                            taken,
                             |x_hi| {
                                 let partial = fold_chunk(x_hi, 0..big_lo_size);
                                 // SAFETY: one disjoint slot per index; the

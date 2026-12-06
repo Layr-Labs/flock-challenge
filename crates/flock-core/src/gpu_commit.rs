@@ -1158,6 +1158,28 @@ pub const ENV_NO_GPU_ZC_AB_COMPLETION: &str = "FLOCK_NO_GPU_ZC_AB_COMPLETION";
 /// Unset = [`ZC_AB_GPU_DEFAULT_CHUNKS`]. A non-integer value fails loudly.
 pub const ENV_ZC_AB_GPU_CHUNKS: &str = "FLOCK_ZC_AB_GPU_CHUNKS";
 const ZC_AB_GPU_DEFAULT_CHUNKS: usize = 40;
+/// Offered GPU prefix when `absteal` is active (`12 * 8 = 96` chunks = `240` TGs
+/// at `gpc = 20` = 6.00 exact full waves on 40-core M3 Max).
+const ZC_AB_GPU_STEAL_OFFER: usize = 96;
+/// Protected GPU prefix floor for `absteal` (`8 * 8 = 64` chunks = `160` TGs
+/// = 4.00 exact full waves on 40-core M3 Max): CPU steals only `[floor..offered)`
+/// in 8-chunk slabs, so GPU is never starved below 64 chunks even if delayed
+/// behind `gpu-zc` or host contention.
+pub(crate) const ZC_AB_GPU_STEAL_FLOOR: usize = 64;
+
+pub(crate) fn zc_ab_steal_floor(offered: usize) -> usize {
+    offered.min(ZC_AB_GPU_STEAL_FLOOR)
+}
+
+/// Exact-`1` kill switch for round-one AB late-GPU stealing (`FLOCK_NO_ZC_AB_STEAL=1`:
+/// restores static `40/128` prefix, no cut buffer).
+pub const ENV_NO_ZC_AB_STEAL: &str = "FLOCK_NO_ZC_AB_STEAL";
+
+pub(crate) fn zc_ab_steal_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| !env_is_one(ENV_NO_ZC_AB_STEAL));
+    *ON
+}
 
 /// Requested GPU chunk share of the round-one AB completion arm; `0` = off
 /// (kill switch, share 0, or GPU commit disabled).
@@ -1167,7 +1189,13 @@ pub(crate) fn gpu_zc_ab_completion_share() -> usize {
             return 0;
         }
         match std::env::var_os(ENV_ZC_AB_GPU_CHUNKS) {
-            None => ZC_AB_GPU_DEFAULT_CHUNKS,
+            None => {
+                if zc_ab_steal_enabled() {
+                    ZC_AB_GPU_STEAL_OFFER
+                } else {
+                    ZC_AB_GPU_DEFAULT_CHUNKS
+                }
+            }
             Some(value) => value
                 .to_str()
                 .and_then(|text| text.trim().parse::<usize>().ok())
@@ -8753,9 +8781,9 @@ kernel void ntt_fused_reg4g4x2(device uint4* data                [[buffer(0)]],
                     assert_eq!(
                         tgm,
                         super::super::g66_b16::EXPECTED_TGSM_BYTES,
-                        "{name} TGSM mismatch (pad[440] must stay intact)"
+                        "{name} TGSM mismatch (tabB[1024] + twl[96] = 17,920 B)"
                     );
-                    assert!(max_thr >= 128, "{name} max_thr={max_thr} < 128 (register spill!)");
+                    assert!(max_thr >= 256, "{name} max_thr={max_thr} < 256 (register spill!)");
                 }
                 let (zl_tgm, _, zl_thr) = gpu.pipeline_resources(gpu.pso_ntt4g4x2_zl);
                 let (d_tgm, _, d_thr) = gpu.pipeline_resources(gpu.pso_ntt4g4x2);
@@ -8805,7 +8833,7 @@ static inline uint4 mul_d0_any(uint4 v, uint s_bot) {
     }
 }
 #define D0_J5_ANY(V) mul_d0_any((V), P.s)
-[[max_total_threads_per_threadgroup(128)]]
+[[max_total_threads_per_threadgroup(256)]]
 kernel void ntt_g6_2t_b16_test_any_s(device uint4* data           [[buffer(0)]],
                                      device const uint4* twiddles [[buffer(1)]],
                                      constant NttParams& P        [[buffer(2)]],
@@ -8814,22 +8842,29 @@ kernel void ntt_g6_2t_b16_test_any_s(device uint4* data           [[buffer(0)]],
 {
     threadgroup uint4 tabB[1024u];
     threadgroup uint4 twl[96u];
-    threadgroup uint4 pad[416u];
     const uint sg = lid >> 5u;
     const uint sl = lid & 31u;
     const bool hi_half = sl >= 16u;
-    const uint ln = (sg << 4u) | (sl & 15u);
+    const uint r_off = sg >> 2u;
+    const uint ln = ((sg & 3u) << 4u) | (sl & 15u);
     threadgroup const uint4* my_tab = hi_half ? &tabB[512u] : &tabB[0u];
-    const uint B = tgid >> P.s;
-    const uint r = tgid & ((1u << P.s) - 1u);
+    const bool active = (P.s > 0u) || (r_off == 0u);
+    const uint B = (P.s > 0u) ? (tgid >> (P.s - 1u)) : tgid;
+    const uint r = (P.s > 0u) ? (((tgid & ((1u << (P.s - 1u)) - 1u)) << 1u) + r_off) : 0u;
     const uint pos = (B << (P.log_d - P.l)) + r;
     G6_PREFETCH_TWL(P.l)
     uint4 e[32];
     const uint base_idx = ((pos + (hi_half ? (32u << P.s) : 0u)) << 6u) + ln;
     const uint step = 1u << (P.s + 6u);
-    for (uint i = 0u; i < 32u; i++) { e[i] = data[base_idx + i * step]; }
+    if (active) {
+        for (uint i = 0u; i < 32u; i++) { e[i] = data[base_idx + i * step]; }
+    } else {
+        for (uint i = 0u; i < 32u; i++) { e[i] = uint4(0u); }
+    }
     G6_COMPUTE_BODY(P.l, D0_J5_ANY)
-    for (uint i = 0u; i < 32u; i++) { data[base_idx + i * step] = e[i]; }
+    if (active) {
+        for (uint i = 0u; i < 32u; i++) { data[base_idx + i * step] = e[i]; }
+    }
 }
 "#;
             format!("{}\n{extra}", super::super::g66_b16::MSL_SOURCE)
@@ -8891,7 +8926,8 @@ kernel void ntt_g6_2t_b16_test_any_s(device uint4* data           [[buffer(0)]],
                             NttParams { log_d: log_d as u32, l: l as u32, f: 6, s: s as u32 },
                             None,
                         );
-                        gpu.dispatch(enc, 1u64 << (log_d - 6), 128);
+                        let ng = if s > 0 { 1u64 << (log_d - 7) } else { 1u64 << (log_d - 6) };
+                        gpu.dispatch(enc, ng, 256);
                     }
                     gpu.end_encoding(enc);
                     gpu.commit_and_wait(cb).unwrap();
@@ -8958,7 +8994,7 @@ kernel void ntt_g6_2t_b16_test_any_s(device uint4* data           [[buffer(0)]],
                     gpu.set_buffer(enc, data, 0, 0);
                     gpu.set_buffer(enc, tw, 0, 1);
                     set_ntt_params(gpu, enc, NttParams { log_d: 20, l: 4, f: 6, s: 10 }, None);
-                    gpu.dispatch(enc, super::super::g66_b16::PASS_A_ZL_GROUPS_PER_BLOCK, 128);
+                    gpu.dispatch(enc, super::super::g66_b16::PASS_A_ZL_GROUPS_PER_BLOCK, 256);
                     gpu.end_encoding(enc);
                     gpu.commit_and_wait(cb).unwrap();
                 }
@@ -8980,7 +9016,7 @@ kernel void ntt_g6_2t_b16_test_any_s(device uint4* data           [[buffer(0)]],
                     gpu.set_buffer(enc, data, 0, 0);
                     gpu.set_buffer(enc, tw, 0, 1);
                     set_ntt_params(gpu, enc, NttParams { log_d: 20, l: 4, f: 6, s: 10 }, None);
-                    gpu.dispatch(enc, 1024, 128);
+                    gpu.dispatch(enc, 512, 256);
                     gpu.end_encoding(enc);
                     gpu.commit_and_wait(cb).unwrap();
                 }
@@ -8995,7 +9031,7 @@ kernel void ntt_g6_2t_b16_test_any_s(device uint4* data           [[buffer(0)]],
                     gpu.set_buffer(enc, data, 0, 0);
                     gpu.set_buffer(enc, tw, 0, 1);
                     set_ntt_params(gpu, enc, NttParams { log_d: 20, l: 10, f: 6, s: 4 }, Some(0));
-                    gpu.dispatch(enc, 1024, 128);
+                    gpu.dispatch(enc, 512, 256);
                     gpu.end_encoding(enc);
                     gpu.commit_and_wait(cb).unwrap();
                 }
@@ -9011,10 +9047,10 @@ kernel void ntt_g6_2t_b16_test_any_s(device uint4* data           [[buffer(0)]],
                     gpu.set_buffer(enc, tw, 0, 1);
                     gpu.set_pipeline(enc, gpu.pso_ntt_g6_p1_zl);
                     set_ntt_params(gpu, enc, NttParams { log_d: 20, l: 4, f: 6, s: 10 }, None);
-                    gpu.dispatch(enc, super::super::g66_b16::PASS_A_ZL_GROUPS_PER_BLOCK, 128);
+                    gpu.dispatch(enc, super::super::g66_b16::PASS_A_ZL_GROUPS_PER_BLOCK, 256);
                     gpu.set_pipeline(enc, gpu.pso_ntt_g6_p2);
                     set_ntt_params(gpu, enc, NttParams { log_d: 20, l: 10, f: 6, s: 4 }, Some(7));
-                    gpu.dispatch(enc, 1024, 128);
+                    gpu.dispatch(enc, 512, 256);
                     gpu.end_encoding(enc);
                     gpu.commit_and_wait(cb).unwrap();
                 }
@@ -9130,6 +9166,7 @@ kernel void ntt_g6_2t_b16_test_any_s(device uint4* data           [[buffer(0)]],
                 // 1. Test coarse (11/16) and fine (166/256, 197/256, 1/256) through the REAL
                 // production hybrid driver WITH dead-slot poison (`from_z_zero_store_from`) AND nostore=true!
                 for &(label, k_split) in &[
+                    ("coarse 15/16", 1usize),
                     ("coarse 11/16", 5usize),
                     ("fine 166/256", 5 + 16 * 10),
                     ("fine 197/256", 3 + 16 * 11),
@@ -9310,10 +9347,10 @@ kernel void ntt_g6_2t_b16_test_any_s(device uint4* data           [[buffer(0)]],
                     gpu.set_buffer(enc, tw, 0, 1);
                     gpu.set_pipeline(enc, gpu.pso_ntt_g6_p1_zl);
                     set_ntt_params(gpu, enc, NttParams { log_d: 20, l: 4, f: 6, s: 10 }, None);
-                    gpu.dispatch(enc, PREFIX16 * super::super::g66_b16::PASS_A_ZL_GROUPS_PER_BLOCK, 128);
+                    gpu.dispatch(enc, PREFIX16 * super::super::g66_b16::PASS_A_ZL_GROUPS_PER_BLOCK, 256);
                     gpu.set_pipeline(enc, gpu.pso_ntt_g6_p2);
                     set_ntt_params(gpu, enc, NttParams { log_d: 20, l: 10, f: 6, s: 4 }, Some(7));
-                    gpu.dispatch(enc, PREFIX16 * 1024, 128);
+                    gpu.dispatch(enc, PREFIX16 * 512, 256);
                     gpu.end_encoding(enc);
                     gpu.commit_and_wait(cb).unwrap();
                     let (t0, t1) = cb_gpu_interval(gpu, cb);
@@ -9334,8 +9371,8 @@ kernel void ntt_g6_2t_b16_test_any_s(device uint4* data           [[buffer(0)]],
                     let g66_first = (r % 4 == 1) || (r % 4 == 2); // ABBA order
                     if g66_first {
                         tot_g66.push(run_g66_combined());
-                        pa_6.push(run_one_pass(gpu.pso_ntt_g6_p1_zl, 128, PREFIX16 * super::super::g66_b16::PASS_A_ZL_GROUPS_PER_BLOCK, 4, 6, 10, None));
-                        pb_6.push(run_one_pass(gpu.pso_ntt_g6_p2, 128, PREFIX16 * 1024, 10, 6, 4, Some(7)));
+                        pa_6.push(run_one_pass(gpu.pso_ntt_g6_p1_zl, 256, PREFIX16 * super::super::g66_b16::PASS_A_ZL_GROUPS_PER_BLOCK, 4, 6, 10, None));
+                        pb_6.push(run_one_pass(gpu.pso_ntt_g6_p2, 256, PREFIX16 * 512, 10, 6, 4, Some(7)));
                         tot_inc.push(run_inc_combined());
                         p1_4.push(run_one_pass(gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), PREFIX16 * super::super::zero_lane_groups_per_block(12), 4, 4, 12, None));
                         p2_8.push(run_one_pass(gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), PREFIX16 * 16 * super::super::zero_lane_groups_per_block(8), 8, 4, 8, None));
@@ -9346,8 +9383,8 @@ kernel void ntt_g6_2t_b16_test_any_s(device uint4* data           [[buffer(0)]],
                         p2_8.push(run_one_pass(gpu.pso_ntt4g4x2_zl, g4x2_zl_tpg(), PREFIX16 * 16 * super::super::zero_lane_groups_per_block(8), 8, 4, 8, None));
                         p3_12.push(run_one_pass(gpu.pso_ntt4g4x2, 64, PREFIX16 * 1024, 12, 4, 4, Some(7)));
                         tot_g66.push(run_g66_combined());
-                        pa_6.push(run_one_pass(gpu.pso_ntt_g6_p1_zl, 128, PREFIX16 * super::super::g66_b16::PASS_A_ZL_GROUPS_PER_BLOCK, 4, 6, 10, None));
-                        pb_6.push(run_one_pass(gpu.pso_ntt_g6_p2, 128, PREFIX16 * 1024, 10, 6, 4, Some(7)));
+                        pa_6.push(run_one_pass(gpu.pso_ntt_g6_p1_zl, 256, PREFIX16 * super::super::g66_b16::PASS_A_ZL_GROUPS_PER_BLOCK, 4, 6, 10, None));
+                        pb_6.push(run_one_pass(gpu.pso_ntt_g6_p2, 256, PREFIX16 * 512, 10, 6, 4, Some(7)));
                     }
                 }
                 let m_p1 = median(&mut p1_4);
@@ -9556,6 +9593,205 @@ kernel void ntt_g6_2t_b16_test_any_s(device uint4* data           [[buffer(0)]],
                     assert_eq!(std::slice::from_raw_parts(gpu.buffer_contents(b0), blocks * 56 * 16), std::slice::from_raw_parts(gpu.buffer_contents(b1), blocks * 56 * 16));
                     assert_eq!(std::slice::from_raw_parts(gpu.buffer_contents(t0), n_tgs * 8 * 16), std::slice::from_raw_parts(gpu.buffer_contents(t1), n_tgs * 8 * 16));
                     for b in [anchors, deltas, nib_buf, cb_buf, a0, b0, t0, a1, b1, t1, flag, p_off, p_on] { gpu.release(b); }
+                }
+                gpu.pool_pop(pool);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod wave_e1_gpu_tests {
+        use super::*;
+        use crate::field::F128;
+
+        #[test]
+        fn zc_ab_stab_c8_and_steal_bit_exact() {
+            let gpu = match gpu() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            let fill_rng = |ptr: *mut u8, bytes: usize, mut s: u64| unsafe {
+                let mut i = 0usize;
+                while i + 8 <= bytes {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    std::ptr::write_unaligned(ptr.add(i).cast::<u64>(), s);
+                    i += 8;
+                }
+            };
+            unsafe {
+                let pool = gpu.pool_push();
+                let src = ab_mul9::source(ZC_AB_MSL_SOURCE);
+                let p_sb = compile_supplemental_pipeline(gpu, &src, "zc_ab_sbasis").unwrap();
+                let p_ga = compile_supplemental_pipeline(gpu, &src, "zc_ab_gather_sbasis").unwrap();
+                let p_fn = compile_supplemental_pipeline(gpu, &src, "zc_ab_finish").unwrap();
+                let (tg, _w, mt) = gpu.pipeline_resources(p_ga);
+                assert_eq!(tg, 32768, "zc_ab_gather_sbasis stab_32k_c8 must use exact 32,768 B TGSM");
+                assert!(mt >= 512, "zc_ab_gather_sbasis max_thr={mt} < 512");
+
+                const CHUNKS: usize = 32; // 4 full 8-chunk slabs
+                const GPC: usize = 20;
+                const TPG: usize = 13; // ceil(256/20)
+                let ab_bytes = CHUNKS << ZC_AB_CHUNK_SHIFT;
+                let ab_buf = gpu.new_buffer(ab_bytes).unwrap();
+                let basis_buf = gpu.new_buffer(128 * 16).unwrap();
+                let etop_buf = gpu.new_buffer(256 * 16).unwrap();
+                let eqbot_buf = gpu.new_buffer(16 * 16).unwrap();
+                let eqhi_buf = gpu.new_buffer(CHUNKS * 16).unwrap();
+                let sbasis_buf = gpu.new_buffer(256 * 8 * 16).unwrap();
+                let banks_buf = gpu.new_buffer(CHUNKS * GPC * 16 * 64 * 16).unwrap();
+                let part_ref = gpu.new_buffer(CHUNKS * 64 * 16).unwrap();
+                let part_cut = gpu.new_buffer(CHUNKS * 64 * 16).unwrap();
+                let cut_buf = gpu.new_buffer(16).unwrap();
+
+                fill_rng(gpu.buffer_contents(ab_buf), ab_bytes, 0xE1_AB_0001);
+                fill_rng(gpu.buffer_contents(etop_buf), 256 * 16, 0xE1_AB_0002);
+                fill_rng(gpu.buffer_contents(eqbot_buf), 16 * 16, 0xE1_AB_0003);
+                fill_rng(gpu.buffer_contents(eqhi_buf), CHUNKS * 16, 0xE1_AB_0004);
+                // True x-shift convert basis matching production invariant.
+                let mut basis = [F128::ZERO; 128];
+                fill_rng(basis.as_mut_ptr().cast::<u8>(), 8 * 16, 0xE1_AB_0005);
+                for b in 1..16 {
+                    for k in 0..8 {
+                        basis[b * 8 + k] = crate::field::mul_by_x(basis[(b - 1) * 8 + k]);
+                    }
+                }
+                std::ptr::copy_nonoverlapping(
+                    basis.as_ptr().cast::<u8>(),
+                    gpu.buffer_contents(basis_buf),
+                    128 * 16,
+                );
+
+                // Ranked padding bmask: b=0 -> 0x5555, b=1..=13 -> 0xFFFF, b=14 -> 0xAAAA, b=15 -> 0
+                let bmask: [u32; 16] = [
+                    0x5555, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,
+                    0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xAAAA, 0,
+                ];
+                #[repr(C)]
+                struct P {
+                    tops_per_group: u32,
+                    groups_per_chunk: u32,
+                    chunk_shift: u32,
+                    chunks: u32,
+                    bmask: [u32; 16],
+                }
+                let params = P {
+                    tops_per_group: TPG as u32,
+                    groups_per_chunk: GPC as u32,
+                    chunk_shift: ZC_AB_CHUNK_SHIFT,
+                    chunks: CHUNKS as u32,
+                    bmask,
+                };
+                let pb = std::slice::from_raw_parts((&raw const params).cast::<u8>(), core::mem::size_of::<P>());
+
+                // CPU oracle on 4 sampled chunks (0, 7, 16, 31) across all 64 lanes.
+                let ab_slice = std::slice::from_raw_parts(gpu.buffer_contents(ab_buf), ab_bytes);
+                let etop = std::slice::from_raw_parts(gpu.buffer_contents(etop_buf).cast::<F128>(), 256);
+                let eqbot = std::slice::from_raw_parts(gpu.buffer_contents(eqbot_buf).cast::<F128>(), 16);
+                let eqhi = std::slice::from_raw_parts(gpu.buffer_contents(eqhi_buf).cast::<F128>(), CHUNKS);
+                let mut conv = vec![F128::ZERO; 16 * 256];
+                for b in 0..16usize {
+                    for v in 1..256usize {
+                        let mut acc = F128::ZERO;
+                        for k in 0..8usize {
+                            if (v >> k) & 1 != 0 {
+                                acc += basis[b * 8 + k];
+                            }
+                        }
+                        conv[b * 256 + v] = acc;
+                    }
+                }
+                let cpu_chunk = |c: usize| -> [F128; 64] {
+                    let mut out = [F128::ZERO; 64];
+                    for lam in 0..64usize {
+                        let mut banks = [F128::ZERO; 16];
+                        for t in 0..256usize {
+                            let et = etop[t];
+                            let rbase = (c << ZC_AB_CHUNK_SHIFT) + (t << 14) + lam;
+                            for b in 0..16usize {
+                                let m = bmask[b];
+                                if m == 0 { continue; }
+                                for bot in 0..16usize {
+                                    if (m >> bot) & 1 != 0 {
+                                        let v = ab_slice[rbase + b * 64 + bot * 1024] as usize;
+                                        banks[bot] += conv[b * 256 + v] * et;
+                                    }
+                                }
+                            }
+                        }
+                        let mut sum = F128::ZERO;
+                        for bot in 0..16usize {
+                            sum += banks[bot] * eqbot[bot];
+                        }
+                        out[lam] = sum * eqhi[c];
+                    }
+                    out
+                };
+
+                let run_gpu = |cut_val: u32, dst_part: Id| {
+                    gpu.buffer_contents(cut_buf).cast::<u32>().write_volatile(cut_val);
+                    std::ptr::write_bytes(gpu.buffer_contents(banks_buf), 0xA5, CHUNKS * GPC * 16 * 64 * 16);
+                    std::ptr::write_bytes(gpu.buffer_contents(dst_part), 0x5A, CHUNKS * 64 * 16);
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    gpu.set_pipeline(enc, p_sb);
+                    gpu.set_buffer(enc, basis_buf, 0, 0);
+                    gpu.set_buffer(enc, etop_buf, 0, 1);
+                    gpu.set_buffer(enc, sbasis_buf, 0, 2);
+                    gpu.dispatch(enc, (256 * 8 / 64) as u64, 64);
+
+                    gpu.set_pipeline(enc, p_ga);
+                    gpu.set_buffer(enc, ab_buf, 0, 0);
+                    gpu.set_buffer(enc, sbasis_buf, 0, 1);
+                    gpu.set_buffer(enc, banks_buf, 0, 2);
+                    gpu.set_bytes(enc, pb, 3);
+                    gpu.set_buffer(enc, cut_buf, 0, 4);
+                    gpu.dispatch(enc, (CHUNKS.div_ceil(8) * GPC) as u64, 512);
+
+                    gpu.set_pipeline(enc, p_fn);
+                    gpu.set_buffer(enc, banks_buf, 0, 0);
+                    gpu.set_buffer(enc, eqbot_buf, 0, 1);
+                    gpu.set_buffer(enc, eqhi_buf, 0, 2);
+                    gpu.set_buffer(enc, dst_part, 0, 3);
+                    gpu.set_bytes(enc, pb, 4);
+                    gpu.set_buffer(enc, cut_buf, 0, 5);
+                    gpu.dispatch(enc, CHUNKS as u64, 64);
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb).unwrap();
+                };
+
+                // 1. Full un-cut run: verify against CPU oracle on sampled chunks across all 4 slabs.
+                run_gpu(u32::MAX, part_ref);
+                let ref_parts = std::slice::from_raw_parts(gpu.buffer_contents(part_ref).cast::<[F128; 64]>(), CHUNKS);
+                for &c in &[0usize, 7, 8, 15, 16, 23, 24, 31] {
+                    assert_eq!(ref_parts[c], cpu_chunk(c), "stab_32k_c8 CPU mismatch at chunk {c}");
+                }
+
+                // 2. Verify `absteal` early-exit `cut` across multiple taken counts:
+                // chunks 0..taken match ref_parts bit-for-bit, and both banks & partials
+                // for chunks >= taken stay untouched (0xA5 / 0x5A)!
+                for &taken in &[0usize, 8, 16, 24, 32] {
+                    run_gpu(taken as u32, part_cut);
+                    let got_parts = std::slice::from_raw_parts(gpu.buffer_contents(part_cut).cast::<[F128; 64]>(), CHUNKS);
+                    assert_eq!(&got_parts[..taken], &ref_parts[..taken], "absteal cut={taken}: prefix mismatch");
+                    let bank_chunk_bytes = GPC * 16 * 64 * 16;
+                    let untouched = std::slice::from_raw_parts(
+                        gpu.buffer_contents(banks_buf).add(taken * bank_chunk_bytes),
+                        (CHUNKS - taken) * bank_chunk_bytes,
+                    );
+                    assert!(untouched.iter().all(|&b| b == 0xA5), "absteal cut={taken}: skipped slab wrote to banks!");
+                    let untouched_parts = std::slice::from_raw_parts(
+                        gpu.buffer_contents(part_cut).add(taken * 64 * 16),
+                        (CHUNKS - taken) * 64 * 16,
+                    );
+                    assert!(untouched_parts.iter().all(|&b| b == 0x5A), "absteal cut={taken}: skipped chunk wrote to partials!");
+                }
+                assert_eq!(super::super::zc_ab_steal_floor(96), 64);
+                assert_eq!(super::super::zc_ab_steal_floor(40), 40);
+
+                for obj in [ab_buf, basis_buf, etop_buf, eqbot_buf, eqhi_buf, sbasis_buf, banks_buf, part_ref, part_cut, cut_buf, p_sb, p_ga, p_fn] {
+                    gpu.release(obj);
                 }
                 gpu.pool_pop(pool);
             }
@@ -12848,12 +13084,12 @@ kernel void blake3_pow_seg_tail(
                                         )
                                     };
                                     let (ta, tb, tc) = (check(a), check(b), check(c));
-                                    if ta < 128 || tb < 128 || tc < 128 {
+                                    if ta < 256 || tb < 256 || tc < 256 {
                                         for p in [a, b, c] {
                                             send!(api, unsafe extern "C" fn(Id, Sel) -> Id, p, c"release");
                                         }
                                         return Err(format!(
-                                            "g66-b16 max threads < 128: p1_zl={ta} p1_dense={tb} p2={tc}"
+                                            "g66-b16 max threads < 256: p1_zl={ta} p1_dense={tb} p2={tc}"
                                         ));
                                     }
                                     Ok((a, b, c))
@@ -13927,18 +14163,18 @@ kernel void blake3_pow_seg_tail(
                     }
                     (
                         gpu.pso_ntt_g6_p1_zl,
-                        128u64,
+                        256u64,
                         (1u64 << l) * super::g66_b16::PASS_A_ZL_GROUPS_PER_BLOCK,
                         None,
                     )
                 } else {
-                    (gpu.pso_ntt_g6_p1_dense, 128u64, 1u64 << (log_d - f), None)
+                    (gpu.pso_ntt_g6_p1_dense, 256u64, 1u64 << (log_d - f - 1), None)
                 }
             }
             6 if log_d == 20 && l == 10 && s == 4 && gpu.g66_b16_ready() => (
                 gpu.pso_ntt_g6_p2,
-                128u64,
-                1u64 << (log_d - f),
+                256u64,
+                1u64 << (log_d - f - 1),
                 Some(super::gpu_dead_lanes(log_d)),
             ),
             4 if share_log > 0
@@ -28963,25 +29199,28 @@ kernel void zc_ab_sbasis(
     sbasis[gid] = gf_reduce(clmul128(basis[k], e_top[t]));
 }
 
-// On-the-fly sbasis gather (`gather_sbasis_c4_noreg`): reads ONLY the 32 KiB
-// sbasis buffer (L1/L2 hot; deletes 16 MiB tables_buf and 144 MiB DRAM traffic),
-// shifts sbasis by x^(b0+s) per SIMD group, expands 8 x 256-entry byte tables
-// in threadgroup SRAM (32 KiB), and gathers 4 chunks per TG across balanced
-// t-ranges [t0, t1). Zero clmul128 inside gather -> zero register spills.
-[[max_total_threads_per_threadgroup(256)]]
+// On-the-fly sbasis gather (`stab_32k_c8` + `absteal` early-exit `cut`):
+// 512 threads/TG (8 chunks/TG, 4 stores/thread table build), 32 KiB TG SRAM
+// (`stab[2048]`), reads ONLY the 32 KiB sbasis buffer. Uniform `cut[0]` check
+// lets CPU steal trailing 8-chunk slabs without Metal device atomics.
+[[max_total_threads_per_threadgroup(512)]]
 kernel void zc_ab_gather_sbasis(
-    device const uchar* ab       [[buffer(0)]],
-    constant uint4*     sbasis   [[buffer(1)]],
-    device uint4*       banks    [[buffer(2)]],
-    constant ZcAbParams& p       [[buffer(3)]],
+    device const uchar* ab          [[buffer(0)]],
+    constant uint4*     sbasis      [[buffer(1)]],
+    device uint4*       banks       [[buffer(2)]],
+    constant ZcAbParams& p          [[buffer(3)]],
+    volatile device const uint* cut [[buffer(4)]],
     uint tg  [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]])
 {
-    constexpr uint C_PER_TG = 4u;
+    constexpr uint C_PER_TG = 8u;
     threadgroup uint4 stab[2048u];
+    const uint c_block = tg / p.groups_per_chunk;
+    if (lid == 0u) { stab[0].x = cut[0]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (c_block * C_PER_TG >= stab[0].x) { return; }
     const uint lam = lid & 63u;
     const uint c_local = lid >> 6;
-    const uint c_block = tg / p.groups_per_chunk;
     const uint g_in_chunk = tg - c_block * p.groups_per_chunk;
     const uint chunk = c_block * C_PER_TG + c_local;
     const bool active = chunk < p.chunks;
@@ -28989,8 +29228,8 @@ kernel void zc_ab_gather_sbasis(
     const uint t0 = (g_in_chunk * 256u) / p.groups_per_chunk;
     const uint t1 = ((g_in_chunk + 1u) * 256u) / p.groups_per_chunk;
 
-    const uint s = lid >> 5;
-    const uint h = lid & 31u;
+    const uint s = lid >> 6;
+    const uint h = lid & 63u;
     const uint tb_base = (s << 8) + h;
     uint4 acc[16];
     for (int i = 0; i < 16; i++) { acc[i] = uint4(0u); }
@@ -29013,21 +29252,18 @@ kernel void zc_ab_gather_sbasis(
                       e2 = zc_ab_shl_k(sb[2], sh), e3 = zc_ab_shl_k(sb[3], sh);
                 uint4 e4 = zc_ab_shl_k(sb[4], sh), e5 = zc_ab_shl_k(sb[5], sh),
                       e6 = zc_ab_shl_k(sb[6], sh), e7 = zc_ab_shl_k(sb[7], sh);
-                uint4 l5 = uint4(0u);
-                if (h & 1u)  { l5 ^= e0; }
-                if (h & 2u)  { l5 ^= e1; }
-                if (h & 4u)  { l5 ^= e2; }
-                if (h & 8u)  { l5 ^= e3; }
-                if (h & 16u) { l5 ^= e4; }
-                uint4 l5e5 = l5 ^ e5, l5e6 = l5 ^ e6, l5e56 = l5e5 ^ e6;
-                stab[tb_base]        = l5;
-                stab[tb_base + 32u]  = l5e5;
-                stab[tb_base + 64u]  = l5e6;
-                stab[tb_base + 96u]  = l5e56;
-                stab[tb_base + 128u] = l5 ^ e7;
-                stab[tb_base + 160u] = l5e5 ^ e7;
-                stab[tb_base + 192u] = l5e6 ^ e7;
-                stab[tb_base + 224u] = l5e56 ^ e7;
+                uint4 l6 = uint4(0u);
+                if (h & 1u)  { l6 ^= e0; }
+                if (h & 2u)  { l6 ^= e1; }
+                if (h & 4u)  { l6 ^= e2; }
+                if (h & 8u)  { l6 ^= e3; }
+                if (h & 16u) { l6 ^= e4; }
+                if (h & 32u) { l6 ^= e5; }
+                uint4 l6e6 = l6 ^ e6;
+                stab[tb_base]        = l6;
+                stab[tb_base + 64u]  = l6e6;
+                stab[tb_base + 128u] = l6 ^ e7;
+                stab[tb_base + 192u] = l6e6 ^ e7;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -29071,9 +29307,11 @@ kernel void zc_ab_finish(
     device const uint4* eq_hi    [[buffer(2)]],
     device uint4*       partials [[buffer(3)]],
     constant ZcAbParams& p       [[buffer(4)]],
+    volatile device const uint* cut [[buffer(5)]],
     uint chunk [[threadgroup_position_in_grid]],
     uint lam   [[thread_index_in_threadgroup]])
 {
+    if (chunk >= cut[0]) { return; }
     U256k s;
     s.r0 = 0ul; s.r1 = 0ul; s.r2 = 0ul; s.r3 = 0ul;
     for (uint bot = 0u; bot < 16u; bot++) {
@@ -29101,9 +29339,10 @@ kernel void zc_ab_finish(
     const ZC_AB_MIN_TOPS_PER_GROUP: usize = 8;
     /// Largest top' block per threadgroup (the k_bouter bench shape).
     const ZC_AB_MAX_TOPS_PER_GROUP: usize = 128;
-    /// Partials slots (threadgroups of one launch; <= 1280 -> 20 MiB banks_buf,
-    /// net -4 MiB GPU RAM vs incumbent 16 MiB tables_buf + 8 MiB banks_buf).
-    const ZC_AB_MAX_GROUPS: usize = 1280;
+    /// Partials slots (threadgroups of one launch; <= 2560 supports all 128
+    /// chunks at `gpc = 20`, 40 MiB banks_buf; 96 chunks = 1920 groups = 240 TGs
+    /// = 6.00 exact waves on 40-core M3 Max).
+    const ZC_AB_MAX_GROUPS: usize = 2560;
 
     /// Balanced groups_per_chunk for `zc_ab_gather_sbasis`: 20 for shares up to
     /// 64 chunks (160/200/240 TGs for 32/40/48 chunks — zero-tail wave counts on
@@ -29138,6 +29377,8 @@ kernel void zc_ab_finish(
         banks_buf: Id,
         /// Reduced per-chunk partials, 64 lanes each (128 KiB).
         part_buf: Id,
+        /// Shared `cut` word (4 B, 16 B aligned) for `absteal` early TG skip.
+        cut_buf: Id,
         /// Cached no-copy view of the `ab_inner` allocation `(ptr, len, buf)`.
         wrap: Option<(usize, usize, Id)>,
     }
@@ -29186,19 +29427,20 @@ kernel void zc_ab_finish(
                     c"maxTotalThreadsPerThreadgroup"
                 )
             };
-            if max_threads(tables_pso) < 64 || max_threads(gather_pso) < 256 || max_threads(finish_pso) < 64 {
+            if max_threads(tables_pso) < 64 || max_threads(gather_pso) < 512 || max_threads(finish_pso) < 64 {
                 gpu.release(tables_pso);
                 gpu.release(gather_pso);
                 gpu.release(finish_pso);
                 return Err("zc-ab PSOs cannot run their threadgroup widths".into());
             }
-            let buffers = (|| -> Result<(Id, Id, Id, Id), String> {
-                let mut made: Vec<Id> = Vec::with_capacity(4);
+            let buffers = (|| -> Result<(Id, Id, Id, Id, Id), String> {
+                let mut made: Vec<Id> = Vec::with_capacity(5);
                 for len in [
                     ZC_AB_TOPS * 8 * 16,
                     ZC_AB_CONSTS_LEN * 16,
                     ZC_AB_MAX_GROUPS * 16 * 64 * 16,
                     ZC_AB_MAX_CHUNKS * 64 * 16,
+                    16,
                 ] {
                     match gpu.new_buffer(len) {
                         Ok(b) => made.push(b),
@@ -29210,9 +29452,9 @@ kernel void zc_ab_finish(
                         }
                     }
                 }
-                Ok((made[0], made[1], made[2], made[3]))
+                Ok((made[0], made[1], made[2], made[3], made[4]))
             })();
-            let (tables_buf, consts_buf, banks_buf, part_buf) = match buffers {
+            let (tables_buf, consts_buf, banks_buf, part_buf, cut_buf) = match buffers {
                 Ok(b) => b,
                 Err(e) => {
                     gpu.release(tables_pso);
@@ -29221,6 +29463,7 @@ kernel void zc_ab_finish(
                     return Err(e);
                 }
             };
+            gpu.buffer_contents(cut_buf).cast::<u32>().write_volatile(u32::MAX);
             // The convert basis is a process constant: written once.
             std::ptr::copy_nonoverlapping(
                 basis.as_ptr(),
@@ -29235,6 +29478,7 @@ kernel void zc_ab_finish(
                 consts_buf,
                 banks_buf,
                 part_buf,
+                cut_buf,
                 wrap: None,
             })
         }
@@ -29265,11 +29509,14 @@ kernel void zc_ab_finish(
 
     /// An in-flight round-one AB completion GPU prefix.
     pub(crate) struct ZcAbJob {
-        /// Table build, then gather + finish (same queue, in order; the
+        gpu: &'static Gpu,
+        /// Table build, then gather + finish (same queue, in order).
         cb_tables: Id,
         cb: Id,
         /// `cb`'s completion signal (`super::ENV_NO_JOIN_SIGNAL`).
         sig: Option<DoneSig>,
+        cut_ptr: *mut u32,
+        steal_armed: bool,
         chunks: usize,
         /// top' block per threadgroup and threadgroups per chunk.
         tops_per_group: usize,
@@ -29279,8 +29526,9 @@ kernel void zc_ab_finish(
     }
 
     // SAFETY: the command buffer handle is only waited/released by the
-    // launching thread; Metal command buffers are themselves thread-safe.
+    // launching thread; Metal command buffers and shared events are thread-safe.
     unsafe impl Send for ZcAbJob {}
+    unsafe impl Sync for ZcAbJob {}
 
     impl ZcAbJob {
         /// First chunk the CPU drains. Zero for the warm-up oracle probe (the
@@ -29292,6 +29540,24 @@ kernel void zc_ab_finish(
         /// The GPU's chunk share once admitted (also during the probe).
         pub(crate) fn gpu_chunks(&self) -> usize {
             self.chunks
+        }
+
+        /// Whether late-GPU stealing (`absteal`) is armed on this job.
+        pub(crate) fn steal_armed(&self) -> bool {
+            self.steal_armed
+        }
+
+        /// True once the GPU command buffer has signaled completion (reuses
+        /// the existing `arm_done` shared event, falling back to `cb_status`).
+        pub(crate) fn is_done(&self) -> bool {
+            unsafe { self.gpu.cb_done(self.cb, self.sig.as_ref()) }
+        }
+
+        /// Publish a lower `cut` chunk boundary so unstarted `zc_ab_gather_sbasis`
+        /// threadgroups for chunks `>= cut` return immediately.
+        pub(crate) fn set_cut(&self, cut: usize) {
+            unsafe { self.cut_ptr.write_volatile(cut as u32) };
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -29399,6 +29665,14 @@ kernel void zc_ab_finish(
             std::ptr::copy_nonoverlapping(e_top.as_ptr(), consts.add(ZC_AB_ETOP_OFF), ZC_AB_TOPS);
             std::ptr::copy_nonoverlapping(eq_bot.as_ptr(), consts.add(ZC_AB_EQBOT_OFF), 16);
             std::ptr::copy_nonoverlapping(eq_hi.as_ptr(), consts.add(ZC_AB_EQHI_OFF), chunks);
+            let cut_ptr = gpu.buffer_contents(state.cut_buf).cast::<u32>();
+            cut_ptr.write_volatile(u32::MAX);
+            std::sync::atomic::fence(Ordering::Release);
+            let calibration = mode == ZC_AB_UNCALIBRATED;
+            let steal_armed = !calibration
+                && super::zc_ab_steal_enabled()
+                && chunks >= super::ZC_AB_GPU_STEAL_FLOOR + 8
+                && chunks.is_multiple_of(8);
             #[repr(C)]
             struct P {
                 tops_per_group: u32,
@@ -29434,13 +29708,15 @@ kernel void zc_ab_finish(
                 gpu.set_buffer(enc, state.tables_buf, 0, 1);
                 gpu.set_buffer(enc, state.banks_buf, 0, 2);
                 gpu.set_bytes(enc, pb, 3);
-                gpu.dispatch(enc, (chunks.div_ceil(4) * groups_per_chunk) as u64, 256);
+                gpu.set_buffer(enc, state.cut_buf, 0, 4);
+                gpu.dispatch(enc, (chunks.div_ceil(8) * groups_per_chunk) as u64, 512);
                 gpu.set_pipeline(enc, state.finish_pso);
                 gpu.set_buffer(enc, state.banks_buf, 0, 0);
                 gpu.set_buffer(enc, state.consts_buf, ZC_AB_EQBOT_OFF * 16, 1);
                 gpu.set_buffer(enc, state.consts_buf, ZC_AB_EQHI_OFF * 16, 2);
                 gpu.set_buffer(enc, state.part_buf, 0, 3);
                 gpu.set_bytes(enc, pb, 4);
+                gpu.set_buffer(enc, state.cut_buf, 0, 5);
                 gpu.dispatch(enc, chunks as u64, 64);
                 gpu.end_encoding(enc);
                 // Armed in the warm-up's oracle launch too, so the timed
@@ -29460,13 +29736,16 @@ kernel void zc_ab_finish(
             gpu.pool_pop(pool);
             match submitted {
                 Ok((cb_tables, cb, sig)) => Some(ZcAbJob {
+                    gpu,
                     cb_tables,
                     cb,
                     sig,
+                    cut_ptr,
+                    steal_armed,
                     chunks,
                     tops_per_group,
                     groups_per_chunk,
-                    calibration: mode == ZC_AB_UNCALIBRATED,
+                    calibration,
                     submitted: std::time::Instant::now(),
                 }),
                 Err(e) => {
@@ -29483,9 +29762,17 @@ kernel void zc_ab_finish(
     /// must hold the CPU's own per-chunk partials of every chunk; the GPU's
     /// `0..chunks` are byte-compared against them and the arm is admitted
     /// only on full equality (disabled for the process otherwise).
-    pub(crate) fn zc_ab_wait(job: ZcAbJob, cpu_partials: &[[F128; 64]], hi_size: usize) -> ZcAbResult {
+    /// On an admitted prove, `taken <= job.chunks` is the leading prefix kept
+    /// from the GPU (unchanged `job.chunks` when no steal happened).
+    pub(crate) fn zc_ab_wait(
+        job: ZcAbJob,
+        cpu_partials: &[[F128; 64]],
+        hi_size: usize,
+        taken: usize,
+    ) -> ZcAbResult {
         use std::sync::atomic::Ordering;
         let debug = super::gpu_zc_ab_debug();
+        let taken = if job.calibration { job.chunks } else { taken.min(job.chunks) };
         let gpu = match gpu() {
             Ok(g) => g,
             Err(_) => {
@@ -29544,7 +29831,7 @@ kernel void zc_ab_finish(
                 }
             };
             let parts = gpu.buffer_contents(state.part_buf).cast::<[F128; 64]>();
-            let out: Vec<[F128; 64]> = std::slice::from_raw_parts(parts, job.chunks).to_vec();
+            let out: Vec<[F128; 64]> = std::slice::from_raw_parts(parts, taken).to_vec();
             // This prove's launch validated (or created) the cached view of
             // `ab_inner`, which the cascade donates as the compact deltas:
             // hand it to the K pass arm of the same prove.
@@ -29556,12 +29843,12 @@ kernel void zc_ab_finish(
                 let fired = ZC_AB_FIRED.fetch_add(1, Ordering::Relaxed) + 1;
                 if debug {
                     eprintln!(
-                        "[zc-ab-gpu] fired: GPU prefix {}/{hi_size} chunks folded into the round-one AB \
-                         message (CPU drained {}), tb={} groups={} gpu={gpu_ms:.2}ms \
+                        "[zc-ab-gpu] fired: GPU prefix {taken}/{hi_size} chunks (offered {}, CPU drained {}), \
+                         tb={} groups={} gpu={gpu_ms:.2}ms \
                          (tables={tables_ms:.2} gather+finish={gather_ms:.2}) \
                          submit-to-drain={:.2}ms wait={wait_ms:.2}ms fired_proves={fired}",
                         job.chunks,
-                        hi_size - job.chunks,
+                        hi_size - taken,
                         job.tops_per_group,
                         job.chunks * job.groups_per_chunk,
                         job.submitted.elapsed().as_secs_f64() * 1e3,

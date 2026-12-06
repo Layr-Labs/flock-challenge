@@ -1,30 +1,29 @@
-//! `G66_2T_B16_SIBLING` (`4 + 6 + 6 + 4` L0 NTT pass fusion).
+//! `G66_2T_256_peel` (`4 + 6 + 6 + 4` L0 NTT pass fusion).
 //!
 //! Replaces the three middle radix-16 L0 NTT passes (`4..8`, `8..12`, `12..16`)
-//! at `log_d = 20` with two spill-free, 100%-byte-16 radix-64 passes:
-//! - Pass A (`l = 4, f = 6, s = 10`): zero-lane compacted (`968` TGs/block =
-//!   `512 * 121 / 64` exact) or dense fallback (`1024` TGs/block). Lands at
-//!   layer `10` = exact CPU `DEEP_LAYER = 10`.
-//! - Pass B (`l = 10, f = 6, s = 4`): `16` dense TGs/block with branchless
-//!   dead-lane load skip on odd `r` (stores `0` to dead slots as required by
-//!   `from_z_zero_store_from`). Lands at layer `16`, feeding `ntt_final_t3_leaf`
-//!   and Wave B `nostore` + lazy 4-layer L0 open unchanged.
+//! at `log_d = 20` with two 256-thread, 100%-byte-16 radix-64 passes:
+//! - Pass A (`l = 4, f = 6, s = 10`): zero-lane compacted (`484` TGs/block =
+//!   `512 * 121 / 128` exact) or dense fallback (`512` TGs/block, 2 rows/TG).
+//!   Lands at layer `10` = exact CPU `DEEP_LAYER = 10`.
+//! - Pass B (`l = 10, f = 6, s = 4`): `8` dense TGs/block (2 consecutive `r`
+//!   per TG) with branchless dead-lane load skip on odd `r` (stores `0` to dead
+//!   slots as required by `from_z_zero_store_from`). Lands at layer `16`,
+//!   feeding `ntt_final_t3_leaf` and Wave D `nostore` + lazy 4-layer L0 open.
 //!
 //! Kill switch: `FLOCK_NO_G66_B16=1` restores the incumbent `4+4+4` schedule.
 
 use std::ffi::OsStr;
 
-/// Exact-`1` kill switch for `G66_2T_B16_SIBLING` (`4+6+6+4` L0 NTT fusion).
+/// Exact-`1` kill switch for `G66_2T_256_peel` (`4+6+6+4` L0 NTT fusion).
 pub const ENV_NO_G66_B16: &str = "FLOCK_NO_G66_B16";
 
 /// Exact `TG/block` count for Pass A (`l=4, f=6, s=10`) under ranked 7-lane
-/// zero-tail compaction: `512 * 121 / 64 = 968` exact (0 wasted columns).
-pub(crate) const PASS_A_ZL_GROUPS_PER_BLOCK: u64 = 968;
+/// zero-tail compaction with 256 threads/TG (128 cols/TG): `512 * 121 / 128 = 484`.
+pub(crate) const PASS_A_ZL_GROUPS_PER_BLOCK: u64 = 484;
 
-/// Static threadgroup memory bytes required on M3 Max AGX G16
-/// (`tabB[1024] + twl[96] + pad[416] = 24,576 B` = 3 TGs/core = 12 SIMD/core).
+/// Static threadgroup memory bytes (`tabB[1024] + twl[96] = 17,920 B`, zero pad).
 #[cfg(test)]
-pub(crate) const EXPECTED_TGSM_BYTES: u64 = 24_576;
+pub(crate) const EXPECTED_TGSM_BYTES: u64 = 17_920;
 
 pub(crate) const MSL_SOURCE: &str = include_str!("g66_b16.metal");
 

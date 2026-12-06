@@ -1,22 +1,25 @@
-// G66_2T_B16_SIBLING: 4+6+6+4 L0 NTT pass fusion (Pass A l=4,f=6,s=10 and
-// Pass B l=10,f=6,s=4). 128 threads/TG (4 SIMD groups, 64 columns/TG, 2
+// G66_2T_256_peel: 4+6+6+4 L0 NTT pass fusion (Pass A l=4,f=6,s=10 and
+// Pass B l=10,f=6,s=4). 256 threads/TG (8 SIMD groups, 128 columns/TG, 2
 // threads/column: lo_half sl=0..15 holds rows 0..31, hi_half sl=16..31 holds
-// rows 32..63 in uint4 e[32]). 0 B tile SRAM, 100% byte-16 tables, 24,576 B TG
-// SRAM (tabB[1024] + twl[96] + pad[416] = 3 TGs/core = 12 SIMD groups/core on
-// AGX G16).
+// rows 32..63 in uint4 e[32]). 0 B tile SRAM, 100% byte-16 tables, 17,920 B TG
+// SRAM (tabB[1024] + twl[96], zero dead pad).
 //
-// Empirical Metal timestamp ablation (Apple Silicon):
-//   - j=0: 1 table in tabB[0..511] + simd_shuffle_xor(16) (0 B tile SRAM).
-//   - j=1..4: direct cooperative 128-thread tabB[1024] pair builds (already
-//     >=2 butterflies/table -> 100% gf_mul_byte16_x2 dual-chain ILP; beats
-//     j=3..4 SIBLING_D0 by -0.33..-0.46 ms on Pass A and -0.27..-0.30 ms on
-//     Pass B by avoiding per-thread mul_d0 ALU).
+// Empirical Metal timestamp ablation (Apple Silicon, k=5 ranked 738 MiB):
+//   - 256 thr/TG (128 cols/TG) vs 128 thr/TG (64 cols/TG, 24 KiB pad):
+//     halves table builds across the grid (484 vs 968 TGs/blk Pass A ZL; 8 vs
+//     16 TGs/blk Pass B), halves stores/thread per build (4 vs 8), doubles
+//     active threads/TG, frees 6,656 B SRAM under AGX G16 Dynamic Caching
+//     (-31.5%, 58.32 -> 39.96 ms).
+//   - gf_mul_byte16_x2_peel: peels wasted i=7 gf_shl16(0) and eliminates
+//     dynamic va[i>>1] vector indexing via direct .w/.z/.y/.x shifts
+//     (-5.3% extra -> -35.1% total, 58.32 -> 37.83 ms, -20.49 ms!).
+//   - j=0: 1 table in tabB[0..511] (2 stores/thr) + simd_shuffle_xor(16).
+//   - j=1..4: direct cooperative 256-thread tabB[1024] pair builds (4 stores/thr).
 //   - j=5: SIBLING_D0 (mul_d0_s10 on Pass A, mul_d0_s4 on Pass B) keeps 2
-//     butterflies/table (full gf_mul_byte16_x2 ILP) and halves builds/barriers
-//     (8 vs 16), beating direct j=5 byte-16/byte-8/nib-8 by -0.5..-1.8 ms.
-//   - Butterfly loops carry `unroll(disable)` so LLVM keeps `e[32]` compact
-//     (`uncap max_thr = 704`, zero I-cache bloat, -28 ms vs full macro unroll),
-//     while the 32-element global load/store loops remain unrolled for full MLP.
+//     butterflies/table (full dual-chain ILP) and halves barriers (8 vs 16).
+//   - Butterfly loops carry `unroll(disable)` so LLVM keeps code compact
+//     (zero I-cache bloat), while the 32-element global load/store loops stay
+//     unrolled for full MLP.
 
 #include <metal_stdlib>
 using namespace metal;
@@ -76,20 +79,43 @@ static inline uint4 gf_shl16(uint4 a) {
     return r;
 }
 
+// Peeled i=7 + direct .w/.z/.y/.x extraction (zero wasted first gf_shl16, zero dynamic va[i>>1]).
 static inline void gf_mul_byte16_x2(uint4 va, uint4 vb,
                                     threadgroup const uint4* tab,
                                     thread uint4& ra, thread uint4& rb)
 {
-    uint4 a = uint4(0u);
-    uint4 b = uint4(0u);
-    for (int i = 7; i >= 0; i--) {
-        a = gf_shl16(a);
-        b = gf_shl16(b);
-        uint ha = (va[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
-        uint hb = (vb[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
-        a ^= tab[ha & 255u] ^ tab[256u + (ha >> 8u)];
-        b ^= tab[hb & 255u] ^ tab[256u + (hb >> 8u)];
-    }
+    uint ha = va.w >> 16u, hb = vb.w >> 16u;
+    uint4 a = tab[ha & 255u] ^ tab[256u + (ha >> 8u)];
+    uint4 b = tab[hb & 255u] ^ tab[256u + (hb >> 8u)];
+
+    a = gf_shl16(a); b = gf_shl16(b);
+    a ^= tab[va.w & 255u] ^ tab[256u + ((va.w >> 8u) & 255u)];
+    b ^= tab[vb.w & 255u] ^ tab[256u + ((vb.w >> 8u) & 255u)];
+
+    a = gf_shl16(a); b = gf_shl16(b);
+    a ^= tab[(va.z >> 16u) & 255u] ^ tab[256u + (va.z >> 24u)];
+    b ^= tab[(vb.z >> 16u) & 255u] ^ tab[256u + (vb.z >> 24u)];
+
+    a = gf_shl16(a); b = gf_shl16(b);
+    a ^= tab[va.z & 255u] ^ tab[256u + ((va.z >> 8u) & 255u)];
+    b ^= tab[vb.z & 255u] ^ tab[256u + ((vb.z >> 8u) & 255u)];
+
+    a = gf_shl16(a); b = gf_shl16(b);
+    a ^= tab[(va.y >> 16u) & 255u] ^ tab[256u + (va.y >> 24u)];
+    b ^= tab[(vb.y >> 16u) & 255u] ^ tab[256u + (vb.y >> 24u)];
+
+    a = gf_shl16(a); b = gf_shl16(b);
+    a ^= tab[va.y & 255u] ^ tab[256u + ((va.y >> 8u) & 255u)];
+    b ^= tab[vb.y & 255u] ^ tab[256u + ((vb.y >> 8u) & 255u)];
+
+    a = gf_shl16(a); b = gf_shl16(b);
+    a ^= tab[(va.x >> 16u) & 255u] ^ tab[256u + (va.x >> 24u)];
+    b ^= tab[(vb.x >> 16u) & 255u] ^ tab[256u + (vb.x >> 24u)];
+
+    a = gf_shl16(a); b = gf_shl16(b);
+    a ^= tab[va.x & 255u] ^ tab[256u + ((va.x >> 8u) & 255u)];
+    b ^= tab[vb.x & 255u] ^ tab[256u + ((vb.x >> 8u) & 255u)];
+
     ra = a;
     rb = b;
 }
@@ -103,13 +129,14 @@ static inline uint4 shuf_xor16(uint4 v) {
     );
 }
 
-// 128-thread cooperative build of ONE 512-entry byte16 table (4 lane-linear
+// 256-thread cooperative build of ONE 512-entry byte16 table (2 lane-linear
 // stores/thread). Caller places the publishing barrier.
-static inline void gf_build_byte16_one_128(
-    threadgroup uint4* tab, uint4 e0, uint lid)
+static inline void gf_build_byte16_one_256(
+    threadgroup uint4* tab, uint4 tw, uint lid)
 {
-    const uint t = lid >> 6u;     // 0: b*tw, 1: b*(tw*x^8)
-    const uint u = lid & 63u;     // entry bits 0..5
+    const uint t = lid >> 7u;      // 0: b*tw, 1: b*(tw*x^8)
+    const uint u = lid & 127u;     // entry bits 0..6
+    const uint4 e0 = t ? gf_shl8(tw) : tw;
     const uint4 f0 = gf_shl4(e0);
     const uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
     const uint4 f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
@@ -120,25 +147,23 @@ static inline void gf_build_byte16_one_128(
     if (u & 8u)  { A ^= e3; }
     if (u & 16u) { A ^= f0; }
     if (u & 32u) { A ^= f1; }
-    const uint4 A2 = A ^ f2;
+    if (u & 64u) { A ^= f2; }
     threadgroup uint4* dst = &tab[(t << 8u) + u];
     dst[0u]   = A;
-    dst[64u]  = A2;
     dst[128u] = A ^ f3;
-    dst[192u] = A2 ^ f3;
 }
 
-// 128-thread cooperative build of TWO 512-entry byte16 tables in parallel:
-// threads 0..63 build twl[k_lo] into tabB[0..511], threads 64..127 build
-// twl[k_hi] into tabB[512..1023], each SIMD group doing 32-lane linear stores.
-static inline void gf_build_byte16_pair_128(
+// 256-thread cooperative build of TWO 512-entry byte16 tables in parallel:
+// threads 0..127 build twl[k_lo] into tabB[0..511], threads 128..255 build
+// twl[k_hi] into tabB[512..1023] (4 lane-linear stores/thread -> 2x faster).
+static inline void gf_build_byte16_pair_256(
     threadgroup uint4* tabB, threadgroup const uint4* twl,
     uint k_lo, uint k_hi, uint lid)
 {
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint hidx = lid >> 6u;         // 0: tabB[0..511], 1: tabB[512..1023]
-    const uint t    = (lid >> 5u) & 1u;  // 0: b*tw, 1: b*(tw*x^8)
-    const uint u    = lid & 31u;         // entry bits 0..4
+    const uint hidx = lid >> 7u;         // 0: tabB[0..511], 1: tabB[512..1023]
+    const uint t    = (lid >> 6u) & 1u;  // 0: b*tw, 1: b*(tw*x^8)
+    const uint u    = lid & 63u;         // entry bits 0..5
     const uint k    = hidx ? k_hi : k_lo;
     const uint4 e0  = twl[t * 48u + k];
     const uint4 f0  = gf_shl4(e0);
@@ -150,16 +175,13 @@ static inline void gf_build_byte16_pair_128(
     if (u & 4u)  { A ^= e2; }
     if (u & 8u)  { A ^= e3; }
     if (u & 16u) { A ^= f0; }
-    const uint4 A1 = A ^ f1, A2 = A ^ f2, A3 = A1 ^ f2;
+    if (u & 32u) { A ^= f1; }
+    const uint4 A2 = A ^ f2;
     threadgroup uint4* dst = &tabB[(hidx << 9u) + (t << 8u) + u];
     dst[0u]   = A;
-    dst[32u]  = A1;
     dst[64u]  = A2;
-    dst[96u]  = A3;
     dst[128u] = A ^ f3;
-    dst[160u] = A1 ^ f3;
     dst[192u] = A2 ^ f3;
-    dst[224u] = A3 ^ f3;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
@@ -210,11 +232,11 @@ static inline uint4 mul_d0_s10(uint4 v) {
 }
 
 // ---------------------------------------------------------------------------
-// Shared 6-layer radix-64 compute body:
-//   - j=0: simd_shuffle_xor(16) + 1 byte-16 table
-//   - j=1..4: direct cooperative tabB[1024] pair builds (0 mul_d0)
+// Shared 256-thread 6-layer radix-64 compute body:
+//   - j=0: simd_shuffle_xor(16) + 1 byte-16 table (2 stores/thr)
+//   - j=1..4: direct cooperative tabB[1024] pair builds (4 stores/thr)
 //   - j=5: SIBLING_D0 pair builds (46 twiddles in twl[96], stride 48)
-//   - 100% gf_mul_byte16_x2 dual-chain ILP on every layer, uncap max_thr = 704
+//   - 100% peeled gf_mul_byte16_x2 dual-chain ILP on every layer
 // ---------------------------------------------------------------------------
 
 #define G6_NU _Pragma("clang loop unroll(disable)")
@@ -238,8 +260,7 @@ static inline uint4 mul_d0_s10(uint4 v) {
 #define G6_COMPUTE_BODY(L_BASE, D0_J5) \
     { \
         const uint4 tw0_ = twiddles[((1u << (L_BASE)) - 1u) + B]; \
-        const uint4 e0_ = (lid >= 64u) ? gf_shl8(tw0_) : tw0_; \
-        gf_build_byte16_one_128(&tabB[0u], e0_, lid); \
+        gf_build_byte16_one_256(&tabB[0u], tw0_, lid); \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
     /* j=0: 1 table in tabB[0..511], simd_shuffle_xor(16) across lo/hi halves */ \
@@ -260,7 +281,7 @@ static inline uint4 mul_d0_s10(uint4 v) {
         e[17u + k] = hi_half ? vb : zb; \
     } \
     /* j=1: 1 direct pair of tables (c_lo=0, c_hi=1) */ \
-    gf_build_byte16_pair_128(tabB, twl, 1u, 2u, lid); \
+    gf_build_byte16_pair_256(tabB, twl, 1u, 2u, lid); \
     G6_NU for (uint k = 0u; k < 16u; k += 2u) { \
         uint4 pa, pb; \
         gf_mul_byte16_x2(e[16u + k], e[17u + k], my_tab, pa, pb); \
@@ -269,7 +290,7 @@ static inline uint4 mul_d0_s10(uint4 v) {
     } \
     /* j=2: 2 direct pairs of tables (c_lo={0,1}, c_hi={2,3}) */ \
     G6_NU for (uint cl = 0u; cl < 2u; cl++) { \
-        gf_build_byte16_pair_128(tabB, twl, 3u + cl, 5u + cl, lid); \
+        gf_build_byte16_pair_256(tabB, twl, 3u + cl, 5u + cl, lid); \
         const uint base = cl << 4u; \
         G6_NU for (uint k = 0u; k < 8u; k += 2u) { \
             uint4 pa, pb; \
@@ -280,7 +301,7 @@ static inline uint4 mul_d0_s10(uint4 v) {
     } \
     /* j=3: 4 direct pairs of tables (c_lo={0..3}, c_hi={4..7}) */ \
     G6_NU for (uint cl = 0u; cl < 4u; cl++) { \
-        gf_build_byte16_pair_128(tabB, twl, 7u + cl, 11u + cl, lid); \
+        gf_build_byte16_pair_256(tabB, twl, 7u + cl, 11u + cl, lid); \
         const uint base = cl << 3u; \
         G6_NU for (uint k = 0u; k < 4u; k += 2u) { \
             uint4 pa, pb; \
@@ -291,16 +312,16 @@ static inline uint4 mul_d0_s10(uint4 v) {
     } \
     /* j=4: 8 direct pairs of tables (c_lo={0..7}, c_hi={8..15}) */ \
     G6_NU for (uint cl = 0u; cl < 8u; cl++) { \
-        gf_build_byte16_pair_128(tabB, twl, 15u + cl, 23u + cl, lid); \
+        gf_build_byte16_pair_256(tabB, twl, 15u + cl, 23u + cl, lid); \
         const uint base = cl << 2u; \
         uint4 pa, pb; \
         gf_mul_byte16_x2(e[base + 2u], e[base + 3u], my_tab, pa, pb); \
         e[base]      ^= pa; e[base + 2u] ^= e[base]; \
         e[base + 1u] ^= pb; e[base + 3u] ^= e[base + 1u]; \
     } \
-    /* j=5: 8 sibling pairs (2 butterflies/table -> full gf_mul_byte16_x2 ILP!) */ \
+    /* j=5: 8 sibling pairs (2 butterflies/table -> full dual-chain ILP!) */ \
     G6_NU for (uint p = 0u; p < 8u; p++) { \
-        gf_build_byte16_pair_128(tabB, twl, 31u + p, 39u + p, lid); \
+        gf_build_byte16_pair_256(tabB, twl, 31u + p, 39u + p, lid); \
         const uint base = p << 2u; \
         uint4 pa, pb; \
         const uint4 evb = e[base + 3u]; \
@@ -308,11 +329,6 @@ static inline uint4 mul_d0_s10(uint4 v) {
         pb ^= D0_J5(evb); \
         e[base]      ^= pa; e[base + 1u] ^= e[base]; \
         e[base + 2u] ^= pb; e[base + 3u] ^= e[base + 2u]; \
-    } \
-    if (P.log_d == 77u) { \
-        pad[lid] = e[0]; \
-        threadgroup_barrier(mem_flags::mem_threadgroup); \
-        e[0] ^= pad[lid + 1u]; \
     }
 
 #define ZL_COL(C, POS, LN) { \
@@ -324,9 +340,9 @@ static inline uint4 mul_d0_s10(uint4 v) {
 }
 
 // ---------------------------------------------------------------------------
-// Pass A (l=4, f=6, s=10) — zero-lane compacted (968 TGs/block, exact).
+// Pass A (l=4, f=6, s=10) — zero-lane compacted (484 TGs/block, 128 cols/TG).
 // ---------------------------------------------------------------------------
-[[max_total_threads_per_threadgroup(128)]]
+[[max_total_threads_per_threadgroup(256)]]
 kernel void ntt_g6_2t_b16_p1_zl(device uint4* data           [[buffer(0)]],
                                 device const uint4* twiddles [[buffer(1)]],
                                 constant NttParams& P        [[buffer(2)]],
@@ -334,17 +350,16 @@ kernel void ntt_g6_2t_b16_p1_zl(device uint4* data           [[buffer(0)]],
                                 uint lid  [[thread_index_in_threadgroup]])
 {
     threadgroup uint4 tabB[1024u];  // 16,384 B
-    threadgroup uint4 twl[96u];     //  1,536 B
-    threadgroup uint4 pad[416u];    //  6,656 B -> 24,576 B exact
+    threadgroup uint4 twl[96u];     //  1,536 B -> 17,920 B exact
 
     const uint sg = lid >> 5u;
     const uint sl = lid & 31u;
     const bool hi_half = sl >= 16u;
-    const uint col_in_tg = (sg << 4u) | (sl & 15u);
+    const uint col_in_tg = (sg << 4u) | (sl & 15u); // 0..127
     threadgroup const uint4* my_tab = hi_half ? &tabB[512u] : &tabB[0u];
 
-    const uint B = tgid / 968u;
-    const uint g = tgid - B * 968u;
+    const uint B = tgid / 484u;
+    const uint g = tgid - B * 484u;
     const uint pblk = B << 16u;
 
     G6_PREFETCH_TWL(4u)
@@ -352,7 +367,7 @@ kernel void ntt_g6_2t_b16_p1_zl(device uint4* data           [[buffer(0)]],
     uint4 e[32];
     {
         uint pos, ln;
-        ZL_COL((g << 6u) + col_in_tg, pos, ln)
+        ZL_COL((g << 7u) + col_in_tg, pos, ln)
         const uint base_idx = ((pos + (hi_half ? (32u << 10u) : 0u)) << 6u) + ln;
         for (uint i = 0u; i < 32u; i++) {
             e[i] = data[base_idx + (i << 16u)];
@@ -363,7 +378,7 @@ kernel void ntt_g6_2t_b16_p1_zl(device uint4* data           [[buffer(0)]],
 
     {
         uint pos, ln;
-        ZL_COL((g << 6u) + col_in_tg, pos, ln)
+        ZL_COL((g << 7u) + col_in_tg, pos, ln)
         const uint base_idx = ((pos + (hi_half ? (32u << 10u) : 0u)) << 6u) + ln;
         for (uint i = 0u; i < 32u; i++) {
             data[base_idx + (i << 16u)] = e[i];
@@ -372,9 +387,9 @@ kernel void ntt_g6_2t_b16_p1_zl(device uint4* data           [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------------
-// Pass A (l=4, f=6, s=10) — dense fallback (1024 TGs/block, zt == 0).
+// Pass A (l=4, f=6, s=10) — dense fallback (512 TGs/block, 2 r/TG, zt == 0).
 // ---------------------------------------------------------------------------
-[[max_total_threads_per_threadgroup(128)]]
+[[max_total_threads_per_threadgroup(256)]]
 kernel void ntt_g6_2t_b16_p1_dense(device uint4* data           [[buffer(0)]],
                                    device const uint4* twiddles [[buffer(1)]],
                                    constant NttParams& P        [[buffer(2)]],
@@ -382,17 +397,17 @@ kernel void ntt_g6_2t_b16_p1_dense(device uint4* data           [[buffer(0)]],
                                    uint lid  [[thread_index_in_threadgroup]])
 {
     threadgroup uint4 tabB[1024u];  // 16,384 B
-    threadgroup uint4 twl[96u];     //  1,536 B
-    threadgroup uint4 pad[416u];    //  6,656 B -> 24,576 B exact
+    threadgroup uint4 twl[96u];     //  1,536 B -> 17,920 B exact
 
-    const uint sg = lid >> 5u;
+    const uint sg = lid >> 5u;      // 0..7 (0..3 -> r0, 4..7 -> r0+1)
     const uint sl = lid & 31u;
     const bool hi_half = sl >= 16u;
-    const uint ln = (sg << 4u) | (sl & 15u);
+    const uint r_off = sg >> 2u;    // 0 or 1
+    const uint ln = ((sg & 3u) << 4u) | (sl & 15u);
     threadgroup const uint4* my_tab = hi_half ? &tabB[512u] : &tabB[0u];
 
-    const uint B = tgid >> 10u;
-    const uint r = tgid & 1023u;
+    const uint B = tgid >> 9u;
+    const uint r = ((tgid & 511u) << 1u) + r_off;
     const uint pos = (B << 16u) + r;
 
     G6_PREFETCH_TWL(4u)
@@ -411,11 +426,11 @@ kernel void ntt_g6_2t_b16_p1_dense(device uint4* data           [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------------
-// Pass B (l=10, f=6, s=4) — dense (16 TGs/block), branchless dead-lane load
-// skip on odd r, unconditional store (stores 0 to dead lanes as required by
-// from_z_zero_store_from).
+// Pass B (l=10, f=6, s=4) — dense (8 TGs/block, 2 consecutive r per TG),
+// branchless dead-lane load skip on odd r (r_off == 1), unconditional store
+// (stores 0 to dead lanes as required by from_z_zero_store_from).
 // ---------------------------------------------------------------------------
-[[max_total_threads_per_threadgroup(128)]]
+[[max_total_threads_per_threadgroup(256)]]
 kernel void ntt_g6_2t_b16_p2(device uint4* data           [[buffer(0)]],
                              device const uint4* twiddles [[buffer(1)]],
                              constant NttParamsZt& P      [[buffer(2)]],
@@ -423,23 +438,23 @@ kernel void ntt_g6_2t_b16_p2(device uint4* data           [[buffer(0)]],
                              uint lid  [[thread_index_in_threadgroup]])
 {
     threadgroup uint4 tabB[1024u];  // 16,384 B
-    threadgroup uint4 twl[96u];     //  1,536 B
-    threadgroup uint4 pad[416u];    //  6,656 B -> 24,576 B exact
+    threadgroup uint4 twl[96u];     //  1,536 B -> 17,920 B exact
 
-    const uint sg = lid >> 5u;
+    const uint sg = lid >> 5u;      // 0..7 (0..3 -> even r, 4..7 -> odd r)
     const uint sl = lid & 31u;
     const bool hi_half = sl >= 16u;
-    const uint ln = (sg << 4u) | (sl & 15u);
+    const uint r_off = sg >> 2u;    // 0 (even r) or 1 (odd r)
+    const uint ln = ((sg & 3u) << 4u) | (sl & 15u);
     threadgroup const uint4* my_tab = hi_half ? &tabB[512u] : &tabB[0u];
 
-    const uint B = tgid >> 4u;
-    const uint r = tgid & 15u;
+    const uint B = tgid >> 3u;
+    const uint r = ((tgid & 7u) << 1u) + r_off;
     const uint pos = (B << 10u) + r;
 
     G6_PREFETCH_TWL(10u)
 
     uint4 e[32];
-    const bool dead = ((r & 1u) != 0u) && (ln >= 64u - P.zt);
+    const bool dead = (r_off != 0u) && (ln >= 64u - P.zt);
     const uint ld_ln = dead ? (63u - P.zt) : ln;
     const uint row_off = (pos + (hi_half ? (32u << 4u) : 0u)) << 6u;
     const uint base_ld = row_off + ld_ln;
