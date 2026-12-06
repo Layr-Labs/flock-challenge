@@ -3472,6 +3472,7 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
     // nested joins (`flock_core::in_pool`). Same work, same transcript order.
     let (zc_proof, zc_claim, s_hat_v_c) = flock_core::in_pool(|| {
         flock_core::tmark::mark("zc body start");
+        flock_core::tmark::diag::zs();
         // Zero-cost &[u8] views of the F128 buffers; c aliases z (C = I).
         let a_packed: &[u8] = unsafe {
             std::slice::from_raw_parts(
@@ -3524,6 +3525,7 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
 
     flock_core::gpu_commit::lc_gpu_wake_arm(false);
     flock_core::tmark::mark("zc end");
+    flock_core::tmark::diag::zce();
     let cpu_lc0 = phase_timing.then(process_cpu_ms);
     let t_lc = std::time::Instant::now();
     let x_ab = r1cs.x_ab_from_mlv(zc_claim.z, &zc_claim.mlv_challenges);

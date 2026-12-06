@@ -857,6 +857,7 @@ fn prove_packed_padded_inner<C: Challenger>(
         );
     }
 
+    crate::tmark::diag::r1();
     // ---- 4. Observe round-1 message, sample z (URM fold point) ----
     challenger.observe_f128_slice(&round1_ab);
     challenger.observe_f128_slice(&round1_c);
@@ -950,6 +951,7 @@ fn prove_packed_padded_inner<C: Challenger>(
     let cpu_tail = zc_timing.then(crate::pcs::commit::commit_cpu_ms);
     let t_tail = std::time::Instant::now();
     let mut multilinear_msgs = Vec::with_capacity(n_mlv);
+    crate::tmark::diag::r2();
     multilinear_msgs.push((msg_1, msg_inf));
     challenger.observe_f128(msg_1);
     challenger.observe_f128(msg_inf);
@@ -1104,6 +1106,7 @@ fn prove_packed_padded_inner<C: Challenger>(
                     t_k.elapsed().as_secs_f64() * 1e3
                 );
             }
+            crate::tmark::diag::k();
             compact_mlv.recycle_after_k();
             multilinear_msgs.push((m4_1, m4_inf));
             challenger.observe_f128(m4_1);
@@ -1160,6 +1163,7 @@ fn prove_packed_padded_inner<C: Challenger>(
                 }
                 crate::scratch::give_f128(a_out);
                 crate::scratch::give_f128(b_out);
+                crate::tmark::diag::t56();
                 multilinear_msgs.push((m6_1, m6_inf));
                 challenger.observe_f128(m6_1);
                 challenger.observe_f128(m6_inf);
@@ -1330,6 +1334,7 @@ fn prove_packed_padded_inner<C: Challenger>(
                 }
                 crate::scratch::give_f128(a_out);
                 crate::scratch::give_f128(b_out);
+                crate::tmark::diag::t56();
                 multilinear_msgs.push((m6_1, m6_inf));
                 challenger.observe_f128(m6_1);
                 challenger.observe_f128(m6_inf);
@@ -1511,6 +1516,7 @@ fn prove_packed_padded_inner<C: Challenger>(
                 }
                 crate::scratch::give_f128(a_out);
                 crate::scratch::give_f128(b_out);
+                crate::tmark::diag::t56();
                 multilinear_msgs.push((m6_1, m6_inf));
                 challenger.observe_f128(m6_1);
                 challenger.observe_f128(m6_inf);
