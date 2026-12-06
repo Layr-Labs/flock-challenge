@@ -974,7 +974,7 @@ pub const ENV_NO_ZC_R2_CS_SHARE: &str = "FLOCK_NO_ZC_R2_CS_SHARE";
 /// faster in a timed prove than the record's), the GPU arm at the ceiling
 /// would end `(880 - 757) * 1.705` CPU chunks late, about 1.4 ms on the
 /// ranked machine; the gain at the ceiling is 123 CPU chunks, about 0.8 ms.
-pub(crate) const ZC_R2_CS_SHARE_CEIL_PCT: usize = 41;
+pub(crate) const ZC_R2_CS_SHARE_CEIL_PCT: usize = 39;
 
 /// Measured prices below this are taken as bad samples: a wall this small
 /// means the oracle dispatch did not run or its timestamps are broken.
@@ -1326,7 +1326,7 @@ pub const ENV_ZC_T56_GPU_CHUNKS: &str = "FLOCK_ZC_T56_GPU_CHUNKS";
 
 /// The 5+6 arm's default share, in 5+6 chunks (of 512), when
 /// `FLOCK_ZC_T56_GPU_CHUNKS` is unset.
-pub const ZC_T56_GPU_DEFAULT_CHUNKS: usize = 192;
+pub const ZC_T56_GPU_DEFAULT_CHUNKS: usize = 176;
 
 /// Kill switch for the 5+6 arm's late-GPU steal (`FLOCK_NO_ZC_T56_LOOP=1`:
 /// the record's join, where the CPU queue, having folded the chunks after the
