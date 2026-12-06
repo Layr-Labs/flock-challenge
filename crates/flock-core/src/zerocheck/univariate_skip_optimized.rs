@@ -4763,9 +4763,14 @@ where
             let cpu_chunks = hi_size - cpu_base;
             // C fold tune fix: this prove's CPU queue length against an
             // admitted prove's (the warm-up probe drains every chunk).
+            // Cap the assumed GPU prefix at 40 when forming `ab_frac` so
+            // raising `ZC_AB_GPU_DEFAULT_CHUNKS` does not artificially depress
+            // `head_in` (which omits `commit-tail-fill` overlap) and demote
+            // `gpu-zc` from 64/64 into a +1.6..2.3 ms CPU suffix on the first
+            // timed prove.
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             crate::gpu_commit::zc_fold_tune_note_ab_chunks(
-                hi_size - gpu_prefix.as_ref().map_or(0, AbGpuPrefix::gpu_chunks),
+                hi_size - gpu_prefix.as_ref().map_or(0, AbGpuPrefix::gpu_chunks).min(40),
                 cpu_chunks,
             );
             // Tail split (`FLOCK_NO_ZC_AB_TAIL_SPLIT=1` kills): the last

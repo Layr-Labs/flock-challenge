@@ -1156,8 +1156,12 @@ pub const ENV_NO_GPU_ZC_AB_COMPLETION: &str = "FLOCK_NO_GPU_ZC_AB_COMPLETION";
 /// Fixed GPU chunk share of the round-one AB completion arm (exactness build):
 /// `FLOCK_ZC_AB_GPU_CHUNKS=<n>`, `0` = arm off, clamped to the chunk count.
 /// Unset = [`ZC_AB_GPU_DEFAULT_CHUNKS`]. A non-integer value fails loudly.
+/// 56/128 chunks dispatches 14 * 20 = 280 TGs (7.00 exact waves on 40-core
+/// Apple Silicon GPUs, 1120 <= ZC_AB_MAX_GROUPS = 1280, zero extra buffers),
+/// reclaiming the round-one GPU headroom freed by `ZF_CONST32` while cutting
+/// the CPU AB-completion queue from 88 -> 72 chunks (-18.2%).
 pub const ENV_ZC_AB_GPU_CHUNKS: &str = "FLOCK_ZC_AB_GPU_CHUNKS";
-const ZC_AB_GPU_DEFAULT_CHUNKS: usize = 40;
+const ZC_AB_GPU_DEFAULT_CHUNKS: usize = 56;
 
 /// Requested GPU chunk share of the round-one AB completion arm; `0` = off
 /// (kill switch, share 0, or GPU commit disabled).
