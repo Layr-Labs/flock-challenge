@@ -184,45 +184,54 @@ pub unsafe fn ghash_mul_binius(a: F128, b: F128) -> F128 {
     }
 }
 
-/// Square with two independent limb products and the same recursive
-/// two-stage reduction as `ghash_mul_binius`. The cross terms cancel over
-/// GF(2), so there is no middle product or cross-term reconstruction.
-///
+/// For limbs L and H, the reduced square is L² + r H², with
+/// r = (1 + x)² + x (1 + x³)². Square the even and odd coefficient
+/// streams separately; their three overflowing input bits determine
+/// the entire residual correction.
 /// # Safety
 /// Requires the `aes` target feature (PMULL).
 #[inline]
 #[target_feature(enable = "aes")]
 pub unsafe fn ghash_square_binius(a: F128) -> F128 {
-    unsafe {
-        let c87 = vdupq_n_u64(0x87);
-        let t0 = pmull(a.lo, a.lo);
-        let t2 = pmull(a.hi, a.hi);
-        let s2 = vextq_u64::<1>(t0, t2);
-        let t1: uint64x2_t;
-        core::arch::asm!(
-            "pmull2 {o:v}.1q, {m:v}.2d, {c:v}.2d",
-            "eor {o:v}.16b, {o:v}.16b, {s:v}.16b",
-            m = in(vreg) t2,
-            c = in(vreg) c87,
-            s = in(vreg) s2,
-            o = out(vreg) t1,
-            options(pure, nomem, nostack, preserves_flags),
-        );
-        let s1 = vzip1q_u64(t0, t1);
-        let result: uint64x2_t;
-        core::arch::asm!(
-            "pmull2 {o:v}.1q, {m:v}.2d, {c:v}.2d",
-            "eor {o:v}.16b, {o:v}.16b, {s:v}.16b",
-            m = in(vreg) t1,
-            c = in(vreg) c87,
-            s = in(vreg) s1,
-            o = out(vreg) result,
-            options(pure, nomem, nostack, preserves_flags),
-        );
-        F128 {
-            lo: vgetq_lane_u64::<0>(result),
-            hi: vgetq_lane_u64::<1>(result),
+    // The three input monomials contribute x, x^3 and (x^5 + 1)
+    // above degree 127 after the first fold. Multiply these by r.
+    const CORRECTIONS: [u8; 16] = {
+        let mut bytes = [0; 16];
+        let mut i = 0;
+        while i < 8 {
+            let mut reduced = 0u16;
+            if i & 1 != 0 {
+                reduced ^= 0x87 << 1;
+            }
+            if i & 2 != 0 {
+                reduced ^= 0x87 << 3;
+            }
+            if i & 4 != 0 {
+                reduced ^= (0x87 << 5) ^ 0x87;
+            }
+            bytes[i] = reduced as u8;
+            bytes[8 + i] = (reduced >> 8) as u8;
+            i += 1;
         }
+        bytes
+    };
+    unsafe {
+        let table = vld1q_u8(CORRECTIONS.as_ptr());
+        let lanes: uint64x2_t = transmute(a);
+        let high = vget_high_u64(lanes);
+        let high_bytes = vreinterpret_u8_u64(high);
+        let offset = vshr_n_u8::<5>(vdup_lane_u8::<7>(high_bytes));
+        // Indices >= 16 return zero. Only the low two bytes contribute.
+        let indices = vorr_u8(offset, vld1_u8([0, 8, 16, 16, 16, 16, 16, 16].as_ptr()));
+        let correction = vreinterpretq_u64_u8(vcombine_u8(vqtbl1_u8(table, indices), vdup_n_u8(0)));
+        let even = veor_u64(veor_u64(vget_low_u64(lanes), high), vshl_n_u64::<1>(high));
+        let odd = veor_u64(high, vshl_n_u64::<3>(high));
+        let even = vget_lane_u64::<0>(even);
+        let odd = vget_lane_u64::<0>(odd);
+        // No carry crosses a limb boundary: both bits 63 and 127 of a
+        // polynomial square are zero before this shift.
+        let result = xor3_u64(pmull(even, even), vshlq_n_u64::<1>(pmull(odd, odd)), correction);
+        F128::new(vgetq_lane_u64::<0>(result), vgetq_lane_u64::<1>(result))
     }
 }
 
