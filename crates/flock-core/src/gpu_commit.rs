@@ -24764,6 +24764,98 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
     parents[id * 2u + 0u] = uint4(cv[0], cv[1], cv[2], cv[3]);
     parents[id * 2u + 1u] = uint4(cv[4], cv[5], cv[6], cv[7]);
 }
+
+[[max_total_threads_per_threadgroup(64)]]
+kernel void leaf128_parent3(
+    device const uint4* codeword [[buffer(0)]],
+    device uint4* leaves         [[buffer(1)]],
+    device uint4* parents1       [[buffer(2)]],
+    device uint4* parents2       [[buffer(3)]],
+    device uint4* parents3       [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lid  [[thread_index_in_threadgroup]])
+{
+    threadgroup uint4 s0[128u];
+    threadgroup uint4 s1[64u];
+    threadgroup uint4 s2[32u];
+
+    const uint id = tgid * 64u + lid;
+    device const uint4* leaf = codeword + id * 8u;
+    uint cv[8];
+    for (uint i = 0u; i < 8u; i++) cv[i] = B3_IV[i];
+    uint block[16];
+    for (uint q = 0u; q < 4u; q++) {
+        const uint4 w = leaf[q];
+        block[q * 4u + 0u] = w.x; block[q * 4u + 1u] = w.y;
+        block[q * 4u + 2u] = w.z; block[q * 4u + 3u] = w.w;
+    }
+    b3_compress(cv, block, 64u, B3_CHUNK_START);
+    for (uint q = 0u; q < 4u; q++) {
+        const uint4 w = leaf[4u + q];
+        block[q * 4u + 0u] = w.x; block[q * 4u + 1u] = w.y;
+        block[q * 4u + 2u] = w.z; block[q * 4u + 3u] = w.w;
+    }
+    b3_compress(cv, block, 64u, B3_CHUNK_END);
+    uint4 lo = uint4(cv[0], cv[1], cv[2], cv[3]);
+    uint4 hi = uint4(cv[4], cv[5], cv[6], cv[7]);
+    leaves[id * 2u + 0u] = lo;
+    leaves[id * 2u + 1u] = hi;
+    s0[lid * 2u + 0u] = lo;
+    s0[lid * 2u + 1u] = hi;
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid < 32u) {
+        const uint4 w0 = s0[lid * 4u + 0u], w1 = s0[lid * 4u + 1u];
+        const uint4 w2 = s0[lid * 4u + 2u], w3 = s0[lid * 4u + 3u];
+        block[0] = w0.x; block[1] = w0.y; block[2] = w0.z; block[3] = w0.w;
+        block[4] = w1.x; block[5] = w1.y; block[6] = w1.z; block[7] = w1.w;
+        block[8] = w2.x; block[9] = w2.y; block[10] = w2.z; block[11] = w2.w;
+        block[12] = w3.x; block[13] = w3.y; block[14] = w3.z; block[15] = w3.w;
+        for (uint i = 0u; i < 8u; i++) cv[i] = B3_IV[i];
+        b3_compress(cv, block, 64u, B3_PARENT);
+        lo = uint4(cv[0], cv[1], cv[2], cv[3]);
+        hi = uint4(cv[4], cv[5], cv[6], cv[7]);
+        const uint p1 = tgid * 32u + lid;
+        parents1[p1 * 2u + 0u] = lo;
+        parents1[p1 * 2u + 1u] = hi;
+        s1[lid * 2u + 0u] = lo;
+        s1[lid * 2u + 1u] = hi;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid < 16u) {
+        const uint4 w0 = s1[lid * 4u + 0u], w1 = s1[lid * 4u + 1u];
+        const uint4 w2 = s1[lid * 4u + 2u], w3 = s1[lid * 4u + 3u];
+        block[0] = w0.x; block[1] = w0.y; block[2] = w0.z; block[3] = w0.w;
+        block[4] = w1.x; block[5] = w1.y; block[6] = w1.z; block[7] = w1.w;
+        block[8] = w2.x; block[9] = w2.y; block[10] = w2.z; block[11] = w2.w;
+        block[12] = w3.x; block[13] = w3.y; block[14] = w3.z; block[15] = w3.w;
+        for (uint i = 0u; i < 8u; i++) cv[i] = B3_IV[i];
+        b3_compress(cv, block, 64u, B3_PARENT);
+        lo = uint4(cv[0], cv[1], cv[2], cv[3]);
+        hi = uint4(cv[4], cv[5], cv[6], cv[7]);
+        const uint p2 = tgid * 16u + lid;
+        parents2[p2 * 2u + 0u] = lo;
+        parents2[p2 * 2u + 1u] = hi;
+        s2[lid * 2u + 0u] = lo;
+        s2[lid * 2u + 1u] = hi;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid < 8u) {
+        const uint4 w0 = s2[lid * 4u + 0u], w1 = s2[lid * 4u + 1u];
+        const uint4 w2 = s2[lid * 4u + 2u], w3 = s2[lid * 4u + 3u];
+        block[0] = w0.x; block[1] = w0.y; block[2] = w0.z; block[3] = w0.w;
+        block[4] = w1.x; block[5] = w1.y; block[6] = w1.z; block[7] = w1.w;
+        block[8] = w2.x; block[9] = w2.y; block[10] = w2.z; block[11] = w2.w;
+        block[12] = w3.x; block[13] = w3.y; block[14] = w3.z; block[15] = w3.w;
+        for (uint i = 0u; i < 8u; i++) cv[i] = B3_IV[i];
+        b3_compress(cv, block, 64u, B3_PARENT);
+        const uint p3 = tgid * 8u + lid;
+        parents3[p3 * 2u + 0u] = uint4(cv[0], cv[1], cv[2], cv[3]);
+        parents3[p3 * 2u + 1u] = uint4(cv[4], cv[5], cv[6], cv[7]);
+    }
+}
 "#;
 
     /// The exact recursive shapes worth offloading. L1 (2^18 leaves) wins
@@ -24775,6 +24867,7 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
     /// Process-lifetime Metal state for the recursive Merkle offload.
     struct RecMerkle {
         pso_leaf128: Id,
+        pso_leaf128_p3: Id,
         pso_parent: Id,
         /// Persistent flat-tree output buffers, one per supported shape
         /// (`2 * n - 1` nodes each); allocated once, untimed.
@@ -24806,13 +24899,22 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
         })
     }
 
+    fn l1_leaf_parent3_enabled() -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var_os("FLOCK_NO_L1_LEAF_PARENT3").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+        });
+        *ON
+    }
+
     fn rec_merkle_init(gpu: &'static Gpu) -> Result<RecMerkle, String> {
         unsafe {
             let pool = gpu.pool_push();
             let built = (|| -> Result<RecMerkle, String> {
                 let (library, owns) = merkle_shared_library(&gpu.api, gpu.device).map_or_else(|| compile_library(&gpu.api, gpu.device, REC_MERKLE_MSL_SOURCE, "supplemental").map(|l| (l, true)), |l| Ok((l, false)))?;
                 let pso_leaf128 = build_pso(&gpu.api, gpu.device, library, "leaf_hash128").inspect_err(|_| if owns { gpu.release(library); })?;
-                let pso_parent = build_pso(&gpu.api, gpu.device, library, "rec_parent_hash").inspect_err(|_| { gpu.release(pso_leaf128); if owns { gpu.release(library); } })?;
+                let pso_leaf128_p3 = build_pso(&gpu.api, gpu.device, library, "leaf128_parent3").unwrap_or(NIL);
+                let pso_parent = build_pso(&gpu.api, gpu.device, library, "rec_parent_hash").inspect_err(|_| { gpu.release(pso_leaf128); gpu.release(pso_leaf128_p3); if owns { gpu.release(library); } })?;
                 if owns { gpu.release(library); }
                 let mut tree_bufs = [(0usize, NIL); REC_MERKLE_SHAPES.len()];
                 for (slot, &n) in tree_bufs.iter_mut().zip(REC_MERKLE_SHAPES.iter()) {
@@ -24820,6 +24922,7 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
                         Ok(buf) => *slot = (n, buf),
                         Err(e) => {
                             gpu.release(pso_leaf128);
+                            gpu.release(pso_leaf128_p3);
                             gpu.release(pso_parent);
                             for &(_, b) in tree_bufs.iter() {
                                 if !b.is_null() {
@@ -24832,6 +24935,7 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
                 }
                 let mut state = RecMerkle {
                     pso_leaf128,
+                    pso_leaf128_p3,
                     pso_parent,
                     tree_bufs,
                     wraps: Vec::new(),
@@ -24983,20 +25087,42 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
             let run = (|| -> Result<(), String> {
                 let cb = gpu.command_buffer()?;
                 let enc = gpu.compute_encoder(cb)?;
-                gpu.set_pipeline(enc, state.pso_leaf128);
-                gpu.set_buffer(enc, data_buf, 0, 0);
-                gpu.set_buffer(enc, tree_buf, 0, 1);
-                let tpg = 256u64.min(num_leaves as u64);
-                gpu.dispatch(enc, num_leaves as u64 / tpg, tpg);
-                encode_l1_parent_chain(
-                    gpu,
-                    enc,
-                    tree_buf,
-                    state.pso_parent,
-                    0,
-                    num_leaves,
-                    l1_tail_enabled(),
-                );
+                if l1_leaf_parent3_enabled() && !state.pso_leaf128_p3.is_null() && num_leaves >= 64 {
+                    let w1 = num_leaves;
+                    let w2 = w1 + (num_leaves >> 1);
+                    let w3 = w2 + (num_leaves >> 2);
+                    gpu.set_pipeline(enc, state.pso_leaf128_p3);
+                    gpu.set_buffer(enc, data_buf, 0, 0);
+                    gpu.set_buffer(enc, tree_buf, 0, 1);
+                    gpu.set_buffer(enc, tree_buf, w1 * 32, 2);
+                    gpu.set_buffer(enc, tree_buf, w2 * 32, 3);
+                    gpu.set_buffer(enc, tree_buf, w3 * 32, 4);
+                    gpu.dispatch(enc, (num_leaves / 64) as u64, 64);
+                    encode_l1_parent_chain(
+                        gpu,
+                        enc,
+                        tree_buf,
+                        state.pso_parent,
+                        w3,
+                        num_leaves >> 3,
+                        l1_tail_enabled(),
+                    );
+                } else {
+                    gpu.set_pipeline(enc, state.pso_leaf128);
+                    gpu.set_buffer(enc, data_buf, 0, 0);
+                    gpu.set_buffer(enc, tree_buf, 0, 1);
+                    let tpg = 256u64.min(num_leaves as u64);
+                    gpu.dispatch(enc, num_leaves as u64 / tpg, tpg);
+                    encode_l1_parent_chain(
+                        gpu,
+                        enc,
+                        tree_buf,
+                        state.pso_parent,
+                        0,
+                        num_leaves,
+                        l1_tail_enabled(),
+                    );
+                }
                 gpu.end_encoding(enc);
                 // This dispatch sits on the opening's FS-serial spine with
                 // every CPU thread otherwise idle, the exact shape
@@ -25072,6 +25198,7 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
     pub(crate) struct L1MerkleOverlapSession {
         gpu: &'static Gpu,
         pso_leaf128: Id,
+        pso_leaf128_p3: Id,
         pso_parent: Id,
         data_buf: Id,
         tree_buf: Id,
@@ -25257,7 +25384,7 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
         if guard.is_none() {
             *guard = Some(rec_merkle_init(gpu));
         }
-        let (pso_leaf128, pso_parent, data_buf, tree_buf) = match guard.as_mut() {
+        let (pso_leaf128, pso_leaf128_p3, pso_parent, data_buf, tree_buf) = match guard.as_mut() {
             Some(Ok(state)) => {
                 let data_addr = data_ptr as usize;
                 let cached = state
@@ -25291,7 +25418,7 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
                     .iter()
                     .find(|(n, _)| *n == num_leaves)
                     .expect("shape checked above");
-                (state.pso_leaf128, state.pso_parent, data_buf, tree_buf)
+                (state.pso_leaf128, state.pso_leaf128_p3, state.pso_parent, data_buf, tree_buf)
             }
             Some(Err(e)) => {
                 if super::gpu_zc_r2_debug() {
@@ -25305,6 +25432,7 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
         Some(L1MerkleOverlapSession {
             gpu,
             pso_leaf128,
+            pso_leaf128_p3,
             pso_parent,
             data_buf,
             tree_buf,
@@ -25422,11 +25550,17 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
                 && l1_ranges_cover_exactly(&mut inner.ranges, self.num_leaves);
             let log_n = self.num_leaves.trailing_zeros() as usize;
             let local = l1_local_parents_enabled();
-            // Per-range local depth: the levels whose every node's leaf span
-            // lies inside `[s, s + n)` (both multiples of 2^depth).
+            let use_p3 = l1_leaf_parent3_enabled()
+                && !self.pso_leaf128_p3.is_null()
+                && !local
+                && coalesced
+                    .iter()
+                    .all(|&(s, n)| s.is_multiple_of(64) && n.is_multiple_of(64));
             let range_levels = |s: usize, n: usize| -> usize {
                 if local {
                     ((s | n).trailing_zeros() as usize).min(log_n)
+                } else if use_p3 {
+                    3usize.min(log_n)
                 } else {
                     0
                 }
@@ -25441,7 +25575,20 @@ kernel void rec_parent_hash(device const uint4* children [[buffer(0)]],
                 let result = (|| -> Result<(Id, Option<DoneSig>), String> {
                     let cb = self.gpu.command_buffer()?;
                     let enc = self.gpu.compute_encoder(cb)?;
+                    let w1_base = self.num_leaves;
+                    let w2_base = w1_base + (self.num_leaves >> 1);
+                    let w3_base = w2_base + (self.num_leaves >> 2);
                     for &(leaf_start, n) in &coalesced {
+                        if use_p3 {
+                            self.gpu.set_pipeline(enc, self.pso_leaf128_p3);
+                            self.gpu.set_buffer(enc, self.data_buf, leaf_start * 128, 0);
+                            self.gpu.set_buffer(enc, self.tree_buf, leaf_start * 32, 1);
+                            self.gpu.set_buffer(enc, self.tree_buf, (w1_base + (leaf_start >> 1)) * 32, 2);
+                            self.gpu.set_buffer(enc, self.tree_buf, (w2_base + (leaf_start >> 2)) * 32, 3);
+                            self.gpu.set_buffer(enc, self.tree_buf, (w3_base + (leaf_start >> 3)) * 32, 4);
+                            self.gpu.dispatch(enc, (n / 64) as u64, 64);
+                            continue;
+                        }
                         self.gpu.set_pipeline(enc, self.pso_leaf128);
                         // Offsetting both bindings makes local id map to
                         // global leaf `leaf_start + id` in the proven kernel.
