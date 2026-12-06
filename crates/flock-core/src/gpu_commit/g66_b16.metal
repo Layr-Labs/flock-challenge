@@ -80,16 +80,21 @@ static inline void gf_mul_byte16_x2(uint4 va, uint4 vb,
                                     threadgroup const uint4* tab,
                                     thread uint4& ra, thread uint4& rb)
 {
-    uint4 a = uint4(0u);
-    uint4 b = uint4(0u);
-    for (int i = 7; i >= 0; i--) {
-        a = gf_shl16(a);
-        b = gf_shl16(b);
-        uint ha = (va[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
-        uint hb = (vb[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
-        a ^= tab[ha & 255u] ^ tab[256u + (ha >> 8u)];
-        b ^= tab[hb & 255u] ^ tab[256u + (hb >> 8u)];
-    }
+    uint ha = va.w >> 16u;
+    uint hb = vb.w >> 16u;
+    uint4 a = tab[ha & 255u] ^ tab[256u + (ha >> 8u)];
+    uint4 b = tab[hb & 255u] ^ tab[256u + (hb >> 8u)];
+#define G6_STEP16(HA, HB) \
+    a = gf_shl16(a) ^ tab[(HA) & 255u] ^ tab[256u + (((HA) >> 8u) & 255u)]; \
+    b = gf_shl16(b) ^ tab[(HB) & 255u] ^ tab[256u + (((HB) >> 8u) & 255u)];
+    G6_STEP16(va.w, vb.w)
+    G6_STEP16(va.z >> 16u, vb.z >> 16u)
+    G6_STEP16(va.z, vb.z)
+    G6_STEP16(va.y >> 16u, vb.y >> 16u)
+    G6_STEP16(va.y, vb.y)
+    G6_STEP16(va.x >> 16u, vb.x >> 16u)
+    G6_STEP16(va.x, vb.x)
+#undef G6_STEP16
     ra = a;
     rb = b;
 }

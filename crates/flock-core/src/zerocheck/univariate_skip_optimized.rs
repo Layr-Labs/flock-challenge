@@ -1061,10 +1061,283 @@ pub fn precompute_round1_ab_inner_packed_padded_with_tail(
 /// buffers are complete for every later reader (zerocheck round two).  On
 /// the fused path the transform of a unit reads the scratch copy, which is
 /// still in L1, instead of streaming the rows back from DRAM.
+/// Optional GPU root-compacted lincheck stripe target passed through
+/// [`Round1AbProducer`] so Post-`Cb3` GPU `Ab` tail-steal also emits the
+/// root stripe for every GPU-stolen group (`fallback_groups -> 0`).
+#[derive(Clone, Copy)]
+pub struct AbGpuStripeTarget<'a> {
+    pub stripe_ptr: *mut u8,
+    pub stripe_len: usize,
+    pub group_bytes: usize,
+    pub rows: &'a [crate::gpu_commit::ab_tail::AbGpuStripeRow],
+    pub emitted: &'a [std::sync::atomic::AtomicU8],
+}
+
+unsafe impl Sync for AbGpuStripeTarget<'_> {}
+unsafe impl Send for AbGpuStripeTarget<'_> {}
+
 #[derive(Clone, Copy)]
 pub struct Round1AbProducer<'a> {
     pub unit_bytes: usize,
     pub produce: &'a (dyn Fn(usize, *mut u8, *mut u8, bool) + Sync),
+    /// Ranked seed constant when the producer is seed-native (`DeferredAb`);
+    /// enables Post-`Cb3` GPU `Ab` tail-steal on unpublished trailing units.
+    pub spec_init: Option<u64>,
+    /// Number of leading units whose A/B rows must be published to global
+    /// buffers for R2-CS; GPU tail-steal only claims units `>= r2_published_units`.
+    pub r2_published_units: usize,
+    /// Optional GPU root-stripe target so GPU-stolen blocks emit their
+    /// lincheck root stripe on GPU instead of falling back to CPU `finish`.
+    pub gpu_stripe: Option<AbGpuStripeTarget<'a>>,
+}
+
+/// Lock-free double-ended steal queue shared between CPU `precompute_ab_hetero`
+/// (claims jobs from the front) and Post-`Cb3` GPU `steal_ab_tail_on_gpu`
+/// (steals unpublished jobs from the back).
+struct AbGpuStealQueue {
+    /// Packed `(next_job: u32, end_job: u32)` where low 32 bits = `next`,
+    /// high 32 bits = `end`.
+    state: std::sync::atomic::AtomicU64,
+    min_gpu_job: usize,
+    units_per_job: usize,
+    n_units: usize,
+    spec_init: u64,
+    out_ptr: *mut u8,
+    out_len: usize,
+    stripe_spec: Option<crate::gpu_commit::ab_tail::AbStripeGpuSpec>,
+    emitted_ptr: *const std::sync::atomic::AtomicU8,
+    emitted_len: usize,
+    gpu_active: std::sync::Mutex<usize>,
+    gpu_cv: std::sync::Condvar,
+}
+
+unsafe impl Sync for AbGpuStealQueue {}
+unsafe impl Send for AbGpuStealQueue {}
+
+impl AbGpuStealQueue {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        n_jobs: usize,
+        min_gpu_job: usize,
+        units_per_job: usize,
+        n_units: usize,
+        spec_init: u64,
+        out_ptr: *mut u8,
+        out_len: usize,
+        gpu_stripe: Option<AbGpuStripeTarget<'_>>,
+    ) -> Self {
+        let (stripe_spec, emitted_ptr, emitted_len) = match gpu_stripe {
+            Some(st) => (
+                Some(crate::gpu_commit::ab_tail::AbStripeGpuSpec {
+                    stripe_ptr: st.stripe_ptr,
+                    stripe_len: st.stripe_len,
+                    group_bytes: st.group_bytes,
+                    rows_ptr: st.rows.as_ptr(),
+                    n_rows: st.rows.len(),
+                }),
+                st.emitted.as_ptr(),
+                st.emitted.len(),
+            ),
+            None => (None, core::ptr::null(), 0),
+        };
+        Self {
+            state: std::sync::atomic::AtomicU64::new((n_jobs as u64) << 32),
+            min_gpu_job,
+            units_per_job,
+            n_units,
+            spec_init,
+            out_ptr,
+            out_len,
+            stripe_spec,
+            emitted_ptr,
+            emitted_len,
+            gpu_active: std::sync::Mutex::new(0),
+            gpu_cv: std::sync::Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn claim_front(&self) -> Option<usize> {
+        use std::sync::atomic::Ordering;
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let next = (cur & 0xffff_ffff) as usize;
+            let end = (cur >> 32) as usize;
+            if next >= end {
+                return None;
+            }
+            let new_val = ((end as u64) << 32) | ((next + 1) as u64);
+            match self.state.compare_exchange_weak(cur, new_val, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(next),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Atomically steal up to `pct`% of remaining unpublished jobs from the back
+    /// (capped at `max_blks` when `max_blks > 0` for dynamic wave load-balancing),
+    /// returning `(blk_start, n_blks)` guaranteed to satisfy `blk_start % 8 == 0`
+    /// and `n_blks % 64 == 0`.
+    fn steal_back(&self, pct: usize, max_blks: usize) -> Option<(usize, usize)> {
+        use std::sync::atomic::Ordering;
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let next = (cur & 0xffff_ffff) as usize;
+            let end = (cur >> 32) as usize;
+            let floor = next.max(self.min_gpu_job);
+            if end <= floor + 8 {
+                return None;
+            }
+            let rem = end - floor;
+            let mut want = (rem * pct) / 100;
+            if max_blks > 0 {
+                let max_jobs = max_blks / (self.units_per_job * 4).max(1);
+                if max_jobs >= 8 {
+                    want = want.min(max_jobs);
+                }
+            }
+            if want < 8 {
+                return None;
+            }
+            // Choose `new_end` so that `(unit_end - unit_start) % 16 == 0`
+            // (`n_blks % 64 == 0`). Because `units_per_job` is even (42 on
+            // ranked), stepping `new_end` in multiples of 8 jobs changes
+            // `unit_start` by `8 * units_per_job` (multiple of 16).
+            let unit_end = (end * self.units_per_job).min(self.n_units);
+            let mut new_end = (end - want).max(floor);
+            // Align `new_end` upward (stealing slightly fewer jobs) until
+            // `(unit_end - new_end * units_per_job) % 16 == 0`.
+            while new_end < end && !(unit_end - new_end * self.units_per_job).is_multiple_of(16) {
+                new_end += 1;
+            }
+            if new_end >= end {
+                return None;
+            }
+            let unit_start = new_end * self.units_per_job;
+            let n_blks = (unit_end - unit_start) * 4;
+            if n_blks < 1024 || !n_blks.is_multiple_of(64) {
+                return None;
+            }
+            let new_val = ((new_end as u64) << 32) | (next as u64);
+            match self.state.compare_exchange_weak(cur, new_val, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some((unit_start * 4, n_blks)),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+static ACTIVE_AB_STEAL: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+
+struct AbGpuStealGuard<'a> {
+    queue: &'a AbGpuStealQueue,
+}
+
+impl<'a> AbGpuStealGuard<'a> {
+    fn register(queue: &'a AbGpuStealQueue) -> Self {
+        if let Ok(mut slot) = ACTIVE_AB_STEAL.lock() {
+            *slot = Some((queue as *const AbGpuStealQueue) as usize);
+        }
+        Self { queue }
+    }
+}
+
+impl Drop for AbGpuStealGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = ACTIVE_AB_STEAL.lock() {
+            let me = (self.queue as *const AbGpuStealQueue) as usize;
+            if *slot == Some(me) {
+                *slot = None;
+            }
+        }
+        if let Ok(mut active) = self.queue.gpu_active.lock() {
+            while *active > 0 {
+                active = match self.queue.gpu_cv.wait(active) {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+            }
+        }
+    }
+}
+
+/// Prewarm the Post-`Cb3` GPU `Ab` tail-steal Metal pipelines and scratch
+/// buffers (called once after `retune` during warmup).
+pub fn ab_tail_prewarm_after_tune() {
+    crate::gpu_commit::ab_tail::prewarm();
+}
+
+/// Called by the commit arm immediately after `Cb3` + `tail_fill` finish.
+/// Steals ~55% of remaining unpublished `precompute_ab_hetero` jobs onto the
+/// idle GPU so CPU and GPU finish the `Ab` tail together.
+pub fn steal_ab_tail_on_gpu() {
+    if !crate::gpu_commit::ab_tail::ab_gpu_tail_enabled()
+        || !crate::gpu_commit::ab_tail::is_ready()
+    {
+        return;
+    }
+    let ptr_addr = {
+        let Ok(slot) = ACTIVE_AB_STEAL.lock() else {
+            return;
+        };
+        let Some(addr) = *slot else {
+            return;
+        };
+        // Increment in-flight count while holding `ACTIVE_AB_STEAL` so `Drop`
+        // cannot free `queue` or release `out_bytes` until EVERY concurrent
+        // caller of `steal_ab_tail_on_gpu` has finished.
+        let q = unsafe { &*(addr as *const AbGpuStealQueue) };
+        if let Ok(mut active) = q.gpu_active.lock() {
+            *active += 1;
+        } else {
+            return;
+        }
+        addr
+    };
+    let q = unsafe { &*(ptr_addr as *const AbGpuStealQueue) };
+    let t = std::time::Instant::now();
+    // Dynamic wave stealing: steal up to 16,384 blocks (4 tiles) per wave while
+    // CPU claims from the front, self-balancing across M4 and M3 Max with zero
+    // magic split constant and low CB overhead.
+    let mut total_stolen = 0usize;
+    let mut stripe_groups = 0usize;
+    while let Some((blk_start, n_blks)) = q.steal_back(55, 16_384) {
+        let (ok, stripe_ok) = unsafe {
+            crate::gpu_commit::ab_tail::run_ab_tail_on_gpu(
+                q.out_ptr,
+                q.out_len,
+                q.spec_init,
+                blk_start,
+                n_blks,
+                q.stripe_spec,
+            )
+        };
+        assert!(ok, "ab_tail GPU execution failed after claiming {n_blks} blocks");
+        if stripe_ok && !q.emitted_ptr.is_null() {
+            let g_start = blk_start / 8;
+            let n_groups = n_blks / 8;
+            if g_start + n_groups <= q.emitted_len {
+                let emitted = unsafe { core::slice::from_raw_parts(q.emitted_ptr, q.emitted_len) };
+                for g in g_start..(g_start + n_groups) {
+                    emitted[g].store(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                stripe_groups += n_groups;
+            }
+        }
+        total_stolen += n_blks;
+    }
+    if total_stolen > 0 && crate::phase_timing_env_on() {
+        eprintln!(
+            "[phase-timing] ab-gpu-tail: {:.2} ms (n={total_stolen} gpu_stripe_groups={stripe_groups})",
+            t.elapsed().as_secs_f64() * 1e3,
+        );
+    }
+    if let Ok(mut active) = q.gpu_active.lock() {
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            q.gpu_cv.notify_all();
+        }
+    }
 }
 
 /// Kill switch of the round-two A/B rebuild: with
@@ -1866,6 +2139,36 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
             kernels::aarch64::is_static_b_certified(b_packed.as_ptr(), b_packed.len());
         #[cfg(not(target_arch = "aarch64"))]
         let static_b_certified = false;
+        let gpu_steal_queue = producer.spec_init.and_then(|spec_init| {
+            if representation == Round1AbRepresentation::Blake3MixedOnesOmitted
+                && crate::gpu_commit::ab_tail::ab_gpu_tail_enabled()
+                && unit_chunks == 8
+                && (out_bytes.as_ptr() as usize).is_multiple_of(16384)
+                && out_bytes.len().is_multiple_of(16384)
+                && n_units > producer.r2_published_units
+            {
+                let min_gpu_job = producer.r2_published_units.div_ceil(units_per_job);
+                Some(AbGpuStealQueue::new(
+                    n_jobs,
+                    min_gpu_job,
+                    units_per_job,
+                    n_units,
+                    spec_init,
+                    out_bytes.as_mut_ptr(),
+                    out_bytes.len(),
+                    producer.gpu_stripe,
+                ))
+            } else {
+                None
+            }
+        });
+        let _gpu_steal_guard = gpu_steal_queue.as_ref().map(AbGpuStealGuard::register);
+        if gpu_steal_queue.is_some()
+            && std::env::var_os("FLOCK_AB_GPU_TAIL_FORCE_TEST").is_some()
+        {
+            crate::gpu_commit::ab_tail::prewarm();
+            steal_ab_tail_on_gpu();
+        }
         crate::epool::run_hetero_chunks_stateful_with_tail(
             n_jobs,
             || {
@@ -1881,7 +2184,14 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
                     ab_mixed_row_worker_plan(),
                 )
             },
-            |(a_col, b_col, scratch, window_plan, window_unit, mixed_plan), job| {
+            |(a_col, b_col, scratch, window_plan, window_unit, mixed_plan), raw_job| {
+                let job = match &gpu_steal_queue {
+                    Some(q) => match q.claim_front() {
+                        Some(j) => j,
+                        None => return,
+                    },
+                    None => raw_job,
+                };
                 let window_plan = *window_plan;
                 let window_unit = *window_unit;
                 let mixed_plan = *mixed_plan;
@@ -4438,6 +4748,9 @@ pub fn ab_completion_gpu_prewarm() {
                 spawn_build("flock-zct56-prewarm", crate::gpu_commit::zc_t56_prewarm);
             }
             spawn_build("flock-zct0-prewarm", crate::gpu_commit::zc_t0_prewarm);
+            if crate::gpu_commit::ab_tail::ab_gpu_tail_enabled() {
+                spawn_build("flock-abtail-prewarm", crate::gpu_commit::ab_tail::prewarm);
+            }
             return;
         }
         if ab || k || tail {
@@ -4475,6 +4788,9 @@ pub fn t56_prewarm_after_tune() {
                 crate::gpu_commit::zc_t56_prewarm();
                 // The tri pass 0 arm's kernel, on the same thread, after.
                 crate::gpu_commit::zc_t0_prewarm();
+                if crate::gpu_commit::ab_tail::ab_gpu_tail_enabled() {
+                    crate::gpu_commit::ab_tail::prewarm();
+                }
             });
         }
     }

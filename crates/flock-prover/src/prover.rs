@@ -3011,6 +3011,9 @@ fn commit_with_round1_ab_precompute(
             if let Some(hook) = tail_fill {
                 hook(&pre.0);
             }
+            // Steal remaining unpublished AB precompute tail onto the idle GPU
+            // strictly after Cb3 + tail_fill and before commit join ends.
+            zerocheck::univariate_skip_optimized::steal_ab_tail_on_gpu();
             flock_core::tmark::mark("commit arm end");
             pre
         },
@@ -3056,6 +3059,7 @@ fn commit_with_round1_ab_precompute(
         // The 5+6 GPU arm's kernel compiles now, after the split retune, so
         // it never runs beside this warm-up commit or its retune.
         zerocheck::univariate_skip_optimized::t56_prewarm_after_tune();
+        zerocheck::univariate_skip_optimized::ab_tail_prewarm_after_tune();
     }
     result
 }
@@ -3355,12 +3359,29 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
                         );
                     }
                 };
+                let gpu_stripe_rows: Vec<flock_core::gpu_commit::AbGpuStripeRow> =
+                    emitter.rows.iter().map(|r| flock_core::gpu_commit::AbGpuStripeRow {
+                        lo_word: r.lo_word as u32,
+                        pad: 0,
+                        lo_mask: r.lo_mask,
+                        hi_mask: r.hi_mask,
+                    }).collect();
+                let gpu_stripe = Some(zerocheck::univariate_skip_optimized::AbGpuStripeTarget {
+                    stripe_ptr: stripe_ptr as *mut u8,
+                    stripe_len,
+                    group_bytes: emitter.group_bytes,
+                    rows: &gpu_stripe_rows,
+                    emitted: &emitter.emitted,
+                });
                 run_commit(
                     tail_fill_hook,
                     None,
                     Some(zerocheck::univariate_skip_optimized::Round1AbProducer {
                         unit_bytes: base.unit_bytes,
                         produce: &produce,
+                        spec_init: base.spec_init,
+                        r2_published_units: base.r2_published_units,
+                        gpu_stripe,
                     }),
                     Some(&finish),
                 )
