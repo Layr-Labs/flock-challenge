@@ -857,6 +857,7 @@ fn prove_packed_padded_inner<C: Challenger>(
         );
     }
 
+    crate::tmark::diag::r1();
     // ---- 4. Observe round-1 message, sample z (URM fold point) ----
     challenger.observe_f128_slice(&round1_ab);
     challenger.observe_f128_slice(&round1_c);
@@ -950,6 +951,7 @@ fn prove_packed_padded_inner<C: Challenger>(
     let cpu_tail = zc_timing.then(crate::pcs::commit::commit_cpu_ms);
     let t_tail = std::time::Instant::now();
     let mut multilinear_msgs = Vec::with_capacity(n_mlv);
+    crate::tmark::diag::r2();
     multilinear_msgs.push((msg_1, msg_inf));
     challenger.observe_f128(msg_1);
     challenger.observe_f128(msg_inf);

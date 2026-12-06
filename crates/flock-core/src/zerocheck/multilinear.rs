@@ -3200,6 +3200,11 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     crate::epool::run_hetero_chunks(hi_size, |x_hi| chunk_body(x_hi, false));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let diag_stolen = steal.map_or(0, |s| gpu_prefix.saturating_sub(s.taken().0));
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let diag_stolen = 0usize;
+    crate::tmark::diag::r2_drain(0, diag_stolen);
 
     // Drain the GPU products arm. The arm returns `[p1_even, pinf_even,
     // p1_odd, pinf_odd]`; XORing the parities back together reproduces the
