@@ -6686,6 +6686,19 @@ fn transpose_forward_ntt_sparse_retained_add_into(
         crate::scratch::give_sparse_ntt_data(data);
         return true;
     }
+    // These small recursive merges have one butterfly layer before summing
+    // all 16 or 32 cosets. Its block twiddles are linear in the block bits.
+    if remaining == drop_log + 1 && matches!((log_d, drop_log), (11, 4) | (9, 5)) {
+        if drop_log == 4 {
+            let basis = core::array::from_fn(|bit| ntt.twiddle(4, 1 << bit));
+            collapse_last_layer_add::<16, 4>(&data, dst, basis);
+        } else {
+            let basis = core::array::from_fn(|bit| ntt.twiddle(5, 1 << bit));
+            collapse_last_layer_add::<32, 5>(&data, dst, basis);
+        }
+        crate::scratch::give_sparse_ntt_data(data);
+        return true;
+    }
     for layer in (drop_log..remaining).rev() {
         transpose_forward_ntt_single_layer_flat(ntt, &mut data, log_d, layer);
     }
@@ -6700,6 +6713,64 @@ fn transpose_forward_ntt_sparse_retained_add_into(
     }
     crate::scratch::give_sparse_ntt_data(data);
     true
+}
+
+/// Sum one transposed butterfly layer into an existing basis. For each
+/// block, the outputs are s = top + bottom and bottom + twiddle * s.
+fn collapse_last_layer_add<const BLOCKS: usize, const BITS: usize>(
+    data: &[F128],
+    dst: &mut [F128],
+    basis: [F128; BITS],
+) {
+    let stride = dst.len();
+    let half = stride / 2;
+    debug_assert_eq!(BLOCKS, 1 << BITS);
+    debug_assert_eq!(data.len(), BLOCKS * stride);
+    debug_assert_eq!(stride, 2 * half);
+    for row in 0..half {
+        let mut sums = [F128::ZERO; BLOCKS];
+        let mut bottom_sum = dst[half + row];
+        for (sum, block) in sums.iter_mut().zip(data.chunks_exact(stride)) {
+            let bottom = block[half + row];
+            *sum = block[row] + bottom;
+            bottom_sum += bottom;
+        }
+        // At bit j, adjacent entries cover the zero and one halves for
+        // that bit. Their right children contribute to its basis term.
+        let mut width = BLOCKS;
+        for twiddle in basis {
+            let mut right_sum = F128::ZERO;
+            width /= 2;
+            for i in 0..width {
+                let right = sums[2 * i + 1];
+                right_sum += right;
+                sums[i] = sums[2 * i] + right;
+            }
+            bottom_sum += twiddle * right_sum;
+        }
+        dst[row] += sums[0];
+        dst[half + row] = bottom_sum;
+    }
+}
+
+#[test]
+fn collapsed_single_layer_matches_retained_basis() {
+    for (log_d, drop_log) in [(11, 4), (9, 5)] {
+        let ntt = AdditiveNttF128::standard(log_d);
+        let n = 1usize << log_d;
+        let positions = [0, 0, 1, n / 2, n - 1];
+        let values = [F128::ONE, F128::ONE, F128::new(2, 7), F128::ZERO, F128::new(9, 1)];
+        for count in [0, 2, positions.len()] {
+            let pos = &positions[..count];
+            let vals = &values[..count];
+            let basis = transpose_forward_ntt_sparse_retained(&ntt, pos, vals, log_d, drop_log).unwrap();
+            let mut result = vec![F128::new(17, 5); basis.len()];
+            assert!(transpose_forward_ntt_sparse_retained_add_into(
+                &ntt, pos, vals, log_d, drop_log, &mut result,
+            ));
+            assert!(result.iter().zip(basis).all(|(&x, b)| x == F128::new(17, 5) + b));
+        }
+    }
 }
 
 /// The same retained row with four multipliers prepared before the row loop.
