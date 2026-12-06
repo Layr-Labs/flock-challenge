@@ -310,133 +310,185 @@ impl DeferredAb<'_> {
         let publish = publish || a_scratch.is_null() || !self.copy_drain;
         #[cfg(target_arch = "aarch64")]
         {
-            use witgen_simd::QuadInput;
             let first = 4 * q;
             let words = Self::UNIT_BYTES / 4;
-            // SAFETY: quad `q` owns words `q * words .. (q + 1) * words` of
-            // both buffers (see the `Sync` impl); the scratch contract is
-            // the caller's. Unpublished: the copy-drain forms take null
-            // buffers and write the scratch only.
-            let emit = |input: QuadInput<'_>| unsafe {
-                let (a, b) = if publish {
-                    (self.a.add(q * words), self.b.add(q * words))
-                } else {
-                    (core::ptr::null_mut(), core::ptr::null_mut())
-                };
-                let (sa, sb) = (a_scratch.cast::<u32>(), b_scratch.cast::<u32>());
-                let none = std::ptr::null_mut::<u32>();
-                let primed = scratch_primed && self.primed_scratch;
-                if a_scratch.is_null() {
-                    witgen_simd::build_quad_split_neon::<false, false, false, false>(
-                        input, none, a, b, none, none,
-                    );
-                } else {
-                    match (primed, self.copy_drain) {
-                        (true, true) if self.input_mem => {
-                            witgen_simd::build_quad_split_neon_mem::<true>(input, a, b, sa, sb)
-                        }
-                        (false, true) if self.input_mem => {
-                            witgen_simd::build_quad_split_neon_mem::<false>(input, a, b, sa, sb)
-                        }
-                        (true, true) => witgen_simd::build_quad_split_neon::<false, true, true, true>(
-                            input, none, a, b, sa, sb,
-                        ),
-                        (true, false) => witgen_simd::build_quad_split_neon::<false, true, true, false>(
-                            input, none, a, b, sa, sb,
-                        ),
-                        (false, true) => witgen_simd::build_quad_split_neon::<false, true, false, true>(
-                            input, none, a, b, sa, sb,
-                        ),
-                        (false, false) => witgen_simd::build_quad_split_neon::<false, true, false, false>(
-                            input, none, a, b, sa, sb,
-                        ),
-                    }
-                }
-            };
-            // Same input selection as the driver's `process_group`.
             let use_fast_mem_wide = self.fast_mem_wide
                 && !a_scratch.is_null()
                 && scratch_primed
                 && self.primed_scratch
                 && self.copy_drain
                 && self.input_mem;
-            match self.spec_init {
-                Some(init) if self.gen_ilp && self.seed_in_place => {
+            if use_fast_mem_wide && self.gen_ilp && self.seed_in_place {
+                if let Some(init) = self.spec_init {
                     let mut slot = std::mem::MaybeUninit::uninit();
                     let seeded = crate::seed_pipe::gen_quad_soa_into(init, first, &mut slot);
-                    if use_fast_mem_wide {
-                        let (a, b) = if publish {
-                            unsafe { (self.a.add(q * words), self.b.add(q * words)) }
-                        } else {
-                            (core::ptr::null_mut(), core::ptr::null_mut())
-                        };
+                    if !publish && witgen_simd::r2_unpub_spec_enabled() {
                         unsafe {
                             if self.ab_lin_fold {
-                                witgen_simd::build_quad_split_neon_mem_primed_wide_seeded::<true>(
-                                    seeded,
-                                    a,
-                                    b,
+                                witgen_simd::build_quad_split_neon_mem_primed_wide_seeded_unpub::<true>(
+                                    &seeded,
                                     a_scratch.cast::<u32>(),
                                     b_scratch.cast::<u32>(),
                                 );
                             } else {
-                                witgen_simd::build_quad_split_neon_mem_primed_wide_seeded::<false>(
-                                    seeded,
-                                    a,
-                                    b,
+                                witgen_simd::build_quad_split_neon_mem_primed_wide_seeded_unpub::<false>(
+                                    &seeded,
                                     a_scratch.cast::<u32>(),
                                     b_scratch.cast::<u32>(),
                                 );
                             }
                         }
-                    } else {
-                        emit(QuadInput::Seeded(seeded));
+                        return;
                     }
-                }
-                Some(init) if self.gen_ilp => {
-                    let seeded = crate::seed_pipe::gen_quad_soa(init, first);
-                    if use_fast_mem_wide {
-                        let (a, b) = if publish {
-                            unsafe { (self.a.add(q * words), self.b.add(q * words)) }
+                    let (a, b) = if publish {
+                        unsafe { (self.a.add(q * words), self.b.add(q * words)) }
+                    } else {
+                        (core::ptr::null_mut(), core::ptr::null_mut())
+                    };
+                    unsafe {
+                        if self.ab_lin_fold {
+                            witgen_simd::build_quad_split_neon_mem_primed_wide_seeded::<true>(
+                                seeded,
+                                a,
+                                b,
+                                a_scratch.cast::<u32>(),
+                                b_scratch.cast::<u32>(),
+                            );
                         } else {
-                            (core::ptr::null_mut(), core::ptr::null_mut())
-                        };
-                        unsafe {
-                            if self.ab_lin_fold {
-                                witgen_simd::build_quad_split_neon_mem_primed_wide_seeded::<true>(
-                                    &seeded,
-                                    a,
-                                    b,
-                                    a_scratch.cast::<u32>(),
-                                    b_scratch.cast::<u32>(),
-                                );
-                            } else {
-                                witgen_simd::build_quad_split_neon_mem_primed_wide_seeded::<false>(
-                                    &seeded,
-                                    a,
-                                    b,
-                                    a_scratch.cast::<u32>(),
-                                    b_scratch.cast::<u32>(),
-                                );
-                            }
+                            witgen_simd::build_quad_split_neon_mem_primed_wide_seeded::<false>(
+                                seeded,
+                                a,
+                                b,
+                                a_scratch.cast::<u32>(),
+                                b_scratch.cast::<u32>(),
+                            );
                         }
-                    } else {
-                        emit(QuadInput::Seeded(&seeded));
                     }
-                }
-                Some(init) => {
-                    let synth: [Compression; 4] = std::array::from_fn(|j| {
-                        crate::seed_pipe::gen_block_with(init, first + j, self.gen_ilp)
-                    });
-                    emit(QuadInput::Blocks(std::array::from_fn(|j| &synth[j])));
-                }
-                None => {
-                    emit(QuadInput::Blocks(std::array::from_fn(|j| &self.blocks[first + j])));
+                    return;
                 }
             }
+            self.fill_quad_to_slow(q, a_scratch, b_scratch, scratch_primed, publish, use_fast_mem_wide);
         }
         #[cfg(not(target_arch = "aarch64"))]
         unreachable!("deferred A/B handles are minted by the aarch64 SIMD driver only");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[cold]
+    #[inline(never)]
+    fn fill_quad_to_slow(
+        &self,
+        q: usize,
+        a_scratch: *mut u8,
+        b_scratch: *mut u8,
+        scratch_primed: bool,
+        publish: bool,
+        use_fast_mem_wide: bool,
+    ) {
+        use witgen_simd::QuadInput;
+        let first = 4 * q;
+        let words = Self::UNIT_BYTES / 4;
+        let emit = |input: QuadInput<'_>| unsafe {
+            let (a, b) = if publish {
+                (self.a.add(q * words), self.b.add(q * words))
+            } else {
+                (core::ptr::null_mut(), core::ptr::null_mut())
+            };
+            let (sa, sb) = (a_scratch.cast::<u32>(), b_scratch.cast::<u32>());
+            let none = std::ptr::null_mut::<u32>();
+            let primed = scratch_primed && self.primed_scratch;
+            if a_scratch.is_null() {
+                witgen_simd::build_quad_split_neon::<false, false, false, false>(
+                    input, none, a, b, none, none,
+                );
+            } else {
+                match (primed, self.copy_drain) {
+                    (true, true) if self.input_mem => {
+                        witgen_simd::build_quad_split_neon_mem::<true>(input, a, b, sa, sb)
+                    }
+                    (false, true) if self.input_mem => {
+                        witgen_simd::build_quad_split_neon_mem::<false>(input, a, b, sa, sb)
+                    }
+                    (true, true) => witgen_simd::build_quad_split_neon::<false, true, true, true>(
+                        input, none, a, b, sa, sb,
+                    ),
+                    (true, false) => witgen_simd::build_quad_split_neon::<false, true, true, false>(
+                        input, none, a, b, sa, sb,
+                    ),
+                    (false, true) => witgen_simd::build_quad_split_neon::<false, true, false, true>(
+                        input, none, a, b, sa, sb,
+                    ),
+                    (false, false) => witgen_simd::build_quad_split_neon::<false, true, false, false>(
+                        input, none, a, b, sa, sb,
+                    ),
+                }
+            }
+        };
+        match self.spec_init {
+            Some(init) if self.gen_ilp && self.seed_in_place => {
+                let mut slot = std::mem::MaybeUninit::uninit();
+                let seeded = crate::seed_pipe::gen_quad_soa_into(init, first, &mut slot);
+                emit(QuadInput::Seeded(seeded));
+            }
+            Some(init) if self.gen_ilp => {
+                let seeded = crate::seed_pipe::gen_quad_soa(init, first);
+                if use_fast_mem_wide {
+                    if !publish && witgen_simd::r2_unpub_spec_enabled() {
+                        unsafe {
+                            if self.ab_lin_fold {
+                                witgen_simd::build_quad_split_neon_mem_primed_wide_seeded_unpub::<true>(
+                                    &seeded,
+                                    a_scratch.cast::<u32>(),
+                                    b_scratch.cast::<u32>(),
+                                );
+                            } else {
+                                witgen_simd::build_quad_split_neon_mem_primed_wide_seeded_unpub::<false>(
+                                    &seeded,
+                                    a_scratch.cast::<u32>(),
+                                    b_scratch.cast::<u32>(),
+                                );
+                            }
+                        }
+                        return;
+                    }
+                    let (a, b) = if publish {
+                        unsafe { (self.a.add(q * words), self.b.add(q * words)) }
+                    } else {
+                        (core::ptr::null_mut(), core::ptr::null_mut())
+                    };
+                    unsafe {
+                        if self.ab_lin_fold {
+                            witgen_simd::build_quad_split_neon_mem_primed_wide_seeded::<true>(
+                                &seeded,
+                                a,
+                                b,
+                                a_scratch.cast::<u32>(),
+                                b_scratch.cast::<u32>(),
+                            );
+                        } else {
+                            witgen_simd::build_quad_split_neon_mem_primed_wide_seeded::<false>(
+                                &seeded,
+                                a,
+                                b,
+                                a_scratch.cast::<u32>(),
+                                b_scratch.cast::<u32>(),
+                            );
+                        }
+                    }
+                } else {
+                    emit(QuadInput::Seeded(&seeded));
+                }
+            }
+            Some(init) => {
+                let synth: [Compression; 4] = std::array::from_fn(|j| {
+                    crate::seed_pipe::gen_block_with(init, first + j, self.gen_ilp)
+                });
+                emit(QuadInput::Blocks(std::array::from_fn(|j| &synth[j])));
+            }
+            None => {
+                emit(QuadInput::Blocks(std::array::from_fn(|j| &self.blocks[first + j])));
+            }
+        }
     }
 
     /// Write the z rows of quad `q` (compressions `4q..4q + 4`, 512 u32
@@ -505,55 +557,66 @@ impl DeferredAb<'_> {
         assert!(q < self.n_quads);
         #[cfg(target_arch = "aarch64")]
         {
-            use witgen_simd::QuadInput;
             let first = 4 * q;
-            // SAFETY: the scratch contract is the caller's.
-            let emit = |input: QuadInput<'_>| unsafe {
-                if IL {
-                    witgen_simd::build_quad_z_rows_soa_il(input, zs)
-                } else {
-                    witgen_simd::build_quad_z_rows_soa(input, zs)
-                }
-            };
-            match self.spec_init {
-                Some(init) if self.gen_ilp && self.seed_in_place => {
+            if self.fast_seeded && self.gen_ilp && self.seed_in_place {
+                if let Some(init) = self.spec_init {
                     let mut slot = std::mem::MaybeUninit::uninit();
                     let seeded = crate::seed_pipe::gen_quad_soa_into(init, first, &mut slot);
-                    if self.fast_seeded {
-                        if IL {
-                            unsafe { witgen_simd::build_quad_z_rows_soa_il_seeded(seeded, zs) };
-                        } else {
-                            unsafe { witgen_simd::build_quad_z_rows_soa_seeded(seeded, zs) };
-                        }
+                    if IL {
+                        unsafe { witgen_simd::build_quad_z_rows_soa_il_seeded(seeded, zs) };
                     } else {
-                        emit(QuadInput::Seeded(seeded));
+                        unsafe { witgen_simd::build_quad_z_rows_soa_seeded(seeded, zs) };
                     }
-                }
-                Some(init) if self.gen_ilp => {
-                    let seeded = crate::seed_pipe::gen_quad_soa(init, first);
-                    if self.fast_seeded {
-                        if IL {
-                            unsafe { witgen_simd::build_quad_z_rows_soa_il_seeded(&seeded, zs) };
-                        } else {
-                            unsafe { witgen_simd::build_quad_z_rows_soa_seeded(&seeded, zs) };
-                        }
-                    } else {
-                        emit(QuadInput::Seeded(&seeded));
-                    }
-                }
-                Some(init) => {
-                    let synth: [Compression; 4] = std::array::from_fn(|j| {
-                        crate::seed_pipe::gen_block_with(init, first + j, self.gen_ilp)
-                    });
-                    emit(QuadInput::Blocks(std::array::from_fn(|j| &synth[j])));
-                }
-                None => {
-                    emit(QuadInput::Blocks(std::array::from_fn(|j| &self.blocks[first + j])));
+                    return;
                 }
             }
+            unsafe { self.fill_z_quad_soa_inner_slow::<IL>(q, zs) };
         }
         #[cfg(not(target_arch = "aarch64"))]
         unreachable!("deferred A/B handles are minted by the aarch64 SIMD driver only");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[cold]
+    #[inline(never)]
+    unsafe fn fill_z_quad_soa_inner_slow<const IL: bool>(&self, q: usize, zs: *mut u32) {
+        use witgen_simd::QuadInput;
+        let first = 4 * q;
+        let emit = |input: QuadInput<'_>| unsafe {
+            if IL {
+                witgen_simd::build_quad_z_rows_soa_il(input, zs)
+            } else {
+                witgen_simd::build_quad_z_rows_soa(input, zs)
+            }
+        };
+        match self.spec_init {
+            Some(init) if self.gen_ilp && self.seed_in_place => {
+                let mut slot = std::mem::MaybeUninit::uninit();
+                let seeded = crate::seed_pipe::gen_quad_soa_into(init, first, &mut slot);
+                emit(QuadInput::Seeded(seeded));
+            }
+            Some(init) if self.gen_ilp => {
+                let seeded = crate::seed_pipe::gen_quad_soa(init, first);
+                if self.fast_seeded {
+                    if IL {
+                        unsafe { witgen_simd::build_quad_z_rows_soa_il_seeded(&seeded, zs) };
+                    } else {
+                        unsafe { witgen_simd::build_quad_z_rows_soa_seeded(&seeded, zs) };
+                    }
+                } else {
+                    emit(QuadInput::Seeded(&seeded));
+                }
+            }
+            Some(init) => {
+                let synth: [Compression; 4] = std::array::from_fn(|j| {
+                    crate::seed_pipe::gen_block_with(init, first + j, self.gen_ilp)
+                });
+                emit(QuadInput::Blocks(std::array::from_fn(|j| &synth[j])));
+            }
+            None => {
+                emit(QuadInput::Blocks(std::array::from_fn(|j| &self.blocks[first + j])));
+            }
+        }
     }
 
     /// Produce every quad now, without scratch copies (any route that does
@@ -2753,6 +2816,7 @@ pub(crate) mod witgen_simd {
         dz: *mut u32,
         qz: [V4; 3],
         il: bool,
+        zip_stp: bool,
         il_ptr: *mut u32,
     }
 
@@ -2775,12 +2839,13 @@ pub(crate) mod witgen_simd {
                 dz: core::ptr::null_mut(),
                 qz: [z; 3],
                 il: false,
+                zip_stp: false,
                 il_ptr: core::ptr::null_mut(),
             }
         }
 
         #[inline(always)]
-        fn at_paired_il(stage: *mut V4, il_ptr: *mut u32, pending: V4) -> Self {
+        fn at_paired_il(stage: *mut V4, il_ptr: *mut u32, pending: V4, zip_stp: bool) -> Self {
             const {
                 assert!(GS_BASE / 32 == 36);
             }
@@ -2795,6 +2860,7 @@ pub(crate) mod witgen_simd {
                 dz: core::ptr::null_mut(),
                 qz: [z; 3],
                 il: true,
+                zip_stp,
                 il_ptr,
             }
         }
@@ -2812,6 +2878,7 @@ pub(crate) mod witgen_simd {
                 dz,
                 qz: [z; 3],
                 il: false,
+                zip_stp: false,
                 il_ptr: core::ptr::null_mut(),
             }
         }
@@ -2829,6 +2896,7 @@ pub(crate) mod witgen_simd {
                 dz,
                 qz: [z; 3],
                 il: false,
+                zip_stp: false,
                 il_ptr: core::ptr::null_mut(),
             }
         }
@@ -2870,7 +2938,11 @@ pub(crate) mod witgen_simd {
                         self.even = v;
                     } else if self.il {
                         debug_assert_eq!(self.il_ptr, self.stage.add(WORD - 1) as *mut u32);
-                        st2_post(&mut self.il_ptr, self.even, v);
+                        if self.zip_stp {
+                            zip_stp_post(&mut self.il_ptr, self.even, v);
+                        } else {
+                            st2_post(&mut self.il_ptr, self.even, v);
+                        }
                     } else {
                         // STP offsets address one 64-vector window. The window
                         // base is shared across adjacent pairs; no per-pair ADD.
@@ -4396,6 +4468,40 @@ pub(crate) mod witgen_simd {
         })
     }
 
+    pub(super) fn r2_unpub_spec_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("FLOCK_NO_R2_UNPUB_SPEC").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+        })
+    }
+
+    pub(super) fn z_zip_stp_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("FLOCK_NO_Z_ZIP_STP").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+        })
+    }
+
+    #[inline(never)]
+    pub(super) unsafe fn build_quad_split_neon_mem_primed_wide_seeded_unpub<const LIN_FOLD: bool>(
+        inputs: &CompressionQuadSoa,
+        sa: *mut u32,
+        sb: *mut u32,
+    ) {
+        unsafe {
+            build_quad_split_neon_core::<false, true, true, true, true, true, true, true, false, true, false, false, LIN_FOLD, false, false>(
+                QuadInput::Seeded(inputs),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                sa,
+                sb,
+            )
+        }
+    }
+
     #[inline(never)]
     pub(super) unsafe fn build_quad_split_neon_mem_primed_wide_seeded<const LIN_FOLD: bool>(
         inputs: &CompressionQuadSoa,
@@ -4591,7 +4697,7 @@ pub(crate) mod witgen_simd {
     #[inline(never)]
     pub(crate) unsafe fn build_quad_z_rows_soa(inputs: QuadInput<'_>, zs: *mut u32) {
         unsafe {
-            build_quad_split_neon_core::<true, false, false, false, true, false, true, false, true, false, true, false, false>(
+            build_quad_split_neon_core::<true, false, false, false, true, false, true, false, true, false, true, false, false, false, true>(
                 inputs,
                 zs,
                 core::ptr::null_mut(),
@@ -4609,7 +4715,7 @@ pub(crate) mod witgen_simd {
     #[inline(never)]
     pub(crate) unsafe fn build_quad_z_rows_soa_il(inputs: QuadInput<'_>, zs: *mut u32) {
         unsafe {
-            build_quad_split_neon_core::<true, false, false, false, true, false, true, false, true, false, true, true, false>(
+            build_quad_split_neon_core::<true, false, false, false, true, false, true, false, true, false, true, true, false, false, true>(
                 inputs,
                 zs,
                 core::ptr::null_mut(),
@@ -4628,7 +4734,22 @@ pub(crate) mod witgen_simd {
         zs: *mut u32,
     ) {
         unsafe {
-            build_quad_split_neon_core::<true, false, false, false, true, false, true, false, true, false, true, false, false>(
+            build_quad_split_neon_core::<true, false, false, false, true, false, true, false, true, false, true, false, false, false, true>(
+                QuadInput::Seeded(inputs),
+                zs,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn build_quad_z_rows_soa_il_seeded_st2(inputs: &CompressionQuadSoa, zs: *mut u32) {
+        unsafe {
+            build_quad_split_neon_core::<true, false, false, false, true, false, true, false, true, false, true, true, false, false, true>(
                 QuadInput::Seeded(inputs),
                 zs,
                 core::ptr::null_mut(),
@@ -4646,7 +4767,11 @@ pub(crate) mod witgen_simd {
         zs: *mut u32,
     ) {
         unsafe {
-            build_quad_split_neon_core::<true, false, false, false, true, false, true, false, true, false, true, true, false>(
+            if !z_zip_stp_enabled() {
+                build_quad_z_rows_soa_il_seeded_st2(inputs, zs);
+                return;
+            }
+            build_quad_split_neon_core::<true, false, false, false, true, false, true, false, true, false, true, true, false, true, true>(
                 QuadInput::Seeded(inputs),
                 zs,
                 core::ptr::null_mut(),
@@ -4685,6 +4810,32 @@ pub(crate) mod witgen_simd {
                 in("v1") b,
                 options(nostack, preserves_flags),
             );
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn zip_stp_post(p: &mut *mut u32, a: V4, b: V4) {
+        unsafe {
+            let lo = vzip1q_u32(a, b);
+            let hi = vzip2q_u32(a, b);
+            core::arch::asm!(
+                "stp {x:q}, {y:q}, [{p}], #32",
+                p = inout(reg) *p,
+                x = in(vreg) lo,
+                y = in(vreg) hi,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn il_store_post<const ZIP_STP: bool>(p: &mut *mut u32, a: V4, b: V4) {
+        unsafe {
+            if ZIP_STP {
+                zip_stp_post(p, a, b);
+            } else {
+                st2_post(p, a, b);
+            }
         }
     }
 
@@ -4756,6 +4907,8 @@ pub(crate) mod witgen_simd {
                 Z_SOA,
                 false,
                 LIN_FOLD,
+                false,
+                true,
             >(inputs, z, a, b, sa, sb)
         }
     }
@@ -4776,6 +4929,8 @@ pub(crate) mod witgen_simd {
         const Z_SOA: bool,
         const Z_SOA_IL: bool,
         const LIN_FOLD: bool,
+        const ZIP_STP: bool,
+        const PUBLISH: bool,
     >(
         inputs: QuadInput<'_>,
         z: *mut u32,
@@ -4957,10 +5112,10 @@ pub(crate) mod witgen_simd {
             let mut p_cv_il: *mut u32 = z;
             let mut p_w_il: *mut u32 = z.add(16 * 4);
             if Z_SOA_IL {
-                st2_post(&mut p_cv_il, cv_v[0], cv_v[1]);
-                st2_post(&mut p_cv_il, cv_v[2], cv_v[3]);
-                st2_post(&mut p_cv_il, cv_v[4], cv_v[5]);
-                st2_post(&mut p_cv_il, cv_v[6], cv_v[7]);
+                il_store_post::<ZIP_STP>(&mut p_cv_il, cv_v[0], cv_v[1]);
+                il_store_post::<ZIP_STP>(&mut p_cv_il, cv_v[2], cv_v[3]);
+                il_store_post::<ZIP_STP>(&mut p_cv_il, cv_v[4], cv_v[5]);
+                il_store_post::<ZIP_STP>(&mut p_cv_il, cv_v[6], cv_v[7]);
                 macro_rules! chain_w {
                     (0) => {
                         vorrq_u32(one, vshlq_n_u32::<1>(chain[0]))
@@ -4969,16 +5124,16 @@ pub(crate) mod witgen_simd {
                         vorrq_u32(vshrq_n_u32::<31>(chain[$k - 1]), vshlq_n_u32::<1>(chain[$k]))
                     };
                 }
-                st2_post(&mut p_w_il, chain_w!(0), chain_w!(1));
-                st2_post(&mut p_w_il, chain_w!(2), chain_w!(3));
-                st2_post(&mut p_w_il, chain_w!(4), chain_w!(5));
-                st2_post(&mut p_w_il, chain_w!(6), chain_w!(7));
-                st2_post(&mut p_w_il, chain_w!(8), chain_w!(9));
-                st2_post(&mut p_w_il, chain_w!(10), chain_w!(11));
-                st2_post(&mut p_w_il, chain_w!(12), chain_w!(13));
-                st2_post(&mut p_w_il, chain_w!(14), chain_w!(15));
-                st2_post(&mut p_w_il, chain_w!(16), chain_w!(17));
-                st2_post(&mut p_w_il, chain_w!(18), chain_w!(19));
+                il_store_post::<ZIP_STP>(&mut p_w_il, chain_w!(0), chain_w!(1));
+                il_store_post::<ZIP_STP>(&mut p_w_il, chain_w!(2), chain_w!(3));
+                il_store_post::<ZIP_STP>(&mut p_w_il, chain_w!(4), chain_w!(5));
+                il_store_post::<ZIP_STP>(&mut p_w_il, chain_w!(6), chain_w!(7));
+                il_store_post::<ZIP_STP>(&mut p_w_il, chain_w!(8), chain_w!(9));
+                il_store_post::<ZIP_STP>(&mut p_w_il, chain_w!(10), chain_w!(11));
+                il_store_post::<ZIP_STP>(&mut p_w_il, chain_w!(12), chain_w!(13));
+                il_store_post::<ZIP_STP>(&mut p_w_il, chain_w!(14), chain_w!(15));
+                il_store_post::<ZIP_STP>(&mut p_w_il, chain_w!(16), chain_w!(17));
+                il_store_post::<ZIP_STP>(&mut p_w_il, chain_w!(18), chain_w!(19));
             } else if Z_SOA {
                 // Zero-transpose SOA form: write cv_v[0..8] and shifted
                 // chain[0..20] straight into `z` as sequential V4 pairs, never
@@ -5067,7 +5222,7 @@ pub(crate) mod witgen_simd {
             // ---- G stream ----
             let pending_bit = vshrq_n_u32::<31>(flags);
             let mut wz = if Z_SOA_IL {
-                W32::at_paired_il(z.cast::<V4>(), p_w_il, pending_bit)
+                W32::at_paired_il(z.cast::<V4>(), p_w_il, pending_bit, ZIP_STP)
             } else if Z_SOA {
                 W32::at_paired(z.cast::<V4>(), pending_bit, true)
             } else if zplain_direct {
@@ -5191,7 +5346,8 @@ pub(crate) mod witgen_simd {
             // `0..done4(k)` (position `GS_BASE + G_STRIDE * 8 (k + 1)`), so
             // even chunk ranges below `done4 / 8` are final, except chunk 1
             // (out_lo, written after the stream) and, for b, chunks < 4.
-            let prog_ab = !WZ
+            let prog_ab = PUBLISH
+                && !WZ
                 && SCRATCH
                 && COPY
                 && DIRECT_SCRATCH
@@ -5300,10 +5456,10 @@ pub(crate) mod witgen_simd {
 
             // ---- out_lo slot, words 8..16 (z = a) ----
             if Z_SOA_IL {
-                st2_post(&mut p_cv_il, veorq_u32(state[0], state[8]), veorq_u32(state[1], state[9]));
-                st2_post(&mut p_cv_il, veorq_u32(state[2], state[10]), veorq_u32(state[3], state[11]));
-                st2_post(&mut p_cv_il, veorq_u32(state[4], state[12]), veorq_u32(state[5], state[13]));
-                st2_post(&mut p_cv_il, veorq_u32(state[6], state[14]), veorq_u32(state[7], state[15]));
+                il_store_post::<ZIP_STP>(&mut p_cv_il, veorq_u32(state[0], state[8]), veorq_u32(state[1], state[9]));
+                il_store_post::<ZIP_STP>(&mut p_cv_il, veorq_u32(state[2], state[10]), veorq_u32(state[3], state[11]));
+                il_store_post::<ZIP_STP>(&mut p_cv_il, veorq_u32(state[4], state[12]), veorq_u32(state[5], state[13]));
+                il_store_post::<ZIP_STP>(&mut p_cv_il, veorq_u32(state[6], state[14]), veorq_u32(state[7], state[15]));
             } else if Z_SOA {
                 let z_soa = z.cast::<V4>();
                 store_v4_pair::<8>(z_soa, veorq_u32(state[0], state[8]), veorq_u32(state[1], state[9]));
@@ -5358,27 +5514,25 @@ pub(crate) mod witgen_simd {
                 }
                 dump_ranked_sparse_tail_nt(za, z);
             } else if SCRATCH && COPY {
-                // Copy drain.  The scratch receives every chunk when it is
-                // cold and only the quad-dependent chunks when it is primed
-                // (the same ranges as the primed branch below); the
-                // published chunks are then copied out of it.
-                let (a1, b0, b1) = if PRIMED {
-                    (ELIDE_ZERO_CHUNK, ELIDE_B_PREFIX_CHUNKS, ELIDE_B_TAIL_CHUNK)
-                } else {
-                    (DUMP_CHUNKS, 0, DUMP_CHUNKS)
-                };
-                dump_dual_copy::<DIRECT_SCRATCH, PRIMED, WIDE_STORES>(za, sa, a, 0, a1, 0, RANKED_SPARSE_TAIL_CHUNK, true, prog_ab);
-                dump_dual_copy::<DIRECT_SCRATCH, PRIMED, WIDE_STORES>(
-                    bs,
-                    sb,
-                    b,
-                    b0,
-                    b1,
-                    ELIDE_B_PREFIX_CHUNKS,
-                    ELIDE_B_TAIL_CHUNK,
-                    false,
-                    prog_ab,
-                );
+                if PUBLISH || !(DIRECT_SCRATCH && PRIMED && WIDE_STORES) {
+                    let (a1, b0, b1) = if PRIMED {
+                        (ELIDE_ZERO_CHUNK, ELIDE_B_PREFIX_CHUNKS, ELIDE_B_TAIL_CHUNK)
+                    } else {
+                        (DUMP_CHUNKS, 0, DUMP_CHUNKS)
+                    };
+                    dump_dual_copy::<DIRECT_SCRATCH, PRIMED, WIDE_STORES>(za, sa, a, 0, a1, 0, RANKED_SPARSE_TAIL_CHUNK, true, prog_ab);
+                    dump_dual_copy::<DIRECT_SCRATCH, PRIMED, WIDE_STORES>(
+                        bs,
+                        sb,
+                        b,
+                        b0,
+                        b1,
+                        ELIDE_B_PREFIX_CHUNKS,
+                        ELIDE_B_TAIL_CHUNK,
+                        false,
+                        prog_ab,
+                    );
+                }
             } else if full_scratch {
                 dump_dual(za, sa, a, 0, RANKED_SPARSE_TAIL_CHUNK, true);
                 dump_dual(bs, sb, b, ELIDE_B_PREFIX_CHUNKS, ELIDE_B_TAIL_CHUNK, false);

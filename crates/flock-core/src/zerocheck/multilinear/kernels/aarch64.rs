@@ -4455,6 +4455,55 @@ impl R2XbRankedAcc {
         Self { sums: [tri_zero; 8], head_ok: true, static_b_certified }
     }
 
+    #[inline(always)]
+    pub(crate) fn bstatic_direct_kind(static_b_certified: bool, table7: *const u8) -> u8 {
+        static HOIST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let hoist = *HOIST.get_or_init(|| {
+            std::env::var_os("FLOCK_NO_R2_HOIST_FOLD_UNIT").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+        });
+        if hoist
+            && static_b_certified
+            && r2_bounded_gather_enabled()
+            && r2_stream_acc_enabled()
+            && r2_p_opt_enabled()
+            && r2_bstatic::r2_bstatic_enabled()
+        {
+            if table7.is_null() { 1 } else { 2 }
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn fold_unit_bstatic<const FOLD7: bool>(
+        &mut self,
+        table: *const u8,
+        a_packed: *const u8,
+        b_packed: *const u8,
+        anchors: *mut F128,
+        deltas: *mut u8,
+        eq_lo: *const F128,
+        rho_prep: *const F128,
+        lo_size: usize,
+    ) {
+        unsafe {
+            r2_bstatic::fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_bstatic_impl::<FOLD7>(
+                table,
+                a_packed,
+                b_packed,
+                anchors,
+                deltas,
+                eq_lo,
+                rho_prep,
+                lo_size,
+                &mut self.sums,
+                &mut self.head_ok,
+            );
+        }
+    }
+
     #[target_feature(enable = "aes")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn fold_unit(
@@ -8054,16 +8103,16 @@ fn zc_k_stream_3reg_enabled() -> bool {
 
 /// Streamed inplace ranked K-pass kernel (`F7=true` 7-piece 64 KiB table on
 /// P-cores, `F7=false` 8-bank 32 KiB on E-cores):
-/// - Preserves the rolled 2-group loop & tight register allocation (`0` GPR
-///   spills in the inner loop, smaller I-cache footprint than the 8-bank branchy
-///   incumbent).
+/// - Unrolls all 14 `x^b` group steps using 1-PMULL [`k_mul_xb_imm`] (`-80`
+///   dynamic PMULLs/block, eliminating live `xb_q` and inner loop branches).
+/// - Keeps outer `sums` (`24` Q-regs) in L1D memory via `k_flush_to_mem` so the
+///   hot groups keep `wacc` in registers instead of spilling `sums` and `wacc`
+///   across every trip (`-60%` dynamic Q-spills/block, `mov.16b` `23 -> 12`).
 /// - Uses 3-VREG [`lookup7_acc_q_asm`] when `F7=true` (`-232` table loads &
 ///   `-462` insns per block on P-cores).
 /// - Removes dead `(db0 | db1) == 0` checks on dynamic lanes 5..58 while keeping
 ///   exact static-zero fast paths on lane 4 (`db0 == 0`), lane 59 (`is_tail14`),
 ///   and lane 60 (`db0 == 0`).
-/// - Replaces 3-PMULL `mul_xb_q` with 1-PMULL [`k_mul_xb_imm`] on peeled groups
-///   (1, 13, 14, 15).
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 #[inline(never)]
 #[target_feature(enable = "aes")]
@@ -8081,6 +8130,14 @@ unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked_stream<const F7
     out: *mut F128,
 ) -> bool {
     use core::arch::aarch64::*;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TriMem {
+        ll: uint64x2_t,
+        cross: uint64x2_t,
+        hh: uint64x2_t,
+    }
 
     #[inline(always)]
     unsafe fn store_pair_nt_off<const OFF: usize>(dst: *mut F128, x: uint64x2_t, y: uint64x2_t) {
@@ -8105,6 +8162,44 @@ unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked_stream<const F7
         }
     }
 
+    #[inline(always)]
+    unsafe fn k_flush_to_mem(
+        sums_ptr: *mut TriMem,
+        wacc: [TriNeon; 8],
+        lambda_p: *const F128,
+        zero: uint64x2_t,
+    ) {
+        unsafe {
+            let lambda = vld1q_u64(lambda_p.cast::<u64>());
+            let lambda_sw = swap_halves_q(lambda);
+            for (i, w) in wacc.into_iter().enumerate() {
+                let v = reduce_tri_binius_xor_q(w.ll, w.cross, w.hh, zero);
+                let sp = sums_ptr.add(i);
+                let (ll, cross, hh): (uint64x2_t, uint64x2_t, uint64x2_t);
+                core::arch::asm!(
+                    "ldp {ll:q}, {cr:q}, [{p}]",
+                    "ldr {hh:q}, [{p}, #32]",
+                    p = in(reg) sp,
+                    ll = out(vreg) ll,
+                    cr = out(vreg) cross,
+                    hh = out(vreg) hh,
+                    options(nostack, preserves_flags),
+                );
+                let mut s = TriNeon { ll, cross, hh };
+                tri_acc_sw(&mut s, lambda, lambda_sw, v);
+                core::arch::asm!(
+                    "stp {ll:q}, {cr:q}, [{p}]",
+                    "str {hh:q}, [{p}, #32]",
+                    p = in(reg) sp,
+                    ll = in(vreg) s.ll,
+                    cr = in(vreg) s.cross,
+                    hh = in(vreg) s.hh,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+    }
+
     unsafe {
         let zero = vdupq_n_u64(0);
         let k_pair = vcombine_u64(vdup_n_u64(0x86), vdup_n_u64(0x87));
@@ -8112,7 +8207,7 @@ unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked_stream<const F7
         let (rho2_p0, rho2_p1) = crate::field::gf2_128::aarch64::const_prep(rho2_q);
         let one_q = core::mem::transmute::<F128, uint64x2_t>(F128::ONE);
         let mut wacc = LookaheadTriAcc::zero();
-        let mut sums = LookaheadTriAcc::zero();
+        let mut sums_mem = [TriMem { ll: zero, cross: zero, hh: zero }; 8];
         let mut b_ok = true;
         let mut stage_a = [zero; 4];
 
@@ -8121,12 +8216,7 @@ unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked_stream<const F7
 
         macro_rules! k_xb_flush {
             ($wf:expr) => {{
-                let lambda = vld1q_u64(eq_lo.add(2 * ($wf) + 1).cast::<u64>());
-                let lambda_sw = swap_halves_q(lambda);
-                for (sum, w) in sums.0.iter_mut().zip(wacc.0.iter()) {
-                    let v = reduce_tri_binius_xor_q(w.ll, w.cross, w.hh, zero);
-                    tri_acc_sw(sum, lambda, lambda_sw, v);
-                }
+                k_flush_to_mem(sums_mem.as_mut_ptr(), wacc.0, eq_lo.add(2 * ($wf) + 1), zero);
             }};
         }
 
@@ -8166,13 +8256,12 @@ unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked_stream<const F7
         }
 
         macro_rules! k_scale_mode {
-            (dyn, $v:expr, $xb:ident) => { mul_xb_q($v, $xb, k_pair) };
-            (0, $v:expr, $xb:ident) => { $v };
-            ($b:literal, $v:expr, $xb:ident) => { k_mul_xb_imm::<$b>($v, k_pair) };
+            (0, $v:expr) => { $v };
+            ($b:literal, $v:expr) => { k_mul_xb_imm::<$b>($v, k_pair) };
         }
 
         macro_rules! k_group_roll {
-            ($pa:expr, $pd:expr, $ao:expr, $bo:expr, $xb:ident, $bmode:tt, $first:literal, $db0_zero:literal, $is_tail14:literal, $b58:ident) => {{
+            ($pa:expr, $pd:expr, $ao:expr, $bo:expr, $bmode:tt, $first:literal, $db0_zero:literal, $is_tail14:literal, $b58:ident) => {{
                 macro_rules! kacc {
                     ($slot:expr, $x:expr, $y:expr) => {
                         if $first { tri_set_q($slot, $x, $y) } else { tri_acc_q($slot, $x, $y) }
@@ -8183,8 +8272,8 @@ unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked_stream<const F7
                 let (a1, b1) = fold_lane_opt!($pa, $pd, 1, false, false);
                 store_pair_nt_off::<0>($ao, a0, a1);
                 store_pair_nt_off::<0>($bo, b0, b1);
-                let a0w = k_scale_mode!($bmode, a0, $xb);
-                let a1w = k_scale_mode!($bmode, a1, $xb);
+                let a0w = k_scale_mode!($bmode, a0);
+                let a1w = k_scale_mode!($bmode, a1);
                 let acc = &mut wacc.0;
                 kacc!(&mut acc[0], a1w, b1);
                 kacc!(&mut acc[1], veorq_u64(a0w, a1w), veorq_u64(b0, b1));
@@ -8199,8 +8288,8 @@ unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked_stream<const F7
                 } else {
                     store_pair_nt_off::<32>($bo, b2, b3);
                 }
-                let a2w = k_scale_mode!($bmode, a2, $xb);
-                let a3w = k_scale_mode!($bmode, a3, $xb);
+                let a2w = k_scale_mode!($bmode, a2);
+                let a3w = k_scale_mode!($bmode, a3);
                 kacc!(&mut acc[4], a2w, b2);
                 let (e_aw, e_b) = (veorq_u64(a0w, a2w), veorq_u64(b0, b2));
                 kacc!(&mut acc[5], e_aw, e_b);
@@ -8240,58 +8329,51 @@ unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked_stream<const F7
             store_pair_nt_off::<32>(a_blk, a2, a3);
             wacc = LookaheadTriAcc::zero();
             (wacc.0[0].ll, wacc.0[2].ll, wacc.0[4].ll) = (a1, a3, a2);
-            let mut xb_q = vdupq_n_u64(16);
 
             let mut pa = head_a.add(8);
             let mut pd = head_d.add(64);
             let mut ao = a_blk.add(4);
             let mut bo = b_blk;
 
-            k_group_roll!(pa, pd, ao, bo, xb_q, 2, false, true, false, b58);
+            macro_rules! step_imm {
+                ($b:literal) => {{
+                    k_group_roll!(pa, pd, ao, bo, $b, false, false, false, b58);
+                    pa = pa.add(16);
+                    pd = pd.add(128);
+                    ao = ao.add(4);
+                    bo = bo.add(4);
+                    core::arch::asm!(
+                        "// {0} {1} {2} {3}",
+                        inout(reg) pa, inout(reg) pd, inout(reg) ao, inout(reg) bo,
+                        options(pure, nomem, nostack, preserves_flags),
+                    );
+                }};
+            }
+
+            k_group_roll!(pa, pd, ao, bo, 2, false, true, false, b58);
             pa = pa.add(16);
             pd = pd.add(128);
             ao = ao.add(4);
             bo = bo.add(4);
-            for _ in 0..3 {
-                k_group_roll!(pa, pd, ao, bo, xb_q, dyn, false, false, false, b58);
-                xb_q = vshlq_n_u64::<2>(xb_q);
-                k_group_roll!(pa.add(16), pd.add(128), ao.add(4), bo.add(4), xb_q, dyn, false, false, false, b58);
-                xb_q = vshlq_n_u64::<2>(xb_q);
-                pa = pa.add(32);
-                pd = pd.add(256);
-                ao = ao.add(8);
-                bo = bo.add(8);
-                core::arch::asm!(
-                    "// {0} {1} {2} {3}",
-                    inout(reg) pa, inout(reg) pd, inout(reg) ao, inout(reg) bo,
-                    options(pure, nomem, nostack, preserves_flags),
-                );
-            }
+            step_imm!(4);
+            step_imm!(6);
+            step_imm!(8);
+            step_imm!(10);
+            step_imm!(12);
+            step_imm!(14);
             k_xb_flush!(t0);
 
-            k_group_roll!(pa, pd, ao, bo, xb_q, 0, true, false, false, b58);
+            k_group_roll!(pa, pd, ao, bo, 0, true, false, false, b58);
             pa = pa.add(16);
             pd = pd.add(128);
             ao = ao.add(4);
             bo = bo.add(4);
-            xb_q = vdupq_n_u64(4);
-            for _ in 0..2 {
-                k_group_roll!(pa, pd, ao, bo, xb_q, dyn, false, false, false, b58);
-                xb_q = vshlq_n_u64::<2>(xb_q);
-                k_group_roll!(pa.add(16), pd.add(128), ao.add(4), bo.add(4), xb_q, dyn, false, false, false, b58);
-                xb_q = vshlq_n_u64::<2>(xb_q);
-                pa = pa.add(32);
-                pd = pd.add(256);
-                ao = ao.add(8);
-                bo = bo.add(8);
-                core::arch::asm!(
-                    "// {0} {1} {2} {3}",
-                    inout(reg) pa, inout(reg) pd, inout(reg) ao, inout(reg) bo,
-                    options(pure, nomem, nostack, preserves_flags),
-                );
-            }
-            k_group_roll!(pa, pd, ao, bo, xb_q, 10, false, false, false, b58);
-            k_group_roll!(pa.add(16), pd.add(128), ao.add(4), bo.add(4), xb_q, 12, false, false, true, b58);
+            step_imm!(2);
+            step_imm!(4);
+            step_imm!(6);
+            step_imm!(8);
+            k_group_roll!(pa, pd, ao, bo, 10, false, false, false, b58);
+            k_group_roll!(pa.add(16), pd.add(128), ao.add(4), bo.add(4), 12, false, false, true, b58);
             pa = pa.add(32);
             pd = pd.add(256);
 
@@ -8326,6 +8408,11 @@ unsafe fn fold2_compact_and_round45_chunk_neon_8_fused_r1_ranked_stream<const F7
             k_xb_flush!(t0 + 8);
         }
 
+        let sums = LookaheadTriAcc(core::array::from_fn(|i| TriNeon {
+            ll: sums_mem[i].ll,
+            cross: sums_mem[i].cross,
+            hh: sums_mem[i].hh,
+        }));
         let reduced = sums.reduce();
         for (k, v) in reduced.into_iter().enumerate() {
             *out.add(k) = v;

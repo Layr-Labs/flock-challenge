@@ -7768,6 +7768,19 @@ mod l1_l2_ntt {
     }
 
     #[inline(always)]
+    unsafe fn store_pair_q(ptr: *mut F128, a: uint64x2_t, b: uint64x2_t) {
+        unsafe {
+            core::arch::asm!(
+                "stp {a:q}, {b:q}, [{ptr}]",
+                ptr = in(reg) ptr,
+                a = in(vreg) a,
+                b = in(vreg) b,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    #[inline(always)]
     unsafe fn store_pair_q_adv(ptr: &mut *mut F128, a: uint64x2_t, b: uint64x2_t) {
         unsafe {
             core::arch::asm!(
@@ -7833,6 +7846,150 @@ mod l1_l2_ntt {
             let mid = fused_pmull_hi_acc(p, v, t);
             let fu = fold_x64_into(nu, mid);
             (fu, veorq_u64(v, fu))
+        }
+    }
+
+    #[inline]
+    fn l1l2_2lane_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("FLOCK_NO_L1L2_2LANE").as_deref() != Some(std::ffi::OsStr::new("1"))
+        })
+    }
+
+    /// Zero-spill 2-lane general 3-layer butterfly (`in_r` -> `out_r`, safe in-place).
+    /// Reloads `x4, x5` from L1D `in_r` for the bottom half to keep peak Q-reg pressure <= 26
+    /// (`0` Q-spills), using `ldp`/`stp` pairs and 2-lane interleaved PMULL ILP.
+    #[inline(always)]
+    unsafe fn fused3_2lane_zs(in_r: *const F128, out_r: *mut F128, t: &[Prep; 7]) {
+        unsafe {
+            let tp = t.as_ptr().cast::<F128>();
+            let t0 = load_pair_q(tp);
+            let (x0a, x0b) = load_pair_q(in_r);
+            let (x4a, x4b) = load_pair_q(in_r.add(32));
+            let u0a = fused_pmull_hi_acc(fused_pmull_lo_acc(x0a, x4a, t0.0), x4a, t0.0);
+            let p0a = cross_sum_q(x4a, t0.1);
+            let u0b = fused_pmull_hi_acc(fused_pmull_lo_acc(x0b, x4b, t0.0), x4b, t0.0);
+            let p0b = cross_sum_q(x4b, t0.1);
+            let (x1a, x1b) = load_pair_q(in_r.add(8));
+            let (x5a, x5b) = load_pair_q(in_r.add(40));
+            let u1a = fused_pmull_hi_acc(fused_pmull_lo_acc(x1a, x5a, t0.0), x5a, t0.0);
+            let p1a = cross_sum_q(x5a, t0.1);
+            let u1b = fused_pmull_hi_acc(fused_pmull_lo_acc(x1b, x5b, t0.0), x5b, t0.0);
+            let p1b = cross_sum_q(x5b, t0.1);
+            let (x2a, x2b) = load_pair_q(in_r.add(16));
+            let (x6a, x6b) = load_pair_q(in_r.add(48));
+            let (u2a, r6a) = three_fold_zero(x2a, x6a, t0);
+            let (u2b, r6b) = three_fold_zero(x2b, x6b, t0);
+            let (x3a, x3b) = load_pair_q(in_r.add(24));
+            let (x7a, x7b) = load_pair_q(in_r.add(56));
+            let (u3a, r7a) = three_fold_zero(x3a, x7a, t0);
+            let (u3b, r7b) = three_fold_zero(x3b, x7b, t0);
+
+            let t1 = load_pair_q(tp.add(2));
+            let u0_2a = fused_pmull_hi_acc(fused_pmull_lo_acc(u0a, u2a, t1.0), u2a, t1.0);
+            let q0a = fused_pmull_hi_acc(fused_pmull_lo_acc(p0a, u2a, t1.1), u2a, t1.1);
+            let u0_2b = fused_pmull_hi_acc(fused_pmull_lo_acc(u0b, u2b, t1.0), u2b, t1.0);
+            let q0b = fused_pmull_hi_acc(fused_pmull_lo_acc(p0b, u2b, t1.1), u2b, t1.1);
+            let (u1_2a, r3a) = three_fold(u1a, u3a, t1, p1a);
+            let (u1_2b, r3b) = three_fold(u1b, u3b, t1, p1b);
+
+            let t3 = load_pair_q(tp.add(6));
+            let (o0a, o1a) = three_fold(u0_2a, u1_2a, t3, q0a);
+            let (o0b, o1b) = three_fold(u0_2b, u1_2b, t3, q0b);
+            store_pair_q(out_r, o0a, o0b);
+            store_pair_q(out_r.add(8), o1a, o1b);
+
+            let t4 = load_pair_q(tp.add(8));
+            let l2a = fused_pmull_hi_acc(fused_pmull_lo_acc(u0_2a, r3a, t4.0), r3a, t4.0);
+            let m2a = fused_pmull_hi_acc(fused_pmull_lo_acc(q0a, r3a, t4.1), r3a, t4.1);
+            let o2a = fold_x64_plus_into(l2a, m2a, u2a);
+            let l2b = fused_pmull_hi_acc(fused_pmull_lo_acc(u0_2b, r3b, t4.0), r3b, t4.0);
+            let m2b = fused_pmull_hi_acc(fused_pmull_lo_acc(q0b, r3b, t4.1), r3b, t4.1);
+            let o2b = fold_x64_plus_into(l2b, m2b, u2b);
+            store_pair_q(out_r.add(16), o2a, o2b);
+            store_pair_q(out_r.add(24), veorq_u64(r3a, o2a), veorq_u64(r3b, o2b));
+
+            let (x4a, x4b) = load_pair_q(in_r.add(32));
+            let (x5a, x5b) = load_pair_q(in_r.add(40));
+            let t2 = load_pair_q(tp.add(4));
+            let u4pa = fused_pmull_hi_acc(fused_pmull_lo_acc(u0a, r6a, t2.0), r6a, t2.0);
+            let q4a = fused_pmull_hi_acc(fused_pmull_lo_acc(p0a, r6a, t2.1), r6a, t2.1);
+            let u4pb = fused_pmull_hi_acc(fused_pmull_lo_acc(u0b, r6b, t2.0), r6b, t2.0);
+            let q4b = fused_pmull_hi_acc(fused_pmull_lo_acc(p0b, r6b, t2.1), r6b, t2.1);
+            let r6_2a = xor3(r6a, u4pa, x4a);
+            let r6_2b = xor3(r6b, u4pb, x4b);
+            let l5a = fused_pmull_hi_acc(fused_pmull_lo_acc(u1a, r7a, t2.0), r7a, t2.0);
+            let m5a = fused_pmull_hi_acc(fused_pmull_lo_acc(p1a, r7a, t2.1), r7a, t2.1);
+            let u5ba = fold_x64_plus_into(l5a, m5a, x5a);
+            let l5b = fused_pmull_hi_acc(fused_pmull_lo_acc(u1b, r7b, t2.0), r7b, t2.0);
+            let m5b = fused_pmull_hi_acc(fused_pmull_lo_acc(p1b, r7b, t2.1), r7b, t2.1);
+            let u5bb = fold_x64_plus_into(l5b, m5b, x5b);
+            let r7_2a = veorq_u64(r7a, u5ba);
+            let r7_2b = veorq_u64(r7b, u5bb);
+
+            let t5 = load_pair_q(tp.add(10));
+            let l4a = fused_pmull_hi_acc(fused_pmull_lo_acc(u4pa, u5ba, t5.0), u5ba, t5.0);
+            let m4a = fused_pmull_hi_acc(fused_pmull_lo_acc(q4a, u5ba, t5.1), u5ba, t5.1);
+            let o4a = fold_x64_plus_into(l4a, m4a, x4a);
+            let l4b = fused_pmull_hi_acc(fused_pmull_lo_acc(u4pb, u5bb, t5.0), u5bb, t5.0);
+            let m4b = fused_pmull_hi_acc(fused_pmull_lo_acc(q4b, u5bb, t5.1), u5bb, t5.1);
+            let o4b = fold_x64_plus_into(l4b, m4b, x4b);
+            store_pair_q(out_r.add(32), o4a, o4b);
+            store_pair_q(out_r.add(40), veorq_u64(u5ba, o4a), veorq_u64(u5bb, o4b));
+
+            let t6 = load_pair_q(tp.add(12));
+            let (o6a, o7a) = three_fold(r6_2a, r7_2a, t6, q4a);
+            let (o6b, o7b) = three_fold(r6_2b, r7_2b, t6, q4b);
+            store_pair_q(out_r.add(48), o6a, o6b);
+            store_pair_q(out_r.add(56), o7a, o7b);
+        }
+    }
+
+    /// Zero-spill 2-lane zero-root 3-layer butterfly (`in_r` -> `out_r`, safe in-place).
+    #[inline(always)]
+    unsafe fn fused3_zr_2lane(
+        in_r: *const F128,
+        out_r: *mut F128,
+        t2: Prep,
+        t4: Prep,
+        t5: Prep,
+        t6: Prep,
+    ) {
+        unsafe {
+            let (x0a, x0b) = load_pair_q(in_r);
+            let (x1a, x1b) = load_pair_q(in_r.add(8));
+            let (x2a, x2b) = load_pair_q(in_r.add(16));
+            let (x3a, x3b) = load_pair_q(in_r.add(24));
+            let (x4a, x4b) = load_pair_q(in_r.add(32));
+            let (x5a, x5b) = load_pair_q(in_r.add(40));
+            let (x6a, x6b) = load_pair_q(in_r.add(48));
+            let (x7a, x7b) = load_pair_q(in_r.add(56));
+            store_pair_q(out_r, x0a, x0b);
+            store_pair_q(out_r.add(8), veorq_u64(x0a, x1a), veorq_u64(x0b, x1b));
+            let (o2a, o3a) = three_fold_zero(veorq_u64(x0a, x2a), veorq_u64(x1a, x3a), t4);
+            let (o2b, o3b) = three_fold_zero(veorq_u64(x0b, x2b), veorq_u64(x1b, x3b), t4);
+            store_pair_q(out_r.add(16), o2a, o2b);
+            store_pair_q(out_r.add(24), o3a, o3b);
+            let (v4a, v4b) = (veorq_u64(x0a, x4a), veorq_u64(x0b, x4b));
+            let (v5a, v5b) = (veorq_u64(x1a, x5a), veorq_u64(x1b, x5b));
+            let (v6a, v6b) = (veorq_u64(x2a, x6a), veorq_u64(x2b, x6b));
+            let (v7a, v7b) = (veorq_u64(x3a, x7a), veorq_u64(x3b, x7b));
+            let u4a = fused_pmull_hi_acc(fused_pmull_lo_acc(v4a, v6a, t2.0), v6a, t2.0);
+            let p4a = cross_sum_q(v6a, t2.1);
+            let u4b = fused_pmull_hi_acc(fused_pmull_lo_acc(v4b, v6b, t2.0), v6b, t2.0);
+            let p4b = cross_sum_q(v6b, t2.1);
+            let (r6a, r6b) = (veorq_u64(v6a, u4a), veorq_u64(v6b, u4b));
+            let (u5a, r7a) = three_fold_zero(v5a, v7a, t2);
+            let (u5b, r7b) = three_fold_zero(v5b, v7b, t2);
+            let (o4a, o5a) = three_fold(u4a, u5a, t5, p4a);
+            let (o4b, o5b) = three_fold(u4b, u5b, t5, p4b);
+            store_pair_q(out_r.add(32), o4a, o4b);
+            store_pair_q(out_r.add(40), o5a, o5b);
+            let (o6a, o7a) = three_fold(r6a, r7a, t6, p4a);
+            let (o6b, o7b) = three_fold(r6b, r7b, t6, p4b);
+            store_pair_q(out_r.add(48), o6a, o6b);
+            store_pair_q(out_r.add(56), o7a, o7b);
         }
     }
 
@@ -7928,7 +8085,24 @@ mod l1_l2_ntt {
             let t5 = three_coeffs(transmute(tw[5]));
             let t6 = three_coeffs(transmute(tw[6]));
             let mut buf = [core::mem::MaybeUninit::<F128>::uninit(); 64];
+            let bp = buf.as_mut_ptr().cast::<F128>();
             let step = eighth * 8;
+            if l1l2_2lane_enabled() {
+                for r in 0..eighth {
+                    let base = ptr.add(r * 8);
+                    for i in 0..8usize {
+                        copy_staged_row::<false>(base.add(i * step), bp.add(i * 8));
+                    }
+                    for pair in 0..4usize {
+                        let l = pair * 2;
+                        fused3_zr_2lane(bp.add(l), bp.add(l), t2, t4, t5, t6);
+                    }
+                    for i in 1..8usize {
+                        copy_staged_row::<false>(bp.add(i * 8), base.add(i * step));
+                    }
+                }
+                return;
+            }
             for r in 0..eighth {
                 let base = ptr.add(r * 8);
                 for i in 0..8usize {
@@ -7977,7 +8151,24 @@ mod l1_l2_ntt {
         unsafe {
             let p: [Prep; 7] = core::array::from_fn(|i| three_coeffs(transmute(tw[i])));
             let mut buf = [core::mem::MaybeUninit::<F128>::uninit(); 64];
+            let bp = buf.as_mut_ptr().cast::<F128>();
             let step = eighth * 8;
+            if l1l2_2lane_enabled() {
+                for r in 0..eighth {
+                    let base = ptr.add(r * 8);
+                    for i in 0..8usize {
+                        copy_staged_row::<false>(base.add(i * step), bp.add(i * 8));
+                    }
+                    for pair in 0..4usize {
+                        let l = pair * 2;
+                        fused3_2lane_zs(bp.add(l), bp.add(l), &p);
+                    }
+                    for i in 0..8usize {
+                        copy_staged_row::<false>(bp.add(i * 8), base.add(i * step));
+                    }
+                }
+                return;
+            }
             for r in 0..eighth {
                 let base = ptr.add(r * 8);
                 for i in 0..8usize {
