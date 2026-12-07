@@ -3827,47 +3827,6 @@ fn cascade_k_pass_n_hi(n_vars: usize) -> usize {
     COMPACT_RECONSTRUCTION_N_HI.min(n_vars.saturating_sub(1))
 }
 
-/// Cascade K pass: [`fold2_compact_and_round4_into`] **plus** the deferred
-/// round-five coefficients, in the same single pass over the compact state.
-///
-/// The output tables, every store, and the round-four wire message are
-/// value-identical to the incumbent K pass; the sweep merely also accumulates
-/// six aggregates over round-five groups `y'` (`a_i = a_out[4y'+i]`):
-///
-/// ```text
-/// W0' = Σ_y' eq₅(y')·a2b2   W1' = Σ eq₅·a3b3      W2' = Σ eq₅·(a2+a3)(b2+b3)
-/// W3' = Σ_y' eq₅(y')·e_a e_b   W4' = Σ eq₅·o_a o_b   W5' = Σ eq₅·(e+o)_a(e+o)_b
-/// e = out[4y']+out[4y'+2],  o = out[4y'+1]+out[4y'+3]
-/// ```
-///
-/// `W1'` and `W2'` cost **zero extra multiplies**: they are the odd-parity
-/// half of the two round-four accumulators, because the K pass's eq table is
-/// built over `r_next4[1..]` (LSB-first), so `eq₄(2y'+1) = r'·eq₅(y')` with
-/// `r' = r_next4[1]` and `eq₅.hi ≡ eq₄.hi`. The kernel reports the round-four
-/// sums split by parity and the driver divides the odd half by `r'` once —
-/// the exact mechanism the round-2 lookahead uses with `r₁`.
-///
-/// Returns `(round4_msg_1, round4_msg_inf, la5)` where `la5` evaluates via
-/// [`eval_round3_lookahead`] (the deferred-quadratic shape is round-agnostic)
-/// at the later-sampled ρ₃ to the round-five message, with no memory pass.
-///
-/// Requires `r_next4[1] ≠ 0`; the caller falls back to the incumbent route
-/// otherwise (probability 2⁻¹²⁸ for a sampled challenge; at the ranked shape
-/// this slot is the protocol constant β₀ ≠ 0).
-pub(crate) fn fold2_compact_and_round45_into(
-    compact: &UniSkipCompactFold,
-    table: &UniSkipFoldTable,
-    rho1: F128,
-    rho2: F128,
-    r_next4: &[F128],
-    a_out: &mut [F128],
-    b_out: &mut [F128],
-) -> (F128, F128, Round3Lookahead) {
-    let (m1, minf, la, _, _) =
-        fold2_compact_and_round45_into_packed(compact, table, rho1, rho2, r_next4, a_out, b_out, false);
-    (m1, minf, la)
-}
-
 /// Kill switch for the dead-tail-packed K output (`FLOCK_NO_ZC_K_DEAD_PACK`,
 /// any value): the K pass writes every output, the structural zeros
 /// included, and the tri pass reads them back. Packed, the K pass writes 61
