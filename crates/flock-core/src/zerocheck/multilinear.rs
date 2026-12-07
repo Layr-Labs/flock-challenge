@@ -139,7 +139,7 @@ const LOOKAHEAD_INV_SLOTS: usize = 4;
 #[inline]
 fn lookahead_point_inv(r: F128) -> F128 {
     if !crate::recompute_cache_enabled() {
-        return r.inv();
+        return r.inv_public_challenge();
     }
     static KEPT: [std::sync::OnceLock<(F128, F128)>; LOOKAHEAD_INV_SLOTS] =
         [const { std::sync::OnceLock::new() }; LOOKAHEAD_INV_SLOTS];
@@ -149,14 +149,14 @@ fn lookahead_point_inv(r: F128) -> F128 {
             Some(_) => {}
             None => {
                 // Another thread may fill this slot first, with its point.
-                let &(point, inv) = slot.get_or_init(|| (r, r.inv()));
+                let &(point, inv) = slot.get_or_init(|| (r, r.inv_public_challenge()));
                 if point == r {
                     return inv;
                 }
             }
         }
     }
-    r.inv()
+    r.inv_public_challenge()
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -3557,7 +3557,7 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     }
     // Every aggregate was accumulated on the odd lane's weight `r₁·eq₃`, so a
     // single `r₁⁻¹` puts all six back on `eq₃`.
-    let r1_inv = retained_r1_inv.unwrap_or_else(|| r1.inv());
+    let r1_inv = retained_r1_inv.unwrap_or_else(|| r1.inv_public_challenge());
     #[allow(unused_mut)]
     let mut w1 = r1_inv * agg[0];
     let w2 = r1_inv * agg[1];
@@ -4374,7 +4374,7 @@ fn fold2_compact_and_round45_into_packed_b(
     let sum_inf = kappa * agg[1] + agg[3];
     // Every aggregate was accumulated on the odd lane's weight `r'·eq₅`, so a
     // single `r'⁻¹` puts all six back on `eq₅`.
-    let r_inv = retained_r_inv.unwrap_or_else(|| r_par.inv());
+    let r_inv = retained_r_inv.unwrap_or_else(|| r_par.inv_public_challenge());
     let w1 = r_inv * agg[2];
     let w2 = r_inv * agg[3];
     let w0 = r_inv * agg[4];
@@ -4898,7 +4898,7 @@ pub(crate) fn fold2_plain_and_round67_into(
     let sum_inf = kappa * agg[1] + agg[3];
     // Every aggregate was accumulated on the odd lane's weight `r''·eq₇`, so
     // a single `r''⁻¹` puts all six back on `eq₇`.
-    let r_inv = retained_r_inv.unwrap_or_else(|| r_par.inv());
+    let r_inv = retained_r_inv.unwrap_or_else(|| r_par.inv_public_challenge());
     let w1 = r_inv * agg[2];
     let w2 = r_inv * agg[3];
     let w0 = r_inv * agg[4];
@@ -5943,11 +5943,11 @@ fn tri_inverse_pair(a: F128, b: F128, batch: bool) -> (F128, F128) {
     if batch {
         let ab = a * b;
         if ab != F128::ZERO {
-            let inv_ab = ab.inv();
+            let inv_ab = ab.inv_public_challenge();
             return (b * inv_ab, a * inv_ab);
         }
     }
-    (a.inv(), b.inv())
+    (a.inv_public_challenge(), b.inv_public_challenge())
 }
 
 fn tri_finish(s: &[F128; 26], r_next: &[F128]) -> (F128, F128, Round3Lookahead, Lookahead2) {

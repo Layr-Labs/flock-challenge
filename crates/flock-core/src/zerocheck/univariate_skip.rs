@@ -280,77 +280,63 @@ impl SplitEqGhash {
 /// φ_8 commutes with that linearity, which is what makes the bit-by-bit
 /// decomposition equal to the direct F_8-valued NTT extension.
 ///
-/// With the standard `k = 6` table (the ranked round one's) the extension
-/// runs as a 64 × 64 F128 matrix product instead (`FLOCK_NO_ZC_NTT_EXT_MATRIX`
-/// kills, see [`ntt_ext_matrix_k6`]): the same field elements.
+/// For the standard 64-point domains, lift the inverse and forward byte-field
+/// butterflies through φ₈ and run both transforms on the F128 values directly.
 pub fn ntt_extend_f128_vec_ghash(in_s: &[F128], inv_table: &InvNttTableByteSingleGf8) -> Vec<F128> {
-    if in_s.len() == NTT_EXT_ELL
-        && inv_table.ell == NTT_EXT_ELL
-        && ntt_ext_matrix_enabled()
+    if in_s.len() == 64
+        && inv_table.ell == 64
         && std::ptr::eq(inv_table, InvNttTableByteSingleGf8::cached_standard_k6())
     {
-        return ntt_extend_matrix(in_s, ntt_ext_matrix_k6());
+        return ntt_extend_standard_k6(in_s);
     }
     ntt_extend_f128_vec_ghash_bitplanes(in_s, inv_table)
 }
 
-/// Length of the matrix-form extension (`2^k_skip` at `k_skip = 6`).
-const NTT_EXT_ELL: usize = 64;
-
-/// Kill switch for the matrix form of [`ntt_extend_f128_vec_ghash`]
-/// (`FLOCK_NO_ZC_NTT_EXT_MATRIX`, any value): every extension takes the
-/// 128 bit planes, as before. Read once per process.
-fn ntt_ext_matrix_enabled() -> bool {
-    // FLOCK_NO_ZC_NTT_EXT_MATRIX unset under the ranked harness (env_clear): compile-time default
-    true
-}
-
-/// The standard `k = 6` extension as its matrix `Φ` (row-major, `Φ[λ][s]` at
-/// `64 λ + s`), built once per process (at the warm-up prove's first round
-/// one; nothing in it depends on the seed).
-///
-/// The extension is F128-linear: with `v[s] = Σ_b bit_b(v[s]) γ^b` (`γ^b = x^b`
-/// is bit `b` of the F128 representation), the bit-plane form computes
-/// `out[λ] = Σ_b γ^b φ₈(T(bits_b)[λ])`, and since the table NTT `T` is
-/// F₂-linear in its bit vector and `φ₈` is additive,
-/// `out[λ] = Σ_s (Σ_b bit_b(v[s]) γ^b) φ₈(T(e_s)[λ]) = Σ_s v[s] · Φ[λ][s]`
-/// with `Φ[λ][s] = φ₈(T(e_s)[λ])`, the bit-plane extension of the unit
-/// vector `e_s` (ONE at `s`). Column `s` is built exactly that way.
-fn ntt_ext_matrix_k6() -> &'static [F128] {
-    static PHI: std::sync::OnceLock<Vec<F128>> = std::sync::OnceLock::new();
-    PHI.get_or_init(|| {
-        let table = InvNttTableByteSingleGf8::cached_standard_k6();
-        let mut phi = vec![F128::ZERO; NTT_EXT_ELL * NTT_EXT_ELL];
-        let mut unit = vec![F128::ZERO; NTT_EXT_ELL];
-        for s in 0..NTT_EXT_ELL {
-            unit[s] = F128::ONE;
-            let col = ntt_extend_f128_vec_ghash_bitplanes(&unit, table);
-            unit[s] = F128::ZERO;
-            for (lambda, value) in col.into_iter().enumerate() {
-                phi[lambda * NTT_EXT_ELL + s] = value;
+fn ntt_extend_standard_k6(in_s: &[F128]) -> Vec<F128> {
+    static TWIDDLES: std::sync::OnceLock<([F128; 63], [F128; 63])> = std::sync::OnceLock::new();
+    let (source, target) = TWIDDLES.get_or_init(|| {
+        let lift = |offset| {
+            let tw = crate::ntt::compute_twiddles(6, offset);
+            std::array::from_fn(|i| phi8(tw[i]))
+        };
+        (lift(F8::ZERO), lift(F8(64)))
+    });
+    let mut values = in_s.to_vec();
+    for width in [2, 4, 8, 16, 32] {
+        let first = 64 / width - 1;
+        for (block, &tw) in values.chunks_exact_mut(width).zip(&source[first..]) {
+            let (left, right) = block.split_at_mut(width / 2);
+            for (a, b) in left.iter_mut().zip(right) {
+                *b += *a;
+                *a += tw * *b;
             }
         }
-        phi
-    })
-}
+    }
 
-/// `out[λ] = Σ_s Φ[λ][s] · v[s]`, each row summed unreduced and reduced once.
-fn ntt_extend_matrix(in_s: &[F128], phi: &[F128]) -> Vec<F128> {
-    debug_assert_eq!(in_s.len(), NTT_EXT_ELL);
-    debug_assert_eq!(phi.len(), NTT_EXT_ELL * NTT_EXT_ELL);
-    phi.chunks_exact(NTT_EXT_ELL)
-        .map(|row| {
-            let mut acc = crate::field::F256Unreduced::ZERO;
-            for (m, v) in row.iter().zip(in_s) {
-                acc ^= m.mul_unreduced(*v);
+    // The inverse root forms the difference a+b. The forward root adds it
+    // back, so translating both halves costs one product per pair.
+    let root_shift = source[0] + target[0];
+    let (left, right) = values.split_at_mut(32);
+    for (a, b) in left.iter_mut().zip(right) {
+        let shift = root_shift * (*a + *b);
+        *a += shift;
+        *b += shift;
+    }
+
+    for width in [32, 16, 8, 4, 2] {
+        let first = 64 / width - 1;
+        for (block, &tw) in values.chunks_exact_mut(width).zip(&target[first..]) {
+            let (left, right) = block.split_at_mut(width / 2);
+            for (a, b) in left.iter_mut().zip(right) {
+                *a += tw * *b;
+                *b += *a;
             }
-            acc.reduce()
-        })
-        .collect()
+        }
+    }
+    values
 }
 
-/// [`ntt_extend_f128_vec_ghash`] through the 128 bit planes (the reference
-/// form, and the builder of the matrix form).
+/// Reference extension through 128 bit planes, also used for custom domains or sizes.
 pub fn ntt_extend_f128_vec_ghash_bitplanes(
     in_s: &[F128],
     inv_table: &InvNttTableByteSingleGf8,
@@ -787,12 +773,11 @@ pub fn round1_evals_on_s(
 
 #[cfg(test)]
 mod tests {
-    /// The matrix form of the standard k = 6 extension equals the bit-plane
+    /// The lifted standard k = 6 transform equals the bit-plane
     /// form on random, sparse, single-bit, zero and all-ones inputs.
     #[test]
-    fn ntt_extend_matrix_matches_bitplanes() {
+    fn ntt_extend_standard_k6_matches_bitplanes() {
         let table = InvNttTableByteSingleGf8::cached_standard_k6();
-        let phi = super::ntt_ext_matrix_k6();
         let mut state = 0x4e54_5445_5854_4d58u64;
         let mut next = || {
             state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -829,7 +814,6 @@ mod tests {
         }
         for (i, v) in cases.iter().enumerate() {
             let want = super::ntt_extend_f128_vec_ghash_bitplanes(v, table);
-            assert_eq!(super::ntt_extend_matrix(v, phi), want, "case {i}");
             assert_eq!(super::ntt_extend_f128_vec_ghash(v, table), want, "dispatch, case {i}");
         }
     }
