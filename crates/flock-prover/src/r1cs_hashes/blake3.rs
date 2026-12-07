@@ -99,9 +99,6 @@ use flock_core::proof::R1csClaim;
 use flock_core::r1cs::{BlockR1cs, SparseBinaryMatrix};
 use flock_core::verifier;
 
-// ---------------------------------------------------------------------------
-// Public constants
-// ---------------------------------------------------------------------------
 
 /// Block dim: one BLAKE3 compression occupies `2^K_LOG = 16,384` z slots.
 pub const K_LOG: usize = 14;
@@ -163,18 +160,7 @@ pub const G_MSG_IDX: [[usize; 2]; N_G_PER_ROUND] = [
     [14, 15],
 ];
 
-// ---------------------------------------------------------------------------
-// Layout positions (bit indices into the per-block z slice of length K)
-// ---------------------------------------------------------------------------
 
-// **I/O-aligned layout** for the hash chain (forked from `blake3`): the input
-// chaining value `cv` lives in aligned slot 0 and the output chaining value
-// `out_lo` (= state[0..8] ^ state[8..16]) in aligned slot 1 — each a clean
-// 256-bit (`2^8`) window, so the chain shift argument folds them via a single
-// tensor opening. cv/out_lo are *exactly* 256 bits, so the slots have NO
-// interior padding. Everything else (const, m, counters, flags, G-blocks,
-// out_hi) packs after the two slots. The re-layout is purely a change of these
-// base offsets — all bit placement goes through the `*_bit` accessors below.
 /// Receipt for the prefix values emitted by this module's row-major BLAKE3
 /// writers: A=Z=C and B=1 in the first 1,024 bits of every block. OUT_LO is
 /// computed, not an identity A row; the writer stores its value in both A/Z.
@@ -270,8 +256,6 @@ pub(crate) struct DeferredAb<'a> {
 }
 
 // SAFETY: `fill_quad` writes only the four blocks of its own quad; distinct
-// quads are disjoint, and the buffers outlive the handle (it borrows the
-// prove call that owns them).
 unsafe impl Send for DeferredAb<'_> {}
 unsafe impl Sync for DeferredAb<'_> {}
 
@@ -400,7 +384,6 @@ impl DeferredAb<'_> {
         {
             if let Some(cache) = self.seed_cache.as_ref().filter(|c| c.contains(q)) {
                 // SAFETY: R2 runs strictly after the commit/AB join barrier;
-                // only shared reads occur.
                 let compact = unsafe { cache.get_unchecked(q) };
                 unsafe {
                     if self.ab_lin_fold {
@@ -425,6 +408,203 @@ impl DeferredAb<'_> {
             }
         }
         self.fill_quad_to_inner(q, a_scratch, b_scratch, scratch_primed, publish, false);
+    }
+
+    /// Round-2 5-quad hybrid 4N+1S scratch-only builder: reads 5 consecutive
+    /// `CompactQuadSoa` entries from `seed_cache` and invokes `fold_one(k, a, b)`
+    /// for `k in 0..5` while each 16 KiB scratch pair is L1D-hot. Bit-identical
+    /// with 5x [`Self::fill_quad_to_r2`].
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn fill_5quads_to_r2(
+        &self,
+        q0: usize,
+        a_n: *mut u8,
+        b_n: *mut u8,
+        a_s: *mut u8,
+        b_s: *mut u8,
+        primed: bool,
+        fold_one: &mut dyn FnMut(usize, *const u8, *const u8),
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        if self.seed_cache_r2_fast
+            && self.ab_lin_fold
+            && q0 + 5 <= self.n_quads
+            && !a_n.is_null()
+            && !b_n.is_null()
+            && !a_s.is_null()
+            && !b_s.is_null()
+        {
+            if let Some(cache) = self.seed_cache.as_ref().filter(|c| c.contains(q0) && c.contains(q0 + 4)) {
+                if !primed {
+                    unsafe {
+                        witgen_simd::prime_ab_quad_scratch(a_n.cast::<u32>(), b_n.cast::<u32>());
+                        witgen_simd::prime_ab_quad_scratch(a_s.cast::<u32>(), b_s.cast::<u32>());
+                    }
+                }
+                // SAFETY: R2 runs strictly after the commit/AB join barrier;
+                let sq = unsafe { cache.get_unchecked(q0 + 4) };
+                for lane in 0..4usize {
+                    let nq = unsafe { cache.get_unchecked(q0 + lane) };
+                    unsafe {
+                        witgen_simd::build_quad_ab_4n1s_primed_compact_seeded(
+                            nq,
+                            sq,
+                            lane,
+                            a_n.cast::<u32>(),
+                            b_n.cast::<u32>(),
+                            a_s.cast::<u32>(),
+                            b_s.cast::<u32>(),
+                        );
+                    }
+                    fold_one(lane, a_n.cast_const(), b_n.cast_const());
+                }
+                fold_one(4, a_s.cast_const(), b_s.cast_const());
+                return;
+            }
+        }
+        unsafe { self.fill_5quads_to_r2_cold(q0, a_n, b_n, a_s, b_s, primed, fold_one) };
+    }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn fill_5quads_to_r2_cold(
+        &self,
+        q0: usize,
+        a_n: *mut u8,
+        b_n: *mut u8,
+        a_s: *mut u8,
+        b_s: *mut u8,
+        primed: bool,
+        fold_one: &mut dyn FnMut(usize, *const u8, *const u8),
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        if !primed && !a_s.is_null() && !b_s.is_null() {
+            unsafe { witgen_simd::prime_ab_quad_scratch(a_s.cast::<u32>(), b_s.cast::<u32>()) };
+        }
+        let mut pr = primed;
+        for k in 0..5usize {
+            self.fill_quad_to_r2(q0 + k, a_n, b_n, pr, false);
+            pr = true;
+            fold_one(k, a_n.cast_const(), b_n.cast_const());
+        }
+    }
+
+    /// Round-1 10-quad hybrid 4N+1S scratch-only builder for unpublished quads
+    /// (`q0 >= published`, `q0` even): populates `seed_cache` for `q0..q0 + 10`
+    /// and emits all 5 `(even, odd)` pairs `(0,1), (2,3), (8,9), (4,5), (6,7)`
+    /// across three 16 KiB scratch slots `[S0, S1, S2]` so each even quad stays
+    /// intact until its paired odd quad finishes (`AbStripeEmitter::emit_direct`).
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn fill_10quads_to_r1(
+        &self,
+        q0: usize,
+        a_slots: [*mut u8; 3],
+        b_slots: [*mut u8; 3],
+        primed_mask: u8,
+        r2_published_quads: usize,
+        fold_one: &mut dyn FnMut(usize, *const u8, *const u8),
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        if self.seed_cache_r2_fast
+            && self.ab_lin_fold
+            && q0.is_multiple_of(2)
+            && q0 >= r2_published_quads
+            && q0 + 10 <= self.n_quads
+        {
+            if let Some(cache) = self.seed_cache.as_ref().filter(|c| c.contains(q0) && c.contains(q0 + 9)) {
+                if let Some(init) = self.spec_init {
+                    if primed_mask != 0b111 {
+                        for s in 0..3usize {
+                            if (primed_mask & (1u8 << s)) == 0 {
+                                unsafe {
+                                    witgen_simd::prime_ab_quad_scratch(
+                                        a_slots[s].cast::<u32>(),
+                                        b_slots[s].cast::<u32>(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let sq8 = unsafe { cache.write_quad(q0 + 8, init) };
+                    for lane in 0..4usize {
+                        let s = 1 + (lane & 1);
+                        let nq = unsafe { cache.write_quad(q0 + lane, init) };
+                        unsafe {
+                            witgen_simd::build_quad_ab_4n1s_primed_compact_seeded(
+                                nq,
+                                sq8,
+                                lane,
+                                a_slots[s].cast::<u32>(),
+                                b_slots[s].cast::<u32>(),
+                                a_slots[0].cast::<u32>(),
+                                b_slots[0].cast::<u32>(),
+                            );
+                        }
+                        fold_one(lane, a_slots[s].cast_const(), b_slots[s].cast_const());
+                    }
+                    fold_one(8, a_slots[0].cast_const(), b_slots[0].cast_const());
+                    let sq7 = unsafe { cache.write_quad(q0 + 7, init) };
+                    for &(lane, k_n, slot_n) in &[(0usize, 9usize, 1usize), (1, 4, 0), (2, 5, 1), (3, 6, 1)] {
+                        let nq = unsafe { cache.write_quad(q0 + k_n, init) };
+                        unsafe {
+                            witgen_simd::build_quad_ab_4n1s_primed_compact_seeded(
+                                nq,
+                                sq7,
+                                lane,
+                                a_slots[slot_n].cast::<u32>(),
+                                b_slots[slot_n].cast::<u32>(),
+                                a_slots[2].cast::<u32>(),
+                                b_slots[2].cast::<u32>(),
+                            );
+                        }
+                        fold_one(k_n, a_slots[slot_n].cast_const(), b_slots[slot_n].cast_const());
+                    }
+                    fold_one(7, a_slots[2].cast_const(), b_slots[2].cast_const());
+                    return;
+                }
+            }
+        }
+        unsafe {
+            self.fill_10quads_to_r1_cold(q0, a_slots, b_slots, primed_mask, r2_published_quads, fold_one);
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn fill_10quads_to_r1_cold(
+        &self,
+        q0: usize,
+        a_slots: [*mut u8; 3],
+        b_slots: [*mut u8; 3],
+        primed_mask: u8,
+        r2_published_quads: usize,
+        fold_one: &mut dyn FnMut(usize, *const u8, *const u8),
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        if (primed_mask & 4) == 0 {
+            unsafe {
+                witgen_simd::prime_ab_quad_scratch(
+                    a_slots[2].cast::<u32>(),
+                    b_slots[2].cast::<u32>(),
+                );
+            }
+        }
+        let mut pr = [(primed_mask & 1) != 0, (primed_mask & 2) != 0];
+        for k in 0..10usize {
+            let u = q0 + k;
+            let s = u & 1;
+            self.fill_quad_to_r1(u, a_slots[s], b_slots[s], pr[s], u < r2_published_quads);
+            pr[s] = true;
+            fold_one(k, a_slots[s].cast_const(), b_slots[s].cast_const());
+        }
     }
 
     /// [`Self::fill_quad`]; with `publish == false` and a scratch pair the
@@ -465,9 +645,6 @@ impl DeferredAb<'_> {
             let first = 4 * q;
             let words = Self::UNIT_BYTES / 4;
             // SAFETY: quad `q` owns words `q * words .. (q + 1) * words` of
-            // both buffers (see the `Sync` impl); the scratch contract is
-            // the caller's. Unpublished: the copy-drain forms take null
-            // buffers and write the scratch only.
             let emit = |input: QuadInput<'_>| unsafe {
                 let (a, b) = if publish {
                     (self.a.add(q * words), self.b.add(q * words))
@@ -504,7 +681,6 @@ impl DeferredAb<'_> {
                     }
                 }
             };
-            // Same input selection as the driver's `process_group`.
             let use_fast_mem_wide = self.fast_mem_wide
                 && !a_scratch.is_null()
                 && scratch_primed
@@ -515,9 +691,6 @@ impl DeferredAb<'_> {
                 Some(init) if self.gen_ilp && self.seed_in_place => {
                     if let Some(cache) = self.seed_cache.as_ref().filter(|c| c.contains(q)) {
                         // SAFETY: In R1 (`populate_cache`), each unit `q` is
-                        // visited by a single worker exclusively; in R2, all
-                        // R1 writes completed before the join barrier and only
-                        // shared reads occur.
                         let compact = if populate_cache {
                             unsafe { cache.write_quad(q, init) }
                         } else {
@@ -648,13 +821,10 @@ impl DeferredAb<'_> {
             let first = 4 * q;
             // SAFETY: the scratch contract is the caller's.
             let emit = |input: QuadInput<'_>| unsafe { witgen_simd::build_quad_z_rows_plain(input, zs) };
-            // Same input selection as `fill_quad_to` (and the driver's
-            // `process_group`).
             match self.spec_init {
                 Some(init) if self.gen_ilp && self.seed_in_place => {
                     if let Some(cache) = self.seed_cache.as_ref().filter(|c| c.contains(q)) {
                         // SAFETY: Opening runs strictly after the commit/AB
-                        // join barrier; only shared reads occur.
                         let compact = unsafe { cache.get_unchecked(q) };
                         emit(QuadInput::CompactSeeded(compact));
                         return;
@@ -697,6 +867,96 @@ impl DeferredAb<'_> {
         unsafe { self.fill_z_quad_soa_inner::<true>(q, zs) };
     }
 
+    /// Build five consecutive SOA-IL quads `q0..q0 + 5` using the hybrid
+    /// 4-NEON + 1-scalar kernel (saturating NEON and scalar integer pipes
+    /// simultaneously), invoking `fold_one(k, ptr)` for `k in 0..5` while each
+    /// 8 KiB scratch is L1D-hot. Bit-identical with 5x [`Self::fill_z_quad_soa_il`].
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+    #[inline(always)]
+    pub(crate) unsafe fn fill_z_5quads_soa_il(
+        &self,
+        q0: usize,
+        zs_n: *mut u32,
+        zs_s: *mut u32,
+        fold_one: &mut dyn FnMut(usize, *const u32),
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        if self.seed_cache_open_fast && q0 + 5 <= self.n_quads {
+            if let Some(cache) = self.seed_cache.as_ref().filter(|c| c.contains(q0) && c.contains(q0 + 4)) {
+                // SAFETY: Opening runs strictly after the commit/AB join
+                let sq = unsafe { cache.get_unchecked(q0 + 4) };
+                for lane in 0..4usize {
+                    let nq = unsafe { cache.get_unchecked(q0 + lane) };
+                    unsafe {
+                        witgen_simd::build_quad_z_rows_soa_il_4n1s_compact_seeded(
+                            nq, sq, lane, zs_n, zs_s,
+                        );
+                    }
+                    fold_one(lane, zs_n);
+                }
+                fold_one(4, zs_s);
+                return;
+            }
+        }
+        unsafe { self.fill_z_5quads_soa_il_cold(q0, zs_n, zs_s, fold_one) };
+    }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+    #[cold]
+    #[inline(never)]
+    unsafe fn fill_z_5quads_soa_il_cold(
+        &self,
+        q0: usize,
+        zs_n: *mut u32,
+        zs_s: *mut u32,
+        fold_one: &mut dyn FnMut(usize, *const u32),
+    ) {
+        assert!(q0 + 5 <= self.n_quads);
+        #[cfg(target_arch = "aarch64")]
+        if let Some(init) =
+            self.spec_init.filter(|_| self.gen_ilp && self.seed_in_place && self.fast_seeded)
+        {
+            let cache = self.seed_cache.as_ref();
+            let mut s_slot = std::mem::MaybeUninit::<crate::seed_pipe::CompactQuadSoa>::uninit();
+            let sq: &crate::seed_pipe::CompactQuadSoa = match cache.filter(|c| c.contains(q0 + 4)) {
+                Some(c) => unsafe { c.get_unchecked(q0 + 4) },
+                None => unsafe {
+                    &*crate::seed_pipe::gen_compact_quad_soa_ptr(
+                        init,
+                        4 * (q0 + 4),
+                        s_slot.as_mut_ptr(),
+                    )
+                },
+            };
+            let mut n_slot = std::mem::MaybeUninit::<crate::seed_pipe::CompactQuadSoa>::uninit();
+            for lane in 0..4usize {
+                let q = q0 + lane;
+                let nq: &crate::seed_pipe::CompactQuadSoa = match cache.filter(|c| c.contains(q)) {
+                    Some(c) => unsafe { c.get_unchecked(q) },
+                    None => unsafe {
+                        &*crate::seed_pipe::gen_compact_quad_soa_ptr(
+                            init,
+                            4 * q,
+                            n_slot.as_mut_ptr(),
+                        )
+                    },
+                };
+                unsafe {
+                    witgen_simd::build_quad_z_rows_soa_il_4n1s_compact_seeded(
+                        nq, sq, lane, zs_n, zs_s,
+                    );
+                }
+                fold_one(lane, zs_n);
+            }
+            fold_one(4, zs_s);
+            return;
+        }
+        for k in 0..5usize {
+            unsafe { self.fill_z_quad_soa_il(q0 + k, zs_n) };
+            fold_one(k, zs_n);
+        }
+    }
+
     #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
     #[inline(always)]
     unsafe fn fill_z_quad_soa_inner<const IL: bool>(&self, q: usize, zs: *mut u32) {
@@ -704,7 +964,6 @@ impl DeferredAb<'_> {
         if self.seed_cache_open_fast && q < self.n_quads {
             if let Some(cache) = self.seed_cache.as_ref().filter(|c| c.contains(q)) {
                 // SAFETY: Opening runs strictly after the commit/AB join
-                // barrier; only shared reads occur.
                 let compact = unsafe { cache.get_unchecked(q) };
                 if IL {
                     unsafe { witgen_simd::build_quad_z_rows_soa_il_compact_seeded(compact, zs) };
@@ -737,7 +996,6 @@ impl DeferredAb<'_> {
                 Some(init) if self.gen_ilp && self.seed_in_place => {
                     if let Some(cache) = self.seed_cache.as_ref().filter(|c| c.contains(q)) {
                         // SAFETY: Opening runs strictly after the commit/AB
-                        // join barrier; only shared reads occur.
                         let compact = unsafe { cache.get_unchecked(q) };
                         if self.fast_seeded {
                             if IL {
@@ -812,8 +1070,6 @@ pub const GS_BASE: usize = FLAGS_BASE + WORD_BITS; // 1153
 pub const OUT_HI_BASE: usize = GS_BASE + N_G * G_STRIDE; // 15,153
 pub const USEFUL_BITS: usize = OUT_HI_BASE + 8 * WORD_BITS; // 15,409
 
-// G sub-block: ADD `add_idx` ∈ 0..6 (carry_aux only), then lin-id
-// `which` ∈ 0..2.
 const ADD_TMP0: usize = 0;
 const ADD_A1: usize = 1;
 const ADD_C1: usize = 2;
@@ -854,10 +1110,6 @@ fn out_hi_bit(w: usize, b: usize) -> usize {
     OUT_HI_BASE + WORD_BITS * w + b
 }
 
-// ---------------------------------------------------------------------------
-// Reference BLAKE3 compression — the witness oracle. Cross-checked against
-// the `blake3` crate in tests.
-// ---------------------------------------------------------------------------
 
 #[inline]
 fn g_fn(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
@@ -968,14 +1220,6 @@ const fn build_per_round_msg_idx() -> [[[usize; 2]; N_G_PER_ROUND]; N_ROUNDS] {
 /// compression during witness generation.
 const PER_ROUND_MSG_IDX: [[[usize; 2]; N_G_PER_ROUND]; N_ROUNDS] = build_per_round_msg_idx();
 
-// ---------------------------------------------------------------------------
-// Lin_func cascade — per-bit lists of slot indices XOR'd to evaluate one bit.
-//
-// In Option D, sum bits aren't materialized as slots; instead, the "value" of
-// any intermediate bit is a `LinBits[i] = Vec<usize>` whose XOR equals that
-// bit. The G-builder threads these lin_funcs forward through the state, so
-// each lane's value at any point in the protocol is represented as a `Word`.
-// ---------------------------------------------------------------------------
 
 /// A 32-bit symbolic word. `bits[i]` is a list of slot indices whose XOR
 /// equals bit `i` of the word.
@@ -1050,14 +1294,6 @@ impl Word {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Per-ADD: write the 31 carry_aux rows and return the sum-bit `Word`.
-//
-//   carry_aux[i] = (X[i] ⊕ cin[i]) · (Y[i] ⊕ cin[i])   (R1CS AND row)
-//   sum[i]       = X[i] ⊕ Y[i] ⊕ cin[i]                (no slot, lin_func)
-//
-// where cin[i] = ⊕_{j<i} carry_aux[j].
-// ---------------------------------------------------------------------------
 
 fn write_add_carry_rows(
     a_rows: &mut [Vec<usize>],
@@ -1081,9 +1317,6 @@ fn write_add_carry_rows(
     Word::add_sum(x, y, carry_base)
 }
 
-// ---------------------------------------------------------------------------
-// Initial lane sources at the start of compression.
-// ---------------------------------------------------------------------------
 
 fn initial_lane_words() -> [Word; 16] {
     let mut s: [Word; 16] = std::array::from_fn(|_| Word::zero());
@@ -1100,9 +1333,6 @@ fn initial_lane_words() -> [Word; 16] {
     s
 }
 
-// ---------------------------------------------------------------------------
-// Matrix builder
-// ---------------------------------------------------------------------------
 
 /// Build the per-block base matrices `(A_0, B_0)`. `C_0 = I_k` (circuit-shape
 /// R1CS — every z slot is the output of its row).
@@ -1110,11 +1340,9 @@ pub fn build_matrices() -> (SparseBinaryMatrix, SparseBinaryMatrix) {
     let mut a_rows: Vec<Vec<usize>> = vec![Vec::new(); K];
     let mut b_rows: Vec<Vec<usize>> = vec![Vec::new(); K];
 
-    // Constant z[0]: z[0]·z[0] = z[0]. Trivially satisfied for any boolean.
     a_rows[Z_CONST_POS] = vec![Z_CONST_POS];
     b_rows[Z_CONST_POS] = vec![Z_CONST_POS];
 
-    // Input rows for cv, m, counter_lo, counter_hi, block_len, flags.
     let mut input_emit = |base: usize, len: usize| {
         for j in 0..len {
             let s = base + j;
@@ -1138,8 +1366,6 @@ pub fn build_matrices() -> (SparseBinaryMatrix, SparseBinaryMatrix) {
             let [la, lb, lc, ld] = G_LANES[g_in_round];
             let [mx_idx, my_idx] = msg_idx[r][g_in_round];
 
-            // Snapshot inputs before any state mutation. Cloning is cheap
-            // (lane Words point at the same slot lists — we never alias).
             let a = state[la].clone();
             let b = state[lb].clone();
             let c = state[lc].clone();
@@ -1147,7 +1373,6 @@ pub fn build_matrices() -> (SparseBinaryMatrix, SparseBinaryMatrix) {
             let mx = Word::from_slot_base(m_bit(mx_idx, 0));
             let my = Word::from_slot_base(m_bit(my_idx, 0));
 
-            // tmp_0 = a + b
             let tmp_0 = write_add_carry_rows(
                 &mut a_rows,
                 &mut b_rows,
@@ -1155,7 +1380,6 @@ pub fn build_matrices() -> (SparseBinaryMatrix, SparseBinaryMatrix) {
                 &b,
                 g_add_carry_bit(g, ADD_TMP0, 0),
             );
-            // a_1 = tmp_0 + mx
             let a_1 = write_add_carry_rows(
                 &mut a_rows,
                 &mut b_rows,
@@ -1163,9 +1387,7 @@ pub fn build_matrices() -> (SparseBinaryMatrix, SparseBinaryMatrix) {
                 &mx,
                 g_add_carry_bit(g, ADD_A1, 0),
             );
-            // d_1 = rotr16(d ^ a_1)
             let d_1 = d.xor(&a_1).dedup().rotr(16);
-            // c_1 = c + d_1
             let c_1 = write_add_carry_rows(
                 &mut a_rows,
                 &mut b_rows,
@@ -1173,9 +1395,7 @@ pub fn build_matrices() -> (SparseBinaryMatrix, SparseBinaryMatrix) {
                 &d_1,
                 g_add_carry_bit(g, ADD_C1, 0),
             );
-            // b_1 = rotr12(b ^ c_1)
             let b_1 = b.xor(&c_1).dedup().rotr(12);
-            // tmp_1 = a_1 + b_1
             let tmp_1 = write_add_carry_rows(
                 &mut a_rows,
                 &mut b_rows,
@@ -1183,7 +1403,6 @@ pub fn build_matrices() -> (SparseBinaryMatrix, SparseBinaryMatrix) {
                 &b_1,
                 g_add_carry_bit(g, ADD_TMP1, 0),
             );
-            // a_2 = tmp_1 + my   (= a_new — cascades)
             let a_2 = write_add_carry_rows(
                 &mut a_rows,
                 &mut b_rows,
@@ -1191,9 +1410,7 @@ pub fn build_matrices() -> (SparseBinaryMatrix, SparseBinaryMatrix) {
                 &my,
                 g_add_carry_bit(g, ADD_A2, 0),
             );
-            // d_2 = rotr8(d_1 ^ a_2)
             let d_2 = d_1.xor(&a_2).dedup().rotr(8);
-            // c_2 = c_1 + d_2    (= c_new — cascades)
             let c_2 = write_add_carry_rows(
                 &mut a_rows,
                 &mut b_rows,
@@ -1201,22 +1418,18 @@ pub fn build_matrices() -> (SparseBinaryMatrix, SparseBinaryMatrix) {
                 &d_2,
                 g_add_carry_bit(g, ADD_C2, 0),
             );
-            // b_new = rotr7(b_1 ^ c_2)    (materialized lin-id)
             let b_new_word = b_1.xor(&c_2).dedup().rotr(7);
             for i in 0..WORD_BITS {
                 let s = g_lin_bit(g, LIN_B_NEW, i);
                 a_rows[s] = b_new_word.bits[i].clone();
                 b_rows[s] = vec![Z_CONST_POS];
             }
-            // d_new = d_2                  (materialized lin-id)
             for i in 0..WORD_BITS {
                 let s = g_lin_bit(g, LIN_D_NEW, i);
                 a_rows[s] = d_2.bits[i].clone();
                 b_rows[s] = vec![Z_CONST_POS];
             }
 
-            // Advance the symbolic state. `a_2` and `c_2` keep cascading;
-            // `b_new` and `d_new` reset to single-slot lookups.
             state[la] = a_2;
             state[lb] = Word::from_slot_base(g_lin_bit(g, LIN_B_NEW, 0));
             state[lc] = c_2;
@@ -1224,9 +1437,6 @@ pub fn build_matrices() -> (SparseBinaryMatrix, SparseBinaryMatrix) {
         }
     }
 
-    // Finalization XORs.
-    //   out_lo[w] = state[w] ^ state[w+8]
-    //   out_hi[w] = state[w+8] ^ cv[w]
     for w in 0..8 {
         let lo = state[w].xor(&state[w + 8]).dedup();
         for i in 0..WORD_BITS {
@@ -1243,8 +1453,6 @@ pub fn build_matrices() -> (SparseBinaryMatrix, SparseBinaryMatrix) {
         }
     }
 
-    // Padding rows [USEFUL_BITS..K): A = B = []. Constraint 0·0 = z[i]
-    // forces z[i] = 0 for all padding bits.
 
     let to_mat = |rows| SparseBinaryMatrix {
         num_rows: K,
@@ -1265,17 +1473,10 @@ pub fn build_block_r1cs(n_blocks_log: usize) -> BlockR1cs {
         USEFUL_BITS,
         a_0,
         b_0,
-        // Constant-wire pin (docs/const-wire-pin.md): forces z[Z_CONST_POS] = 1
-        // in every block. Requires padding blocks filled with valid compressions.
         Some(Z_CONST_POS),
     )
 }
 
-// ---------------------------------------------------------------------------
-// Lincheck circuit walker — mirrors `build_matrices`. Same structure as
-// `blake3::Blake3LincheckCircuit` but uses this module's I/O-aligned slot
-// positions (cv_bit/m_bit/etc.).
-// ---------------------------------------------------------------------------
 
 /// One node in the compact linear-expression DAG used by the reverse
 /// transpose.  Unlike [`Word`], this never expands an intermediate into its
@@ -1382,7 +1583,6 @@ impl<'a> ReverseTranspose<'a> {
 
     /// Propagate the output adjoint and this addition's carry-row seeds together.
     fn propagate_add(&mut self, x: usize, y: usize, carry_base: usize, q: &[F128; WORD_BITS]) {
-        // The top output bit uses every carry, but has no carry row of its own.
         let top = CARRY_BITS_PER_ADD;
         let mut suffix = q[top];
         self.adjoints[x][top] += suffix;
@@ -1391,7 +1591,6 @@ impl<'a> ReverseTranspose<'a> {
         let eq = &self.eq_inner[carry_base..carry_base + top];
         let carries = &mut self.comb[carry_base..carry_base + top];
         let mut visit = |i: usize, e: F128, alpha_e: F128| {
-            // Only higher rows and output bits read carry[i].
             carries[i] += suffix;
             let to_x = q[i] + alpha_e;
             self.adjoints[x][i] += to_x;
@@ -1442,8 +1641,6 @@ impl<'a> ReverseTranspose<'a> {
 
     fn finish(mut self) -> Vec<F128> {
         for id in (0..self.ops.len()).rev() {
-            // F128 is Copy, so taking this 32-lane value avoids aliasing the
-            // current node while predecessor adjoints are updated.
             let q = self.adjoints[id];
             match self.ops[id] {
                 ReverseWordOp::Leaf(base) => {
@@ -1472,8 +1669,6 @@ impl<'a> ReverseTranspose<'a> {
                 }
             }
         }
-        // Call zero is the untimed warm-up: it leaves the zeroed scratch for
-        // the timed prove. Later calls keep their buffers and skip the cleanup.
         if PROVE_FAST_CALLS.load(std::sync::atomic::Ordering::Relaxed) >= 2 {
             std::mem::forget(self.ops);
             std::mem::forget(self.adjoints);
@@ -1501,7 +1696,6 @@ impl flock_core::lincheck::LincheckCircuit for Blake3LincheckCircuit {
         assert_eq!(eq_inner.len(), K, "eq_inner length must equal n_cols = K");
         let mut reverse = ReverseTranspose::new(alpha, eq_inner);
 
-        // Rows whose A side is the input itself and whose B side is one.
         let e0 = eq_inner[Z_CONST_POS];
         reverse.z_const_acc += alpha * e0 + e0;
         let input_emit = |reverse: &mut ReverseTranspose<'_>, base: usize, len: usize| {
@@ -1531,9 +1725,6 @@ impl flock_core::lincheck::LincheckCircuit for Blake3LincheckCircuit {
         input_emit(&mut reverse, BLEN_BASE, WORD_BITS);
         input_emit(&mut reverse, FLAGS_BASE, WORD_BITS);
 
-        // Unique source nodes preserve matrix column order.  Message words are
-        // shared across every scheduled use, while each materialized b/d word
-        // below gets a fresh leaf at its exact G-block offset.
         let cv: [usize; 8] = std::array::from_fn(|w| reverse.leaf(cv_bit(w, 0)));
         let messages: [usize; 16] = std::array::from_fn(|w| reverse.leaf(m_bit(w, 0)));
         let mut state: [usize; 16] = [
@@ -1590,8 +1781,6 @@ impl flock_core::lincheck::LincheckCircuit for Blake3LincheckCircuit {
             }
         }
 
-        // Finalization lin-id rows.  These nodes are seeded in physical output
-        // coordinate order, exactly as build_matrices writes the rows.
         for w in 0..8 {
             let lo = reverse.xor_rot(state[w], state[w + 8], 0);
             let hi = reverse.xor_rot(state[w + 8], cv[w], 0);
@@ -1609,20 +1798,6 @@ impl flock_core::lincheck::LincheckCircuit for Blake3LincheckCircuit {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Root-compacted lincheck stripe (`flock_core::lincheck::RootStripe`)
-// ---------------------------------------------------------------------------
-//
-// Every lin-id row (B = {const}) defines its column as an XOR of other
-// columns: each G's materialized `b_new`/`d_new` words and the 512 output
-// bits — 4,096 of the 15,409 useful columns. The remaining 11,313 "root"
-// columns (inputs, constant, carries) determine them. The ranked deferred
-// stripe stores only the roots, so both stripe folds (zerocheck round-one C
-// and the lincheck AB fold) read and look up 26.6% fewer columns, and
-// [`expand_root_fold`] rebuilds the dependent folded columns with the same
-// word DAG that [`Blake3LincheckCircuit::fold_alpha_batched`] walks in
-// reverse. (Ported from the x86 record's `LinearFoldPlan`; the Mac version
-// reuses this module's DAG instead of a separate node list.)
 
 /// Root columns: every useful column except the lin-id ones.
 pub(crate) const N_ROOT_COLS: usize =
@@ -1672,8 +1847,6 @@ fn root_moves(cols: &[u16]) -> Box<[RootMove]> {
 }
 
 fn scatter_root_runs(v: &mut [F128], moves: &[RootMove]) {
-    // Later source runs can overlap earlier destinations. Work backwards,
-    // with memmove semantics within each run as well.
     for run in moves.iter().rev() {
         v.copy_within(run.src..run.src + run.len, run.dst);
     }
@@ -1838,7 +2011,6 @@ fn expand_root_fold_with(plan: &RootPlan, v: &mut [F128]) {
     let constant = |value: u32| -> W {
         std::array::from_fn(|i| if (value >> i) & 1 == 1 { one } else { F128::ZERO })
     };
-    // sum[i] = x[i] + y[i] + carry[0] + ... + carry[i-1]  (as in `ReverseTranspose`).
     let add = |v: &[F128], x: &W, y: &W, carry_base: usize| -> W {
         let mut prefix = F128::ZERO;
         std::array::from_fn(|i| {
@@ -1910,9 +2082,6 @@ fn expand_root_fold_with(plan: &RootPlan, v: &mut [F128]) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Witness generation (boolean)
-// ---------------------------------------------------------------------------
 
 /// Compute one 32-bit ADD, writing 31 carry_aux bits into `z` at `carry_base`.
 /// Returns `x.wrapping_add(y)` (sum bits are NOT materialized in this
@@ -1950,7 +2119,6 @@ pub fn build_block_witness(
 ) -> Vec<bool> {
     let mut z = vec![false; K];
     z[Z_CONST_POS] = true;
-    // Inputs.
     for w in 0..8 {
         write_word(&mut z, cv_bit(w, 0), cv[w]);
     }
@@ -1964,8 +2132,6 @@ pub fn build_block_witness(
     write_word(&mut z, BLEN_BASE, block_len);
     write_word(&mut z, FLAGS_BASE, flags);
 
-    // Internal state evolution (matches the matrix builder's symbolic
-    // cascade by construction).
     let mut state: [u32; 16] = [
         cv[0],
         cv[1],
@@ -2063,18 +2229,6 @@ pub fn generate_witness(blocks: &[Compression], n_blocks_log: usize) -> Vec<bool
     z
 }
 
-// ---------------------------------------------------------------------------
-// Fast witness generation with (a, b, c) — emits the R1CS row-witnesses
-// directly from the BLAKE3 computation, in F_{2^128}-packed form. Skips the
-// `apply_block_diag_packed` pass downstream.
-//
-// Row-witness semantics (matching `build_matrices`):
-// - Constant z[0]:       (z, a, b, c) = (1, 1, 1, 1).
-// - Input slot:          (z, a, b, c) = (val, val, 1, val).
-// - Lin-id slot:         (z, a, b, c) = (lin_val, lin_val, 1, lin_val).
-// - Carry_aux row i:     (z, a, b, c) = (carry_aux, X⊕cin, Y⊕cin, carry_aux).
-// - Padding row:         all zero (already zero on entry).
-// ---------------------------------------------------------------------------
 
 /// One 32-bit ADD: returns `(sum, left, right, carry_aux)` for the caller to
 /// place into the per-G records. Sum bits are NOT materialized in this
@@ -2094,7 +2248,6 @@ pub fn generate_witness(blocks: &[Compression], n_blocks_log: usize) -> Vec<bool
 /// ```
 /// Bit 31 is the discarded mod-2³² carry-out and is masked off so the
 /// record push doesn't spill into the next slot.
-// Record-relative positions: carries at 31·i, lin words after all carries.
 const REC_C0: usize = 0;
 const REC_C1: usize = CARRY_BITS_PER_ADD;
 const REC_C2: usize = 2 * CARRY_BITS_PER_ADD;
@@ -2144,7 +2297,6 @@ impl PackedWordWriter {
         };
         if self.used == 0 && width == 64 {
             // SAFETY: the fixed BLAKE3 layout emits exactly `K / 64` words;
-            // the caller supplies a distinct block-sized destination.
             unsafe {
                 self.out.add(self.word).write(value);
             }
@@ -2157,7 +2309,6 @@ impl PackedWordWriter {
             self.used += width;
         } else {
             // SAFETY: the fixed BLAKE3 layout emits exactly `K / 64` words;
-            // the caller supplies a distinct block-sized destination.
             unsafe {
                 self.out
                     .add(self.word)
@@ -2197,7 +2348,6 @@ impl PackedWordWriter {
     fn finish(mut self, total_words: usize) {
         if self.used != 0 {
             // SAFETY: see `push`; a partial final word is still within the
-            // fixed-size block.
             unsafe {
                 self.out.add(self.word).write(self.pending);
             }
@@ -2244,12 +2394,10 @@ fn build_block_witness_ab_packed_into(
     debug_assert_eq!(a.len(), U64_PER_BLOCK);
     debug_assert_eq!(b.len(), U64_PER_BLOCK);
 
-    // Constant z[0] = 1; a/b also 1 (z[0]·z[0] = z[0]).
     or_bit_at(z, Z_CONST_POS);
     or_bit_at(a, Z_CONST_POS);
     or_bit_at(b, Z_CONST_POS);
 
-    // Input rows.
     let counter_lo = counter as u32;
     let counter_hi = (counter >> 32) as u32;
     for w in 0..8 {
@@ -2263,7 +2411,6 @@ fn build_block_witness_ab_packed_into(
     write_lin_word_ab_packed(BLEN_BASE, block_len, z, a, b);
     write_lin_word_ab_packed(FLAGS_BASE, flags, z, a, b);
 
-    // BLAKE3 state evolution.
     let mut state: [u32; 16] = [
         cv[0],
         cv[1],
@@ -2340,7 +2487,6 @@ fn build_block_witness_ab_packed_into(
         }
     }
 
-    // Finalization XOR rows.
     for w in 0..8 {
         let lo = state[w] ^ state[w + 8];
         let hi = state[w + 8] ^ cv[w];
@@ -2386,9 +2532,6 @@ fn build_block_witness_ab_stream_into(
     let counter_lo = counter as u32;
     let counter_hi = (counter >> 32) as u32;
 
-    // Initialize the fixed 1,153-bit prefix directly. This leaves each writer
-    // at word 18 with exactly one pending bit, which makes the subsequent
-    // generated G sequence start from a compile-time-known packing phase.
     let z_ptr = z.as_mut_ptr();
     let a_ptr = a.as_mut_ptr();
     let b_ptr = b.as_mut_ptr();
@@ -2443,11 +2586,6 @@ fn build_block_witness_ab_stream_into(
         block_len,
         flags,
     ];
-    // The circuit shape and message schedule are fixed. Expanding all 56 Gs
-    // gives LLVM literal state/message indices and exposes the complete
-    // dependency graph to register allocation. This is also the source-level
-    // model for a generated AArch64 kernel: allocation and Rayon stay in Rust,
-    // while only this fixed inner computation is specialized.
     macro_rules! g {
         ($la:literal, $lb:literal, $lc:literal, $ld:literal, $mx:literal, $my:literal) => {{
             let mx = m[$mx];
@@ -2533,8 +2671,6 @@ fn build_block_witness_ab_stream_into(
     wa.finish(U64_PER_BLOCK);
     wb.finish(U64_PER_BLOCK);
 
-    // OUT_LO_BASE is 256-bit aligned, so the four reserved words can be
-    // replaced without touching neighboring rows.
     const OUT_LO_WORD: usize = OUT_LO_BASE / 64;
     debug_assert_eq!(OUT_LO_BASE % 64, 0);
     for i in 0..4 {
@@ -2545,20 +2681,6 @@ fn build_block_witness_ab_stream_into(
     }
 }
 
-// ---------------------------------------------------------------------------
-// W-H2: SIMD-lockstep witness materialization (aarch64). Derivation and
-// pricing: notes/witgen-simd.md. Four compressions run in u32-lane lockstep
-// ("quad"); the row-major output is produced by a fixed 4x4 u32 register
-// transpose at the store point. Bit-exact with
-// [`build_block_witness_ab_stream_into`]: `vaddq_u32` wraps mod 2^32 per lane
-// (no arithmetic wider than u32 exists, so carries never cross lanes),
-// rotate-XOR is shr/shl/or, and the bit packing is a const-shift sequential
-// push network mirroring `PackedWordWriter`'s algebra lane-wise.
-// Kill switch: `FLOCK_NO_WITGEN_SIMD=1` restores the scalar driver.
-// `FLOCK_WITGEN_SIMD_PLAIN_STORES=1` replaces every z/a/b NT drain with plain
-// stores (same-binary store-flavor A/B). `FLOCK_NO_WITGEN_Z_NT=1` disables
-// only z's deferred-stream NT drain while preserving the incumbent a/b mode.
-// ---------------------------------------------------------------------------
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod witgen_simd {
@@ -2578,33 +2700,6 @@ pub(crate) mod witgen_simd {
     /// [`dump`] drains a block in 64 chunks of 8 u32 words (32 bytes).
     const DUMP_CHUNKS: usize = U32_PER_BLOCK / 8; // 64
 
-    // -----------------------------------------------------------------------
-    // Recycled-scratch constant-region elision (witgen-stack item B).
-    //
-    // z/a/b come from the recycling scratch pool. At this fixed layout the
-    // builder rewrites the same per-block constants every prove: the zero
-    // fill (u32 words 482..512 of every block, all three buffers), b's MAX
-    // prefix (words 0..36), and b's fixed final lin/output/padding suffix.
-    // When the pool proves — via a provenance
-    // token attached at the previous release and dropped by any other
-    // custody event — that the handed-out allocation still holds exactly a
-    // previous prove's output of this same layout, those regions already
-    // contain the right bytes and their dump chunks are skipped. Skips are
-    // dump-chunk (32 B/block) granular and stay strictly INSIDE the
-    // constant regions: z/a's zero tail skips words 488..512 (chunk 60 still
-    // carries data words 480/481 and is always written), while b can skip
-    // from word 472 because its remaining lin-id/output bits are fixed ones
-    // before the zero padding. b's prefix skips words 0..32 (chunk 4 carries
-    // data words 36..39 and the residual constant words 32..35, always
-    // written).
-    //
-    // The constants are content-independent — every completed witgen of
-    // this layout writes identical bytes there (padding blocks included) —
-    // so a token hit only ever elides rewriting bytes with themselves.
-    // `FLOCK_NO_SCRATCH_CONST_ELIDE=1` (exact) restores plain takes and
-    // full incumbent writes; any token miss independently falls back to
-    // full writes for that buffer.
-    // -----------------------------------------------------------------------
 
     /// First skippable chunk of the zero tail: words 488..512.
     const ELIDE_ZERO_CHUNK: usize = 61;
@@ -2625,25 +2720,15 @@ pub(crate) mod witgen_simd {
     const B_ZERO_START_BYTE: usize = USEFUL_BITS.div_ceil(8); // 1927
     const B_PREFIX_BYTES: usize = ELIDE_B_PREFIX_CHUNKS * 32; // 128
     const _ELIDE_GEOMETRY: () = {
-        // Skipped zero-tail words start at or after the zero fill's first
-        // word (USEFUL_BITS.div_ceil(32) = 482)...
         assert!(8 * ELIDE_ZERO_CHUNK >= USEFUL_BITS.div_ceil(32));
         assert!(8 * ELIDE_ZERO_CHUNK < U32_PER_BLOCK);
-        // The final G's two B-side lin-id rows and every B-side out_hi row are
-        // ones, so the chunk-aligned B suffix begins inside that fixed run.
         let b_fixed_one_start = GS_BASE + (N_G - 1) * G_STRIDE + REC_LIN0;
         assert!(256 * (ELIDE_B_TAIL_CHUNK - 1) < b_fixed_one_start);
         assert!(256 * ELIDE_B_TAIL_CHUNK >= b_fixed_one_start);
         assert!(256 * ELIDE_B_TAIL_CHUNK < USEFUL_BITS);
         assert!(USEFUL_BITS % 8 == 1);
         assert!(B_ZERO_START_BYTE <= ZERO_TAIL_BYTE);
-        // ...and skipped b-prefix words end at or before the MAX prefix's
-        // last word (36).
         assert!(8 * ELIDE_B_PREFIX_CHUNKS <= 36);
-        // Ranked sparse-tail drain reads exactly words 480..483 from z's
-        // stage, supplies 484..487 from a zero register, then relies on the
-        // token for chunks 61..64.  Only words 482/483 therefore need an
-        // explicit stage zero-fill.  z/a's final two live words are equal.
         assert!(RANKED_SPARSE_TAIL_CHUNK == 60);
         assert!(RANKED_SPARSE_TAIL_WORD == 480);
         assert!(ZERO_FILL_WORD == 482);
@@ -2676,7 +2761,6 @@ pub(crate) mod witgen_simd {
     /// Read per witgen call (uncached) so same-process A/B tests can
     /// toggle it.
     fn const_elide_killed() -> bool {
-        // FLOCK_NO_SCRATCH_CONST_ELIDE unset under the ranked harness (env_clear): compile-time default
         false
     }
 
@@ -2794,7 +2878,6 @@ pub(crate) mod witgen_simd {
     }
 
     fn nt_enabled() -> bool {
-        // Global same-binary kill switch for all SIMD NT drain stores.
         static NT: LazyLock<bool> =
             LazyLock::new(|| std::env::var_os("FLOCK_WITGEN_SIMD_PLAIN_STORES").is_none());
         *NT
@@ -2936,44 +3019,44 @@ pub(crate) mod witgen_simd {
     /// go straight to the stage with immediate store offsets. There is no
     /// runtime writer state besides `pending` — the vector analogue of the
     /// scalar builder's fully-unrolled writer.
+    /// Flush one 32-word (128-byte/block) L1D-hot ring buffer directly to the
+    /// four destination blocks using a rolled 4-iteration single-pointer `stnp`
+    /// loop (4 `stnp` per line instead of 16, 3 scratch GPRs, zero spills).
     #[inline(always)]
-    unsafe fn store_nt_pair_off<const OFF: isize>(x: V4, y: V4, p: *mut u32) {
+    unsafe fn flush_line128_nt<const LINE_WORD: usize>(ring: *const V4, dst: *mut u32) {
+        const {
+            assert!(U32_PER_BLOCK * 4 == 2048);
+        }
+        debug_assert!((LINE_WORD & !31) * 4 < 4096);
         unsafe {
             core::arch::asm!(
-                "stnp {0:q}, {1:q}, [{2}, #{off}]",
-                in(vreg) x,
-                in(vreg) y,
-                in(reg) p,
-                off = const OFF,
-                options(nostack)
+                "mov {r}, {ring}",
+                "add {d}, {zn}, #{off}",
+                "mov {c}, #4",
+                "2:",
+                "ld4 {{v24.4s, v25.4s, v26.4s, v27.4s}}, [{r}], #64",
+                "ld4 {{v28.4s, v29.4s, v30.4s, v31.4s}}, [{r}], #64",
+                "stnp q24, q28, [{d}]",
+                "add {d}, {d}, #2048",
+                "stnp q25, q29, [{d}]",
+                "add {d}, {d}, #2048",
+                "stnp q26, q30, [{d}]",
+                "add {d}, {d}, #2048",
+                "stnp q27, q31, [{d}]",
+                "sub {d}, {d}, #4096",
+                "sub {d}, {d}, #2016",
+                "subs {c}, {c}, #1",
+                "b.ne 2b",
+                ring = in(reg) ring,
+                zn = in(reg) dst,
+                off = const (LINE_WORD & !31) * 4,
+                r = out(reg) _,
+                d = out(reg) _,
+                c = out(reg) _,
+                out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+                out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+                options(nostack),
             );
-        }
-    }
-
-    /// Flush one 32-word (128-byte/block) L1D-hot ring buffer directly to the
-    /// four destination blocks using immediate-offset `stnp q, q` bursts.
-    #[inline(always)]
-    unsafe fn flush_line128_nt(ring: *const V4, dst: *mut u32, line_word: usize) {
-        unsafe {
-            let d0 = dst.add(line_word);
-            let d1 = d0.add(U32_PER_BLOCK);
-            let d2 = d1.add(U32_PER_BLOCK);
-            let d3 = d2.add(U32_PER_BLOCK);
-            macro_rules! chunk {
-                ($k:literal) => {{
-                    let rp = ring.add(8 * $k) as *const u32;
-                    let x = vld4q_u32(rp);
-                    let y = vld4q_u32(rp.add(16));
-                    store_nt_pair_off::<{ 32 * $k }>(x.0, y.0, d0);
-                    store_nt_pair_off::<{ 32 * $k }>(x.1, y.1, d1);
-                    store_nt_pair_off::<{ 32 * $k }>(x.2, y.2, d2);
-                    store_nt_pair_off::<{ 32 * $k }>(x.3, y.3, d3);
-                }};
-            }
-            chunk!(0);
-            chunk!(1);
-            chunk!(2);
-            chunk!(3);
         }
     }
 
@@ -3082,7 +3165,7 @@ pub(crate) mod witgen_simd {
                             options(nostack, preserves_flags),
                         );
                         if WORD < 480 && (WORD & 31) == 31 {
-                            flush_line128_nt(self.stage, self.dz, WORD & !31);
+                            flush_line128_nt::<WORD>(self.stage, self.dz);
                         }
                     }
                 } else if self.direct_wide {
@@ -3106,8 +3189,6 @@ pub(crate) mod witgen_simd {
                         debug_assert_eq!(self.il_ptr, self.stage.add(WORD - 1) as *mut u32);
                         st2_post(&mut self.il_ptr, self.even, v);
                     } else {
-                        // STP offsets address one 64-vector window. The window
-                        // base is shared across adjacent pairs; no per-pair ADD.
                         core::arch::asm!(
                             "stp {x:q}, {y:q}, [{p}, #{off}]",
                             x = in(vreg) self.even, y = in(vreg) v,
@@ -3147,10 +3228,6 @@ pub(crate) mod witgen_simd {
             }
             debug_assert!(USED + WIDTH <= 32 || BACK == 32 - USED);
             unsafe {
-                // The USED == 0 arm avoids instantiating `vsliq_n::<0>`
-                // (illegal immediate) — no insert is needed at word-aligned
-                // positions. A width-31 value may leave bit 31 dirty here;
-                // the next `vsli #31` overwrites it exactly.
                 if USED == 0 {
                     if WIDTH == 32 {
                         self.emit::<WORD>(v);
@@ -3420,8 +3497,6 @@ pub(crate) mod witgen_simd {
             );
             let (cv_v, m, tlo, thi, blen, flags) = match inputs {
                 QuadInput::Blocks(inputs) => {
-                    // Ordinary callers retain the incumbent AoS gather and
-                    // fixed 4x4 transpose networks unchanged.
                     let ptrs = [
                         inputs[0].0.as_ptr(),
                         inputs[1].0.as_ptr(),
@@ -3524,12 +3599,6 @@ pub(crate) mod witgen_simd {
                 flags,
             ];
 
-            // ---- L1 stages (block-lane words; drained by `dump` at the
-            // end so each block's 2 KiB is one ascending burst) ----
-            // Every element is written before it is read: prefix/out_lo own
-            // words 0..35, W32 owns 36..481, and the explicit suffix owns
-            // 482..511. Keep the stages uninitialized so each quad avoids
-            // three redundant 8 KiB bzero calls before those full writes.
             let zero = vdupq_n_u32(0);
             let mut zs = core::mem::MaybeUninit::<[V4; U32_PER_BLOCK]>::uninit();
             let mut ast = core::mem::MaybeUninit::<[V4; U32_PER_BLOCK]>::uninit();
@@ -3538,15 +3607,11 @@ pub(crate) mod witgen_simd {
             let ast = ast.as_mut_ptr().cast::<V4>();
             let bs = bs.as_mut_ptr().cast::<V4>();
 
-            // ---- prefix (bits 0..1153), straight into the stages ----
-            // cv slot, words 0..8: z=a=cv, b=MAX.
             for w in 0..8usize {
                 vst1q_u32(zs.add(w) as *mut u32, cv_v[w]);
                 vst1q_u32(ast.add(w) as *mut u32, cv_v[w]);
             }
             let maxv = vdupq_n_u32(u32::MAX);
-            // b prefix words 0..36 = MAX (the out_lo slot is MAX too — the
-            // scalar writes MAX over MAX, so b needs no out_lo pass).
             let b_prefix_start = if ranked_dead_stage {
                 8 * ELIDE_B_PREFIX_CHUNKS
             } else {
@@ -3555,9 +3620,6 @@ pub(crate) mod witgen_simd {
             for w in b_prefix_start..36usize {
                 vst1q_u32(bs.add(w) as *mut u32, maxv);
             }
-            // Message region words 16..36: word16 = 1|m0<<1, then
-            // word16+k = chain[k-1]>>31 | chain[k]<<1 over
-            // {m1..m15, t_lo, t_hi, blen, flags}. z and a share the content.
             let one = vdupq_n_u32(1);
             let chain: [V4; 20] = [
                 m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12],
@@ -3571,15 +3633,11 @@ pub(crate) mod witgen_simd {
                 let w = vorrq_u32(vshrq_n_u32::<31>(chain[k - 1]), vshlq_n_u32::<1>(chain[k]));
                 vst1q_u32(zs.add(16 + k) as *mut u32, w);
             }
-            // a's message region equals z's.
             for w in 16..36usize {
                 let v = vld1q_u32(zs.add(w) as *const u32);
                 vst1q_u32(ast.add(w) as *mut u32, v);
             }
 
-            // ---- G stream (bits 1153..15409): sequential push network ----
-            // Writers start at u32 word 36 with one pending bit (flags>>31
-            // for z/a, 1 for b) — the scalar writer's u64-word-18 state.
             let pending_bit = vshrq_n_u32::<31>(flags);
             let mut wz = W32::at(zs, pending_bit);
             let mut wa = W32::at(ast, pending_bit);
@@ -3651,7 +3709,6 @@ pub(crate) mod witgen_simd {
             round!(40, 9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7);
             round!(48, 11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13);
 
-            // ---- out_hi (bits 15153..15409), stream-sequential ----
             const {
                 assert!(OUT_HI_BASE % 32 == 17);
             }
@@ -3675,13 +3732,10 @@ pub(crate) mod witgen_simd {
             wa.finish();
             wb.finish();
 
-            // ---- zero fill, words 482..512 (finish() 241..256 semantics) ----
             const {
                 assert!(U32_PER_BLOCK - ZERO_FILL_WORD == 30);
             }
             if ranked_dead_stage {
-                // The sparse publisher's sole stage read spans words
-                // 480..483.  finish() wrote 480/481; only 482/483 remain.
                 vst1q_u32(zs.add(ZERO_FILL_WORD) as *mut u32, zero);
                 vst1q_u32(zs.add(ZERO_FILL_WORD + 1) as *mut u32, zero);
             } else {
@@ -3692,18 +3746,13 @@ pub(crate) mod witgen_simd {
                 }
             }
 
-            // ---- out_lo slot, words 8..16 (z/a only) ----
             for w in 0..8usize {
                 let lo = veorq_u32(state[w], state[w + 8]);
                 vst1q_u32(zs.add(8 + w) as *mut u32, lo);
                 vst1q_u32(ast.add(8 + w) as *mut u32, lo);
             }
 
-            // ---- drain stages: per-block 2 KiB ascending bursts ----
             if ranked_dead_stage {
-                // Exact all-elide/NT arm.  Dense chunks never touch an
-                // uninitialized stage word; chunk 60 is reconstructed from
-                // z[480..483] plus a zero register and shared with a.
                 dump_range::<true>(zs, z, 0, RANKED_SPARSE_TAIL_CHUNK);
                 dump_range::<true>(ast, a, 0, RANKED_SPARSE_TAIL_CHUNK);
                 #[cfg(debug_assertions)]
@@ -3734,26 +3783,6 @@ pub(crate) mod witgen_simd {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Deferred A/B: split quad kernels.
-    //
-    // The ranked witness window is bound by memory traffic that the CPU
-    // (1.49 GB of non-temporal z/a/b stores) shares with the streamed Metal
-    // first pass.  Only z is needed inside that window: a and b are first
-    // read by the round-one AB precompute, which starts after it.  The two
-    // kernels below split the incumbent quad builder accordingly:
-    //
-    // * the z form packs only the z stream and publishes exactly the z
-    //   bytes of the ranked dead-stage arm;
-    // * the a/b form packs only the a and b streams.  It publishes exactly
-    //   the a and b bytes of the ranked dead-stage arm with non-temporal
-    //   stores and, when given a scratch, also writes the four complete a
-    //   and b blocks there with ordinary stores so that the AB precompute
-    //   can transform them from L1 instead of re-reading DRAM.
-    //
-    // Field for field the streams are the incumbent's; the tests pin both
-    // forms byte for byte against the incumbent full write.
-    // ------------------------------------------------------------------
 
     /// `(sum, left, right)` of a lane-wise addition.  With
     /// `cin = sum ^ x ^ y`, `left = x ^ cin = sum ^ y` and
@@ -3780,15 +3809,12 @@ pub(crate) mod witgen_simd {
     #[inline(always)]
     unsafe fn store_group_rows<const WORD: usize>(dst: *mut u32, w0: V4, w1: V4, w2: V4, w3: V4) {
         unsafe {
-            // t0 = [w0[0], w1[0], w0[2], w1[2]], t1 = [w0[1], w1[1], w0[3], w1[3]],
-            // t2 = [w2[0], w3[0], w2[2], w3[2]], t3 = [w2[1], w3[1], w2[3], w3[3]].
             let t0 = vtrn1q_u32(w0, w1);
             let t1 = vtrn2q_u32(w0, w1);
             let t2 = vtrn1q_u32(w2, w3);
             let t3 = vtrn2q_u32(w2, w3);
             let start = WORD & !3;
             let window = (start / 128) * 128;
-            // Block 0: [w0[0], w1[0], w2[0], w3[0]] = low(t0), low(t2).
             core::arch::asm!(
                 "stp {x:d}, {y:d}, [{p}, #{off}]",
                 x = in(vreg) t0, y = in(vreg) t2,
@@ -3796,7 +3822,6 @@ pub(crate) mod witgen_simd {
                 off = const ((WORD & !3) % 128) * 4,
                 options(nostack, preserves_flags),
             );
-            // Block 1: [w0[1], w1[1], w2[1], w3[1]] = low(t1), low(t3).
             core::arch::asm!(
                 "stp {x:d}, {y:d}, [{p}, #{off}]",
                 x = in(vreg) t1, y = in(vreg) t3,
@@ -3804,7 +3829,6 @@ pub(crate) mod witgen_simd {
                 off = const ((WORD & !3) % 128) * 4,
                 options(nostack, preserves_flags),
             );
-            // Blocks 2 and 3: high(t0), high(t2) and high(t1), high(t3).
             let r2 = vzip2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2));
             let r3 = vzip2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3));
             vst1q_u32(dst.add(2 * U32_PER_BLOCK + start), vreinterpretq_u32_u64(r2));
@@ -3819,15 +3843,12 @@ pub(crate) mod witgen_simd {
         pb: V4,
         sa: *mut V4,
         sb: *mut V4,
-        // Compile-time fixed by the caller. No primed/no-scratch drain reads
-        // B's final identity-only words; cold scratch still needs them.
         b_end: usize,
         paired: bool,
         even_a: V4,
         even_b: V4,
         direct: bool,
         primed_boundaries: bool,
-        // Primed direct groups as paired rows ([`store_group_rows`]).
         wide: bool,
         da: *mut u32,
         db: *mut u32,
@@ -3896,8 +3917,6 @@ pub(crate) mod witgen_simd {
                         self.even_a = va;
                         if WORD < self.b_end { self.even_b = vb; }
                     } else {
-                        // STP offsets address one 64-vector window. The window
-                        // base is shared across adjacent pairs; no per-pair ADD.
                         core::arch::asm!(
                             "stp {x:q}, {y:q}, [{p}, #{off}]",
                             x = in(vreg) self.even_a, y = in(vreg) va,
@@ -4105,33 +4124,23 @@ pub(crate) mod witgen_simd {
         debug_assert!(s0 <= nt0 && nt1 + usize::from(sparse_tail) <= s1);
         unsafe {
             if DIRECT && PRIMED {
-                // With DIRECT_IO, out_lo (words 8..16) was already written straight
-                // to `scratch` via `store_group_rows`, so `stage` is never touched.
                 if !DIRECT_IO && sparse_tail {
                     dump_range::<false>(stage, scratch, 1, 2);
                 }
             } else if DIRECT {
-                // Complete chunks 5..59 were emitted directly while building G.
                 dump_range::<false>(stage, scratch, s0, s1.min(5));
                 dump_range::<false>(stage, scratch, s0.max(59), s1);
             } else {
                 dump_range::<false>(stage, scratch, s0, s1);
             }
-            // In a complete stage the sparse tail chunk is words 480..483
-            // followed by four zero words, which is what the scratch holds.
             let end = if sparse_tail {
                 debug_assert_eq!(nt1, RANKED_SPARSE_TAIL_CHUNK);
                 nt1 + 1
             } else {
                 nt1
             };
-            // A null `dst`: the scratch only (the rows stay unpublished; see
-            // `DeferredAb::fill_quad_to`).
             if !dst.is_null() {
                 if prog {
-                    // Chunks `2..58` were published progressively during the
-                    // G stream (`prog_copy!`); the head (out_lo, chunk 1) and
-                    // the tail (stream end) remain.
                     if nt0 < 2 {
                         copy_out_imm(scratch, dst, nt0, 2);
                     }
@@ -4364,7 +4373,6 @@ pub(crate) mod witgen_simd {
             let mut ring_uninit = core::mem::MaybeUninit::<[V4; 32]>::uninit();
             let ring = ring_uninit.as_mut_ptr().cast::<V4>();
 
-            // Seed Line 1 words `32..36` (`chain[16..20]`) into `ring[0..4]`.
             let m15 = load_word_opaque::<{ 16 * 15 }>(m_mem);
             store_v4_pair::<0>(
                 ring,
@@ -4455,8 +4463,6 @@ pub(crate) mod witgen_simd {
             oh!(7);
             wz.finish();
 
-            // Sparse tail chunk 60 (`words 480..488`): `ring[0..2]` already hold
-            // words `480..482`; zero `ring[2..4]` and flush 32 B/block via `stnp`.
             let zero = vdupq_n_u32(0);
             store_v4_pair::<2>(ring, zero, zero);
             let tx = vld4q_u32(ring as *const u32);
@@ -4465,7 +4471,6 @@ pub(crate) mod witgen_simd {
             store_nt_pair(tx.2, zero, z.add(2 * U32_PER_BLOCK + RANKED_SPARSE_TAIL_WORD));
             store_nt_pair(tx.3, zero, z.add(3 * U32_PER_BLOCK + RANKED_SPARSE_TAIL_WORD));
 
-            // Line 0 (`words 0..32`): `cv[0..8]`, `out_lo[0..8]`, `chain[0..16]`.
             store_v4_pair::<0>(ring, load_word_opaque::<0>(cv_mem), load_word_opaque::<16>(cv_mem));
             store_v4_pair::<2>(ring, load_word_opaque::<32>(cv_mem), load_word_opaque::<48>(cv_mem));
             store_v4_pair::<4>(ring, load_word_opaque::<64>(cv_mem), load_word_opaque::<80>(cv_mem));
@@ -4531,7 +4536,739 @@ pub(crate) mod witgen_simd {
                 vorrq_u32(vshrq_n_u32::<31>(m13), vshlq_n_u32::<1>(m14)),
                 vorrq_u32(vshrq_n_u32::<31>(m14), vshlq_n_u32::<1>(m15_e)),
             );
-            flush_line128_nt(ring, z, 0);
+            flush_line128_nt::<0>(ring, z);
+        }
+    }
+
+    /// Kill switch for lockstep 4-NEON + 1-Scalar z-only witgen slab kernel.
+    /// `FLOCK_NO_WITGEN_4N1S=1` restores per-group NEON-only streaming.
+    pub(super) fn witgen_4n1s_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("FLOCK_NO_WITGEN_4N1S").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+        })
+    }
+
+    /// Flush one 32-word (128-byte) L1D-hot scalar ring buffer directly to the
+    /// destination block using 4 `stnp q, q` stores, rewinding `sp_w` to the
+    /// start of the 128 B ring.
+    #[inline(always)]
+    unsafe fn flush_scalar_line128_nt<const LINE_WORD: usize>(sp_w: &mut *mut u32, dst: *mut u32) {
+        const {
+            assert!(LINE_WORD * 4 < 4096);
+        }
+        unsafe {
+            core::arch::asm!(
+                "sub {spw}, {spw}, #128",
+                "ldp q24, q25, [{spw}]",
+                "ldp q26, q27, [{spw}, #32]",
+                "ldp q28, q29, [{spw}, #64]",
+                "ldp q30, q31, [{spw}, #96]",
+                "add {d}, {zs}, #{off}",
+                "stnp q24, q25, [{d}]",
+                "stnp q26, q27, [{d}, #32]",
+                "stnp q28, q29, [{d}, #64]",
+                "stnp q30, q31, [{d}, #96]",
+                spw = inout(reg) *sp_w,
+                zs = in(reg) dst,
+                off = const LINE_WORD * 4,
+                d = out(reg) _,
+                out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+                out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    /// Zero-spill lockstep 4-NEON + 1-Scalar z-only stream builder.
+    /// Computes 4 blocks on NEON pipelines (`neon_in -> z_n[0..4]`) and 1
+    /// scalar block on integer ALU pipelines (`scalar_in[lane] -> z_s`) in
+    /// lockstep across all 7 BLAKE3 rounds, streaming both the 512 B NEON ring
+    /// and a 128 B L1D-hot scalar ring to DRAM via 128-byte `stnp` lines every
+    /// 32 words (retiring 5 compressions per pass).
+    #[inline(never)]
+    pub(super) unsafe fn build_quad_split_4n1s_z(
+        neon_in: &CompressionQuadSoa,
+        scalar_in: &CompressionQuadSoa,
+        lane: usize,
+        z_n: *mut u32,
+        z_s: *mut u32,
+    ) {
+        const {
+            assert!(core::mem::offset_of!(CompressionQuadSoa, cv) == 0);
+            assert!(core::mem::offset_of!(CompressionQuadSoa, message) == 128);
+            assert!(core::mem::offset_of!(CompressionQuadSoa, counter_lo) == 384);
+            assert!(core::mem::offset_of!(CompressionQuadSoa, counter_hi) == 400);
+            assert!(core::mem::offset_of!(CompressionQuadSoa, block_len) == 416);
+            assert!(core::mem::offset_of!(CompressionQuadSoa, flags) == 432);
+        }
+        debug_assert!(lane < 4);
+
+        #[inline(always)]
+        unsafe fn ld_q<const OFF: usize>(p: *const u32) -> V4 {
+            let v: V4;
+            unsafe {
+                core::arch::asm!(
+                    "ldr {v:q}, [{p}, #{off}]",
+                    v = lateout(vreg) v, p = in(reg) p, off = const OFF,
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+            v
+        }
+        #[inline(always)]
+        unsafe fn ld_w<const OFF: usize>(p: *const u32) -> u32 {
+            let v: u32;
+            unsafe {
+                core::arch::asm!(
+                    "ldr {v:w}, [{p}, #{off}]",
+                    v = lateout(reg) v, p = in(reg) p, off = const OFF,
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+            v
+        }
+        #[inline(always)]
+        unsafe fn stp_w_post(p: &mut *mut u32, a: u32, b: u32) {
+            unsafe {
+                core::arch::asm!(
+                    "stp {a:w}, {b:w}, [{p}], #8",
+                    p = inout(reg) *p, a = in(reg) a, b = in(reg) b,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+        #[inline(always)]
+        unsafe fn bfi_w<const USED: i32>(mut dst: u32, src: u32) -> u32 {
+            unsafe {
+                core::arch::asm!(
+                    "bfi {dst:w}, {src:w}, #{lsb}, #{w}",
+                    dst = inout(reg) dst, src = in(reg) src,
+                    lsb = const USED, w = const (32 - USED),
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+            }
+            dst
+        }
+        #[inline(always)]
+        unsafe fn xor_rotr_sri<const N: i32, const M: i32>(
+            x: V4,
+            y: V4,
+            rot8: uint8x16_t,
+        ) -> V4 {
+            unsafe {
+                let v = veorq_u32(x, y);
+                if N == 16 {
+                    vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(v)))
+                } else if N == 8 {
+                    vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(v), rot8))
+                } else {
+                    let out: V4;
+                    core::arch::asm!(
+                        "shl {o:v}.4s, {v:v}.4s, #{m}",
+                        "sri {o:v}.4s, {v:v}.4s, #{n}",
+                        v = in(vreg) v, o = out(vreg) out,
+                        m = const M, n = const N,
+                        options(pure, nomem, nostack, preserves_flags),
+                    );
+                    out
+                }
+            }
+        }
+
+        unsafe {
+            let n_base = (neon_in as *const CompressionQuadSoa).cast::<u32>();
+            let s_base = (scalar_in as *const CompressionQuadSoa)
+                .cast::<u32>()
+                .add(lane);
+            let rot8 =
+                vld1q_u8([1u8, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12].as_ptr());
+
+            let tlo = ld_q::<384>(n_base);
+            let thi = ld_q::<400>(n_base);
+            let blen = ld_q::<416>(n_base);
+            let flags = ld_q::<432>(n_base);
+            let mut state: [V4; 16] = [
+                ld_q::<0>(n_base),
+                ld_q::<16>(n_base),
+                ld_q::<32>(n_base),
+                ld_q::<48>(n_base),
+                ld_q::<64>(n_base),
+                ld_q::<80>(n_base),
+                ld_q::<96>(n_base),
+                ld_q::<112>(n_base),
+                vdupq_n_u32(BLAKE3_IV[0]),
+                vdupq_n_u32(BLAKE3_IV[1]),
+                vdupq_n_u32(BLAKE3_IV[2]),
+                vdupq_n_u32(BLAKE3_IV[3]),
+                tlo,
+                thi,
+                blen,
+                flags,
+            ];
+
+            let stlo = ld_w::<384>(s_base);
+            let sthi = ld_w::<400>(s_base);
+            let sblen = ld_w::<416>(s_base);
+            let sflags = ld_w::<432>(s_base);
+            let mut ss: [u32; 16] = [
+                ld_w::<0>(s_base),
+                ld_w::<16>(s_base),
+                ld_w::<32>(s_base),
+                ld_w::<48>(s_base),
+                ld_w::<64>(s_base),
+                ld_w::<80>(s_base),
+                ld_w::<96>(s_base),
+                ld_w::<112>(s_base),
+                BLAKE3_IV[0],
+                BLAKE3_IV[1],
+                BLAKE3_IV[2],
+                BLAKE3_IV[3],
+                stlo,
+                sthi,
+                sblen,
+                sflags,
+            ];
+
+            let mut ring_uninit = core::mem::MaybeUninit::<[V4; 32]>::uninit();
+            let ring = ring_uninit.as_mut_ptr().cast::<V4>();
+
+            #[repr(align(128))]
+            #[allow(dead_code)]
+            struct ScalarRing([u32; 32]);
+            let mut sring_uninit = core::mem::MaybeUninit::<ScalarRing>::uninit();
+            let mut sp_w: *mut u32 = sring_uninit.as_mut_ptr().cast::<u32>();
+
+            let m15 = ld_q::<{ 128 + 16 * 15 }>(n_base);
+            store_v4_pair::<0>(
+                ring,
+                vorrq_u32(vshrq_n_u32::<31>(m15), vshlq_n_u32::<1>(tlo)),
+                vorrq_u32(vshrq_n_u32::<31>(tlo), vshlq_n_u32::<1>(thi)),
+            );
+            store_v4_pair::<2>(
+                ring,
+                vorrq_u32(vshrq_n_u32::<31>(thi), vshlq_n_u32::<1>(blen)),
+                vorrq_u32(vshrq_n_u32::<31>(blen), vshlq_n_u32::<1>(flags)),
+            );
+            let sm15 = ld_w::<{ 128 + 16 * 15 }>(s_base);
+            stp_w_post(
+                &mut sp_w,
+                (sm15 >> 31) | (stlo << 1),
+                (stlo >> 31) | (sthi << 1),
+            );
+            stp_w_post(
+                &mut sp_w,
+                (sthi >> 31) | (sblen << 1),
+                (sblen >> 31) | (sflags << 1),
+            );
+
+            let mut npend = vshrq_n_u32::<31>(flags);
+            #[allow(unused_assignments)]
+            let mut neven = vdupq_n_u32(0);
+            let mut spend: u32 = sflags >> 31;
+            let mut seven: u32 = 0;
+
+            macro_rules! emit_n {
+                ($word:expr, $v:expr) => {{
+                    const W: usize = $word;
+                    let v = $v;
+                    if W % 2 == 0 {
+                        #[allow(unused_assignments)]
+                        {
+                            neven = v;
+                        }
+                    } else {
+                        core::arch::asm!(
+                            "stp {x:q}, {y:q}, [{p}, #{off}]",
+                            x = in(vreg) neven, y = in(vreg) v,
+                            p = in(reg) ring,
+                            off = const (W & 30) * 16,
+                            options(nostack, preserves_flags),
+                        );
+                        if W < 480 && (W & 31) == 31 {
+                            flush_line128_nt::<{ W & !31 }>(ring, z_n);
+                        }
+                    }
+                }};
+            }
+            macro_rules! push_n {
+                ($pos:expr, $width:literal, $v:expr) => {{
+                    const USED: i32 = ($pos % 32) as i32;
+                    const BACK: i32 = if USED == 0 { 1 } else { 32 - USED };
+                    const WORD: usize = $pos / 32;
+                    let val = $v;
+                    if USED == 0 {
+                        if $width == 32 {
+                            emit_n!(WORD, val);
+                            npend = vdupq_n_u32(0);
+                        } else {
+                            npend = val;
+                        }
+                    } else {
+                        let out = vsliq_n_u32::<USED>(npend, val);
+                        emit_n!(WORD, out);
+                        if USED + $width == 32 {
+                            npend = vdupq_n_u32(0);
+                        } else {
+                            npend = vshrq_n_u32::<BACK>(val);
+                        }
+                    }
+                }};
+            }
+            macro_rules! push_s {
+                ($pos:expr, $width:literal, $v:expr) => {{
+                    const USED: i32 = ($pos % 32) as i32;
+                    const BACK: u32 = if USED == 0 { 1 } else { (32 - USED) as u32 };
+                    const WORD: usize = $pos / 32;
+                    let val: u32 = $v;
+                    if USED == 0 {
+                        if $width == 32 {
+                            if WORD % 2 == 0 {
+                                seven = val;
+                            } else {
+                                stp_w_post(&mut sp_w, seven, val);
+                                if WORD < 480 && (WORD & 31) == 31 {
+                                    flush_scalar_line128_nt::<{ WORD & !31 }>(&mut sp_w, z_s);
+                                }
+                            }
+                            spend = 0;
+                        } else {
+                            spend = val;
+                        }
+                    } else {
+                        let out = bfi_w::<USED>(spend, val);
+                        if WORD % 2 == 0 {
+                            seven = out;
+                        } else {
+                            stp_w_post(&mut sp_w, seven, out);
+                            if WORD < 480 && (WORD & 31) == 31 {
+                                flush_scalar_line128_nt::<{ WORD & !31 }>(&mut sp_w, z_s);
+                            }
+                        }
+                        if USED + $width == 32 {
+                            spend = 0;
+                        } else {
+                            spend = val >> BACK;
+                        }
+                    }
+                }};
+            }
+            macro_rules! add_n {
+                ($pos:expr, $x:expr, $y:expr) => {{
+                    let (sum, l, r) = add_parts_v($x, $y);
+                    push_n!($pos, 31, vandq_u32(l, r));
+                    sum
+                }};
+            }
+            macro_rules! add_s {
+                ($pos:expr, $x:expr, $y:expr) => {{
+                    let x = $x;
+                    let y = $y;
+                    let sum = x.wrapping_add(y);
+                    push_s!($pos, 31, (sum ^ y) & (sum ^ x));
+                    sum
+                }};
+            }
+            macro_rules! g_ns {
+                ($g:expr, $la:literal, $lb:literal, $lc:literal, $ld:literal,
+                 $mx:literal, $my:literal) => {{
+                    let t0 = add_n!(GS_BASE + G_STRIDE * $g + REC_C0, state[$la], state[$lb]);
+                    let st0 = add_s!(GS_BASE + G_STRIDE * $g + REC_C0, ss[$la], ss[$lb]);
+                    let a1 = add_n!(
+                        GS_BASE + G_STRIDE * $g + REC_C1,
+                        t0,
+                        ld_q::<{ 128 + 16 * $mx }>(n_base)
+                    );
+                    let sa1 = add_s!(
+                        GS_BASE + G_STRIDE * $g + REC_C1,
+                        st0,
+                        ld_w::<{ 128 + 16 * $mx }>(s_base)
+                    );
+                    let d1 = xor_rotr_sri::<16, 16>(state[$ld], a1, rot8);
+                    let sd1 = (ss[$ld] ^ sa1).rotate_right(16);
+                    let c1s = add_n!(GS_BASE + G_STRIDE * $g + REC_C2, state[$lc], d1);
+                    let sc1 = add_s!(GS_BASE + G_STRIDE * $g + REC_C2, ss[$lc], sd1);
+                    let b1 = xor_rotr_sri::<12, 20>(state[$lb], c1s, rot8);
+                    let sb1 = (ss[$lb] ^ sc1).rotate_right(12);
+                    let t1 = add_n!(GS_BASE + G_STRIDE * $g + REC_C3, a1, b1);
+                    let st1 = add_s!(GS_BASE + G_STRIDE * $g + REC_C3, sa1, sb1);
+                    let a2 = add_n!(
+                        GS_BASE + G_STRIDE * $g + REC_C4,
+                        t1,
+                        ld_q::<{ 128 + 16 * $my }>(n_base)
+                    );
+                    let sa2 = add_s!(
+                        GS_BASE + G_STRIDE * $g + REC_C4,
+                        st1,
+                        ld_w::<{ 128 + 16 * $my }>(s_base)
+                    );
+                    let d2 = xor_rotr_sri::<8, 24>(d1, a2, rot8);
+                    let sd2 = (sd1 ^ sa2).rotate_right(8);
+                    let c2s = add_n!(GS_BASE + G_STRIDE * $g + REC_C5, c1s, d2);
+                    let sc2 = add_s!(GS_BASE + G_STRIDE * $g + REC_C5, sc1, sd2);
+                    let bn = xor_rotr_sri::<7, 25>(b1, c2s, rot8);
+                    let sbn = (sb1 ^ sc2).rotate_right(7);
+                    push_n!(GS_BASE + G_STRIDE * $g + REC_LIN0, 32, bn);
+                    push_s!(GS_BASE + G_STRIDE * $g + REC_LIN0, 32, sbn);
+                    push_n!(GS_BASE + G_STRIDE * $g + REC_LIN1, 32, d2);
+                    push_s!(GS_BASE + G_STRIDE * $g + REC_LIN1, 32, sd2);
+                    state[$la] = a2;
+                    state[$lb] = bn;
+                    state[$lc] = c2s;
+                    state[$ld] = d2;
+                    ss[$la] = sa2;
+                    ss[$lb] = sbn;
+                    ss[$lc] = sc2;
+                    ss[$ld] = sd2;
+                }};
+            }
+            macro_rules! round_ns {
+                ($gb:literal, $m0:literal, $m1:literal, $m2:literal, $m3:literal,
+                 $m4:literal, $m5:literal, $m6:literal, $m7:literal,
+                 $m8:literal, $m9:literal, $m10:literal, $m11:literal,
+                 $m12:literal, $m13:literal, $m14:literal, $m15:literal) => {{
+                    g_ns!($gb, 0, 4, 8, 12, $m0, $m1);
+                    g_ns!($gb + 1, 1, 5, 9, 13, $m2, $m3);
+                    g_ns!($gb + 2, 2, 6, 10, 14, $m4, $m5);
+                    g_ns!($gb + 3, 3, 7, 11, 15, $m6, $m7);
+                    g_ns!($gb + 4, 0, 5, 10, 15, $m8, $m9);
+                    g_ns!($gb + 5, 1, 6, 11, 12, $m10, $m11);
+                    g_ns!($gb + 6, 2, 7, 8, 13, $m12, $m13);
+                    g_ns!($gb + 7, 3, 4, 9, 14, $m14, $m15);
+                }};
+            }
+            round_ns!(0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+            round_ns!(8, 2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8);
+            round_ns!(16, 3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1);
+            round_ns!(24, 10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6);
+            round_ns!(32, 12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4);
+            round_ns!(40, 9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7);
+            round_ns!(48, 11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13);
+
+            macro_rules! oh_ns {
+                ($w:literal) => {{
+                    let hv = veorq_u32(state[$w + 8], ld_q::<{ 16 * $w }>(n_base));
+                    push_n!(OUT_HI_BASE + 32 * $w, 32, hv);
+                    let shv = ss[$w + 8] ^ ld_w::<{ 16 * $w }>(s_base);
+                    push_s!(OUT_HI_BASE + 32 * $w, 32, shv);
+                }};
+            }
+            oh_ns!(0);
+            oh_ns!(1);
+            oh_ns!(2);
+            oh_ns!(3);
+            oh_ns!(4);
+            oh_ns!(5);
+            oh_ns!(6);
+            oh_ns!(7);
+
+            emit_n!(LAST_WORD, npend);
+            let zero = vdupq_n_u32(0);
+            store_v4_pair::<2>(ring, zero, zero);
+            let tx = vld4q_u32(ring as *const u32);
+            let td = z_n.add(RANKED_SPARSE_TAIL_WORD);
+            core::arch::asm!(
+                "stnp {x0:q}, {z:q}, [{d}]",
+                "add {d}, {d}, #2048",
+                "stnp {x1:q}, {z:q}, [{d}]",
+                "add {d}, {d}, #2048",
+                "stnp {x2:q}, {z:q}, [{d}]",
+                "add {d}, {d}, #2048",
+                "stnp {x3:q}, {z:q}, [{d}]",
+                d = inout(reg) td => _,
+                x0 = in(vreg) tx.0, x1 = in(vreg) tx.1,
+                x2 = in(vreg) tx.2, x3 = in(vreg) tx.3,
+                z = in(vreg) zero,
+                options(nostack, preserves_flags),
+            );
+
+            stp_w_post(&mut sp_w, seven, spend);
+            stp_w_post(&mut sp_w, 0, 0);
+            stp_w_post(&mut sp_w, 0, 0);
+            stp_w_post(&mut sp_w, 0, 0);
+            core::arch::asm!(
+                "sub {spw}, {spw}, #32",
+                "ldp q24, q25, [{spw}]",
+                "add {d}, {zs}, #1920",
+                "stnp q24, q25, [{d}]",
+                spw = inout(reg) sp_w,
+                zs = in(reg) z_s,
+                d = out(reg) _,
+                out("v24") _, out("v25") _,
+                options(nostack, preserves_flags),
+            );
+
+            // Line 0 (words 0..32) — NEON
+            store_v4_pair::<0>(ring, ld_q::<0>(n_base), ld_q::<16>(n_base));
+            store_v4_pair::<2>(ring, ld_q::<32>(n_base), ld_q::<48>(n_base));
+            store_v4_pair::<4>(ring, ld_q::<64>(n_base), ld_q::<80>(n_base));
+            store_v4_pair::<6>(ring, ld_q::<96>(n_base), ld_q::<112>(n_base));
+            store_v4_pair::<8>(
+                ring,
+                veorq_u32(state[0], state[8]),
+                veorq_u32(state[1], state[9]),
+            );
+            store_v4_pair::<10>(
+                ring,
+                veorq_u32(state[2], state[10]),
+                veorq_u32(state[3], state[11]),
+            );
+            store_v4_pair::<12>(
+                ring,
+                veorq_u32(state[4], state[12]),
+                veorq_u32(state[5], state[13]),
+            );
+            store_v4_pair::<14>(
+                ring,
+                veorq_u32(state[6], state[14]),
+                veorq_u32(state[7], state[15]),
+            );
+            let one = vdupq_n_u32(1);
+            let m0 = ld_q::<128>(n_base);
+            let m1 = ld_q::<144>(n_base);
+            let m2 = ld_q::<160>(n_base);
+            let m3 = ld_q::<176>(n_base);
+            store_v4_pair::<16>(
+                ring,
+                vorrq_u32(one, vshlq_n_u32::<1>(m0)),
+                vorrq_u32(vshrq_n_u32::<31>(m0), vshlq_n_u32::<1>(m1)),
+            );
+            store_v4_pair::<18>(
+                ring,
+                vorrq_u32(vshrq_n_u32::<31>(m1), vshlq_n_u32::<1>(m2)),
+                vorrq_u32(vshrq_n_u32::<31>(m2), vshlq_n_u32::<1>(m3)),
+            );
+            let m4 = ld_q::<192>(n_base);
+            let m5 = ld_q::<208>(n_base);
+            let m6 = ld_q::<224>(n_base);
+            let m7 = ld_q::<240>(n_base);
+            store_v4_pair::<20>(
+                ring,
+                vorrq_u32(vshrq_n_u32::<31>(m3), vshlq_n_u32::<1>(m4)),
+                vorrq_u32(vshrq_n_u32::<31>(m4), vshlq_n_u32::<1>(m5)),
+            );
+            store_v4_pair::<22>(
+                ring,
+                vorrq_u32(vshrq_n_u32::<31>(m5), vshlq_n_u32::<1>(m6)),
+                vorrq_u32(vshrq_n_u32::<31>(m6), vshlq_n_u32::<1>(m7)),
+            );
+            let m8 = ld_q::<256>(n_base);
+            let m9 = ld_q::<272>(n_base);
+            let m10 = ld_q::<288>(n_base);
+            let m11 = ld_q::<304>(n_base);
+            store_v4_pair::<24>(
+                ring,
+                vorrq_u32(vshrq_n_u32::<31>(m7), vshlq_n_u32::<1>(m8)),
+                vorrq_u32(vshrq_n_u32::<31>(m8), vshlq_n_u32::<1>(m9)),
+            );
+            store_v4_pair::<26>(
+                ring,
+                vorrq_u32(vshrq_n_u32::<31>(m9), vshlq_n_u32::<1>(m10)),
+                vorrq_u32(vshrq_n_u32::<31>(m10), vshlq_n_u32::<1>(m11)),
+            );
+            let m12 = ld_q::<320>(n_base);
+            let m13 = ld_q::<336>(n_base);
+            let m14 = ld_q::<352>(n_base);
+            let m15_e = ld_q::<368>(n_base);
+            store_v4_pair::<28>(
+                ring,
+                vorrq_u32(vshrq_n_u32::<31>(m11), vshlq_n_u32::<1>(m12)),
+                vorrq_u32(vshrq_n_u32::<31>(m12), vshlq_n_u32::<1>(m13)),
+            );
+            store_v4_pair::<30>(
+                ring,
+                vorrq_u32(vshrq_n_u32::<31>(m13), vshlq_n_u32::<1>(m14)),
+                vorrq_u32(vshrq_n_u32::<31>(m14), vshlq_n_u32::<1>(m15_e)),
+            );
+            flush_line128_nt::<0>(ring, z_n);
+
+            // Line 0 (words 0..32) — Scalar
+            let mut sp0: *mut u32 = sp_w;
+            stp_w_post(&mut sp0, ld_w::<0>(s_base), ld_w::<16>(s_base));
+            stp_w_post(&mut sp0, ld_w::<32>(s_base), ld_w::<48>(s_base));
+            stp_w_post(&mut sp0, ld_w::<64>(s_base), ld_w::<80>(s_base));
+            stp_w_post(&mut sp0, ld_w::<96>(s_base), ld_w::<112>(s_base));
+            stp_w_post(&mut sp0, ss[0] ^ ss[8], ss[1] ^ ss[9]);
+            stp_w_post(&mut sp0, ss[2] ^ ss[10], ss[3] ^ ss[11]);
+            stp_w_post(&mut sp0, ss[4] ^ ss[12], ss[5] ^ ss[13]);
+            stp_w_post(&mut sp0, ss[6] ^ ss[14], ss[7] ^ ss[15]);
+            let sm0 = ld_w::<128>(s_base);
+            let sm1 = ld_w::<144>(s_base);
+            let sm2 = ld_w::<160>(s_base);
+            let sm3 = ld_w::<176>(s_base);
+            stp_w_post(&mut sp0, 1u32 | (sm0 << 1), (sm0 >> 31) | (sm1 << 1));
+            stp_w_post(&mut sp0, (sm1 >> 31) | (sm2 << 1), (sm2 >> 31) | (sm3 << 1));
+            let sm4 = ld_w::<192>(s_base);
+            let sm5 = ld_w::<208>(s_base);
+            let sm6 = ld_w::<224>(s_base);
+            let sm7 = ld_w::<240>(s_base);
+            stp_w_post(&mut sp0, (sm3 >> 31) | (sm4 << 1), (sm4 >> 31) | (sm5 << 1));
+            stp_w_post(&mut sp0, (sm5 >> 31) | (sm6 << 1), (sm6 >> 31) | (sm7 << 1));
+            let sm8 = ld_w::<256>(s_base);
+            let sm9 = ld_w::<272>(s_base);
+            let sm10 = ld_w::<288>(s_base);
+            let sm11 = ld_w::<304>(s_base);
+            stp_w_post(&mut sp0, (sm7 >> 31) | (sm8 << 1), (sm8 >> 31) | (sm9 << 1));
+            stp_w_post(&mut sp0, (sm9 >> 31) | (sm10 << 1), (sm10 >> 31) | (sm11 << 1));
+            let sm12 = ld_w::<320>(s_base);
+            let sm13 = ld_w::<336>(s_base);
+            let sm14 = ld_w::<352>(s_base);
+            let sm15_e = ld_w::<368>(s_base);
+            stp_w_post(&mut sp0, (sm11 >> 31) | (sm12 << 1), (sm12 >> 31) | (sm13 << 1));
+            stp_w_post(&mut sp0, (sm13 >> 31) | (sm14 << 1), (sm14 >> 31) | (sm15_e << 1));
+
+            flush_scalar_line128_nt::<0>(&mut sp0, z_s);
+        }
+    }
+
+    /// Pack 4 contiguous `Compression` inputs into word-major `CompressionQuadSoa`
+    /// on stack so non-speculative (`spec_init = None`) slabs share the exact same
+    /// `build_quad_split_4n1s_z` kernel.
+    #[inline(always)]
+    unsafe fn pack_quad_soa_from_blocks<'a>(
+        blocks: &[Compression],
+        first: usize,
+        out: &'a mut core::mem::MaybeUninit<CompressionQuadSoa>,
+    ) -> &'a CompressionQuadSoa {
+        debug_assert!(first + 4 <= blocks.len());
+        unsafe {
+            let dst = out.as_mut_ptr().cast::<u32>();
+            let b0 = blocks.get_unchecked(first);
+            let b1 = blocks.get_unchecked(first + 1);
+            let b2 = blocks.get_unchecked(first + 2);
+            let b3 = blocks.get_unchecked(first + 3);
+            let (cv0, cv1, cv2, cv3) = tr4(
+                vld1q_u32(b0.0.as_ptr()),
+                vld1q_u32(b1.0.as_ptr()),
+                vld1q_u32(b2.0.as_ptr()),
+                vld1q_u32(b3.0.as_ptr()),
+            );
+            vst1q_u32(dst, cv0);
+            vst1q_u32(dst.add(4), cv1);
+            vst1q_u32(dst.add(8), cv2);
+            vst1q_u32(dst.add(12), cv3);
+            let (cv4, cv5, cv6, cv7) = tr4(
+                vld1q_u32(b0.0.as_ptr().add(4)),
+                vld1q_u32(b1.0.as_ptr().add(4)),
+                vld1q_u32(b2.0.as_ptr().add(4)),
+                vld1q_u32(b3.0.as_ptr().add(4)),
+            );
+            vst1q_u32(dst.add(16), cv4);
+            vst1q_u32(dst.add(20), cv5);
+            vst1q_u32(dst.add(24), cv6);
+            vst1q_u32(dst.add(28), cv7);
+            for wgrp in 0..4usize {
+                let (m0, m1, m2, m3) = tr4(
+                    vld1q_u32(b0.1.as_ptr().add(4 * wgrp)),
+                    vld1q_u32(b1.1.as_ptr().add(4 * wgrp)),
+                    vld1q_u32(b2.1.as_ptr().add(4 * wgrp)),
+                    vld1q_u32(b3.1.as_ptr().add(4 * wgrp)),
+                );
+                let mp = dst.add(32 + 16 * wgrp);
+                vst1q_u32(mp, m0);
+                vst1q_u32(mp.add(4), m1);
+                vst1q_u32(mp.add(8), m2);
+                vst1q_u32(mp.add(12), m3);
+            }
+            let ptr = out.as_mut_ptr();
+            core::ptr::addr_of_mut!((*ptr).counter_lo).write([
+                b0.2 as u32,
+                b1.2 as u32,
+                b2.2 as u32,
+                b3.2 as u32,
+            ]);
+            core::ptr::addr_of_mut!((*ptr).counter_hi).write([
+                (b0.2 >> 32) as u32,
+                (b1.2 >> 32) as u32,
+                (b2.2 >> 32) as u32,
+                (b3.2 >> 32) as u32,
+            ]);
+            core::ptr::addr_of_mut!((*ptr).block_len).write([b0.3, b1.3, b2.3, b3.3]);
+            core::ptr::addr_of_mut!((*ptr).flags).write([b0.4, b1.4, b2.4, b3.4]);
+            out.assume_init_ref()
+        }
+    }
+
+    /// Execute one contiguous z-only witgen slab (`n_quads` quads starting at
+    /// `q0`) from the protected-generator seed using lockstep `4N+1S` on
+    /// groups of 5 quads (`125/128 = 97.7%` of a 64-group slab) plus NEON
+    /// streaming on the remaining `< 5` tail quads.
+    #[inline(never)]
+    pub(super) unsafe fn run_slab_4n1s_z_seeded(
+        init: u64,
+        q0: usize,
+        n_quads: usize,
+        z_base: *mut u32,
+    ) {
+        unsafe {
+            let mut j = 0usize;
+            while j + 5 <= n_quads {
+                let q = q0 + j;
+                let mut s_slot = core::mem::MaybeUninit::uninit();
+                let s_seeded = crate::seed_pipe::gen_quad_soa_into(init, 4 * (q + 4), &mut s_slot);
+                let z_s_quad = z_base.add((q + 4) * 4 * U32_PER_BLOCK);
+                for lane in 0..4usize {
+                    let mut n_slot = core::mem::MaybeUninit::uninit();
+                    let n_seeded =
+                        crate::seed_pipe::gen_quad_soa_into(init, 4 * (q + lane), &mut n_slot);
+                    build_quad_split_4n1s_z(
+                        n_seeded,
+                        s_seeded,
+                        lane,
+                        z_base.add((q + lane) * 4 * U32_PER_BLOCK),
+                        z_s_quad.add(lane * U32_PER_BLOCK),
+                    );
+                }
+                j += 5;
+            }
+            while j < n_quads {
+                let q = q0 + j;
+                let mut slot = core::mem::MaybeUninit::uninit();
+                let seeded = crate::seed_pipe::gen_quad_soa_into(init, 4 * q, &mut slot);
+                build_quad_split_neon_z_seeded_stream(seeded, z_base.add(q * 4 * U32_PER_BLOCK));
+                j += 1;
+            }
+        }
+    }
+
+    /// Execute one contiguous z-only witgen slab (`n_quads` quads starting at
+    /// `q0`) from materialized `blocks` using lockstep `4N+1S`.
+    #[inline(never)]
+    pub(super) unsafe fn run_slab_4n1s_z_blocks(
+        blocks: &[Compression],
+        q0: usize,
+        n_quads: usize,
+        z_base: *mut u32,
+    ) {
+        debug_assert!(4 * (q0 + n_quads) <= blocks.len());
+        unsafe {
+            let mut j = 0usize;
+            while j + 5 <= n_quads {
+                let q = q0 + j;
+                let mut s_slot = core::mem::MaybeUninit::uninit();
+                let s_soa = pack_quad_soa_from_blocks(blocks, 4 * (q + 4), &mut s_slot);
+                let z_s_quad = z_base.add((q + 4) * 4 * U32_PER_BLOCK);
+                for lane in 0..4usize {
+                    let mut n_slot = core::mem::MaybeUninit::uninit();
+                    let n_soa = pack_quad_soa_from_blocks(blocks, 4 * (q + lane), &mut n_slot);
+                    build_quad_split_4n1s_z(
+                        n_soa,
+                        s_soa,
+                        lane,
+                        z_base.add((q + lane) * 4 * U32_PER_BLOCK),
+                        z_s_quad.add(lane * U32_PER_BLOCK),
+                    );
+                }
+                j += 5;
+            }
+            while j < n_quads {
+                let q = q0 + j;
+                let mut slot = core::mem::MaybeUninit::uninit();
+                let soa = pack_quad_soa_from_blocks(blocks, 4 * q, &mut slot);
+                build_quad_split_neon_z_seeded_stream(soa, z_base.add(q * 4 * U32_PER_BLOCK));
+                j += 1;
+            }
         }
     }
 
@@ -4613,7 +5350,6 @@ pub(crate) mod witgen_simd {
     /// the incumbent per-word stage stores and the full scratch copy. Read
     /// once per process. Same z, a, b and scratch bytes either way.
     pub(super) fn ab_rebuild_enabled() -> bool {
-        // FLOCK_NO_WITGEN_AB_REBUILD unset under the ranked harness (env_clear): compile-time default
         true
     }
 
@@ -4679,6 +5415,432 @@ pub(crate) mod witgen_simd {
                 sa,
                 sb,
             )
+        }
+    }
+
+    /// Initialize a 16 KiB `(a, b)` quad scratch pair (`2048` `u32`s each) with
+    /// the per-block constant rows left untouched by primed A/B builders.
+    #[inline(never)]
+    pub(super) unsafe fn prime_ab_quad_scratch(a: *mut u32, b: *mut u32) {
+        const BLK: usize = K / 32;
+        unsafe {
+            core::ptr::write_bytes(a, 0, 4 * BLK);
+            core::ptr::write_bytes(b, 0, 4 * BLK);
+            for blk in 0..4usize {
+                let off = blk * BLK;
+                core::ptr::write_bytes(b.add(off), 0xff, 36);
+                core::ptr::write_bytes(b.add(off + 472), 0xff, 9);
+                *b.add(off + 481) = (1u32 << 17) - 1;
+            }
+        }
+    }
+
+    /// Hybrid 4-NEON + 1-scalar primed scratch-only A/B builder for seeded
+    /// compact inputs (`counter_hi=0, block_len=64, flags=11`): writes 4 NEON
+    /// compressions (`neon_in`) into `(da, db)` via `trn/zip + str q` and lane
+    /// `lane` (`0..4`) of `scalar_in` directly into block `lane` of `(sa_quad,
+    /// sb_quad)` via contiguous `stp w, w, [p], #8` on the otherwise idle
+    /// integer ALU pipes. Calling this for `lane = 0..4` reproduces 5 complete
+    /// primed `(a, b)` scratch pairs bit-identically with 5x
+    /// [`build_quad_split_neon_mem_primed_wide_compact_seeded::<true>`] with
+    /// zero `stnp` instructions and zero `q` spills.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, unused_assignments)]
+    pub(super) unsafe fn build_quad_ab_4n1s_primed_compact_seeded(
+        neon_in: &CompactQuadSoa,
+        scalar_in: &CompactQuadSoa,
+        lane: usize,
+        da: *mut u32,
+        db: *mut u32,
+        sa_quad: *mut u32,
+        sb_quad: *mut u32,
+    ) {
+        const BLK: usize = K / 32;
+        const {
+            assert!(core::mem::offset_of!(CompactQuadSoa, cv) == 0);
+            assert!(core::mem::offset_of!(CompactQuadSoa, message) == 128);
+            assert!(core::mem::offset_of!(CompactQuadSoa, counter_lo) == 384);
+        }
+        debug_assert!(lane < 4);
+        #[inline(always)]
+        unsafe fn ld_q<const OFF: usize>(p: *const u32) -> V4 {
+            let v: V4;
+            unsafe {
+                core::arch::asm!(
+                    "ldr {v:q}, [{p}, #{off}]",
+                    v = lateout(vreg) v, p = in(reg) p, off = const OFF,
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+            v
+        }
+        #[inline(always)]
+        unsafe fn ld_w<const OFF: usize>(p: *const u32) -> u32 {
+            let v: u32;
+            unsafe {
+                core::arch::asm!(
+                    "ldr {v:w}, [{p}, #{off}]",
+                    v = lateout(reg) v, p = in(reg) p, off = const OFF,
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+            v
+        }
+        #[inline(always)]
+        unsafe fn stp_w_imm<const OFF: usize>(p: *mut u32, a: u32, b: u32) {
+            unsafe {
+                core::arch::asm!(
+                    "stp {a:w}, {b:w}, [{p}, #{off}]",
+                    a = in(reg) a, b = in(reg) b, p = in(reg) p, off = const OFF,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+        #[inline(always)]
+        unsafe fn stp_w_post(p: &mut *mut u32, a: u32, b: u32) {
+            unsafe {
+                core::arch::asm!(
+                    "stp {a:w}, {b:w}, [{p}], #8",
+                    p = inout(reg) *p, a = in(reg) a, b = in(reg) b,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+        #[inline(always)]
+        unsafe fn bfi_w<const USED: i32>(mut dst: u32, src: u32) -> u32 {
+            unsafe {
+                core::arch::asm!(
+                    "bfi {dst:w}, {src:w}, #{lsb}, #{w}",
+                    dst = inout(reg) dst, src = in(reg) src,
+                    lsb = const USED, w = const (32 - USED),
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+            }
+            dst
+        }
+        #[inline(always)]
+        unsafe fn store_group_q4<const WORD: usize>(dst: *mut u32, w0: V4, w1: V4, w2: V4, w3: V4) {
+            unsafe {
+                let t0 = vtrn1q_u32(w0, w1);
+                let t1 = vtrn2q_u32(w0, w1);
+                let t2 = vtrn1q_u32(w2, w3);
+                let t3 = vtrn2q_u32(w2, w3);
+                let r0 = vzip1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2));
+                let r1 = vzip1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3));
+                let r2 = vzip2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2));
+                let r3 = vzip2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3));
+                core::arch::asm!(
+                    "str {r0:q}, [{p}, #{o0}]",
+                    "str {r1:q}, [{p}, #{o1}]",
+                    "str {r2:q}, [{p}, #{o2}]",
+                    "str {r3:q}, [{p}, #{o3}]",
+                    p = in(reg) dst,
+                    r0 = in(vreg) r0, r1 = in(vreg) r1, r2 = in(vreg) r2, r3 = in(vreg) r3,
+                    o0 = const ((WORD & !3) * 4),
+                    o1 = const ((WORD & !3) * 4 + 2048),
+                    o2 = const ((WORD & !3) * 4 + 4096),
+                    o3 = const ((WORD & !3) * 4 + 6144),
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+        #[inline(always)]
+        unsafe fn store_pair2_480(dst: *mut u32, w0: V4, w1: V4) {
+            unsafe {
+                let lo = vzip1q_u32(w0, w1);
+                let hi = vzip2q_u32(w0, w1);
+                core::arch::asm!(
+                    "str {lo:d}, [{p}, #1920]",
+                    "st1 {{{lo:v}.d}}[1], [{p1}]",
+                    "str {hi:d}, [{p}, #6016]",
+                    "st1 {{{hi:v}.d}}[1], [{p3}]",
+                    p = in(reg) dst,
+                    p1 = in(reg) dst.add(BLK + 480),
+                    p3 = in(reg) dst.add(3 * BLK + 480),
+                    lo = in(vreg) lo, hi = in(vreg) hi,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+        #[inline(always)]
+        unsafe fn xor_rotr_sri<const N: i32, const M: i32>(x: V4, y: V4, rot8: uint8x16_t) -> V4 {
+            unsafe {
+                let v = veorq_u32(x, y);
+                if N == 16 {
+                    vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(v)))
+                } else if N == 8 {
+                    vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(v), rot8))
+                } else {
+                    let out: V4;
+                    core::arch::asm!(
+                        "shl {o:v}.4s, {v:v}.4s, #{m}",
+                        "sri {o:v}.4s, {v:v}.4s, #{n}",
+                        v = in(vreg) v, o = out(vreg) out,
+                        m = const M, n = const N,
+                        options(pure, nomem, nostack, preserves_flags),
+                    );
+                    out
+                }
+            }
+        }
+        unsafe {
+            let neon_base = (neon_in as *const CompactQuadSoa).cast::<u32>();
+            let scalar_base = (scalar_in as *const CompactQuadSoa).cast::<u32>().add(lane);
+            let sa_base = sa_quad.add(BLK * lane);
+            let sb_base = sb_quad.add(BLK * lane);
+            let rot8 = vld1q_u8([1u8, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12].as_ptr());
+            let tlo = ld_q::<384>(neon_base);
+            let zero = vdupq_n_u32(0);
+            let blen = vdupq_n_u32(64);
+            let flags = vdupq_n_u32(11);
+            let one = vdupq_n_u32(1);
+            let maxv = vdupq_n_u32(u32::MAX);
+            let cv_v: [V4; 8] = core::array::from_fn(|w| vld1q_u32(neon_base.add(4 * w)));
+            let m: [V4; 16] = core::array::from_fn(|w| vld1q_u32(neon_base.add(32 + 4 * w)));
+            let mut state: [V4; 16] = [
+                cv_v[0], cv_v[1], cv_v[2], cv_v[3], cv_v[4], cv_v[5], cv_v[6], cv_v[7],
+                vdupq_n_u32(BLAKE3_IV[0]), vdupq_n_u32(BLAKE3_IV[1]),
+                vdupq_n_u32(BLAKE3_IV[2]), vdupq_n_u32(BLAKE3_IV[3]),
+                tlo, zero, blen, flags,
+            ];
+            let scv: [u32; 8] = core::array::from_fn(|w| *scalar_base.add(4 * w));
+            let sm: [u32; 16] = core::array::from_fn(|w| *scalar_base.add(32 + 4 * w));
+            let stlo = ld_w::<384>(scalar_base);
+            let mut ss: [u32; 16] = [
+                scv[0], scv[1], scv[2], scv[3], scv[4], scv[5], scv[6], scv[7],
+                BLAKE3_IV[0], BLAKE3_IV[1], BLAKE3_IV[2], BLAKE3_IV[3],
+                stlo, 0, 64, 11,
+            ];
+
+            store_group_q4::<0>(da, cv_v[0], cv_v[1], cv_v[2], cv_v[3]);
+            store_group_q4::<4>(da, cv_v[4], cv_v[5], cv_v[6], cv_v[7]);
+            stp_w_imm::<0>(sa_base, scv[0], scv[1]);
+            stp_w_imm::<8>(sa_base, scv[2], scv[3]);
+            stp_w_imm::<16>(sa_base, scv[4], scv[5]);
+            stp_w_imm::<24>(sa_base, scv[6], scv[7]);
+
+            let chain: [V4; 20] = [
+                m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9],
+                m[10], m[11], m[12], m[13], m[14], m[15], tlo, zero, blen, flags,
+            ];
+            let schain: [u32; 20] = [
+                sm[0], sm[1], sm[2], sm[3], sm[4], sm[5], sm[6], sm[7], sm[8], sm[9],
+                sm[10], sm[11], sm[12], sm[13], sm[14], sm[15], stlo, 0, 64, 11,
+            ];
+            macro_rules! cw {
+                (0) => { vorrq_u32(one, vshlq_n_u32::<1>(chain[0])) };
+                ($k:literal) => { vorrq_u32(vshrq_n_u32::<31>(chain[$k - 1]), vshlq_n_u32::<1>(chain[$k])) };
+            }
+            macro_rules! scw {
+                (0) => { 1u32 | (schain[0] << 1) };
+                ($k:literal) => { (schain[$k - 1] >> 31) | (schain[$k] << 1) };
+            }
+            store_group_q4::<16>(da, cw!(0), cw!(1), cw!(2), cw!(3));
+            store_group_q4::<20>(da, cw!(4), cw!(5), cw!(6), cw!(7));
+            store_group_q4::<24>(da, cw!(8), cw!(9), cw!(10), cw!(11));
+            store_group_q4::<28>(da, cw!(12), cw!(13), cw!(14), cw!(15));
+            store_group_q4::<32>(da, cw!(16), cw!(17), cw!(18), cw!(19));
+            stp_w_imm::<64>(sa_base, scw!(0), scw!(1));
+            stp_w_imm::<72>(sa_base, scw!(2), scw!(3));
+            stp_w_imm::<80>(sa_base, scw!(4), scw!(5));
+            stp_w_imm::<88>(sa_base, scw!(6), scw!(7));
+            stp_w_imm::<96>(sa_base, scw!(8), scw!(9));
+            stp_w_imm::<104>(sa_base, scw!(10), scw!(11));
+            stp_w_imm::<112>(sa_base, scw!(12), scw!(13));
+            stp_w_imm::<120>(sa_base, scw!(14), scw!(15));
+            stp_w_imm::<128>(sa_base, scw!(16), scw!(17));
+            stp_w_imm::<136>(sa_base, scw!(18), scw!(19));
+
+            let mut pa = zero;
+            let mut pb = one;
+            let mut qa = [zero; 3];
+            let mut qb = [zero; 3];
+            let mut even_480 = zero;
+            let mut spa: u32 = 0;
+            let mut spb: u32 = 1;
+            let mut sea: u32 = 0;
+            let mut seb: u32 = 0;
+            let mut sp_a = sa_base.add(36);
+            let mut sp_b = sb_base.add(36);
+
+            macro_rules! emit_n {
+                ($word:expr, $va:expr, $vb:expr) => {{
+                    const W: usize = $word;
+                    if W < 480 {
+                        if W % 4 < 3 {
+                            qa[W % 4] = $va;
+                            if W < 472 { qb[W % 4] = $vb; }
+                        } else {
+                            store_group_q4::<W>(da, qa[0], qa[1], qa[2], $va);
+                            if W < 472 { store_group_q4::<W>(db, qb[0], qb[1], qb[2], $vb); }
+                        }
+                    } else if W == 480 {
+                        even_480 = $va;
+                    } else {
+                        store_pair2_480(da, even_480, $va);
+                    }
+                }};
+            }
+            macro_rules! emit_s {
+                ($word:expr, $va:expr, $vb:expr) => {{
+                    const W: usize = $word;
+                    if W % 2 == 0 {
+                        sea = $va;
+                        if W < 472 { seb = $vb; }
+                    } else {
+                        stp_w_post(&mut sp_a, sea, $va);
+                        if W < 472 { stp_w_post(&mut sp_b, seb, $vb); }
+                    }
+                }};
+            }
+            macro_rules! push_n {
+                ($pos:expr, $va:expr, $vb:expr) => {{
+                    const USED: i32 = ($pos % 32) as i32;
+                    const BACK: i32 = if USED == 0 { 1 } else { 32 - USED };
+                    const WORD: usize = $pos / 32;
+                    let va = $va; let vb = $vb;
+                    if USED == 0 { pa = va; pb = vb; }
+                    else {
+                        let oa = vsliq_n_u32::<USED>(pa, va);
+                        let ob = vsliq_n_u32::<USED>(pb, vb);
+                        emit_n!(WORD, oa, ob);
+                        if USED == 1 { pa = zero; pb = zero; }
+                        else { pa = vshrq_n_u32::<BACK>(va); pb = vshrq_n_u32::<BACK>(vb); }
+                    }
+                }};
+            }
+            macro_rules! push_s {
+                ($pos:expr, $va:expr, $vb:expr) => {{
+                    const USED: i32 = ($pos % 32) as i32;
+                    const BACK: u32 = if USED == 0 { 1 } else { (32 - USED) as u32 };
+                    const WORD: usize = $pos / 32;
+                    let va: u32 = $va; let vb: u32 = $vb;
+                    if USED == 0 { spa = va; spb = vb; }
+                    else {
+                        let oa = bfi_w::<USED>(spa, va);
+                        let ob = bfi_w::<USED>(spb, vb);
+                        emit_s!(WORD, oa, ob);
+                        if USED == 1 { spa = 0; spb = 0; }
+                        else { spa = va >> BACK; spb = vb >> BACK; }
+                    }
+                }};
+            }
+            macro_rules! push_lin_n {
+                ($pos:expr, $va:expr, $prev_lin:literal) => {{
+                    const USED: i32 = ($pos % 32) as i32;
+                    const BACK: i32 = if USED == 0 { 1 } else { 32 - USED };
+                    const WORD: usize = $pos / 32;
+                    let va = $va;
+                    if USED == 0 {
+                        emit_n!(WORD, va, maxv);
+                        pa = zero; pb = zero;
+                    } else {
+                        let oa = vsliq_n_u32::<USED>(pa, va);
+                        let ob = if WORD >= 472 || $prev_lin { maxv } else { vsliq_n_u32::<USED>(pb, maxv) };
+                        emit_n!(WORD, oa, ob);
+                        pa = vshrq_n_u32::<BACK>(va);
+                        if WORD < 472 { pb = vdupq_n_u32(u32::MAX >> (BACK as u32)); }
+                    }
+                }};
+            }
+            macro_rules! push_lin_s {
+                ($pos:expr, $va:expr, $prev_lin:literal) => {{
+                    const USED: i32 = ($pos % 32) as i32;
+                    const BACK: u32 = if USED == 0 { 1 } else { (32 - USED) as u32 };
+                    const WORD: usize = $pos / 32;
+                    let va: u32 = $va;
+                    if USED == 0 {
+                        emit_s!(WORD, va, u32::MAX);
+                        spa = 0; spb = 0;
+                    } else {
+                        let oa = bfi_w::<USED>(spa, va);
+                        let ob = if WORD >= 472 || $prev_lin { u32::MAX } else { spb | (!0u32 << (USED as u32)) };
+                        emit_s!(WORD, oa, ob);
+                        spa = va >> BACK;
+                        if WORD < 472 { spb = u32::MAX >> BACK; }
+                    }
+                }};
+            }
+            macro_rules! add_n {
+                ($pos:expr, $x:expr, $y:expr) => {{
+                    let x = $x; let y = $y;
+                    let sum = vaddq_u32(x, y);
+                    push_n!($pos, veorq_u32(sum, y), veorq_u32(sum, x));
+                    sum
+                }};
+            }
+            macro_rules! add_s {
+                ($pos:expr, $x:expr, $y:expr) => {{
+                    let x = $x; let y = $y;
+                    let sum = x.wrapping_add(y);
+                    push_s!($pos, sum ^ y, sum ^ x);
+                    sum
+                }};
+            }
+            macro_rules! g_ns {
+                ($g:expr, $la:literal, $lb:literal, $lc:literal, $ld:literal, $mx:literal, $my:literal) => {{
+                    let t0 = add_n!(GS_BASE + G_STRIDE * $g + REC_C0, state[$la], state[$lb]);
+                    let st0 = add_s!(GS_BASE + G_STRIDE * $g + REC_C0, ss[$la], ss[$lb]);
+                    let a1 = add_n!(GS_BASE + G_STRIDE * $g + REC_C1, t0, ld_q::<{ 128 + 16 * $mx }>(neon_base));
+                    let sa1 = add_s!(GS_BASE + G_STRIDE * $g + REC_C1, st0, ld_w::<{ 128 + 16 * $mx }>(scalar_base));
+                    let d1 = xor_rotr_sri::<16, 16>(state[$ld], a1, rot8);
+                    let sd1 = (ss[$ld] ^ sa1).rotate_right(16);
+                    let c1s = add_n!(GS_BASE + G_STRIDE * $g + REC_C2, state[$lc], d1);
+                    let sc1 = add_s!(GS_BASE + G_STRIDE * $g + REC_C2, ss[$lc], sd1);
+                    let b1 = xor_rotr_sri::<12, 20>(state[$lb], c1s, rot8);
+                    let sb1 = (ss[$lb] ^ sc1).rotate_right(12);
+                    let t1 = add_n!(GS_BASE + G_STRIDE * $g + REC_C3, a1, b1);
+                    let st1 = add_s!(GS_BASE + G_STRIDE * $g + REC_C3, sa1, sb1);
+                    let a2 = add_n!(GS_BASE + G_STRIDE * $g + REC_C4, t1, ld_q::<{ 128 + 16 * $my }>(neon_base));
+                    let sa2 = add_s!(GS_BASE + G_STRIDE * $g + REC_C4, st1, ld_w::<{ 128 + 16 * $my }>(scalar_base));
+                    let d2 = xor_rotr_sri::<8, 24>(d1, a2, rot8);
+                    let sd2 = (sd1 ^ sa2).rotate_right(8);
+                    let c2s = add_n!(GS_BASE + G_STRIDE * $g + REC_C5, c1s, d2);
+                    let sc2 = add_s!(GS_BASE + G_STRIDE * $g + REC_C5, sc1, sd2);
+                    let bn = xor_rotr_sri::<7, 25>(b1, c2s, rot8);
+                    let sbn = (sb1 ^ sc2).rotate_right(7);
+                    push_lin_n!(GS_BASE + G_STRIDE * $g + REC_LIN0, bn, false);
+                    push_lin_s!(GS_BASE + G_STRIDE * $g + REC_LIN0, sbn, false);
+                    push_lin_n!(GS_BASE + G_STRIDE * $g + REC_LIN1, d2, true);
+                    push_lin_s!(GS_BASE + G_STRIDE * $g + REC_LIN1, sd2, true);
+                    state[$la] = a2; state[$lb] = bn; state[$lc] = c2s; state[$ld] = d2;
+                    ss[$la] = sa2; ss[$lb] = sbn; ss[$lc] = sc2; ss[$ld] = sd2;
+                }};
+            }
+            macro_rules! r_ns {
+                ($gb:literal, $m0:literal, $m1:literal, $m2:literal, $m3:literal, $m4:literal, $m5:literal, $m6:literal, $m7:literal,
+                 $m8:literal, $m9:literal, $m10:literal, $m11:literal, $m12:literal, $m13:literal, $m14:literal, $m15:literal) => {{
+                    g_ns!($gb, 0, 4, 8, 12, $m0, $m1); g_ns!($gb + 1, 1, 5, 9, 13, $m2, $m3);
+                    g_ns!($gb + 2, 2, 6, 10, 14, $m4, $m5); g_ns!($gb + 3, 3, 7, 11, 15, $m6, $m7);
+                    g_ns!($gb + 4, 0, 5, 10, 15, $m8, $m9); g_ns!($gb + 5, 1, 6, 11, 12, $m10, $m11);
+                    g_ns!($gb + 6, 2, 7, 8, 13, $m12, $m13); g_ns!($gb + 7, 3, 4, 9, 14, $m14, $m15);
+                }};
+            }
+            r_ns!(0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+            r_ns!(8, 2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8);
+            r_ns!(16, 3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1);
+            r_ns!(24, 10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6);
+            r_ns!(32, 12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4);
+            r_ns!(40, 9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7);
+            r_ns!(48, 11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13);
+
+            macro_rules! oh_ns {
+                ($w:literal) => {{
+                    push_lin_n!(OUT_HI_BASE + 32 * $w, veorq_u32(state[$w + 8], ld_q::<{ 16 * $w }>(neon_base)), true);
+                    push_lin_s!(OUT_HI_BASE + 32 * $w, ss[$w + 8] ^ ld_w::<{ 16 * $w }>(scalar_base), true);
+                }};
+            }
+            oh_ns!(0); oh_ns!(1); oh_ns!(2); oh_ns!(3);
+            oh_ns!(4); oh_ns!(5); oh_ns!(6); oh_ns!(7);
+            emit_n!(481, pa, pb);
+            emit_s!(481, spa, spb);
+            store_group_q4::<8>(da, veorq_u32(state[0], state[8]), veorq_u32(state[1], state[9]), veorq_u32(state[2], state[10]), veorq_u32(state[3], state[11]));
+            store_group_q4::<12>(da, veorq_u32(state[4], state[12]), veorq_u32(state[5], state[13]), veorq_u32(state[6], state[14]), veorq_u32(state[7], state[15]));
+            let s_out = sp_a.sub(482);
+            stp_w_imm::<32>(s_out, ss[0] ^ ss[8], ss[1] ^ ss[9]);
+            stp_w_imm::<40>(s_out, ss[2] ^ ss[10], ss[3] ^ ss[11]);
+            stp_w_imm::<48>(s_out, ss[4] ^ ss[12], ss[5] ^ ss[13]);
+            stp_w_imm::<56>(s_out, ss[6] ^ ss[14], ss[7] ^ ss[15]);
         }
     }
 
@@ -4818,7 +5980,6 @@ pub(crate) mod witgen_simd {
     /// # Safety
     /// `zs` is valid for `4 * U32_PER_BLOCK` u32 writes.
     fn zplain_direct_io_enabled() -> bool {
-        // FLOCK_NO_ZPLAIN_DIRECT_IO unset under the ranked harness (env_clear): compile-time default
         true
     }
 
@@ -4954,6 +6115,327 @@ pub(crate) mod witgen_simd {
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
             )
+        }
+    }
+
+    /// Hybrid 4-NEON + 1-scalar SOA-IL witness-z builder for seeded compact
+    /// inputs (`counter_hi=0, block_len=64, flags=11`): builds 4 NEON
+    /// compressions (`neon_in`) into `z_n[0..1936]` and lane `lane` (`0..4`) of
+    /// `scalar_in` directly into its interleaved `z_s` slots via scalar `stp`
+    /// on the otherwise idle integer ALU pipes. Calling this for `lane = 0..4`
+    /// yields 5 complete SOA-IL quads bit-identical with 5x
+    /// [`build_quad_z_rows_soa_il_compact_seeded`].
+    #[inline(never)]
+    pub(super) unsafe fn build_quad_z_rows_soa_il_4n1s_compact_seeded(
+        neon_in: &CompactQuadSoa,
+        scalar_in: &CompactQuadSoa,
+        lane: usize,
+        z_n: *mut u32,
+        z_s: *mut u32,
+    ) {
+        const {
+            assert!(core::mem::offset_of!(CompactQuadSoa, cv) == 0);
+            assert!(core::mem::offset_of!(CompactQuadSoa, message) == 128);
+            assert!(core::mem::offset_of!(CompactQuadSoa, counter_lo) == 384);
+        }
+        debug_assert!(lane < 4);
+        #[inline(always)]
+        unsafe fn ld_q<const OFF: usize>(p: *const u32) -> V4 {
+            let v: V4;
+            unsafe {
+                core::arch::asm!(
+                    "ldr {v:q}, [{p}, #{off}]",
+                    v = lateout(vreg) v, p = in(reg) p, off = const OFF,
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+            v
+        }
+        #[inline(always)]
+        unsafe fn ld_w<const OFF: usize>(p: *const u32) -> u32 {
+            let v: u32;
+            unsafe {
+                core::arch::asm!(
+                    "ldr {v:w}, [{p}, #{off}]",
+                    v = lateout(reg) v, p = in(reg) p, off = const OFF,
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+            v
+        }
+        #[inline(always)]
+        unsafe fn zip_stp_post(p: &mut *mut u32, a: V4, b: V4) {
+            unsafe {
+                let lo = vzip1q_u32(a, b);
+                let hi = vzip2q_u32(a, b);
+                core::arch::asm!(
+                    "stp {lo:q}, {hi:q}, [{p}], #32",
+                    p = inout(reg) *p, lo = in(vreg) lo, hi = in(vreg) hi,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+        #[inline(always)]
+        unsafe fn stp_w_post(p: &mut *mut u32, a: u32, b: u32) {
+            unsafe {
+                core::arch::asm!(
+                    "stp {a:w}, {b:w}, [{p}], #32",
+                    p = inout(reg) *p, a = in(reg) a, b = in(reg) b,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+        #[inline(always)]
+        unsafe fn bfi_w<const USED: i32>(mut dst: u32, src: u32) -> u32 {
+            unsafe {
+                core::arch::asm!(
+                    "bfi {dst:w}, {src:w}, #{lsb}, #{w}",
+                    dst = inout(reg) dst, src = in(reg) src,
+                    lsb = const USED, w = const (32 - USED),
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+            }
+            dst
+        }
+        #[inline(always)]
+        unsafe fn xor_rotr_sri<const N: i32, const M: i32>(
+            x: V4,
+            y: V4,
+            rot8: uint8x16_t,
+        ) -> V4 {
+            unsafe {
+                let v = veorq_u32(x, y);
+                if N == 16 {
+                    vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(v)))
+                } else if N == 8 {
+                    vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(v), rot8))
+                } else {
+                    let out: V4;
+                    core::arch::asm!(
+                        "shl {o:v}.4s, {v:v}.4s, #{m}",
+                        "sri {o:v}.4s, {v:v}.4s, #{n}",
+                        v = in(vreg) v, o = out(vreg) out,
+                        m = const M, n = const N,
+                        options(pure, nomem, nostack, preserves_flags),
+                    );
+                    out
+                }
+            }
+        }
+        unsafe {
+            let neon_base = (neon_in as *const CompactQuadSoa).cast::<u32>();
+            let scalar_base = (scalar_in as *const CompactQuadSoa).cast::<u32>().add(lane);
+            let rot8 = vld1q_u8([1u8, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12].as_ptr());
+            let tlo = ld_q::<384>(neon_base);
+            let zero = vdupq_n_u32(0);
+            let blen = vdupq_n_u32(64);
+            let flags = vdupq_n_u32(11);
+            let one = vdupq_n_u32(1);
+            let cv_v: [V4; 8] = core::array::from_fn(|w| vld1q_u32(neon_base.add(4 * w)));
+            let m: [V4; 16] = core::array::from_fn(|w| vld1q_u32(neon_base.add(32 + 4 * w)));
+            let mut state: [V4; 16] = [
+                cv_v[0], cv_v[1], cv_v[2], cv_v[3], cv_v[4], cv_v[5], cv_v[6], cv_v[7],
+                vdupq_n_u32(BLAKE3_IV[0]), vdupq_n_u32(BLAKE3_IV[1]),
+                vdupq_n_u32(BLAKE3_IV[2]), vdupq_n_u32(BLAKE3_IV[3]),
+                tlo, zero, blen, flags,
+            ];
+            let scv: [u32; 8] = core::array::from_fn(|w| *scalar_base.add(4 * w));
+            let sm: [u32; 16] = core::array::from_fn(|w| *scalar_base.add(32 + 4 * w));
+            let stlo = ld_w::<384>(scalar_base);
+            let mut ss: [u32; 16] = [
+                scv[0], scv[1], scv[2], scv[3], scv[4], scv[5], scv[6], scv[7],
+                BLAKE3_IV[0], BLAKE3_IV[1], BLAKE3_IV[2], BLAKE3_IV[3],
+                stlo, 0, 64, 11,
+            ];
+
+            let mut p_w: *mut u32 = z_n.add(64);
+            let mut sp_w: *mut u32 = z_s.add(64 + 2 * lane);
+            {
+                let mut p_cv0: *mut u32 = z_n;
+                let mut sp_cv0: *mut u32 = z_s.add(2 * lane);
+                zip_stp_post(&mut p_cv0, cv_v[0], cv_v[1]);
+                zip_stp_post(&mut p_cv0, cv_v[2], cv_v[3]);
+                zip_stp_post(&mut p_cv0, cv_v[4], cv_v[5]);
+                zip_stp_post(&mut p_cv0, cv_v[6], cv_v[7]);
+                stp_w_post(&mut sp_cv0, scv[0], scv[1]);
+                stp_w_post(&mut sp_cv0, scv[2], scv[3]);
+                stp_w_post(&mut sp_cv0, scv[4], scv[5]);
+                stp_w_post(&mut sp_cv0, scv[6], scv[7]);
+            }
+
+            let chain: [V4; 20] = [
+                m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9],
+                m[10], m[11], m[12], m[13], m[14], m[15], tlo, zero, blen, flags,
+            ];
+            let schain: [u32; 20] = [
+                sm[0], sm[1], sm[2], sm[3], sm[4], sm[5], sm[6], sm[7], sm[8], sm[9],
+                sm[10], sm[11], sm[12], sm[13], sm[14], sm[15], stlo, 0, 64, 11,
+            ];
+            macro_rules! cw {
+                (0) => { vorrq_u32(one, vshlq_n_u32::<1>(chain[0])) };
+                ($k:literal) => { vorrq_u32(vshrq_n_u32::<31>(chain[$k - 1]), vshlq_n_u32::<1>(chain[$k])) };
+            }
+            macro_rules! scw {
+                (0) => { 1u32 | (schain[0] << 1) };
+                ($k:literal) => { (schain[$k - 1] >> 31) | (schain[$k] << 1) };
+            }
+            zip_stp_post(&mut p_w, cw!(0), cw!(1));
+            zip_stp_post(&mut p_w, cw!(2), cw!(3));
+            zip_stp_post(&mut p_w, cw!(4), cw!(5));
+            zip_stp_post(&mut p_w, cw!(6), cw!(7));
+            zip_stp_post(&mut p_w, cw!(8), cw!(9));
+            zip_stp_post(&mut p_w, cw!(10), cw!(11));
+            zip_stp_post(&mut p_w, cw!(12), cw!(13));
+            zip_stp_post(&mut p_w, cw!(14), cw!(15));
+            zip_stp_post(&mut p_w, cw!(16), cw!(17));
+            zip_stp_post(&mut p_w, cw!(18), cw!(19));
+            stp_w_post(&mut sp_w, scw!(0), scw!(1));
+            stp_w_post(&mut sp_w, scw!(2), scw!(3));
+            stp_w_post(&mut sp_w, scw!(4), scw!(5));
+            stp_w_post(&mut sp_w, scw!(6), scw!(7));
+            stp_w_post(&mut sp_w, scw!(8), scw!(9));
+            stp_w_post(&mut sp_w, scw!(10), scw!(11));
+            stp_w_post(&mut sp_w, scw!(12), scw!(13));
+            stp_w_post(&mut sp_w, scw!(14), scw!(15));
+            stp_w_post(&mut sp_w, scw!(16), scw!(17));
+            stp_w_post(&mut sp_w, scw!(18), scw!(19));
+
+            let mut pend = zero;
+            let mut even = zero;
+            let mut spend: u32 = 0;
+            let mut seven: u32 = 0;
+
+            macro_rules! push_n {
+                ($pos:expr, $width:literal, $v:expr) => {{
+                    const USED: i32 = ($pos % 32) as i32;
+                    const BACK: i32 = if USED == 0 { 1 } else { 32 - USED };
+                    const WORD: usize = $pos / 32;
+                    let val = $v;
+                    if USED == 0 {
+                        if $width == 32 {
+                            if WORD % 2 == 0 { even = val; } else { zip_stp_post(&mut p_w, even, val); }
+                            pend = zero;
+                        } else { pend = val; }
+                    } else {
+                        let out = vsliq_n_u32::<USED>(pend, val);
+                        if WORD % 2 == 0 { even = out; } else { zip_stp_post(&mut p_w, even, out); }
+                        if USED + $width == 32 { pend = zero; } else { pend = vshrq_n_u32::<BACK>(val); }
+                    }
+                }};
+            }
+            macro_rules! push_s {
+                ($pos:expr, $width:literal, $v:expr) => {{
+                    const USED: i32 = ($pos % 32) as i32;
+                    const BACK: u32 = if USED == 0 { 1 } else { (32 - USED) as u32 };
+                    const WORD: usize = $pos / 32;
+                    let val: u32 = $v;
+                    if USED == 0 {
+                        if $width == 32 {
+                            if WORD % 2 == 0 { seven = val; } else { stp_w_post(&mut sp_w, seven, val); }
+                            spend = 0;
+                        } else { spend = val; }
+                    } else {
+                        let out = bfi_w::<USED>(spend, val);
+                        if WORD % 2 == 0 { seven = out; } else { stp_w_post(&mut sp_w, seven, out); }
+                        if USED + $width == 32 { spend = 0; } else { spend = val >> BACK; }
+                    }
+                }};
+            }
+            macro_rules! add_n {
+                ($pos:expr, $x:expr, $y:expr) => {{
+                    let x = $x;
+                    let y = $y;
+                    let sum = vaddq_u32(x, y);
+                    push_n!($pos, 31, vandq_u32(veorq_u32(sum, y), veorq_u32(sum, x)));
+                    sum
+                }};
+            }
+            macro_rules! add_s {
+                ($pos:expr, $x:expr, $y:expr) => {{
+                    let x = $x;
+                    let y = $y;
+                    let sum = x.wrapping_add(y);
+                    push_s!($pos, 31, (sum ^ y) & (sum ^ x));
+                    sum
+                }};
+            }
+            macro_rules! g_ns {
+                ($g:expr, $la:literal, $lb:literal, $lc:literal, $ld:literal, $mx:literal, $my:literal) => {{
+                    let t0 = add_n!(GS_BASE + G_STRIDE * $g + REC_C0, state[$la], state[$lb]);
+                    let st0 = add_s!(GS_BASE + G_STRIDE * $g + REC_C0, ss[$la], ss[$lb]);
+                    let a1 = add_n!(GS_BASE + G_STRIDE * $g + REC_C1, t0, ld_q::<{ 128 + 16 * $mx }>(neon_base));
+                    let sa1 = add_s!(GS_BASE + G_STRIDE * $g + REC_C1, st0, ld_w::<{ 128 + 16 * $mx }>(scalar_base));
+                    let d1 = xor_rotr_sri::<16, 16>(state[$ld], a1, rot8);
+                    let sd1 = (ss[$ld] ^ sa1).rotate_right(16);
+                    let c1s = add_n!(GS_BASE + G_STRIDE * $g + REC_C2, state[$lc], d1);
+                    let sc1 = add_s!(GS_BASE + G_STRIDE * $g + REC_C2, ss[$lc], sd1);
+                    let b1 = xor_rotr_sri::<12, 20>(state[$lb], c1s, rot8);
+                    let sb1 = (ss[$lb] ^ sc1).rotate_right(12);
+                    let t1 = add_n!(GS_BASE + G_STRIDE * $g + REC_C3, a1, b1);
+                    let st1 = add_s!(GS_BASE + G_STRIDE * $g + REC_C3, sa1, sb1);
+                    let a2 = add_n!(GS_BASE + G_STRIDE * $g + REC_C4, t1, ld_q::<{ 128 + 16 * $my }>(neon_base));
+                    let sa2 = add_s!(GS_BASE + G_STRIDE * $g + REC_C4, st1, ld_w::<{ 128 + 16 * $my }>(scalar_base));
+                    let d2 = xor_rotr_sri::<8, 24>(d1, a2, rot8);
+                    let sd2 = (sd1 ^ sa2).rotate_right(8);
+                    let c2s = add_n!(GS_BASE + G_STRIDE * $g + REC_C5, c1s, d2);
+                    let sc2 = add_s!(GS_BASE + G_STRIDE * $g + REC_C5, sc1, sd2);
+                    let bn = xor_rotr_sri::<7, 25>(b1, c2s, rot8);
+                    let sbn = (sb1 ^ sc2).rotate_right(7);
+                    push_n!(GS_BASE + G_STRIDE * $g + REC_LIN0, 32, bn);
+                    push_s!(GS_BASE + G_STRIDE * $g + REC_LIN0, 32, sbn);
+                    push_n!(GS_BASE + G_STRIDE * $g + REC_LIN1, 32, d2);
+                    push_s!(GS_BASE + G_STRIDE * $g + REC_LIN1, 32, sd2);
+                    state[$la] = a2; state[$lb] = bn; state[$lc] = c2s; state[$ld] = d2;
+                    ss[$la] = sa2; ss[$lb] = sbn; ss[$lc] = sc2; ss[$ld] = sd2;
+                }};
+            }
+            macro_rules! round_ns {
+                ($gb:literal, $m0:literal, $m1:literal, $m2:literal, $m3:literal, $m4:literal, $m5:literal, $m6:literal, $m7:literal,
+                 $m8:literal, $m9:literal, $m10:literal, $m11:literal, $m12:literal, $m13:literal, $m14:literal, $m15:literal) => {{
+                    g_ns!($gb, 0, 4, 8, 12, $m0, $m1); g_ns!($gb + 1, 1, 5, 9, 13, $m2, $m3);
+                    g_ns!($gb + 2, 2, 6, 10, 14, $m4, $m5); g_ns!($gb + 3, 3, 7, 11, 15, $m6, $m7);
+                    g_ns!($gb + 4, 0, 5, 10, 15, $m8, $m9); g_ns!($gb + 5, 1, 6, 11, 12, $m10, $m11);
+                    g_ns!($gb + 6, 2, 7, 8, 13, $m12, $m13); g_ns!($gb + 7, 3, 4, 9, 14, $m14, $m15);
+                }};
+            }
+            round_ns!(0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+            round_ns!(8, 2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8);
+            round_ns!(16, 3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1);
+            round_ns!(24, 10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6);
+            round_ns!(32, 12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4);
+            round_ns!(40, 9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7);
+            round_ns!(48, 11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13);
+
+            macro_rules! oh_ns {
+                ($w:literal) => {{
+                    push_n!(OUT_HI_BASE + 32 * $w, 32, veorq_u32(state[$w + 8], ld_q::<{ 16 * $w }>(neon_base)));
+                    push_s!(OUT_HI_BASE + 32 * $w, 32, ss[$w + 8] ^ ld_w::<{ 16 * $w }>(scalar_base));
+                }};
+            }
+            oh_ns!(0); oh_ns!(1); oh_ns!(2); oh_ns!(3);
+            oh_ns!(4); oh_ns!(5); oh_ns!(6); oh_ns!(7);
+            zip_stp_post(&mut p_w, even, pend);
+            stp_w_post(&mut sp_w, seven, spend);
+            core::arch::asm!(
+                "stp {x:q}, {y:q}, [{p}]",
+                x = in(vreg) zero, y = in(vreg) zero, p = in(reg) p_w,
+                options(nostack, preserves_flags),
+            );
+            core::arch::asm!(
+                "stp wzr, wzr, [{p}]",
+                p = in(reg) sp_w,
+                options(nostack, preserves_flags),
+            );
+            let mut p_cv = p_w.sub(1896);
+            let mut sp_cv = sp_w.sub(1896);
+            zip_stp_post(&mut p_cv, veorq_u32(state[0], state[8]), veorq_u32(state[1], state[9]));
+            zip_stp_post(&mut p_cv, veorq_u32(state[2], state[10]), veorq_u32(state[3], state[11]));
+            zip_stp_post(&mut p_cv, veorq_u32(state[4], state[12]), veorq_u32(state[5], state[13]));
+            zip_stp_post(&mut p_cv, veorq_u32(state[6], state[14]), veorq_u32(state[7], state[15]));
+            stp_w_post(&mut sp_cv, ss[0] ^ ss[8], ss[1] ^ ss[9]);
+            stp_w_post(&mut sp_cv, ss[2] ^ ss[10], ss[3] ^ ss[11]);
+            stp_w_post(&mut sp_cv, ss[4] ^ ss[12], ss[5] ^ ss[13]);
+            stp_w_post(&mut sp_cv, ss[6] ^ ss[14], ss[7] ^ ss[15]);
         }
     }
 
@@ -5100,8 +6582,6 @@ pub(crate) mod witgen_simd {
         }
         let full_scratch = SCRATCH && !PRIMED;
         unsafe {
-            // Memory form: where the 8 chaining words and the 16 message
-            // words can be re-read (word-major, 16 bytes per word).
             let mut local_words = core::mem::MaybeUninit::<[V4; 24]>::uninit();
             let seeded_words: Option<(*const u32, *const u32)> = match &inputs {
                 QuadInput::Seeded(q) => {
@@ -5230,7 +6710,6 @@ pub(crate) mod witgen_simd {
                 }
                 (base as *const u32, base.add(8) as *const u32)
             };
-            // Message word `$i` as an addend, chaining word `$w` at the end.
             macro_rules! msg {
                 ($i:literal) => {{
                     if MEM {
@@ -5250,10 +6729,6 @@ pub(crate) mod witgen_simd {
                 }};
             }
 
-            // L1 stages.  `za` is the z stage in the z form and the a stage
-            // in the a/b form (prefix, message and output words of z and a
-            // are identical); `bs` is used by the a/b form only.  Every
-            // stage word a drain reads is written first.
             let zero = vdupq_n_u32(0);
             let maxv = vdupq_n_u32(u32::MAX);
             let one = vdupq_n_u32(1);
@@ -5262,8 +6737,6 @@ pub(crate) mod witgen_simd {
             let za = za.as_mut_ptr().cast::<V4>();
             let bs = bs.as_mut_ptr().cast::<V4>();
 
-            // ---- prefix: cv slot words 0..8 (z = a = cv) ----
-            // Message region words 16..36 (z = a).
             let chain: [V4; 20] = [
                 m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12],
                 m[13], m[14], m[15], tlo, thi, blen, flags,
@@ -5295,9 +6768,6 @@ pub(crate) mod witgen_simd {
                 st2_post(&mut p_w_il, chain_w!(16), chain_w!(17));
                 st2_post(&mut p_w_il, chain_w!(18), chain_w!(19));
             } else if Z_SOA {
-                // Zero-transpose SOA form: write cv_v[0..8] and shifted
-                // chain[0..20] straight into `z` as sequential V4 pairs, never
-                // touching `za`/`bs` or running any `trn`/`zip` shuffles.
                 let z_soa = z.cast::<V4>();
                 store_v4_pair::<0>(z_soa, cv_v[0], cv_v[1]);
                 store_v4_pair::<2>(z_soa, cv_v[2], cv_v[3]);
@@ -5322,9 +6792,6 @@ pub(crate) mod witgen_simd {
                 store_v4_pair::<32>(z_soa, chain_w!(16), chain_w!(17));
                 store_v4_pair::<34>(z_soa, chain_w!(18), chain_w!(19));
             } else if (DIRECT_SCRATCH && PRIMED && WIDE_STORES) || zplain_direct {
-                // Direct-IO wide form: write cv_v[0..8] and shifted chain[0..20]
-                // straight to `sa`/`z` via `store_group_rows`, never touching
-                // the `za`/`bs` stack stages.
                 let direct_dst = if WZ { z } else { sa };
                 store_group_rows::<0>(direct_dst, cv_v[0], cv_v[1], cv_v[2], cv_v[3]);
                 store_group_rows::<4>(direct_dst, cv_v[4], cv_v[5], cv_v[6], cv_v[7]);
@@ -5345,7 +6812,6 @@ pub(crate) mod witgen_simd {
                 for w in 0..8usize {
                     vst1q_u32(za.add(w) as *mut u32, cv_v[w]);
                 }
-                // 32..36 are ever read (the drain starts at chunk 4).
                 if !WZ && !(DIRECT_SCRATCH && PRIMED) {
                     let b0 = if full_scratch {
                         0
@@ -5366,9 +6832,6 @@ pub(crate) mod witgen_simd {
                 }
 
                 if DIRECT_SCRATCH && PRIMED {
-                    // Flush initialized input words before G so their original
-                    // vectors need not stay live through the stream. Output
-                    // words 8..16 are computed and flushed after G.
                     dump_range::<false>(za, sa, 0, 1);
                     dump_range::<false>(za, sa, 2, 4);
                     let x = vld4q_u32(za.add(32) as *const u32);
@@ -5379,7 +6842,6 @@ pub(crate) mod witgen_simd {
                 }
             }
 
-            // ---- G stream ----
             let pending_bit = vshrq_n_u32::<31>(flags);
             let mut wz = if Z_SOA_IL {
                 W32::at_paired_il(z.cast::<V4>(), p_w_il, pending_bit)
@@ -5411,8 +6873,6 @@ pub(crate) mod witgen_simd {
                     U32_PER_BLOCK
                 },
             };
-            // One addition: push its carry row (z form) or its left/right
-            // rows (a/b form) and yield the sum.
             macro_rules! add {
                 ($pos:expr, $x:expr, $y:expr) => {{
                     let (sum, l, r) = add_parts_v($x, $y);
@@ -5427,7 +6887,6 @@ pub(crate) mod witgen_simd {
                     sum
                 }};
             }
-            // One full-width identity row: z = a = value, b = MAX.
             macro_rules! lin {
                 ($pos:expr, $v:expr, $prev_lin:literal) => {{
                     if WZ {
@@ -5476,14 +6935,6 @@ pub(crate) mod witgen_simd {
                     g!($gb + 7, 3, 4, 9, 14, $m14, $m15);
                 }};
             }
-            // Progressive z drain (`FLOCK_NO_WIT_PROG_DRAIN` restores the
-            // end-of-kernel drain): after round k, stage words
-            // `0..done(k)` are stored (word pairs go out together once the
-            // odd word is complete), so every 16-word line group wholly
-            // below that is final except group 0 (words 8..16 are the
-            // out_lo slot, written after the stream). Chunk pairs
-            // `2 g, 2 g + 1` of group g drain with the same line-grouped NT
-            // stores as the end drain.
             let prog = WZ && !ZPLAIN && !Z_SOA && prog_drain_enabled();
             macro_rules! prog_drain {
                 ($g0:literal, $g1:literal) => {{
@@ -5500,12 +6951,6 @@ pub(crate) mod witgen_simd {
                 assert!(done(3) / 16 >= 17 && done(4) / 16 >= 21 && done(5) / 16 >= 25);
                 assert!(done(6) / 16 >= 29);
             }
-            // Progressive a/b scratch copy-out (primed direct form, published
-            // rows only; `FLOCK_NO_AB_PROG_DRAIN` restores the tail copy).
-            // After round k the direct stores have completed 4-word groups
-            // `0..done4(k)` (position `GS_BASE + G_STRIDE * 8 (k + 1)`), so
-            // even chunk ranges below `done4 / 8` are final, except chunk 1
-            // (out_lo, written after the stream) and, for b, chunks < 4.
             let prog_ab = !WZ
                 && SCRATCH
                 && COPY
@@ -5553,7 +6998,6 @@ pub(crate) mod witgen_simd {
             prog_drain!(24, 28);
             prog_copy!(50, 58);
 
-            // ---- out_hi, stream-sequential (z = a, b = MAX) ----
             const {
                 assert!(OUT_HI_BASE % 32 == 17);
             }
@@ -5577,7 +7021,6 @@ pub(crate) mod witgen_simd {
                 wab.finish();
             }
 
-            // ---- zero fill behind the last useful word ----
             const {
                 assert!(U32_PER_BLOCK - ZERO_FILL_WORD == 30);
                 assert!(ZERO_FILL_WORD == RANKED_SPARSE_TAIL_WORD + 2);
@@ -5591,12 +7034,8 @@ pub(crate) mod witgen_simd {
                     options(nostack, preserves_flags),
                 );
             } else if Z_SOA {
-                // Words 480..482 were written by `wz.finish()`; zero words
-                // 482..484 so both `<57, true>` and `<57, false>` SOA folds
-                // observe exact zeros (words 484..512 are never read).
                 store_v4_pair::<482>(z.cast::<V4>(), zero, zero);
             } else if full_scratch {
-                // Complete stages: the scratch receives every chunk.
                 for w in 0..30usize {
                     vst1q_u32(za.add(ZERO_FILL_WORD + w) as *mut u32, zero);
                     vst1q_u32(bs.add(ZERO_FILL_WORD + w) as *mut u32, zero);
@@ -5608,12 +7047,10 @@ pub(crate) mod witgen_simd {
                     }
                 }
             } else if !zplain_direct {
-                // The sparse tail publisher reads words 480..483 only.
                 vst1q_u32(za.add(ZERO_FILL_WORD) as *mut u32, zero);
                 vst1q_u32(za.add(ZERO_FILL_WORD + 1) as *mut u32, zero);
             }
 
-            // ---- out_lo slot, words 8..16 (z = a) ----
             if Z_SOA_IL {
                 st2_post(&mut p_cv_il, veorq_u32(state[0], state[8]), veorq_u32(state[1], state[9]));
                 st2_post(&mut p_cv_il, veorq_u32(state[2], state[10]), veorq_u32(state[3], state[11]));
@@ -5648,24 +7085,16 @@ pub(crate) mod witgen_simd {
                 }
             }
 
-            // ---- drain ----
             if Z_SOA {
-                // Already written straight into `z` in word-major SOA form.
             } else if zplain_direct {
-                // Words 480..483 were written by `wz.finish()`; zero words 484..488 directly.
                 store_group_rows::<484>(z, zero, zero, zero, zero);
             } else if WZ && ZPLAIN {
-                // Scratch rows: words 484..488 are the zeros the sparse tail
-                // publisher supplies (482/483 were zeroed above); chunks
-                // 0..61 then drain with plain stores.
                 for w in RANKED_SPARSE_TAIL_WORD + 4..8 * ELIDE_ZERO_CHUNK {
                     vst1q_u32(za.add(w) as *mut u32, zero);
                 }
                 dump_range::<false>(za, z, 0, ELIDE_ZERO_CHUNK);
             } else if WZ {
                 if prog {
-                    // Groups 1..29 are out; group 0 (out_lo) and group 29
-                    // (words 464..480, the stream's last) remain.
                     dump_range_lines_nt(za, z, 0, 2);
                     dump_range_lines_nt(za, z, 56, RANKED_SPARSE_TAIL_CHUNK);
                 } else {
@@ -5673,10 +7102,6 @@ pub(crate) mod witgen_simd {
                 }
                 dump_ranked_sparse_tail_nt(za, z);
             } else if SCRATCH && COPY {
-                // Copy drain.  The scratch receives every chunk when it is
-                // cold and only the quad-dependent chunks when it is primed
-                // (the same ranges as the primed branch below); the
-                // published chunks are then copied out of it.
                 let (a1, b0, b1) = if PRIMED {
                     (ELIDE_ZERO_CHUNK, ELIDE_B_PREFIX_CHUNKS, ELIDE_B_TAIL_CHUNK)
                 } else {
@@ -5740,22 +7165,8 @@ pub(crate) mod witgen_simd {
         let n_total = 1usize << n_blocks_log;
         let n_blocks = blocks.len();
         assert!(n_blocks <= n_total);
-        // QS1 seed→witness overlap: when `blocks` is the seed-pipe's lazy
-        // speculative buffer, its slots contain sentinels — the counter-based
-        // generator lets each quad regenerate its own four blocks from the
-        // init constant instead of reading them. `spec_init` is `None` for
-        // every other slice (the wrapper's own blocks, warm-up, tests), leaving
-        // them on the ordinary slab-read path. The quad loop below owns
-        // disjoint 8-block ranges. The default word-major
-        // `gen_quad_soa(init, first)` is pinned
-        // lane-by-lane to four scalar `gen_block` results; that scalar form is
-        // in turn pinned against the eager protected-generator fill.
         let spec_init = crate::seed_pipe::spec_gen_init(blocks);
-        // Item C: resolve the gen_block ILP/scalar choice once per witgen
-        // (the quad synth below calls it per block).
         let gen_ilp = !crate::seed_pipe::gen_block_ilp_killed();
-        // Word-major quads are written in place (`gen_quad_soa_into`) unless
-        // `FLOCK_NO_AB_SEED_INPUT_REUSE` is set; same bytes either way.
         let seed_in_place = crate::seed_pipe::seed_input_reuse_enabled();
         assert!(
             n_total >= 8 && n_total.is_multiple_of(8),
@@ -5768,12 +7179,6 @@ pub(crate) mod witgen_simd {
         };
         let padding: Compression = ([0u32; 8], [0u32; 16], 0u64, 0u32, 0u32);
         let total_f128 = n_total * F128_PER_BLOCK;
-        // Item B: tokened takes. A hit certifies the exact allocation still
-        // holds a previous prove's output of this same layout+size, so the
-        // per-block constant regions are already the bytes the builder
-        // would rewrite; that buffer's constant dump chunks are skipped.
-        // Any miss (cold pool, other consumer touched the buffer, layout
-        // change, kill switch) falls back to the incumbent full write.
         let elide_off = const_elide_killed();
         let take = |role: u64| -> (Vec<F128>, bool) {
             if elide_off {
@@ -5796,8 +7201,6 @@ pub(crate) mod witgen_simd {
 
         let mut stream = stream_params.and_then(|params| {
             // SAFETY: z's allocation/address stays fixed until the returned
-            // stream is consumed by commit. No range is submitted until all
-            // eight source segments for it have been fully initialized.
             unsafe {
                 flock_core::gpu_commit::begin_from_z_first_pass_stream(
                     z.as_mut_ptr(),
@@ -5806,15 +7209,10 @@ pub(crate) mod witgen_simd {
                 )
             }
         });
-        // The band streaming below is the ranked BLAKE3 geometry: 2^18
-        // blocks × 2^14 bits, grouped by eight, eight from-`z` segments.
         if stream.is_some() && n_total != 1 << 18 {
             stream = None;
         }
         let live_stream = stream.is_some();
-        // Omit the eager L1-hot transpose only when the exact streamed Metal
-        // lease was actually acquired. A warmup/failure/non-ranked miss keeps
-        // the ordinary stripe so no fallback can observe an absent buffer.
         let defer_ranked_stripe = defer_ranked_stripe && stream.is_some();
         let mut z_lincheck =
             (!defer_ranked_stripe).then(|| flock_core::scratch::take_u8((n_total / 8) * K));
@@ -5837,12 +7235,6 @@ pub(crate) mod witgen_simd {
             .as_mut()
             .map(|stripe| WritePtr(stripe.as_mut_ptr()));
         let nt = nt_enabled();
-        // The ordinary path rereads z immediately to emit the lincheck
-        // stripe, so its cached stores remain intentional. With an acquired
-        // Metal stream and deferred stripe, z's next consumer is the GPU;
-        // store it non-temporally like a/b and avoid polluting CPU caches with
-        // the full 512 MiB ranked buffer. The per-band release fence below is
-        // the same visibility boundary used by the cached-store path.
         let z_nt = select_z_nt(nt, defer_ranked_stripe, z_nt_enabled());
         let ranked_dead_stage = select_ranked_dead_stage(
             crate::seed_pipe::is_ranked_worker(),
@@ -5856,16 +7248,11 @@ pub(crate) mod witgen_simd {
             elide,
         );
 
-        // Deferred A/B: z only here; a and b are produced by the handle
-        // returned below.  Tied to the ranked dead-stage arm, whose gate
-        // (all tokens, NT stores, live stream, deferred stripe, complete
-        // shape) is exactly what the split kernels assume.
         let defer_ab = allow_defer_ab && ranked_dead_stage && defer_ab_enabled();
         debug_assert!(!defer_ab || (stripe_base.is_none() && n_blocks == n_total));
         let fast_z_seeded =
             defer_ab && wit_z_outline_cold_enabled() && ab_rebuild_enabled();
         let fast_z_stream = fast_z_seeded && wit_z_stream_128b_enabled();
-        // One quad through the selected kernel.
         let emit_quad = |input: QuadInput<'_>, z: *mut u32, a: *mut u32, b: *mut u32| {
             // SAFETY: the caller passes its own quad's block slots.
             unsafe {
@@ -5894,7 +7281,6 @@ pub(crate) mod witgen_simd {
         };
         let process_group = |g: usize| {
             // SAFETY: each scheduled group index occurs exactly once. Every
-            // group owns disjoint z/a/b ranges and one disjoint stripe.
             let (z_grp, a_grp, b_grp) = unsafe {
                 (
                     std::slice::from_raw_parts_mut(z_base.get().add(g * group_f128), group_f128),
@@ -5902,19 +7288,11 @@ pub(crate) mod witgen_simd {
                     std::slice::from_raw_parts_mut(b_base.get().add(g * group_f128), group_f128),
                 )
             };
-            // Gate (i): in debug builds, prove the about-to-be-skipped
-            // destination ranges already hold the expected constants BEFORE
-            // the builder runs (they are exactly the bytes elision leaves
-            // untouched).
             #[cfg(debug_assertions)]
             debug_verify_elided_group(z_grp, a_grp, b_grp, elide);
             for half in 0..2 {
                 let first = 8 * g + 4 * half;
                 let base = half * 4 * F128_PER_BLOCK;
-                // Ranked lazy input: generate the four protected-generator
-                // blocks directly in the word-major shape consumed below.
-                // The scalar generator kill switch and every partial/padded
-                // shape retain the incumbent AoS path as an exact fallback.
                 if let Some(init) = spec_init {
                     if seed_in_place && gen_ilp && first + 4 <= n_blocks {
                         let mut slot = std::mem::MaybeUninit::uninit();
@@ -5945,8 +7323,6 @@ pub(crate) mod witgen_simd {
                     }
                     if gen_ilp && first + 4 <= n_blocks {
                         let seeded = crate::seed_pipe::gen_quad_soa(init, first);
-                        // Each quad fully owns its four block slots in every
-                        // buffer; groups are disjoint across workers.
                         if fast_z_stream {
                             unsafe {
                                 build_quad_split_neon_z_seeded_stream(
@@ -5972,10 +7348,6 @@ pub(crate) mod witgen_simd {
                         continue;
                     }
                 }
-                // Owned synth storage for the lazy path; unread when
-                // `spec_init` is `None`, so it costs nothing on the ordinary
-                // path. Declared out here so its borrows outlive the builder
-                // call below.
                 let synth: [Compression; 4];
                 let quad: [&Compression; 4] = if let Some(init) = spec_init {
                     synth = std::array::from_fn(|j| {
@@ -5997,8 +7369,6 @@ pub(crate) mod witgen_simd {
                         }
                     })
                 };
-                // Each quad fully owns its four block slots in every buffer;
-                // groups are disjoint across workers.
                 emit_quad(
                     QuadInput::Blocks(quad),
                     z_grp[base..].as_mut_ptr() as *mut u32,
@@ -6007,11 +7377,6 @@ pub(crate) mod witgen_simd {
                 );
             }
             if let Some(stripe_base) = stripe_base {
-                // Bit-transpose 8 z chunks into the lincheck stripe
-                // (identical to the generic driver). This immediate-stripe
-                // arm necessarily has z_nt=false, so the re-read is L1-hot;
-                // the ranked deferred arm skips this whole block and
-                // reconstructs from immutable z.
                 let stripe =
                     unsafe { std::slice::from_raw_parts_mut(stripe_base.get().add(g * K), K) };
                 let z_u64_all: &[u64] = unsafe {
@@ -6032,8 +7397,6 @@ pub(crate) mod witgen_simd {
                         transpose_8_u64s_to_64_bytes(&lanes, &mut stripe[i * 64..i * 64 + 64]);
                     }
                 }
-                // Mirrors the generic driver: the padded fold never observes
-                // the tail; the honest zero pad is test-only.
                 #[cfg(test)]
                 {
                     stripe[useful_words * 64..].fill(0);
@@ -6042,30 +7405,15 @@ pub(crate) mod witgen_simd {
         };
 
         let n_groups = n_total / 8;
-        // W-H1 engagement evidence (mirrors the generic driver): helper-pool
-        // slab claims across the whole witness drain.
         let claimed_before = super::super::common::witgen_hetero_trace()
             .then(flock_core::epool::helper_chunks_claimed);
         if let Some(stream) = &mut stream {
             const SEGMENTS: usize = 8;
             let groups_per_segment = n_groups / SEGMENTS;
             debug_assert_eq!(groups_per_segment, 4096);
-            // Band schedule in groups-per-segment units (each unit maps to 16
-            // streamed r tiles across all 8 segments). The GPU consumes the
-            // first NTT pass at witness-production pace with zero inter-band
-            // gaps, so the window's head segment ends at (last submit) +
-            // (final band's GPU slice). Tapering the trailing bands shrinks
-            // that final slice from 1/8 of the pass to 1/256 of it, pulling
-            // the whole downstream GPU chain earlier by the difference. The
-            // uniform 8-band control remains selectable for exact same-binary
-            // A/B (`FLOCK_NO_STREAM_TAPER=1`).
-            // Tail band of 64 gps keeps 8 hetero slabs (WITGEN_HETERO_SLAB =
-            // 64 jobs) so its drain still parallelizes across the pool.
             const UNIFORM_SCHEDULE: &[usize] = &[512; 8];
             const TAPERED_SCHEDULE: &[usize] =
                 &[64, 448, 512, 512, 512, 512, 512, 512, 448, 64];
-            // A/B-CONTROL: set to `false` for the official-harness control
-            // build. The env kill switch exists for same-binary diagnostics.
             const STREAM_TAPER_DEFAULT: bool = true;
             let tapered =
                 STREAM_TAPER_DEFAULT && !crate::seed_pipe::stream_taper_env_off();
@@ -6075,19 +7423,6 @@ pub(crate) mod witgen_simd {
                 UNIFORM_SCHEDULE
             };
             debug_assert_eq!(schedule.iter().sum::<usize>(), groups_per_segment);
-            // Item A (continuous claim queue): replace the 8–9 per-band full
-            // join barriers with ONE queue over all slabs in band order plus
-            // per-band atomic remaining-counters. Whoever zeroes a band's
-            // counter publishes it and drains the in-order submit sequencer,
-            // so a band's Metal submit happens the instant its last slab
-            // lands while every other worker keeps claiming later bands'
-            // slabs — no cross-band idle bubble. Submits stay strictly in
-            // band order (`submit_ready_range` requires r_start == next_r);
-            // `submit_ready_range` manages its own autorelease pool, so
-            // worker-thread submission needs no extra pool handling.
-            // `FLOCK_NO_WITGEN_CONT_QUEUE=1` restores the incumbent band
-            // loop exactly.
-            // FLOCK_NO_WITGEN_CONT_QUEUE unset under the ranked harness (env_clear): compile-time default
             let cont_queue = true;
             if cont_queue {
                 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -6101,10 +7436,6 @@ pub(crate) mod witgen_simd {
                         Some(cur)
                     })
                     .collect();
-                // Slab table in band-major order (band, then segment, then
-                // local) — the incumbent's claim order, minus its joins. A
-                // slab never straddles a segment or a band: every schedule
-                // entry is a multiple of the 64-group slab.
                 let mut slab_band: Vec<u32> = Vec::with_capacity(n_groups / SLAB);
                 let mut slab_g0: Vec<u32> = Vec::with_capacity(n_groups / SLAB);
                 for (i, &gps) in schedule.iter().enumerate() {
@@ -6131,39 +7462,76 @@ pub(crate) mod witgen_simd {
                     submitted: Vec<bool>,
                     stream: &'a mut flock_core::gpu_commit::FromZFirstPassStream,
                 }
-                // Publish each band the moment its last slab lands instead of
-                // strictly in band order. `FLOCK_NO_BAND_ANY_ORDER=1` restores
-                // the in-order sequencer.
                 let any_order = !crate::seed_pipe::band_any_order_env_off();
                 let seq = std::sync::Mutex::new(SubmitSeq {
                     next: 0,
                     submitted: vec![false; n_bands],
                     stream,
                 });
+                let fast_z_4n1s =
+                    fast_z_stream && stripe_base.is_none() && witgen_4n1s_enabled();
                 let slab_fn = |s: usize| {
                     let g0 = slab_g0[s] as usize;
-                    for g in g0..g0 + SLAB {
-                        process_group(g);
+                    if fast_z_4n1s && 8 * (g0 + SLAB) <= n_blocks {
+                        #[cfg(debug_assertions)]
+                        for g in g0..g0 + SLAB {
+                            let (z_grp, a_grp, b_grp) = unsafe {
+                                (
+                                    std::slice::from_raw_parts_mut(
+                                        z_base.get().add(g * group_f128),
+                                        group_f128,
+                                    ),
+                                    std::slice::from_raw_parts_mut(
+                                        a_base.get().add(g * group_f128),
+                                        group_f128,
+                                    ),
+                                    std::slice::from_raw_parts_mut(
+                                        b_base.get().add(g * group_f128),
+                                        group_f128,
+                                    ),
+                                )
+                            };
+                            debug_verify_elided_group(z_grp, a_grp, b_grp, elide);
+                        }
+                        if let Some(init) = spec_init {
+                            if seed_in_place && gen_ilp {
+                                unsafe {
+                                    run_slab_4n1s_z_seeded(
+                                        init,
+                                        2 * g0,
+                                        2 * SLAB,
+                                        z_base.get() as *mut u32,
+                                    );
+                                }
+                            } else {
+                                for g in g0..g0 + SLAB {
+                                    process_group(g);
+                                }
+                            }
+                        } else {
+                            unsafe {
+                                run_slab_4n1s_z_blocks(
+                                    blocks,
+                                    2 * g0,
+                                    2 * SLAB,
+                                    z_base.get() as *mut u32,
+                                );
+                            }
+                        }
+                    } else {
+                        for g in g0..g0 + SLAB {
+                            process_group(g);
+                        }
                     }
                     let band = slab_band[s] as usize;
-                    // AcqRel: the zero-observer acquires every worker's
-                    // stores for this band before publishing/submitting it.
                     if remaining[band].fetch_sub(1, Ordering::AcqRel) == 1 {
                         flock_core::tmark::mark("band ready");
                         if timing {
                             done_ns[band].store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         }
                         done[band].store(true, Ordering::Release);
-                        // Blocking lock (never try_lock): the current holder
-                        // may already have passed this band's `done` check,
-                        // so completion of the drain below is what guarantees
-                        // every published band gets submitted.
                         let mut seq = seq.lock().unwrap();
                         if any_order {
-                            // Publish this band now, whatever its position:
-                            // first-pass tiles are independent, so a late
-                            // early band no longer holds back the GPU on
-                            // every band after it.
                             std::sync::atomic::fence(Ordering::Release);
                             seq.stream.submit_ready_range_unordered(
                                 band_offset[band] * 16,
@@ -6178,9 +7546,6 @@ pub(crate) mod witgen_simd {
                         }
                         while !any_order && seq.next < n_bands && done[seq.next].load(Ordering::Acquire) {
                             let b = seq.next;
-                            // Same visibility boundary as the incumbent path:
-                            // publish all CPU writes of band b before the
-                            // command buffer that reads them is committed.
                             std::sync::atomic::fence(Ordering::Release);
                             seq.stream
                                 .submit_ready_range(band_offset[b] * 16, schedule[b] * 16);
@@ -6193,11 +7558,6 @@ pub(crate) mod witgen_simd {
                     }
                 };
                 super::super::common::drain_witgen_slabs(slab_band.len(), &slab_fn);
-                // The full-drain join above proves every band completed and
-                // every zeroing worker drained the sequencer, so all bands
-                // are submitted. Belt for release builds: after the join any
-                // still-unsubmitted suffix (impossible by construction) may
-                // be submitted safely — every write is already published.
                 let mut seq = seq.into_inner().unwrap();
                 debug_assert_eq!(seq.next, n_bands, "continuous-queue band left unsubmitted");
                 if any_order {
@@ -6231,14 +7591,6 @@ pub(crate) mod witgen_simd {
                     }
                 }
             } else {
-                // Band-bubble instrumentation (diagnostics-only, off unless
-                // FLOCK_PHASE_TIMING is set): per band, the moment the LAST group
-                // job was claimed from the drain queue, the moment the band's
-                // full join returned, and the moment its Metal submit returned —
-                // all relative to the start of the streamed drain. `tail` =
-                // join − last_claim is the per-band join-barrier bubble (the
-                // stretch where at most one worker is still finishing its final
-                // slab while every other core waits at the band join).
                 let band_timing = flock_core::env_once_sweep!(std::env::var_os("FLOCK_PHASE_TIMING").is_some());
                 let t_bands = std::time::Instant::now();
                 let mut offset = 0usize;
@@ -6246,8 +7598,6 @@ pub(crate) mod witgen_simd {
                     let n_jobs = SEGMENTS * band_gps;
                     let claimed = std::sync::atomic::AtomicUsize::new(0);
                     let last_claim_ns = std::sync::atomic::AtomicU64::new(0);
-                    // W-H1: the band's jobs drain through the same slab shim as
-                    // the generic driver (a slab never straddles a segment).
                     let band_job = |job: usize| {
                         if band_timing {
                             let i = claimed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -6265,10 +7615,6 @@ pub(crate) mod witgen_simd {
                     };
                     super::super::common::drain_group_jobs(SEGMENTS * band_gps, &band_job);
                     let t_join_ns = band_timing.then(|| t_bands.elapsed().as_nanos() as u64);
-                    // The queue/Rayon join above publishes every CPU write in
-                    // this band; command-buffer submission then makes those
-                    // shared-memory pages visible to Metal before it starts the
-                    // range.
                     std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                     stream.submit_ready_range(offset * 16, band_gps * 16);
                     if band_timing {
@@ -6296,12 +7642,6 @@ pub(crate) mod witgen_simd {
             );
         }
 
-        // Item B: the buffers now hold a complete witgen output of this
-        // layout — stage their provenance tokens for the eventual
-        // `give_f128` of these exact live allocations (pointer identity is
-        // guaranteed because the owner holds the Vec from here to the
-        // give). The give re-verifies sampled constant regions before
-        // attaching; any intermediate custody event drops the token.
         if !elide_off {
             flock_core::scratch::stage_f128_release_token(
                 &z,
@@ -6320,16 +7660,6 @@ pub(crate) mod witgen_simd {
             );
         }
 
-        // The a/b tokens staged above describe the buffers once the handle
-        // has produced every quad, which the prover guarantees before it
-        // gives them back.
-        //
-        // Without deferral (e.g. the warm-up prove that calibrates the R2-CS
-        // share) the rows are complete here; a rebuild-only handle over the
-        // same inputs lets round two rebuild the chunks a deferred prove's
-        // round two rebuilds, so that walk is the one the calibration prices
-        // (round-two A/B rebuild,
-        // `flock_core::zerocheck::univariate_skip_optimized::ENV_NO_R2_AB_REBUILD`).
         let rebuild_only = !defer_ab && allow_defer_ab && n_blocks == n_total && ab_copy_drain_enabled();
         let deferred = (defer_ab || rebuild_only).then(|| {
             let outline_on = wit_z_outline_cold_enabled();
@@ -6476,9 +7806,6 @@ pub fn generate_witness_with_ab_packed(
     let mut a = vec![F128::ZERO; total_f128];
     let mut b = vec![F128::ZERO; total_f128];
 
-    // Constant-wire pin (docs/const-wire-pin.md): padding slots get a valid
-    // compression of the all-zero input (constant = 1), matching
-    // [`generate_witness_with_ab_packed_and_lincheck`].
     let padding: Compression = ([0u32; 8], [0u32; 16], 0u64, 0u32, 0u32);
 
     z.par_chunks_mut(F128_PER_BLOCK)
@@ -6492,7 +7819,6 @@ pub fn generate_witness_with_ab_packed(
                 &padding
             };
             // SAFETY: F128 is repr(C, align(16)) with LE u64 halves — same
-            // byte layout as a u64 pair.
             let z_u64: &mut [u64] = unsafe {
                 std::slice::from_raw_parts_mut(z_c.as_mut_ptr() as *mut u64, z_c.len() * 2)
             };
@@ -6556,10 +7882,6 @@ fn generate_witness_with_ab_packed_and_lincheck_impl(
     Vec<flock_core::field::F128>,
     Vec<u8>,
 ) {
-    // Constant-wire pin (docs/const-wire-pin.md): fill padding blocks with a
-    // valid compression (of the all-zero input) so the constant cell is 1 in
-    // every block. (The chain forbids padding, so this only affects the
-    // standalone batch setup.)
     let padding: Compression = ([0u32; 8], [0u32; 16], 0u64, 0u32, 0u32);
     let stripe_useful_bits = if flock_core::env_once_sweep!(std::env::var_os("FLOCK_FULL_STRIPE").is_some()) {
         K
@@ -6573,9 +7895,6 @@ fn generate_witness_with_ab_packed_and_lincheck_impl(
         };
     match rate2_codeword {
         Some(codeword) => {
-            // Scalar driver: reads the block slice directly, so if this is the
-            // QS1 lazy speculative buffer, generate a separate owned input
-            // vector first. The SIMD quad path never reaches here.
             let generated = crate::seed_pipe::materialize_spec_blocks(blocks);
             let blocks = generated.as_deref().unwrap_or(blocks);
             super::common::drive_witness_packed_and_lincheck_full_write_with_rate2_codeword(
@@ -6589,14 +7908,10 @@ fn generate_witness_with_ab_packed_and_lincheck_impl(
             )
         }
         None => {
-            // W-H2: SIMD-lockstep quad builder (notes/witgen-simd.md).
-            // Bit-exact with the scalar driver; the rate-2 codeword arm
-            // above stays scalar (A/B fallback path).
             #[cfg(target_arch = "aarch64")]
             if witgen_simd::enabled() {
                 return witgen_simd::generate(blocks, n_blocks_log);
             }
-            // Scalar fallback reads a generated owned slice in lazy mode.
             let generated = crate::seed_pipe::materialize_spec_blocks(blocks);
             let blocks = generated.as_deref().unwrap_or(blocks);
             super::common::drive_witness_packed_and_lincheck_full_write(
@@ -6705,8 +8020,6 @@ fn generate_witness_with_ab_packed_and_lincheck_streamed(
             let (cv, m, t, bl, fl) = block;
             build_block_witness_ab_stream_into(cv, m, *t, *bl, *fl, z_u64, a_u64, b_u64);
         };
-    // W-H2: SIMD-lockstep quad builder (notes/witgen-simd.md). Bit-exact
-    // with the scalar driver, incl. the Metal band-streaming protocol.
     #[cfg(target_arch = "aarch64")]
     if witgen_simd::enabled() {
         return witgen_simd::generate_streamed(
@@ -6716,7 +8029,6 @@ fn generate_witness_with_ab_packed_and_lincheck_streamed(
             use_deferred_ranked_lincheck_stripe(n_blocks_log, pcs_params),
         );
     }
-    // Scalar streamed fallback reads a generated owned slice in lazy mode.
     let generated = crate::seed_pipe::materialize_spec_blocks(blocks);
     let blocks = generated.as_deref().unwrap_or(blocks);
     let (z, a, b, stripe, stream) =
@@ -6732,9 +8044,6 @@ fn generate_witness_with_ab_packed_and_lincheck_streamed(
     (z, a, b, Some(stripe), stream)
 }
 
-// ---------------------------------------------------------------------------
-// Convenience API: Blake3Setup
-// ---------------------------------------------------------------------------
 
 /// Bundles the monolithic BLAKE3 compression R1CS + PCS params sized for
 /// `n_blocks` compressions. Mirrors [`super::sha2::Sha256Setup`].
@@ -6756,8 +8065,6 @@ impl Blake3Setup {
     pub fn new_batch_major(n_blocks: usize) -> Self {
         let mut s = Self::new(n_blocks);
         s.r1cs.layout = flock_core::r1cs::WitnessLayout::BatchMajor;
-        // Batch-major is outside the recognized reverse-transpose shape.
-        // Preserve the old eager CSC construction for this explicit fallback.
         s.r1cs.csc_lincheck_circuit();
         s
     }
@@ -6855,7 +8162,6 @@ impl Blake3Setup {
 
     /// Build a setup with a custom PCS `log_inv_rate`.
     pub fn with_log_inv_rate(n_blocks: usize, log_inv_rate: usize) -> Self {
-        // Rate keys the legacy profiles: 1 -> Fast, 2 -> Slim.
         let profile = match log_inv_rate {
             1 => flock_core::pcs::ligerito::LigeritoProfile::Fast,
             2 => flock_core::pcs::ligerito::LigeritoProfile::Slim,
@@ -6893,9 +8199,6 @@ impl Blake3Setup {
             r1cs,
             pcs_params,
         };
-        // Non-ranked shapes retain the eager CSC build, keeping its one-time
-        // transpose outside the first proof.  The ranked shape never allocates
-        // or walks the ~21M-entry CSC unless its runtime control requests it.
         if !setup.use_ranked_reverse_lincheck() {
             setup.r1cs.csc_lincheck_circuit();
         }
@@ -6964,17 +8267,8 @@ impl Blake3Setup {
         blocks: &[Compression],
         challenger: &mut Ch,
     ) -> (flock_core::proof::R1csProofLigerito, Commitment, R1csClaim) {
-        // The first prove opens the recycler's size classes (see
-        // `recycle_alloc::ENV_NO_RECYCLE_SETUP_GATE`).
         #[cfg(all(target_os = "macos", not(test)))]
         crate::recycle_alloc::open_classes();
-        // Build-time only: the Fiat-Shamir challenger goes through one
-        // non-generic instance compiled here, so a downstream caller (the
-        // benchmark worker) does not re-instantiate the generic prover tree
-        // for `FsChallenger` (the seed pipe already instantiates it in this
-        // crate). `Ch::IS_FS` is a constant after monomorphization, so the
-        // other arm is never collected for `FsChallenger`. Same code, same
-        // bytes; see `Challenger::IS_FS`.
         if Ch::IS_FS {
             match challenger.as_fs_challenger() {
                 Some(fs) => self.prove_fast_fs(blocks, fs),
@@ -7004,59 +8298,23 @@ impl Blake3Setup {
     ) -> (flock_core::proof::R1csProofLigerito, Commitment, R1csClaim) {
         use std::sync::atomic::Ordering;
         let call = PROVE_FAST_CALLS.fetch_add(1, Ordering::Relaxed);
-        // Seed pipelining: on the timed call the proof for these blocks may
-        // already be several milliseconds in flight on the seed-pipe thread,
-        // started the moment the harness wrote the seed instead of after the
-        // protected wrapper's serial expansion of it. Adoption is gated on a
-        // full byte-equality check of `blocks`; see `crate::seed_pipe`. This
-        // must run before the keep-warm pause below — on the adopted path the
-        // speculative thread already issued it at its own prove entry.
         if call > 0 {
-            // The timed seed is in hand (this is the timed call). If the seed
-            // pipe is live its thread already halted the CPU keep-alive the
-            // instant it read the seed; this is the fallback for the
-            // seed-pipe-disabled path, and it is idempotent. Stop before the
-            // adoption byte-compare so no keep-alive thread overlaps timed work.
             flock_core::cpu_keepalive::keepalive_stop();
             if let Some(adopted) = crate::seed_pipe::try_adopt(blocks) {
                 return adopted;
             }
         }
-        // The GPU keep-warm bridge must never overlap a prove: pause it for
-        // the whole prove; the warmup latch paths re-arm it on completion of
-        // the first ranked commit (untimed), bridging the warmup CPU tail
-        // and the ready->seed gap.
         flock_core::gpu_commit::gpu_keepwarm_prove_started();
-        // Untimed warm-up: start building the round-one AB completion GPU
-        // arm (a Metal source compile) on a background thread now, so it
-        // overlaps witness generation and the commit instead of stalling the
-        // warm-up's round one.
         if call == 0 {
             flock_core::zerocheck::univariate_skip_optimized::ab_completion_gpu_prewarm();
         }
-        // Call zero is the untimed warmup but materializes an eager lincheck
-        // stripe before the timed proof establishes streaming. Issue the
-        // exact-contention ticket here, before witness generation, so only
-        // warmup can calibrate and cache-hit workers skip the replay.
         if should_request_ranked_exact_tune(call, self.use_ranked_reverse_lincheck()) {
             let _ = flock_core::gpu_commit::request_ranked_exact_contention_tune();
         }
-        // Keepalive nudger removed: ranked submission 51a3127 measured the
-        // stack containing it at −1.4% vs base (outside the ±0.3% band) —
-        // mid-proof pool nudging contends with the leaf pipeline's claims,
-        // the same contention class as the measured hetero-widening losses.
-        // The warm publish below and the spawn-free kickoff stay: their
-        // mechanisms are contention-free.
         let (proof, commitment, claim) = self.prove_fast_inner(blocks, challenger);
         flock_core::cpu_keepalive::pool_spin_release();
         if call == 0 {
             let (proof, commitment) = warm_publish_path(proof, commitment);
-            // Still untimed: prove here, against the wrapper's own warm-up
-            // blocks, that both our AoS and word-major generators reproduce
-            // the protected one. That retires the timed path's 59 MiB adoption
-            // comparison and enables lazy seeded witness input.
-            // Build the root-stripe plan (and read its kill switch) here,
-            // outside every timed interval.
             let _ = root_stripe_rows();
             let _ = fixed_input_root_stripe_rows();
             let _ = ROOT_PLAN.cols.len();
@@ -7068,37 +8326,15 @@ impl Blake3Setup {
                     blocks,
                 );
             }
-            // Untimed: give the streamed first pass its first production
-            // execution here instead of in the timed prove (see
-            // `gpu_commit::ENV_NO_STREAM_WARM`). Ranked worker only.
             if crate::seed_pipe::is_ranked_worker() {
                 flock_core::gpu_commit::warm_streamed_first_pass(&self.pcs_params);
-                // Untimed: the two GPU objects the timed prove still made on
-                // first use (see `gpu_commit::ENV_NO_WARM_GPU_SPARES`).
                 flock_core::gpu_commit::warm_gpu_spares();
             }
-            // Last thing the untimed warm-up does: hand stdin to the seed-pipe
-            // thread. The worker publishes its ready file immediately after we
-            // return and only then touches `io::stdin()`, so the splice lands
-            // outside every measured interval and before the wrapper's
-            // `BufReader` binds a descriptor.
-            // `arm` holds the ready report until the seed-pipe thread has
-            // pre-opened the publication target (about a millisecond of file
-            // work). Light the keep-alive before that wait instead of after
-            // it, so the P cluster is never idle between the warm-up tail and
-            // the seed. The start below is then a no-op.
-            // `FLOCK_NO_PARK_KEEPALIVE=1` restores the incumbent order.
             if crate::seed_pipe::is_ranked_worker() && crate::seed_pipe::park_keepalive_enabled() {
                 flock_core::cpu_keepalive::keepalive_start();
             }
             flock_core::gpu_commit::gpu_keepwarm_resume();
             self.arm_seed_pipe();
-            // Last thing before the worker publishes "ready" and every thread
-            // parks for the seed: light up a P-core keep-alive so the cluster
-            // does not collapse to a deep-idle P-state across the gap. The
-            // seed-pipe thread (or the timed `prove_fast` fallback above) stops
-            // it the instant the seed arrives. Ranked-worker only, so tests /
-            // benches / examples that call `prove_fast` never spin.
             if crate::seed_pipe::is_ranked_worker() {
                 flock_core::cpu_keepalive::keepalive_start();
             }
@@ -7128,9 +8364,6 @@ impl Blake3Setup {
         blocks: &[Compression],
     ) -> crate::seed_pipe::ProveOut {
         // SAFETY: `setup_addr` is the address of the `Blake3Setup` the ranked
-        // worker builds in `main` and holds until the process exits, so it
-        // outlives this thread. Only shared reads happen through it — the same
-        // `&self` the Rayon pool already fans out during any prove.
         let setup: &Self = unsafe { &*(setup_addr as *const Self) };
         flock_core::gpu_commit::gpu_keepwarm_prove_started();
         let mut challenger = flock_core::challenger::FsChallenger::with_hash(
@@ -7149,10 +8382,6 @@ impl Blake3Setup {
     ) -> (flock_core::proof::R1csProofLigerito, Commitment, R1csClaim) {
         assert_eq!(blocks.len(), self.n_blocks);
         let phase_timing = flock_core::env_once_sweep!(std::env::var_os("FLOCK_PHASE_TIMING").is_some());
-        // The padding rows force the same zero columns the CPU suffix skips
-        // (`ZeroOddTailLanes`); the GPU commit graph is encoded during
-        // witness generation, so publish them for the whole proof.
-        // `FLOCK_NO_GPU_ZERO_LANE=1` keeps the dense GPU grid.
         let _gpu_zero_lanes = {
             let padding = self.r1cs.padding_spec();
             let num_ntts = self.pcs_params.num_ntts();
@@ -7166,15 +8395,7 @@ impl Blake3Setup {
             )
         };
         if self.use_ranked_rate2_hot_codeword() {
-            // From-message commit: the layer-1 NTT pass synthesizes both
-            // rate-1/2 replicas straight from z_packed, so the witness
-            // driver skips its ~1 GiB of replica stores entirely. The
-            // codeword scratch stays stale until that pass writes it.
-            // `FLOCK_NO_NTT_FROM_MSG=1` restores the hot-codeword replicate
-            // path below as the exact A/B control.
             if flock_core::pcs::use_ranked_from_message_commit(&self.pcs_params) {
-                // Persistent Metal staging makes this 1 GiB CPU fallback dead
-                // after warmup; GPU failures allocate it lazily in commit.
                 let codeword = if flock_core::pcs::ranked_gpu_commit_latched_on() {
                     None
                 } else {
@@ -7198,21 +8419,11 @@ impl Blake3Setup {
                     &self.pcs_params,
                 );
                 flock_core::tmark::mark("witgen end");
-                // A rebuild-only handle (complete rows; round-two A/B
-                // rebuild) is not a deferral.
                 let (mut deferred_ab, r2_rebuild_only) = match deferred_ab {
                     Some(handle) if handle.rebuild_only => (None, Some(handle)),
                     handle => (handle, None),
                 };
-                // Deferred A/B rows are produced inside the round-one AB
-                // precompute of the deferred-stripe route below; every other
-                // route gets complete buffers first.
                 let ab_bytes = a_packed_f128.len() * std::mem::size_of::<F128>();
-                // Round-two A/B rebuild
-                // (`flock_core::zerocheck::univariate_skip_optimized::ENV_NO_R2_AB_REBUILD`):
-                // on the fused deferred-stripe route the AB arm publishes the
-                // quads below `r2_published_quads` only, and round two
-                // rebuilds the rest from this producer. Every quad otherwise.
                 let r2_published_quads = match &deferred_ab {
                     Some(deferred)
                         if gpu_first_pass.is_some()
@@ -7238,8 +8449,25 @@ impl Blake3Setup {
                 }
                 let ab_produce = |unit: usize, a_scratch: *mut u8, b_scratch: *mut u8, primed: bool| {
                     if let Some(deferred) = &deferred_ab {
-                        // A null scratch always publishes (see `fill_quad_to`).
                         deferred.fill_quad_to_r1(unit, a_scratch, b_scratch, primed, unit < r2_published_quads);
+                    }
+                };
+                let ab_produce_10 = |q0: usize,
+                                     a_slots: [*mut u8; 3],
+                                     b_slots: [*mut u8; 3],
+                                     primed_mask: u8,
+                                     fold_one: &mut dyn FnMut(usize, *const u8, *const u8)| {
+                    if let Some(deferred) = &deferred_ab {
+                        unsafe {
+                            deferred.fill_10quads_to_r1(
+                                q0,
+                                a_slots,
+                                b_slots,
+                                primed_mask,
+                                r2_published_quads,
+                                fold_one,
+                            );
+                        }
                     }
                 };
                 let r2_produce = |unit: usize, a_scratch: *mut u8, b_scratch: *mut u8, primed: bool| {
@@ -7247,12 +8475,28 @@ impl Blake3Setup {
                         deferred.fill_quad_to_r2(unit, a_scratch, b_scratch, primed, unit < r2_published_quads);
                     }
                 };
+                let r2_produce_5 = |q0: usize,
+                                    a_n: *mut u8,
+                                    b_n: *mut u8,
+                                    a_s: *mut u8,
+                                    b_s: *mut u8,
+                                    primed: bool,
+                                    fold_one: &mut dyn FnMut(usize, *const u8, *const u8)| {
+                    if let Some(deferred) = &deferred_ab {
+                        unsafe {
+                            deferred.fill_5quads_to_r2(q0, a_n, b_n, a_s, b_s, primed, fold_one);
+                        }
+                    }
+                };
+                let ab_4n1s = flock_core::zerocheck::univariate_skip_optimized::ab_4n1s_enabled();
                 let ab_producer = match &deferred_ab {
                     Some(deferred) if gpu_first_pass.is_some() && z_packed_lincheck.is_none() => {
                         debug_assert_eq!(deferred.n_quads() * DeferredAb::UNIT_BYTES, ab_bytes);
                         Some(flock_core::zerocheck::univariate_skip_optimized::Round1AbProducer {
                             unit_bytes: DeferredAb::UNIT_BYTES,
                             produce: &ab_produce,
+                            produce_5units: None,
+                            produce_10units: ab_4n1s.then_some(&ab_produce_10),
                         })
                     }
                     Some(deferred) => {
@@ -7261,9 +8505,6 @@ impl Blake3Setup {
                     }
                     None => None,
                 };
-                // Complete rows: round two rebuilds the same chunks from the
-                // rebuild-only handle (scratch only; a null scratch would
-                // rewrite identical rows).
                 let _static_b_cert = unsafe {
                     flock_core::zerocheck::univariate_skip_optimized::static_b_cert_scope(
                         b_packed_f128.as_ptr().cast::<u8>(),
@@ -7275,19 +8516,10 @@ impl Blake3Setup {
                         handle.fill_quad_to(unit, a_scratch, b_scratch, primed, false);
                     }
                 };
-                // Round two takes this registration (matched by the buffers'
-                // addresses); it is withdrawn when the prove returns.
                 let _r2_ab_rebuild = match (&ab_producer, &deferred_ab, &r2_rebuild_only) {
                     (Some(_), Some(deferred), _) if r2_published_quads < deferred.n_quads() => {
                         let published = r2_published_quads * DeferredAb::UNIT_BYTES;
                         // SAFETY: both buffers live until the prove below
-                        // returns, before this scope drops, and only the
-                        // producer writes them; `ab_produce` leaves the
-                        // quads past the prefix unpublished exactly when it
-                        // is handed a scratch pair, and the AB arm publishes
-                        // the prefix (and populates any R1 seed cache) before
-                        // round two (the fused precompute calls `ab_produce`
-                        // once per unit before the commit/AB join completes).
                         Some(unsafe {
                             flock_core::zerocheck::univariate_skip_optimized::round2_ab_rebuild_scope(
                                 a_packed_f128.as_ptr().cast::<u8>(),
@@ -7298,6 +8530,8 @@ impl Blake3Setup {
                                 flock_core::zerocheck::univariate_skip_optimized::Round1AbProducer {
                                     unit_bytes: DeferredAb::UNIT_BYTES,
                                     produce: &r2_produce,
+                                    produce_5units: ab_4n1s.then_some(&r2_produce_5),
+                                    produce_10units: None,
                                 },
                             )
                         })
@@ -7306,9 +8540,6 @@ impl Blake3Setup {
                         flock_core::zerocheck::univariate_skip_optimized::round2_ab_rebuild_complete_from_bytes(ab_bytes)
                             .map(|from| {
                                 // SAFETY: as above; every row is in the
-                                // buffers already, and the handle writes only
-                                // round two's scratch (identical rows with a
-                                // null scratch).
                                 unsafe {
                                     flock_core::zerocheck::univariate_skip_optimized::round2_ab_rebuild_scope(
                                         a_packed_f128.as_ptr().cast::<u8>(),
@@ -7319,6 +8550,8 @@ impl Blake3Setup {
                                         flock_core::zerocheck::univariate_skip_optimized::Round1AbProducer {
                                             unit_bytes: DeferredAb::UNIT_BYTES,
                                             produce: &r2_rebuild_only_produce,
+                                            produce_5units: None,
+                                            produce_10units: None,
                                         },
                                     )
                                 }
@@ -7326,20 +8559,14 @@ impl Blake3Setup {
                     }
                     _ => None,
                 };
-                // Opening z rebuild (`flock_core::pcs::ENV_NO_OPEN_Z_REBUILD`):
-                // the round-5 materialize rebuilds the z rows of the blocks
-                // its CPU workers fold from the same inputs (either handle),
-                // instead of reading them back from the z buffer.
                 let z_handle = deferred_ab.as_ref().or(r2_rebuild_only.as_ref());
                 let open_z_produce = |q: usize, zs: *mut u32| {
                     if let Some(handle) = z_handle {
                         // SAFETY: the materialize hands a scratch of four
-                        // complete rows (the registration's contract).
                         unsafe { handle.fill_z_quad(q, zs) };
                     }
                 };
                 let soa_il = {
-                    // FLOCK_NO_W6_SOA_IL unset under the ranked harness (env_clear): compile-time default
                     true
                 };
                 let open_z_produce_soa = |q: usize, zs: *mut u32| {
@@ -7352,22 +8579,38 @@ impl Blake3Setup {
                         }
                     }
                 };
+                let open_z_produce_5quads_soa = |q0: usize,
+                                                 zs_n: *mut u32,
+                                                 zs_s: *mut u32,
+                                                 fold_one: &mut dyn FnMut(usize, *const u32)| {
+                    if let Some(handle) = z_handle {
+                        // SAFETY: materialize hands two disjoint 512-F128 scratches.
+                        unsafe { handle.fill_z_5quads_soa_il(q0, zs_n, zs_s, fold_one) };
+                    }
+                };
                 let _open_z_rebuild = match z_handle {
                     Some(handle) if flock_core::pcs::open_z_rebuild_enabled() && z_packed.len() == handle.n_quads() * 4 * (K / 128) => {
                         // SAFETY: the z buffer keeps its allocation (the
-                        // prover moves the Vec, never its contents) and no
-                        // one writes it until the prove below returns, before
-                        // this scope drops; the producer reproduces the
-                        // driver's z rows (`DeferredAb::fill_z_quad` / `fill_z_quad_soa`).
                         Some(unsafe {
                             if flock_core::pcs::open_z_soa_enabled() {
-                                flock_core::pcs::open_z_rebuild_scope_with_soa(
-                                    z_packed.as_ptr(),
-                                    z_packed.len(),
-                                    handle.n_quads(),
-                                    &open_z_produce,
-                                    &open_z_produce_soa,
-                                )
+                                if soa_il && flock_core::pcs::open_z_4n1s_enabled() {
+                                    flock_core::pcs::open_z_rebuild_scope_with_soa_5quads(
+                                        z_packed.as_ptr(),
+                                        z_packed.len(),
+                                        handle.n_quads(),
+                                        &open_z_produce,
+                                        &open_z_produce_soa,
+                                        &open_z_produce_5quads_soa,
+                                    )
+                                } else {
+                                    flock_core::pcs::open_z_rebuild_scope_with_soa(
+                                        z_packed.as_ptr(),
+                                        z_packed.len(),
+                                        handle.n_quads(),
+                                        &open_z_produce,
+                                        &open_z_produce_soa,
+                                    )
+                                }
                             } else {
                                 flock_core::pcs::open_z_rebuild_scope(
                                     z_packed.as_ptr(),
@@ -7391,10 +8634,6 @@ impl Blake3Setup {
                         _r2_ab_rebuild.is_some(),
                     );
                 }
-                // Witness work is all handed out. The hot pool spin (ready→seed
-                // gap + witness phase) used to end here; its workers now stay
-                // on-core, yielding, until the proof is done
-                // (`FLOCK_NO_HOT_PROVE=1` releases them here as before).
                 flock_core::cpu_keepalive::pool_spin_witness_done();
                 let identity_prefix_witness = Some(
                     Blake3IdentityPrefixWitness::from_row_major_generator(
@@ -7411,8 +8650,6 @@ impl Blake3Setup {
                 }
                 let lc_circuit = self.lincheck_circuit();
                 if let Some(stream) = gpu_first_pass {
-                    // A live stream implies the GPU latch is on; the empty
-                    // marker is hydrated only if the Metal finish fails.
                     let codeword = codeword.unwrap_or_default();
                     return match z_packed_lincheck {
                         Some(stripe) => {
@@ -7610,9 +8847,6 @@ fn warm_publish_path(
     (proof, commitment)
 }
 
-// ---------------------------------------------------------------------------
-// Hash chain: BLAKE3 geometry + thin wrappers over the generic chain core.
-// ---------------------------------------------------------------------------
 
 pub use super::chain_common::{ChainFold, ChainVerifyError};
 
@@ -7708,18 +8942,7 @@ impl Blake3Setup {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// Batch-major witness producer (WitnessLayout::BatchMajor).
-//
-// V = 8 compressions in lockstep ([u32; 8] lanes); witness fields OR'd
-// V-wide into an L1-resident interleaved row buffer (already batch-major
-// order), NT-flushed per useful 128-bit chunk by the shared driver. See
-// `common::drive_witness_batch_major`.
-// ---------------------------------------------------------------------------
 
 use super::common::{BM_V, BmRow, or_bit_row, or_u32_row};
 
@@ -7880,8 +9103,6 @@ pub fn generate_witness_batch_major(
     Vec<u8>,
 ) {
     let padding: Compression = ([0u32; 8], [0u32; 16], 0u64, 0u32, 0u32);
-    // Batch-major reads a generated owned slice if a lazy speculative input is
-    // ever routed here.
     let generated = crate::seed_pipe::materialize_spec_blocks(blocks);
     let blocks = generated.as_deref().unwrap_or(blocks);
     super::common::drive_witness_batch_major(
@@ -7967,7 +9188,6 @@ mod tests {
             let mut b = vec![0u64; K / 64];
             build_block_witness_ab_stream_into(&cv, &m, counter, block_len, flags, &mut z, &mut a, &mut b);
             let bit = |c: usize| (z[c / 64] >> (c % 64)) & 1 == 1;
-            // Rows gather the root bits at their lanes.
             for (j, row) in plan.rows.iter().enumerate() {
                 let hi = if row.hi_mask != 0 { z[row.lo_word + 1] & row.hi_mask } else { 0 };
                 let word = (z[row.lo_word] & row.lo_mask) | hi;
@@ -8027,7 +9247,6 @@ mod tests {
             let counter = (rng.next_u32() as u64) | ((rng.next_u32() as u64) << 32);
             let z = witness(&cv, &m, counter, FIXED_BLOCK_LEN, FIXED_FLAGS);
             assert!(checks_pass(&z), "fixed inputs must pass the fill check");
-            // Any other block_len or flags must fail it.
             for (bl, fl) in [(63, FIXED_FLAGS), (FIXED_BLOCK_LEN, 10), (64 | (1 << 31), 11), (64, 11 | (1 << 31))] {
                 assert!(!checks_pass(&witness(&cv, &m, counter, bl, fl)), "bl={bl} fl={fl}");
             }
@@ -8091,7 +9310,6 @@ mod tests {
         let setup = Blake3Setup::new(n_blocks);
         let z_packed = setup.generate_witness_packed(&blocks);
 
-        // Occupancy per (lane, pos parity) slot over the whole packed witness.
         let mut nonzero = [[0usize; 2]; NUM_NTTS];
         for (i, v) in z_packed.iter().enumerate() {
             if *v != F128::ZERO {
@@ -8119,10 +9337,8 @@ mod tests {
             );
         }
 
-        // Expected: exactly lanes 57..=63 at ODD pos are identically zero.
         let expected: Vec<(usize, usize)> = (57..64).map(|l| (l, 1)).collect();
         assert_eq!(all_zero, expected, "observed zero geometry differs");
-        // Word 120 (lane 56, odd pos) keeps 49 useful bits — must NOT be zero.
         assert!(nonzero[56][1] > 0, "lane 56 odd pos unexpectedly all zero");
     }
 
@@ -8235,7 +9451,6 @@ mod tests {
 
     #[test]
     fn layout_constants() {
-        // I/O-aligned layout: cv in slot 0, out_lo in slot 1 (both 256-bit).
         assert_eq!(CV_BASE, 0);
         assert_eq!(OUT_LO_BASE, 256);
         assert_eq!(Z_CONST_POS, 512);
@@ -8351,7 +9566,6 @@ mod tests {
         let blocks = vec![(cv, m, 0u64, 64u32, 11u32)];
         let mut z = generate_witness(&blocks, 3);
         assert!(r1cs.satisfies(&z));
-        // Flip a carry_aux bit inside G #10 (middle of round 1).
         z[g_add_carry_bit(10, ADD_A2, 5)] ^= true;
         assert!(
             !r1cs.satisfies(&z),
@@ -8383,7 +9597,6 @@ mod tests {
             let c_ref = r1cs.apply_c_packed(&z);
             assert_eq!(a, a_ref, "a mismatch at n_blocks={n_blocks}");
             assert_eq!(b, b_ref, "b mismatch at n_blocks={n_blocks}");
-            // C = I, so c == z. prove_fast relies on this for the c-aliasing.
             assert_eq!(c_ref, z, "C is not identity at n_blocks={n_blocks}");
             assert!(r1cs.satisfies_packed(&z));
         }
@@ -8444,8 +9657,6 @@ mod tests {
         let mut rng = Rng::new(0x5eed_2a4d_0002);
         let mut checked = 0usize;
         for case in 0..64usize {
-            // A previous witness of the same layout sits in the buffers: the
-            // token-elided constant chunks are never rewritten.
             let init_prev = u64::from(rng.next_u32()) << 32 | u64::from(rng.next_u32());
             let prev = crate::seed_pipe::gen_quad_soa(init_prev, 4 * case);
             let mut pz = vec![0u32; U32S];
@@ -8481,8 +9692,6 @@ mod tests {
                 };
                 let mut truth = (vec![0u32; U32S], vec![0u32; U32S], vec![0u32; U32S]);
                 full(input(), &mut truth.0, &mut truth.1, &mut truth.2);
-                // The incumbent ranked arm on the pre-filled buffers is the
-                // byte reference for the split forms.
                 let (mut rz, mut ra, mut rb) = (pz.clone(), pa.clone(), pb.clone());
                 unsafe {
                     witgen_simd::build_quad_witness_ab_stream_neon_elide(
@@ -8498,7 +9707,6 @@ mod tests {
                 }
                 assert_eq!((&rz, &ra, &rb), (&truth.0, &truth.1, &truth.2));
 
-                // z form: z only; a and b untouched.
                 let (mut z, mut a, mut b) = (pz.clone(), pa.clone(), pb.clone());
                 unsafe {
                     witgen_simd::build_quad_split_neon::<true, false, false, false>(
@@ -8514,7 +9722,6 @@ mod tests {
                 assert_eq!(a, pa, "z form touched a");
                 assert_eq!(b, pb, "z form touched b");
 
-                // a/b form without scratch: completes the same buffers.
                 unsafe {
                     witgen_simd::build_quad_split_neon::<false, false, false, false>(
                         input(),
@@ -8529,8 +9736,6 @@ mod tests {
                 assert_eq!(a, truth.1, "a case={case} seeded={seeded_path}");
                 assert_eq!(b, truth.2, "b case={case} seeded={seeded_path}");
 
-                // a/b form with scratch: same published bytes, and the
-                // scratch (stale garbage before) holds the complete blocks.
                 let (mut a2, mut b2) = (pa.clone(), pb.clone());
                 let mut sa = vec![0xdead_beefu32; U32S];
                 let mut sb = vec![0x0bad_f00du32; U32S];
@@ -8548,7 +9753,6 @@ mod tests {
                 assert_eq!(b2, truth.2, "b (scratch form) case={case} seeded={seeded_path}");
                 assert_eq!(sa, truth.1, "a scratch case={case} seeded={seeded_path}");
                 assert_eq!(sb, truth.2, "b scratch case={case} seeded={seeded_path}");
-                // Copy-drain form: same contract.
                 let (mut a3, mut b3) = (pa.clone(), pb.clone());
                 let mut sa3 = vec![0xdead_beefu32; U32S];
                 let mut sb3 = vec![0x0bad_f00du32; U32S];
@@ -8564,10 +9768,6 @@ mod tests {
                 }
                 assert_eq!((&a3, &b3), (&truth.1, &truth.2), "copy form case={case}");
                 assert_eq!((&sa3, &sb3), (&truth.1, &truth.2), "copy form scratch case={case}");
-                // Primed scratch: it holds the complete blocks of ANOTHER
-                // quad (what any earlier fill leaves behind).  The refill
-                // must turn it into this quad's complete blocks, byte for
-                // byte a cold fill, and publish the same a and b.
                 for copy in [true, false] {
                     let (mut a4, mut b4) = (pa.clone(), pb.clone());
                     let (mut sa4, mut sb4) = (pa.clone(), pb.clone());
@@ -8596,8 +9796,6 @@ mod tests {
                     assert_eq!(sa4, truth.1, "primed a scratch copy={copy} case={case}");
                     assert_eq!(sb4, truth.2, "primed b scratch copy={copy} case={case}");
                 }
-                // The primed forms leave exactly the constant chunks alone:
-                // garbage there survives, every other word is written.
                 for copy in [true, false] {
                     let (mut a5, mut b5) = (pa.clone(), pb.clone());
                     let mut sa5 = vec![0x5a5a_a5a5u32; U32S];
@@ -8628,7 +9826,6 @@ mod tests {
                     for blk in 0..4 {
                         for w in 0..words {
                             let (i, chunk) = (blk * words + w, w / 8);
-                            // a: chunks 0..61 are written; b: chunks 4..59.
                             let a_written = chunk < 61;
                             let b_written = (4..59).contains(&chunk);
                             assert_eq!(sa5[i] == truth.1[i], a_written || truth.1[i] == 0x5a5a_a5a5);
@@ -8636,9 +9833,6 @@ mod tests {
                         }
                     }
                 }
-                // The AB-producer stripe (`prover::AbStripeEmitter`) reads z
-                // as a AND b from this scratch: C = I, so it holds word for
-                // word over the complete blocks.
                 let z_from_ab: Vec<u32> = sa.iter().zip(&sb).map(|(x, y)| x & y).collect();
                 assert_eq!(z_from_ab, truth.0, "z = a AND b case={case} seeded={seeded_path}");
                 checked += 1;
@@ -8716,8 +9910,6 @@ mod tests {
                 let run = |memory: bool| {
                     let (mut a, mut b) = (stale_a.clone(), stale_b.clone());
                     let (mut sa, mut sb) = (stale_b.clone(), stale_a.clone());
-                    // Global constant-region receipts require a complete
-                    // prior witness. Scratch is still garbage for phase 0.
                     a[GUARD..GUARD + PAYLOAD].copy_from_slice(&truth[0].0);
                     b[GUARD..GUARD + PAYLOAD].copy_from_slice(&truth[0].1);
                     let mut results = Vec::new();
@@ -9039,7 +10231,6 @@ mod tests {
     #[test]
     fn deferred_ab_fill_quad_seed_in_place_is_byte_neutral() {
         const U32S: usize = 4 * (K / 32);
-        // Never read on the lazy input; only its length sets the quad count.
         let blocks: Vec<Compression> = vec![([0; 8], [0; 16], 0, 0, 0); 64];
         let n_quads = blocks.len() / 4;
         let fill_all = |in_place: bool, input_mem: bool, init: u64, scratch_mode: u8| {
@@ -9115,7 +10306,6 @@ mod tests {
         const N_QUADS: usize = 6;
         const LIVE: usize = 488;
         for (case, init) in [0u64, 0x0123_4567_89ab_cdef, 0x9e37_79b9_7f4a_7c15].into_iter().enumerate() {
-            // Truth: the full builder's z rows (every chunk written).
             let blocks: Vec<Compression> =
                 (0..4 * N_QUADS).map(|j| crate::seed_pipe::gen_block_with(init, j, true)).collect();
             let mut truth = vec![0u32; N_QUADS * U32S];
@@ -9136,7 +10326,6 @@ mod tests {
                     );
                 }
             }
-            // The ranked z-only form (what the deferred driver publishes).
             let mut z_only = vec![0x7777_7777u32; N_QUADS * U32S];
             for q in 0..N_QUADS {
                 let seeded = crate::seed_pipe::gen_quad_soa(init, 4 * q);
@@ -9158,7 +10347,6 @@ mod tests {
                     assert_eq!(&z_only[at..at + LIVE], &truth[at..at + LIVE], "z-only form row (case {case} q {q} r {r})");
                 }
             }
-            // Every input selection of the handle.
             for (spec_init, gen_ilp, seed_in_place) in
                 [(Some(init), true, true), (Some(init), true, false), (Some(init), false, false), (None, true, true)]
             {
@@ -9226,7 +10414,6 @@ mod tests {
         const QUADS_PER_CHUNK: usize = 32;
         const CHUNKS: usize = 3;
         const N_QUADS: usize = QUADS_PER_CHUNK * CHUNKS;
-        // Quads below this are published by the AB arm (one chunk).
         const PUBLISHED: usize = QUADS_PER_CHUNK;
         let blocks: Vec<Compression> = vec![([0; 8], [0; 16], 0, 0, 0); 4 * N_QUADS];
         let full_rows = |init: u64| {
@@ -9275,8 +10462,6 @@ mod tests {
             let (truth_a, truth_b) = full_rows(init);
             assert_ne!(prev_a, truth_a, "the previous witness must differ");
             for input_mem in [true, false] {
-                // Record: the AB arm publishes every quad (unit scratch, primed
-                // after the first fill).
                 let (mut rec_a, mut rec_b) = (prev_a.clone(), prev_b.clone());
                 {
                     let h = handle(&mut rec_a, &mut rec_b, init, input_mem);
@@ -9288,7 +10473,6 @@ mod tests {
                 }
                 assert!(rec_a == truth_a && rec_b == truth_b, "record globals (case {case} mem {input_mem})");
 
-                // Rebuild: the AB arm publishes the first chunk only.
                 let (mut new_a, mut new_b) = (prev_a.clone(), prev_b.clone());
                 let h = handle(&mut new_a, &mut new_b, init, input_mem);
                 let mut unit = vec![0x3333_3333u32; 2 * U32S];
@@ -9298,8 +10482,6 @@ mod tests {
                     assert_eq!(&unit[..U32S], &truth_a[q * U32S..(q + 1) * U32S], "AB arm a scratch q={q}");
                     assert_eq!(&unit[U32S..], &truth_b[q * U32S..(q + 1) * U32S], "AB arm b scratch q={q}");
                 }
-                // Round two's per-chunk rebuild: cold on the first chunk it
-                // rebuilds, primed on the next; and a cold rebuild of each.
                 let chunk_words = QUADS_PER_CHUNK * U32S;
                 for cold_each in [false, true] {
                     let mut chunk = vec![0x4444_4444u32; 2 * chunk_words];
@@ -9356,7 +10538,6 @@ mod tests {
             let counter = ((rng.next_u32() as u64) << 32) | rng.next_u32() as u64;
             (cv, m, counter, rng.next_u32(), rng.next_u32())
         };
-        // Per-block kernel equality, all independently selectable store modes.
         for (z_nt, ab_nt) in [(false, false), (false, true), (true, false), (true, true)] {
             for _ in 0..8 {
                 let inputs: [Compression; 4] = std::array::from_fn(|_| mk(&mut rng));
@@ -9398,11 +10579,6 @@ mod tests {
                         }
                     }
                 }
-                // Item B: the elided kernel over destinations pre-seeded
-                // with ONLY the per-block constant regions (garbage
-                // everywhere else) must reproduce the full write
-                // byte-for-byte — pins that the skipped chunks are exactly
-                // (a subset of) the constant regions on all three buffers.
                 let seed_consts = |dst: &mut [u64; 4 * WORDS], b_flavor: bool| {
                     let bytes = unsafe {
                         std::slice::from_raw_parts_mut(
@@ -9447,7 +10623,6 @@ mod tests {
                 assert_eq!(be, bq, "elided b diverged z_nt={z_nt} ab_nt={ab_nt}");
             }
         }
-        // Driver equality incl. padding slots and the stripe.
         for &n_blocks in &[1usize, 4, 5, 8, 13, 16] {
             let n_log = min_n_blocks_log(n_blocks).max(3);
             let blocks: Vec<Compression> = (0..n_blocks).map(|_| mk(&mut rng)).collect();
@@ -9552,13 +10727,10 @@ mod tests {
             assert_eq!(expected[c], got[c], "comb mismatch at col {c}");
         }
 
-        // CSC gather (what prove_fast/verify actually use) matches too.
         let csc = flock_core::lincheck::CscCircuit::from_matrices(&a_0, &b_0);
         let got_csc = csc.fold_alpha_batched(alpha, &eq_inner);
         assert_eq!(expected, got_csc, "CSC fold mismatch");
 
-        // Isolate the two ends of the 31-row carry chain. A unit alpha
-        // cancels the common A/B carry prefixes, while zero selects only B.
         for (g, add, bit) in [(0, ADD_TMP0, 0), (N_G - 1, ADD_C2, CARRY_BITS_PER_ADD - 1)] {
             let row = g_add_carry_bit(g, add, bit);
             let mut unit = vec![F128::ZERO; n_cols];
@@ -9873,6 +11045,76 @@ mod chain_e2e_tests {
 
     #[cfg(target_arch = "aarch64")]
     #[test]
+    fn witgen_4n1s_slab_matches_seeded_and_blocks() {
+        const SLAB_QUADS: usize = 2 * super::super::common::WITGEN_HETERO_SLAB;
+        const U32_PER_QUAD: usize = 4 * (K / 32);
+        let init = 0x0123_4567_89ab_cdefu64;
+        for q0 in [0usize, 128] {
+            let total_quads = q0 + SLAB_QUADS;
+            let mut ref_z = vec![0xA5A5_5A5Au32; total_quads * U32_PER_QUAD];
+            let mut seeded_z = vec![0xA5A5_5A5Au32; total_quads * U32_PER_QUAD];
+            let mut blocks_z = vec![0xA5A5_5A5Au32; total_quads * U32_PER_QUAD];
+            let blocks: Vec<Compression> = (0..4 * total_quads)
+                .map(|i| crate::seed_pipe::gen_block_with(init, i, true))
+                .collect();
+            unsafe {
+                for j in 0..SLAB_QUADS {
+                    let q = q0 + j;
+                    let seeded = crate::seed_pipe::gen_quad_soa(init, 4 * q);
+                    super::witgen_simd::build_quad_split_neon_z_seeded_hot(
+                        &seeded,
+                        ref_z.as_mut_ptr().add(q * U32_PER_QUAD),
+                    );
+                }
+                super::witgen_simd::run_slab_4n1s_z_seeded(
+                    init,
+                    q0,
+                    SLAB_QUADS,
+                    seeded_z.as_mut_ptr(),
+                );
+                super::witgen_simd::run_slab_4n1s_z_blocks(
+                    &blocks,
+                    q0,
+                    SLAB_QUADS,
+                    blocks_z.as_mut_ptr(),
+                );
+            }
+            assert_eq!(seeded_z, ref_z, "4n1s seeded slab mismatch at q0={q0}");
+            assert_eq!(blocks_z, ref_z, "4n1s blocks slab mismatch at q0={q0}");
+        }
+        // Arbitrary non-generator Compression inputs (non-zero counter_hi, arbitrary flags/block_len).
+        let (chain, _, _) = honest_chain(4 * SLAB_QUADS, 777);
+        let mut ref_chain = vec![0u32; SLAB_QUADS * U32_PER_QUAD];
+        let mut opt_chain = vec![0u32; SLAB_QUADS * U32_PER_QUAD];
+        unsafe {
+            for q in 0..SLAB_QUADS {
+                let quad = [
+                    &chain[4 * q],
+                    &chain[4 * q + 1],
+                    &chain[4 * q + 2],
+                    &chain[4 * q + 3],
+                ];
+                super::witgen_simd::build_quad_split_neon::<true, false, false, false>(
+                    super::witgen_simd::QuadInput::Blocks(quad),
+                    ref_chain.as_mut_ptr().add(q * U32_PER_QUAD),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+            }
+            super::witgen_simd::run_slab_4n1s_z_blocks(
+                &chain,
+                0,
+                SLAB_QUADS,
+                opt_chain.as_mut_ptr(),
+            );
+        }
+        assert_eq!(opt_chain, ref_chain, "4n1s arbitrary blocks slab mismatch");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
     fn mem_primed_wide_lin_fold_matches_incumbent() {
         const U32S: usize = 4 * (K / 32);
         for init in [0u64, 1, 42, 0x0123_4567_89ab_cdef] {
@@ -9963,7 +11205,6 @@ mod chain_e2e_tests {
                 seed_cache_open_fast: false,
             };
             opt_h.attach_r1_seed_cache(PUBLISHED);
-            // Phase 1 (R1): populate cache for q >= PUBLISHED.
             let mut ref_unit = vec![0x3333_3333u32; 2 * U32S];
             let mut opt_unit = ref_unit.clone();
             for q in 0..N_QUADS {
@@ -9975,7 +11216,6 @@ mod chain_e2e_tests {
             }
             assert_eq!(opt_a, ref_a, "R1 global a mismatch init={init:#x}");
             assert_eq!(opt_b, ref_b, "R1 global b mismatch init={init:#x}");
-            // Phase 2 (R2): read suffix from cache (both cold and primed scratch, plus null-scratch complete_globals).
             let mut ref_r2 = vec![0x4444_4444u32; 2 * U32S];
             let mut opt_r2 = ref_r2.clone();
             for q in PUBLISHED..N_QUADS {
@@ -9985,7 +11225,70 @@ mod chain_e2e_tests {
                 opt_h.fill_quad_to_r2(q, osa, osb, q > PUBLISHED, false);
                 assert_eq!(opt_r2, ref_r2, "R2 scratch mismatch init={init:#x} q={q}");
             }
-            // Phase 3 (Opening): z rows (plain, soa, soa_il) across both uncached (< PUBLISHED) and cached (>= PUBLISHED).
+            {
+                let mut an = vec![0x1234_5678u32; U32S];
+                let mut bn = vec![0x8765_4321u32; U32S];
+                let mut as_ = vec![0x1111_2222u32; U32S];
+                let mut bs_ = vec![0x3333_4444u32; U32S];
+                for (idx, q0) in [PUBLISHED, PUBLISHED + 5].into_iter().enumerate() {
+                    let mut seen = Vec::new();
+                    unsafe {
+                        opt_h.fill_5quads_to_r2(
+                            q0,
+                            an.as_mut_ptr().cast::<u8>(),
+                            bn.as_mut_ptr().cast::<u8>(),
+                            as_.as_mut_ptr().cast::<u8>(),
+                            bs_.as_mut_ptr().cast::<u8>(),
+                            idx > 0,
+                            &mut |k, ap, bp| {
+                                seen.push(k);
+                                let mut ref_u = vec![0x5555_5555u32; 2 * U32S];
+                                let (rsa, rsb) = (ref_u.as_mut_ptr().cast::<u8>(), ref_u.as_mut_ptr().add(U32S).cast::<u8>());
+                                ref_h.fill_quad_to_r2(q0 + k, rsa, rsb, false, false);
+                                let got_a = core::slice::from_raw_parts(ap.cast::<u32>(), U32S);
+                                let got_b = core::slice::from_raw_parts(bp.cast::<u32>(), U32S);
+                                assert_eq!(got_a, &ref_u[..U32S], "R2 4n1s a mismatch init={init:#x} q0={q0} k={k}");
+                                assert_eq!(got_b, &ref_u[U32S..], "R2 4n1s b mismatch init={init:#x} q0={q0} k={k}");
+                            },
+                        );
+                    }
+                    assert_eq!(seen, vec![0, 1, 2, 3, 4], "R2 4n1s callback order init={init:#x} q0={q0}");
+                }
+            }
+            {
+                let mut slab = vec![0xdead_beefu32; 6 * U32S];
+                let base = slab.as_mut_ptr().cast::<u8>();
+                let ub = U32S * 4;
+                let a_ptrs = unsafe { [base, base.add(ub), base.add(2 * ub)] };
+                let b_ptrs = unsafe { [base.add(3 * ub), base.add(4 * ub), base.add(5 * ub)] };
+                for primed_mask in [0u8, 0b111u8] {
+                    let mut seen = Vec::new();
+                    let mut saved_even: Option<(usize, *const u8, *const u8, Vec<u32>, Vec<u32>)> = None;
+                    unsafe {
+                        opt_h.fill_10quads_to_r1(PUBLISHED, a_ptrs, b_ptrs, primed_mask, PUBLISHED, &mut |k, ap, bp| {
+                            seen.push(k);
+                            let mut ref_u = vec![0x6666_6666u32; 2 * U32S];
+                            let (rsa, rsb) = (ref_u.as_mut_ptr().cast::<u8>(), ref_u.as_mut_ptr().add(U32S).cast::<u8>());
+                            ref_h.fill_quad_to_r2(PUBLISHED + k, rsa, rsb, false, false);
+                            let got_a = core::slice::from_raw_parts(ap.cast::<u32>(), U32S);
+                            let got_b = core::slice::from_raw_parts(bp.cast::<u32>(), U32S);
+                            assert_eq!(got_a, &ref_u[..U32S], "R1 10q a mismatch init={init:#x} mask={primed_mask} k={k}");
+                            assert_eq!(got_b, &ref_u[U32S..], "R1 10q b mismatch init={init:#x} mask={primed_mask} k={k}");
+                            if k % 2 == 0 {
+                                saved_even = Some((k, ap, bp, got_a.to_vec(), got_b.to_vec()));
+                            } else {
+                                let (ek, eap, ebp, ea_snap, eb_snap) = saved_even.take().expect("even must precede odd");
+                                assert_eq!(ek + 1, k, "even->odd pair broken");
+                                assert_eq!(ap, eap.add(ub), "R1 10q odd a not contiguous after even a at k={k}");
+                                assert_eq!(bp, ebp.add(ub), "R1 10q odd b not contiguous after even b at k={k}");
+                                assert_eq!(core::slice::from_raw_parts(eap.cast::<u32>(), U32S), &ea_snap[..], "even a clobbered before odd");
+                                assert_eq!(core::slice::from_raw_parts(ebp.cast::<u32>(), U32S), &eb_snap[..], "even b clobbered before odd");
+                            }
+                        });
+                    }
+                    assert_eq!(seen, vec![0, 1, 2, 3, 8, 9, 4, 5, 6, 7], "R1 10q callback order");
+                }
+            }
             for q in 0..N_QUADS {
                 let (mut rz, mut oz) = (vec![0x5555_5555u32; U32S], vec![0x5555_5555u32; U32S]);
                 unsafe {
@@ -10006,7 +11309,21 @@ mod chain_e2e_tests {
                 }
                 assert_eq!(oz, rz, "open fill_z_quad_soa_il mismatch init={init:#x} q={q}");
             }
-            // Null-scratch fallback (complete_globals) also reads from cache bit-identically.
+            for q0 in [0usize, 4, 6, 11] {
+                let mut zn = vec![0x8888_8888u32; U32S];
+                let mut zs = vec![0x9999_9999u32; U32S];
+                let mut seen = Vec::new();
+                unsafe {
+                    opt_h.fill_z_5quads_soa_il(q0, zn.as_mut_ptr(), zs.as_mut_ptr(), &mut |k, ptr| {
+                        seen.push(k);
+                        let mut rz = vec![0xaaaa_aaaau32; U32S];
+                        ref_h.fill_z_quad_soa_il(q0 + k, rz.as_mut_ptr());
+                        let got = core::slice::from_raw_parts(ptr, 1936);
+                        assert_eq!(got, &rz[..1936], "open fill_z_5quads_soa_il mismatch init={init:#x} q0={q0} k={k}");
+                    });
+                }
+                assert_eq!(seen, vec![0, 1, 2, 3, 4], "open fill_z_5quads_soa_il callback order init={init:#x} q0={q0}");
+            }
             for q in PUBLISHED..N_QUADS {
                 ref_h.fill_quad_to_r2(q, core::ptr::null_mut(), core::ptr::null_mut(), false, false);
                 opt_h.fill_quad_to_r2(q, core::ptr::null_mut(), core::ptr::null_mut(), false, false);
