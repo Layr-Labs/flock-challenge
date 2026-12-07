@@ -427,6 +427,210 @@ impl DeferredAb<'_> {
         self.fill_quad_to_inner(q, a_scratch, b_scratch, scratch_primed, publish, false);
     }
 
+    /// Round-2 5-quad hybrid 4N+1S scratch-only builder: reads 5 consecutive
+    /// `CompactQuadSoa` entries from `seed_cache` and invokes `fold_one(k, a, b)`
+    /// for `k in 0..5` while each 16 KiB scratch pair is L1D-hot. Bit-identical
+    /// with 5x [`Self::fill_quad_to_r2`].
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn fill_5quads_to_r2(
+        &self,
+        q0: usize,
+        a_n: *mut u8,
+        b_n: *mut u8,
+        a_s: *mut u8,
+        b_s: *mut u8,
+        primed: bool,
+        fold_one: &mut dyn FnMut(usize, *const u8, *const u8),
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        if self.seed_cache_r2_fast
+            && self.ab_lin_fold
+            && q0 + 5 <= self.n_quads
+            && !a_n.is_null()
+            && !b_n.is_null()
+            && !a_s.is_null()
+            && !b_s.is_null()
+        {
+            if let Some(cache) = self.seed_cache.as_ref().filter(|c| c.contains(q0) && c.contains(q0 + 4)) {
+                if !primed {
+                    unsafe {
+                        witgen_simd::prime_ab_quad_scratch(a_n.cast::<u32>(), b_n.cast::<u32>());
+                        witgen_simd::prime_ab_quad_scratch(a_s.cast::<u32>(), b_s.cast::<u32>());
+                    }
+                }
+                // SAFETY: R2 runs strictly after the commit/AB join barrier;
+                // only shared reads occur.
+                let sq = unsafe { cache.get_unchecked(q0 + 4) };
+                for lane in 0..4usize {
+                    let nq = unsafe { cache.get_unchecked(q0 + lane) };
+                    unsafe {
+                        witgen_simd::build_quad_ab_4n1s_primed_compact_seeded(
+                            nq,
+                            sq,
+                            lane,
+                            a_n.cast::<u32>(),
+                            b_n.cast::<u32>(),
+                            a_s.cast::<u32>(),
+                            b_s.cast::<u32>(),
+                        );
+                    }
+                    fold_one(lane, a_n.cast_const(), b_n.cast_const());
+                }
+                fold_one(4, a_s.cast_const(), b_s.cast_const());
+                return;
+            }
+        }
+        unsafe { self.fill_5quads_to_r2_cold(q0, a_n, b_n, a_s, b_s, primed, fold_one) };
+    }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn fill_5quads_to_r2_cold(
+        &self,
+        q0: usize,
+        a_n: *mut u8,
+        b_n: *mut u8,
+        a_s: *mut u8,
+        b_s: *mut u8,
+        primed: bool,
+        fold_one: &mut dyn FnMut(usize, *const u8, *const u8),
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        if !primed && !a_s.is_null() && !b_s.is_null() {
+            unsafe { witgen_simd::prime_ab_quad_scratch(a_s.cast::<u32>(), b_s.cast::<u32>()) };
+        }
+        let mut pr = primed;
+        for k in 0..5usize {
+            self.fill_quad_to_r2(q0 + k, a_n, b_n, pr, false);
+            pr = true;
+            fold_one(k, a_n.cast_const(), b_n.cast_const());
+        }
+    }
+
+    /// Round-1 10-quad hybrid 4N+1S scratch-only builder for unpublished quads
+    /// (`q0 >= published`, `q0` even): populates `seed_cache` for `q0..q0 + 10`
+    /// and emits all 5 `(even, odd)` pairs `(0,1), (2,3), (8,9), (4,5), (6,7)`
+    /// across three 16 KiB scratch slots `[S0, S1, S2]` so each even quad stays
+    /// intact until its paired odd quad finishes (`AbStripeEmitter::emit_direct`).
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn fill_10quads_to_r1(
+        &self,
+        q0: usize,
+        a_slots: [*mut u8; 3],
+        b_slots: [*mut u8; 3],
+        primed_mask: u8,
+        r2_published_quads: usize,
+        fold_one: &mut dyn FnMut(usize, *const u8, *const u8),
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        if self.seed_cache_r2_fast
+            && self.ab_lin_fold
+            && q0.is_multiple_of(2)
+            && q0 >= r2_published_quads
+            && q0 + 10 <= self.n_quads
+        {
+            if let Some(cache) = self.seed_cache.as_ref().filter(|c| c.contains(q0) && c.contains(q0 + 9)) {
+                if let Some(init) = self.spec_init {
+                    if primed_mask != 0b111 {
+                        for s in 0..3usize {
+                            if (primed_mask & (1u8 << s)) == 0 {
+                                unsafe {
+                                    witgen_simd::prime_ab_quad_scratch(
+                                        a_slots[s].cast::<u32>(),
+                                        b_slots[s].cast::<u32>(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    // Batch A: NEON = 0, 1, 2, 3 into (S1, S2); Scalar = 8 into S0.
+                    // Contiguous `[A0, A1, A2 | B0, B1, B2]` layout means both `(S0, S1)`
+                    // and `(S1, S2)` satisfy `odd == even + unit_bytes` for `emit_direct`.
+                    let sq8 = unsafe { cache.write_quad(q0 + 8, init) };
+                    for lane in 0..4usize {
+                        let s = 1 + (lane & 1);
+                        let nq = unsafe { cache.write_quad(q0 + lane, init) };
+                        unsafe {
+                            witgen_simd::build_quad_ab_4n1s_primed_compact_seeded(
+                                nq,
+                                sq8,
+                                lane,
+                                a_slots[s].cast::<u32>(),
+                                b_slots[s].cast::<u32>(),
+                                a_slots[0].cast::<u32>(),
+                                b_slots[0].cast::<u32>(),
+                            );
+                        }
+                        fold_one(lane, a_slots[s].cast_const(), b_slots[s].cast_const());
+                    }
+                    fold_one(8, a_slots[0].cast_const(), b_slots[0].cast_const());
+                    // Batch B: NEON = 9 (S1 -> direct (S0,S1) on 8,9), 4 (S0),
+                    // 5 (S1 -> direct (S0,S1) on 4,5), 6 (S1); Scalar = 7 into S2
+                    // (-> direct (S1,S2) on 6,7).
+                    let sq7 = unsafe { cache.write_quad(q0 + 7, init) };
+                    for &(lane, k_n, slot_n) in &[(0usize, 9usize, 1usize), (1, 4, 0), (2, 5, 1), (3, 6, 1)] {
+                        let nq = unsafe { cache.write_quad(q0 + k_n, init) };
+                        unsafe {
+                            witgen_simd::build_quad_ab_4n1s_primed_compact_seeded(
+                                nq,
+                                sq7,
+                                lane,
+                                a_slots[slot_n].cast::<u32>(),
+                                b_slots[slot_n].cast::<u32>(),
+                                a_slots[2].cast::<u32>(),
+                                b_slots[2].cast::<u32>(),
+                            );
+                        }
+                        fold_one(k_n, a_slots[slot_n].cast_const(), b_slots[slot_n].cast_const());
+                    }
+                    fold_one(7, a_slots[2].cast_const(), b_slots[2].cast_const());
+                    return;
+                }
+            }
+        }
+        unsafe {
+            self.fill_10quads_to_r1_cold(q0, a_slots, b_slots, primed_mask, r2_published_quads, fold_one);
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn fill_10quads_to_r1_cold(
+        &self,
+        q0: usize,
+        a_slots: [*mut u8; 3],
+        b_slots: [*mut u8; 3],
+        primed_mask: u8,
+        r2_published_quads: usize,
+        fold_one: &mut dyn FnMut(usize, *const u8, *const u8),
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        if (primed_mask & 4) == 0 {
+            unsafe {
+                witgen_simd::prime_ab_quad_scratch(
+                    a_slots[2].cast::<u32>(),
+                    b_slots[2].cast::<u32>(),
+                );
+            }
+        }
+        let mut pr = [(primed_mask & 1) != 0, (primed_mask & 2) != 0];
+        for k in 0..10usize {
+            let u = q0 + k;
+            let s = u & 1;
+            self.fill_quad_to_r1(u, a_slots[s], b_slots[s], pr[s], u < r2_published_quads);
+            pr[s] = true;
+            fold_one(k, a_slots[s].cast_const(), b_slots[s].cast_const());
+        }
+    }
+
     /// [`Self::fill_quad`]; with `publish == false` and a scratch pair the
     /// rows go to the scratch only and the buffers' rows of quad `q` are not
     /// written (round-two A/B rebuild,
@@ -695,6 +899,97 @@ impl DeferredAb<'_> {
     #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
     pub(crate) unsafe fn fill_z_quad_soa_il(&self, q: usize, zs: *mut u32) {
         unsafe { self.fill_z_quad_soa_inner::<true>(q, zs) };
+    }
+
+    /// Build five consecutive SOA-IL quads `q0..q0 + 5` using the hybrid
+    /// 4-NEON + 1-scalar kernel (saturating NEON and scalar integer pipes
+    /// simultaneously), invoking `fold_one(k, ptr)` for `k in 0..5` while each
+    /// 8 KiB scratch is L1D-hot. Bit-identical with 5x [`Self::fill_z_quad_soa_il`].
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+    #[inline(always)]
+    pub(crate) unsafe fn fill_z_5quads_soa_il(
+        &self,
+        q0: usize,
+        zs_n: *mut u32,
+        zs_s: *mut u32,
+        fold_one: &mut dyn FnMut(usize, *const u32),
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        if self.seed_cache_open_fast && q0 + 5 <= self.n_quads {
+            if let Some(cache) = self.seed_cache.as_ref().filter(|c| c.contains(q0) && c.contains(q0 + 4)) {
+                // SAFETY: Opening runs strictly after the commit/AB join
+                // barrier; only shared reads occur.
+                let sq = unsafe { cache.get_unchecked(q0 + 4) };
+                for lane in 0..4usize {
+                    let nq = unsafe { cache.get_unchecked(q0 + lane) };
+                    unsafe {
+                        witgen_simd::build_quad_z_rows_soa_il_4n1s_compact_seeded(
+                            nq, sq, lane, zs_n, zs_s,
+                        );
+                    }
+                    fold_one(lane, zs_n);
+                }
+                fold_one(4, zs_s);
+                return;
+            }
+        }
+        unsafe { self.fill_z_5quads_soa_il_cold(q0, zs_n, zs_s, fold_one) };
+    }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+    #[cold]
+    #[inline(never)]
+    unsafe fn fill_z_5quads_soa_il_cold(
+        &self,
+        q0: usize,
+        zs_n: *mut u32,
+        zs_s: *mut u32,
+        fold_one: &mut dyn FnMut(usize, *const u32),
+    ) {
+        assert!(q0 + 5 <= self.n_quads);
+        #[cfg(target_arch = "aarch64")]
+        if let Some(init) =
+            self.spec_init.filter(|_| self.gen_ilp && self.seed_in_place && self.fast_seeded)
+        {
+            let cache = self.seed_cache.as_ref();
+            let mut s_slot = std::mem::MaybeUninit::<crate::seed_pipe::CompactQuadSoa>::uninit();
+            let sq: &crate::seed_pipe::CompactQuadSoa = match cache.filter(|c| c.contains(q0 + 4)) {
+                Some(c) => unsafe { c.get_unchecked(q0 + 4) },
+                None => unsafe {
+                    &*crate::seed_pipe::gen_compact_quad_soa_ptr(
+                        init,
+                        4 * (q0 + 4),
+                        s_slot.as_mut_ptr(),
+                    )
+                },
+            };
+            let mut n_slot = std::mem::MaybeUninit::<crate::seed_pipe::CompactQuadSoa>::uninit();
+            for lane in 0..4usize {
+                let q = q0 + lane;
+                let nq: &crate::seed_pipe::CompactQuadSoa = match cache.filter(|c| c.contains(q)) {
+                    Some(c) => unsafe { c.get_unchecked(q) },
+                    None => unsafe {
+                        &*crate::seed_pipe::gen_compact_quad_soa_ptr(
+                            init,
+                            4 * q,
+                            n_slot.as_mut_ptr(),
+                        )
+                    },
+                };
+                unsafe {
+                    witgen_simd::build_quad_z_rows_soa_il_4n1s_compact_seeded(
+                        nq, sq, lane, zs_n, zs_s,
+                    );
+                }
+                fold_one(lane, zs_n);
+            }
+            fold_one(4, zs_s);
+            return;
+        }
+        for k in 0..5usize {
+            unsafe { self.fill_z_quad_soa_il(q0 + k, zs_n) };
+            fold_one(k, zs_n);
+        }
     }
 
     #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
@@ -4682,6 +4977,432 @@ pub(crate) mod witgen_simd {
         }
     }
 
+    /// Initialize a 16 KiB `(a, b)` quad scratch pair (`2048` `u32`s each) with
+    /// the per-block constant rows left untouched by primed A/B builders.
+    #[inline(never)]
+    pub(super) unsafe fn prime_ab_quad_scratch(a: *mut u32, b: *mut u32) {
+        const BLK: usize = K / 32;
+        unsafe {
+            core::ptr::write_bytes(a, 0, 4 * BLK);
+            core::ptr::write_bytes(b, 0, 4 * BLK);
+            for blk in 0..4usize {
+                let off = blk * BLK;
+                core::ptr::write_bytes(b.add(off), 0xff, 36);
+                core::ptr::write_bytes(b.add(off + 472), 0xff, 9);
+                *b.add(off + 481) = (1u32 << 17) - 1;
+            }
+        }
+    }
+
+    /// Hybrid 4-NEON + 1-scalar primed scratch-only A/B builder for seeded
+    /// compact inputs (`counter_hi=0, block_len=64, flags=11`): writes 4 NEON
+    /// compressions (`neon_in`) into `(da, db)` via `trn/zip + str q` and lane
+    /// `lane` (`0..4`) of `scalar_in` directly into block `lane` of `(sa_quad,
+    /// sb_quad)` via contiguous `stp w, w, [p], #8` on the otherwise idle
+    /// integer ALU pipes. Calling this for `lane = 0..4` reproduces 5 complete
+    /// primed `(a, b)` scratch pairs bit-identically with 5x
+    /// [`build_quad_split_neon_mem_primed_wide_compact_seeded::<true>`] with
+    /// zero `stnp` instructions and zero `q` spills.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, unused_assignments)]
+    pub(super) unsafe fn build_quad_ab_4n1s_primed_compact_seeded(
+        neon_in: &CompactQuadSoa,
+        scalar_in: &CompactQuadSoa,
+        lane: usize,
+        da: *mut u32,
+        db: *mut u32,
+        sa_quad: *mut u32,
+        sb_quad: *mut u32,
+    ) {
+        const BLK: usize = K / 32;
+        const {
+            assert!(core::mem::offset_of!(CompactQuadSoa, cv) == 0);
+            assert!(core::mem::offset_of!(CompactQuadSoa, message) == 128);
+            assert!(core::mem::offset_of!(CompactQuadSoa, counter_lo) == 384);
+        }
+        debug_assert!(lane < 4);
+        #[inline(always)]
+        unsafe fn ld_q<const OFF: usize>(p: *const u32) -> V4 {
+            let v: V4;
+            unsafe {
+                core::arch::asm!(
+                    "ldr {v:q}, [{p}, #{off}]",
+                    v = lateout(vreg) v, p = in(reg) p, off = const OFF,
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+            v
+        }
+        #[inline(always)]
+        unsafe fn ld_w<const OFF: usize>(p: *const u32) -> u32 {
+            let v: u32;
+            unsafe {
+                core::arch::asm!(
+                    "ldr {v:w}, [{p}, #{off}]",
+                    v = lateout(reg) v, p = in(reg) p, off = const OFF,
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+            v
+        }
+        #[inline(always)]
+        unsafe fn stp_w_imm<const OFF: usize>(p: *mut u32, a: u32, b: u32) {
+            unsafe {
+                core::arch::asm!(
+                    "stp {a:w}, {b:w}, [{p}, #{off}]",
+                    a = in(reg) a, b = in(reg) b, p = in(reg) p, off = const OFF,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+        #[inline(always)]
+        unsafe fn stp_w_post(p: &mut *mut u32, a: u32, b: u32) {
+            unsafe {
+                core::arch::asm!(
+                    "stp {a:w}, {b:w}, [{p}], #8",
+                    p = inout(reg) *p, a = in(reg) a, b = in(reg) b,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+        #[inline(always)]
+        unsafe fn bfi_w<const USED: i32>(mut dst: u32, src: u32) -> u32 {
+            unsafe {
+                core::arch::asm!(
+                    "bfi {dst:w}, {src:w}, #{lsb}, #{w}",
+                    dst = inout(reg) dst, src = in(reg) src,
+                    lsb = const USED, w = const (32 - USED),
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+            }
+            dst
+        }
+        #[inline(always)]
+        unsafe fn store_group_q4<const WORD: usize>(dst: *mut u32, w0: V4, w1: V4, w2: V4, w3: V4) {
+            unsafe {
+                let t0 = vtrn1q_u32(w0, w1);
+                let t1 = vtrn2q_u32(w0, w1);
+                let t2 = vtrn1q_u32(w2, w3);
+                let t3 = vtrn2q_u32(w2, w3);
+                let r0 = vzip1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2));
+                let r1 = vzip1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3));
+                let r2 = vzip2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2));
+                let r3 = vzip2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3));
+                core::arch::asm!(
+                    "str {r0:q}, [{p}, #{o0}]",
+                    "str {r1:q}, [{p}, #{o1}]",
+                    "str {r2:q}, [{p}, #{o2}]",
+                    "str {r3:q}, [{p}, #{o3}]",
+                    p = in(reg) dst,
+                    r0 = in(vreg) r0, r1 = in(vreg) r1, r2 = in(vreg) r2, r3 = in(vreg) r3,
+                    o0 = const ((WORD & !3) * 4),
+                    o1 = const ((WORD & !3) * 4 + 2048),
+                    o2 = const ((WORD & !3) * 4 + 4096),
+                    o3 = const ((WORD & !3) * 4 + 6144),
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+        #[inline(always)]
+        unsafe fn store_pair2_480(dst: *mut u32, w0: V4, w1: V4) {
+            unsafe {
+                let lo = vzip1q_u32(w0, w1);
+                let hi = vzip2q_u32(w0, w1);
+                core::arch::asm!(
+                    "str {lo:d}, [{p}, #1920]",
+                    "st1 {{{lo:v}.d}}[1], [{p1}]",
+                    "str {hi:d}, [{p}, #6016]",
+                    "st1 {{{hi:v}.d}}[1], [{p3}]",
+                    p = in(reg) dst,
+                    p1 = in(reg) dst.add(BLK + 480),
+                    p3 = in(reg) dst.add(3 * BLK + 480),
+                    lo = in(vreg) lo, hi = in(vreg) hi,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+        #[inline(always)]
+        unsafe fn xor_rotr_sri<const N: i32, const M: i32>(x: V4, y: V4, rot8: uint8x16_t) -> V4 {
+            unsafe {
+                let v = veorq_u32(x, y);
+                if N == 16 {
+                    vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(v)))
+                } else if N == 8 {
+                    vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(v), rot8))
+                } else {
+                    let out: V4;
+                    core::arch::asm!(
+                        "shl {o:v}.4s, {v:v}.4s, #{m}",
+                        "sri {o:v}.4s, {v:v}.4s, #{n}",
+                        v = in(vreg) v, o = out(vreg) out,
+                        m = const M, n = const N,
+                        options(pure, nomem, nostack, preserves_flags),
+                    );
+                    out
+                }
+            }
+        }
+        unsafe {
+            let neon_base = (neon_in as *const CompactQuadSoa).cast::<u32>();
+            let scalar_base = (scalar_in as *const CompactQuadSoa).cast::<u32>().add(lane);
+            let sa_base = sa_quad.add(BLK * lane);
+            let sb_base = sb_quad.add(BLK * lane);
+            let rot8 = vld1q_u8([1u8, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12].as_ptr());
+            let tlo = ld_q::<384>(neon_base);
+            let zero = vdupq_n_u32(0);
+            let blen = vdupq_n_u32(64);
+            let flags = vdupq_n_u32(11);
+            let one = vdupq_n_u32(1);
+            let maxv = vdupq_n_u32(u32::MAX);
+            let cv_v: [V4; 8] = core::array::from_fn(|w| vld1q_u32(neon_base.add(4 * w)));
+            let m: [V4; 16] = core::array::from_fn(|w| vld1q_u32(neon_base.add(32 + 4 * w)));
+            let mut state: [V4; 16] = [
+                cv_v[0], cv_v[1], cv_v[2], cv_v[3], cv_v[4], cv_v[5], cv_v[6], cv_v[7],
+                vdupq_n_u32(BLAKE3_IV[0]), vdupq_n_u32(BLAKE3_IV[1]),
+                vdupq_n_u32(BLAKE3_IV[2]), vdupq_n_u32(BLAKE3_IV[3]),
+                tlo, zero, blen, flags,
+            ];
+            let scv: [u32; 8] = core::array::from_fn(|w| *scalar_base.add(4 * w));
+            let sm: [u32; 16] = core::array::from_fn(|w| *scalar_base.add(32 + 4 * w));
+            let stlo = ld_w::<384>(scalar_base);
+            let mut ss: [u32; 16] = [
+                scv[0], scv[1], scv[2], scv[3], scv[4], scv[5], scv[6], scv[7],
+                BLAKE3_IV[0], BLAKE3_IV[1], BLAKE3_IV[2], BLAKE3_IV[3],
+                stlo, 0, 64, 11,
+            ];
+
+            store_group_q4::<0>(da, cv_v[0], cv_v[1], cv_v[2], cv_v[3]);
+            store_group_q4::<4>(da, cv_v[4], cv_v[5], cv_v[6], cv_v[7]);
+            stp_w_imm::<0>(sa_base, scv[0], scv[1]);
+            stp_w_imm::<8>(sa_base, scv[2], scv[3]);
+            stp_w_imm::<16>(sa_base, scv[4], scv[5]);
+            stp_w_imm::<24>(sa_base, scv[6], scv[7]);
+
+            let chain: [V4; 20] = [
+                m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9],
+                m[10], m[11], m[12], m[13], m[14], m[15], tlo, zero, blen, flags,
+            ];
+            let schain: [u32; 20] = [
+                sm[0], sm[1], sm[2], sm[3], sm[4], sm[5], sm[6], sm[7], sm[8], sm[9],
+                sm[10], sm[11], sm[12], sm[13], sm[14], sm[15], stlo, 0, 64, 11,
+            ];
+            macro_rules! cw {
+                (0) => { vorrq_u32(one, vshlq_n_u32::<1>(chain[0])) };
+                ($k:literal) => { vorrq_u32(vshrq_n_u32::<31>(chain[$k - 1]), vshlq_n_u32::<1>(chain[$k])) };
+            }
+            macro_rules! scw {
+                (0) => { 1u32 | (schain[0] << 1) };
+                ($k:literal) => { (schain[$k - 1] >> 31) | (schain[$k] << 1) };
+            }
+            store_group_q4::<16>(da, cw!(0), cw!(1), cw!(2), cw!(3));
+            store_group_q4::<20>(da, cw!(4), cw!(5), cw!(6), cw!(7));
+            store_group_q4::<24>(da, cw!(8), cw!(9), cw!(10), cw!(11));
+            store_group_q4::<28>(da, cw!(12), cw!(13), cw!(14), cw!(15));
+            store_group_q4::<32>(da, cw!(16), cw!(17), cw!(18), cw!(19));
+            stp_w_imm::<64>(sa_base, scw!(0), scw!(1));
+            stp_w_imm::<72>(sa_base, scw!(2), scw!(3));
+            stp_w_imm::<80>(sa_base, scw!(4), scw!(5));
+            stp_w_imm::<88>(sa_base, scw!(6), scw!(7));
+            stp_w_imm::<96>(sa_base, scw!(8), scw!(9));
+            stp_w_imm::<104>(sa_base, scw!(10), scw!(11));
+            stp_w_imm::<112>(sa_base, scw!(12), scw!(13));
+            stp_w_imm::<120>(sa_base, scw!(14), scw!(15));
+            stp_w_imm::<128>(sa_base, scw!(16), scw!(17));
+            stp_w_imm::<136>(sa_base, scw!(18), scw!(19));
+
+            let mut pa = zero;
+            let mut pb = one;
+            let mut qa = [zero; 3];
+            let mut qb = [zero; 3];
+            let mut even_480 = zero;
+            let mut spa: u32 = 0;
+            let mut spb: u32 = 1;
+            let mut sea: u32 = 0;
+            let mut seb: u32 = 0;
+            let mut sp_a = sa_base.add(36);
+            let mut sp_b = sb_base.add(36);
+
+            macro_rules! emit_n {
+                ($word:expr, $va:expr, $vb:expr) => {{
+                    const W: usize = $word;
+                    if W < 480 {
+                        if W % 4 < 3 {
+                            qa[W % 4] = $va;
+                            if W < 472 { qb[W % 4] = $vb; }
+                        } else {
+                            store_group_q4::<W>(da, qa[0], qa[1], qa[2], $va);
+                            if W < 472 { store_group_q4::<W>(db, qb[0], qb[1], qb[2], $vb); }
+                        }
+                    } else if W == 480 {
+                        even_480 = $va;
+                    } else {
+                        store_pair2_480(da, even_480, $va);
+                    }
+                }};
+            }
+            macro_rules! emit_s {
+                ($word:expr, $va:expr, $vb:expr) => {{
+                    const W: usize = $word;
+                    if W % 2 == 0 {
+                        sea = $va;
+                        if W < 472 { seb = $vb; }
+                    } else {
+                        stp_w_post(&mut sp_a, sea, $va);
+                        if W < 472 { stp_w_post(&mut sp_b, seb, $vb); }
+                    }
+                }};
+            }
+            macro_rules! push_n {
+                ($pos:expr, $va:expr, $vb:expr) => {{
+                    const USED: i32 = ($pos % 32) as i32;
+                    const BACK: i32 = if USED == 0 { 1 } else { 32 - USED };
+                    const WORD: usize = $pos / 32;
+                    let va = $va; let vb = $vb;
+                    if USED == 0 { pa = va; pb = vb; }
+                    else {
+                        let oa = vsliq_n_u32::<USED>(pa, va);
+                        let ob = vsliq_n_u32::<USED>(pb, vb);
+                        emit_n!(WORD, oa, ob);
+                        if USED == 1 { pa = zero; pb = zero; }
+                        else { pa = vshrq_n_u32::<BACK>(va); pb = vshrq_n_u32::<BACK>(vb); }
+                    }
+                }};
+            }
+            macro_rules! push_s {
+                ($pos:expr, $va:expr, $vb:expr) => {{
+                    const USED: i32 = ($pos % 32) as i32;
+                    const BACK: u32 = if USED == 0 { 1 } else { (32 - USED) as u32 };
+                    const WORD: usize = $pos / 32;
+                    let va: u32 = $va; let vb: u32 = $vb;
+                    if USED == 0 { spa = va; spb = vb; }
+                    else {
+                        let oa = bfi_w::<USED>(spa, va);
+                        let ob = bfi_w::<USED>(spb, vb);
+                        emit_s!(WORD, oa, ob);
+                        if USED == 1 { spa = 0; spb = 0; }
+                        else { spa = va >> BACK; spb = vb >> BACK; }
+                    }
+                }};
+            }
+            macro_rules! push_lin_n {
+                ($pos:expr, $va:expr, $prev_lin:literal) => {{
+                    const USED: i32 = ($pos % 32) as i32;
+                    const BACK: i32 = if USED == 0 { 1 } else { 32 - USED };
+                    const WORD: usize = $pos / 32;
+                    let va = $va;
+                    if USED == 0 {
+                        emit_n!(WORD, va, maxv);
+                        pa = zero; pb = zero;
+                    } else {
+                        let oa = vsliq_n_u32::<USED>(pa, va);
+                        let ob = if WORD >= 472 || $prev_lin { maxv } else { vsliq_n_u32::<USED>(pb, maxv) };
+                        emit_n!(WORD, oa, ob);
+                        pa = vshrq_n_u32::<BACK>(va);
+                        if WORD < 472 { pb = vdupq_n_u32(u32::MAX >> (BACK as u32)); }
+                    }
+                }};
+            }
+            macro_rules! push_lin_s {
+                ($pos:expr, $va:expr, $prev_lin:literal) => {{
+                    const USED: i32 = ($pos % 32) as i32;
+                    const BACK: u32 = if USED == 0 { 1 } else { (32 - USED) as u32 };
+                    const WORD: usize = $pos / 32;
+                    let va: u32 = $va;
+                    if USED == 0 {
+                        emit_s!(WORD, va, u32::MAX);
+                        spa = 0; spb = 0;
+                    } else {
+                        let oa = bfi_w::<USED>(spa, va);
+                        let ob = if WORD >= 472 || $prev_lin { u32::MAX } else { spb | (!0u32 << (USED as u32)) };
+                        emit_s!(WORD, oa, ob);
+                        spa = va >> BACK;
+                        if WORD < 472 { spb = u32::MAX >> BACK; }
+                    }
+                }};
+            }
+            macro_rules! add_n {
+                ($pos:expr, $x:expr, $y:expr) => {{
+                    let x = $x; let y = $y;
+                    let sum = vaddq_u32(x, y);
+                    push_n!($pos, veorq_u32(sum, y), veorq_u32(sum, x));
+                    sum
+                }};
+            }
+            macro_rules! add_s {
+                ($pos:expr, $x:expr, $y:expr) => {{
+                    let x = $x; let y = $y;
+                    let sum = x.wrapping_add(y);
+                    push_s!($pos, sum ^ y, sum ^ x);
+                    sum
+                }};
+            }
+            macro_rules! g_ns {
+                ($g:expr, $la:literal, $lb:literal, $lc:literal, $ld:literal, $mx:literal, $my:literal) => {{
+                    let t0 = add_n!(GS_BASE + G_STRIDE * $g + REC_C0, state[$la], state[$lb]);
+                    let st0 = add_s!(GS_BASE + G_STRIDE * $g + REC_C0, ss[$la], ss[$lb]);
+                    let a1 = add_n!(GS_BASE + G_STRIDE * $g + REC_C1, t0, ld_q::<{ 128 + 16 * $mx }>(neon_base));
+                    let sa1 = add_s!(GS_BASE + G_STRIDE * $g + REC_C1, st0, ld_w::<{ 128 + 16 * $mx }>(scalar_base));
+                    let d1 = xor_rotr_sri::<16, 16>(state[$ld], a1, rot8);
+                    let sd1 = (ss[$ld] ^ sa1).rotate_right(16);
+                    let c1s = add_n!(GS_BASE + G_STRIDE * $g + REC_C2, state[$lc], d1);
+                    let sc1 = add_s!(GS_BASE + G_STRIDE * $g + REC_C2, ss[$lc], sd1);
+                    let b1 = xor_rotr_sri::<12, 20>(state[$lb], c1s, rot8);
+                    let sb1 = (ss[$lb] ^ sc1).rotate_right(12);
+                    let t1 = add_n!(GS_BASE + G_STRIDE * $g + REC_C3, a1, b1);
+                    let st1 = add_s!(GS_BASE + G_STRIDE * $g + REC_C3, sa1, sb1);
+                    let a2 = add_n!(GS_BASE + G_STRIDE * $g + REC_C4, t1, ld_q::<{ 128 + 16 * $my }>(neon_base));
+                    let sa2 = add_s!(GS_BASE + G_STRIDE * $g + REC_C4, st1, ld_w::<{ 128 + 16 * $my }>(scalar_base));
+                    let d2 = xor_rotr_sri::<8, 24>(d1, a2, rot8);
+                    let sd2 = (sd1 ^ sa2).rotate_right(8);
+                    let c2s = add_n!(GS_BASE + G_STRIDE * $g + REC_C5, c1s, d2);
+                    let sc2 = add_s!(GS_BASE + G_STRIDE * $g + REC_C5, sc1, sd2);
+                    let bn = xor_rotr_sri::<7, 25>(b1, c2s, rot8);
+                    let sbn = (sb1 ^ sc2).rotate_right(7);
+                    push_lin_n!(GS_BASE + G_STRIDE * $g + REC_LIN0, bn, false);
+                    push_lin_s!(GS_BASE + G_STRIDE * $g + REC_LIN0, sbn, false);
+                    push_lin_n!(GS_BASE + G_STRIDE * $g + REC_LIN1, d2, true);
+                    push_lin_s!(GS_BASE + G_STRIDE * $g + REC_LIN1, sd2, true);
+                    state[$la] = a2; state[$lb] = bn; state[$lc] = c2s; state[$ld] = d2;
+                    ss[$la] = sa2; ss[$lb] = sbn; ss[$lc] = sc2; ss[$ld] = sd2;
+                }};
+            }
+            macro_rules! r_ns {
+                ($gb:literal, $m0:literal, $m1:literal, $m2:literal, $m3:literal, $m4:literal, $m5:literal, $m6:literal, $m7:literal,
+                 $m8:literal, $m9:literal, $m10:literal, $m11:literal, $m12:literal, $m13:literal, $m14:literal, $m15:literal) => {{
+                    g_ns!($gb, 0, 4, 8, 12, $m0, $m1); g_ns!($gb + 1, 1, 5, 9, 13, $m2, $m3);
+                    g_ns!($gb + 2, 2, 6, 10, 14, $m4, $m5); g_ns!($gb + 3, 3, 7, 11, 15, $m6, $m7);
+                    g_ns!($gb + 4, 0, 5, 10, 15, $m8, $m9); g_ns!($gb + 5, 1, 6, 11, 12, $m10, $m11);
+                    g_ns!($gb + 6, 2, 7, 8, 13, $m12, $m13); g_ns!($gb + 7, 3, 4, 9, 14, $m14, $m15);
+                }};
+            }
+            r_ns!(0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+            r_ns!(8, 2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8);
+            r_ns!(16, 3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1);
+            r_ns!(24, 10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6);
+            r_ns!(32, 12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4);
+            r_ns!(40, 9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7);
+            r_ns!(48, 11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13);
+
+            macro_rules! oh_ns {
+                ($w:literal) => {{
+                    push_lin_n!(OUT_HI_BASE + 32 * $w, veorq_u32(state[$w + 8], ld_q::<{ 16 * $w }>(neon_base)), true);
+                    push_lin_s!(OUT_HI_BASE + 32 * $w, ss[$w + 8] ^ ld_w::<{ 16 * $w }>(scalar_base), true);
+                }};
+            }
+            oh_ns!(0); oh_ns!(1); oh_ns!(2); oh_ns!(3);
+            oh_ns!(4); oh_ns!(5); oh_ns!(6); oh_ns!(7);
+            emit_n!(481, pa, pb);
+            emit_s!(481, spa, spb);
+            store_group_q4::<8>(da, veorq_u32(state[0], state[8]), veorq_u32(state[1], state[9]), veorq_u32(state[2], state[10]), veorq_u32(state[3], state[11]));
+            store_group_q4::<12>(da, veorq_u32(state[4], state[12]), veorq_u32(state[5], state[13]), veorq_u32(state[6], state[14]), veorq_u32(state[7], state[15]));
+            let s_out = sp_a.sub(482);
+            stp_w_imm::<32>(s_out, ss[0] ^ ss[8], ss[1] ^ ss[9]);
+            stp_w_imm::<40>(s_out, ss[2] ^ ss[10], ss[3] ^ ss[11]);
+            stp_w_imm::<48>(s_out, ss[4] ^ ss[12], ss[5] ^ ss[13]);
+            stp_w_imm::<56>(s_out, ss[6] ^ ss[14], ss[7] ^ ss[15]);
+        }
+    }
+
     #[inline(never)]
     unsafe fn build_quad_split_neon_mem_primed_wide(
         inputs: QuadInput<'_>,
@@ -4954,6 +5675,327 @@ pub(crate) mod witgen_simd {
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
             )
+        }
+    }
+
+    /// Hybrid 4-NEON + 1-scalar SOA-IL witness-z builder for seeded compact
+    /// inputs (`counter_hi=0, block_len=64, flags=11`): builds 4 NEON
+    /// compressions (`neon_in`) into `z_n[0..1936]` and lane `lane` (`0..4`) of
+    /// `scalar_in` directly into its interleaved `z_s` slots via scalar `stp`
+    /// on the otherwise idle integer ALU pipes. Calling this for `lane = 0..4`
+    /// yields 5 complete SOA-IL quads bit-identical with 5x
+    /// [`build_quad_z_rows_soa_il_compact_seeded`].
+    #[inline(never)]
+    pub(super) unsafe fn build_quad_z_rows_soa_il_4n1s_compact_seeded(
+        neon_in: &CompactQuadSoa,
+        scalar_in: &CompactQuadSoa,
+        lane: usize,
+        z_n: *mut u32,
+        z_s: *mut u32,
+    ) {
+        const {
+            assert!(core::mem::offset_of!(CompactQuadSoa, cv) == 0);
+            assert!(core::mem::offset_of!(CompactQuadSoa, message) == 128);
+            assert!(core::mem::offset_of!(CompactQuadSoa, counter_lo) == 384);
+        }
+        debug_assert!(lane < 4);
+        #[inline(always)]
+        unsafe fn ld_q<const OFF: usize>(p: *const u32) -> V4 {
+            let v: V4;
+            unsafe {
+                core::arch::asm!(
+                    "ldr {v:q}, [{p}, #{off}]",
+                    v = lateout(vreg) v, p = in(reg) p, off = const OFF,
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+            v
+        }
+        #[inline(always)]
+        unsafe fn ld_w<const OFF: usize>(p: *const u32) -> u32 {
+            let v: u32;
+            unsafe {
+                core::arch::asm!(
+                    "ldr {v:w}, [{p}, #{off}]",
+                    v = lateout(reg) v, p = in(reg) p, off = const OFF,
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+            v
+        }
+        #[inline(always)]
+        unsafe fn zip_stp_post(p: &mut *mut u32, a: V4, b: V4) {
+            unsafe {
+                let lo = vzip1q_u32(a, b);
+                let hi = vzip2q_u32(a, b);
+                core::arch::asm!(
+                    "stp {lo:q}, {hi:q}, [{p}], #32",
+                    p = inout(reg) *p, lo = in(vreg) lo, hi = in(vreg) hi,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+        #[inline(always)]
+        unsafe fn stp_w_post(p: &mut *mut u32, a: u32, b: u32) {
+            unsafe {
+                core::arch::asm!(
+                    "stp {a:w}, {b:w}, [{p}], #32",
+                    p = inout(reg) *p, a = in(reg) a, b = in(reg) b,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+        #[inline(always)]
+        unsafe fn bfi_w<const USED: i32>(mut dst: u32, src: u32) -> u32 {
+            unsafe {
+                core::arch::asm!(
+                    "bfi {dst:w}, {src:w}, #{lsb}, #{w}",
+                    dst = inout(reg) dst, src = in(reg) src,
+                    lsb = const USED, w = const (32 - USED),
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+            }
+            dst
+        }
+        #[inline(always)]
+        unsafe fn xor_rotr_sri<const N: i32, const M: i32>(
+            x: V4,
+            y: V4,
+            rot8: uint8x16_t,
+        ) -> V4 {
+            unsafe {
+                let v = veorq_u32(x, y);
+                if N == 16 {
+                    vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(v)))
+                } else if N == 8 {
+                    vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(v), rot8))
+                } else {
+                    let out: V4;
+                    core::arch::asm!(
+                        "shl {o:v}.4s, {v:v}.4s, #{m}",
+                        "sri {o:v}.4s, {v:v}.4s, #{n}",
+                        v = in(vreg) v, o = out(vreg) out,
+                        m = const M, n = const N,
+                        options(pure, nomem, nostack, preserves_flags),
+                    );
+                    out
+                }
+            }
+        }
+        unsafe {
+            let neon_base = (neon_in as *const CompactQuadSoa).cast::<u32>();
+            let scalar_base = (scalar_in as *const CompactQuadSoa).cast::<u32>().add(lane);
+            let rot8 = vld1q_u8([1u8, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12].as_ptr());
+            let tlo = ld_q::<384>(neon_base);
+            let zero = vdupq_n_u32(0);
+            let blen = vdupq_n_u32(64);
+            let flags = vdupq_n_u32(11);
+            let one = vdupq_n_u32(1);
+            let cv_v: [V4; 8] = core::array::from_fn(|w| vld1q_u32(neon_base.add(4 * w)));
+            let m: [V4; 16] = core::array::from_fn(|w| vld1q_u32(neon_base.add(32 + 4 * w)));
+            let mut state: [V4; 16] = [
+                cv_v[0], cv_v[1], cv_v[2], cv_v[3], cv_v[4], cv_v[5], cv_v[6], cv_v[7],
+                vdupq_n_u32(BLAKE3_IV[0]), vdupq_n_u32(BLAKE3_IV[1]),
+                vdupq_n_u32(BLAKE3_IV[2]), vdupq_n_u32(BLAKE3_IV[3]),
+                tlo, zero, blen, flags,
+            ];
+            let scv: [u32; 8] = core::array::from_fn(|w| *scalar_base.add(4 * w));
+            let sm: [u32; 16] = core::array::from_fn(|w| *scalar_base.add(32 + 4 * w));
+            let stlo = ld_w::<384>(scalar_base);
+            let mut ss: [u32; 16] = [
+                scv[0], scv[1], scv[2], scv[3], scv[4], scv[5], scv[6], scv[7],
+                BLAKE3_IV[0], BLAKE3_IV[1], BLAKE3_IV[2], BLAKE3_IV[3],
+                stlo, 0, 64, 11,
+            ];
+
+            let mut p_w: *mut u32 = z_n.add(64);
+            let mut sp_w: *mut u32 = z_s.add(64 + 2 * lane);
+            {
+                let mut p_cv0: *mut u32 = z_n;
+                let mut sp_cv0: *mut u32 = z_s.add(2 * lane);
+                zip_stp_post(&mut p_cv0, cv_v[0], cv_v[1]);
+                zip_stp_post(&mut p_cv0, cv_v[2], cv_v[3]);
+                zip_stp_post(&mut p_cv0, cv_v[4], cv_v[5]);
+                zip_stp_post(&mut p_cv0, cv_v[6], cv_v[7]);
+                stp_w_post(&mut sp_cv0, scv[0], scv[1]);
+                stp_w_post(&mut sp_cv0, scv[2], scv[3]);
+                stp_w_post(&mut sp_cv0, scv[4], scv[5]);
+                stp_w_post(&mut sp_cv0, scv[6], scv[7]);
+            }
+
+            let chain: [V4; 20] = [
+                m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9],
+                m[10], m[11], m[12], m[13], m[14], m[15], tlo, zero, blen, flags,
+            ];
+            let schain: [u32; 20] = [
+                sm[0], sm[1], sm[2], sm[3], sm[4], sm[5], sm[6], sm[7], sm[8], sm[9],
+                sm[10], sm[11], sm[12], sm[13], sm[14], sm[15], stlo, 0, 64, 11,
+            ];
+            macro_rules! cw {
+                (0) => { vorrq_u32(one, vshlq_n_u32::<1>(chain[0])) };
+                ($k:literal) => { vorrq_u32(vshrq_n_u32::<31>(chain[$k - 1]), vshlq_n_u32::<1>(chain[$k])) };
+            }
+            macro_rules! scw {
+                (0) => { 1u32 | (schain[0] << 1) };
+                ($k:literal) => { (schain[$k - 1] >> 31) | (schain[$k] << 1) };
+            }
+            zip_stp_post(&mut p_w, cw!(0), cw!(1));
+            zip_stp_post(&mut p_w, cw!(2), cw!(3));
+            zip_stp_post(&mut p_w, cw!(4), cw!(5));
+            zip_stp_post(&mut p_w, cw!(6), cw!(7));
+            zip_stp_post(&mut p_w, cw!(8), cw!(9));
+            zip_stp_post(&mut p_w, cw!(10), cw!(11));
+            zip_stp_post(&mut p_w, cw!(12), cw!(13));
+            zip_stp_post(&mut p_w, cw!(14), cw!(15));
+            zip_stp_post(&mut p_w, cw!(16), cw!(17));
+            zip_stp_post(&mut p_w, cw!(18), cw!(19));
+            stp_w_post(&mut sp_w, scw!(0), scw!(1));
+            stp_w_post(&mut sp_w, scw!(2), scw!(3));
+            stp_w_post(&mut sp_w, scw!(4), scw!(5));
+            stp_w_post(&mut sp_w, scw!(6), scw!(7));
+            stp_w_post(&mut sp_w, scw!(8), scw!(9));
+            stp_w_post(&mut sp_w, scw!(10), scw!(11));
+            stp_w_post(&mut sp_w, scw!(12), scw!(13));
+            stp_w_post(&mut sp_w, scw!(14), scw!(15));
+            stp_w_post(&mut sp_w, scw!(16), scw!(17));
+            stp_w_post(&mut sp_w, scw!(18), scw!(19));
+
+            let mut pend = zero;
+            let mut even = zero;
+            let mut spend: u32 = 0;
+            let mut seven: u32 = 0;
+
+            macro_rules! push_n {
+                ($pos:expr, $width:literal, $v:expr) => {{
+                    const USED: i32 = ($pos % 32) as i32;
+                    const BACK: i32 = if USED == 0 { 1 } else { 32 - USED };
+                    const WORD: usize = $pos / 32;
+                    let val = $v;
+                    if USED == 0 {
+                        if $width == 32 {
+                            if WORD % 2 == 0 { even = val; } else { zip_stp_post(&mut p_w, even, val); }
+                            pend = zero;
+                        } else { pend = val; }
+                    } else {
+                        let out = vsliq_n_u32::<USED>(pend, val);
+                        if WORD % 2 == 0 { even = out; } else { zip_stp_post(&mut p_w, even, out); }
+                        if USED + $width == 32 { pend = zero; } else { pend = vshrq_n_u32::<BACK>(val); }
+                    }
+                }};
+            }
+            macro_rules! push_s {
+                ($pos:expr, $width:literal, $v:expr) => {{
+                    const USED: i32 = ($pos % 32) as i32;
+                    const BACK: u32 = if USED == 0 { 1 } else { (32 - USED) as u32 };
+                    const WORD: usize = $pos / 32;
+                    let val: u32 = $v;
+                    if USED == 0 {
+                        if $width == 32 {
+                            if WORD % 2 == 0 { seven = val; } else { stp_w_post(&mut sp_w, seven, val); }
+                            spend = 0;
+                        } else { spend = val; }
+                    } else {
+                        let out = bfi_w::<USED>(spend, val);
+                        if WORD % 2 == 0 { seven = out; } else { stp_w_post(&mut sp_w, seven, out); }
+                        if USED + $width == 32 { spend = 0; } else { spend = val >> BACK; }
+                    }
+                }};
+            }
+            macro_rules! add_n {
+                ($pos:expr, $x:expr, $y:expr) => {{
+                    let x = $x;
+                    let y = $y;
+                    let sum = vaddq_u32(x, y);
+                    push_n!($pos, 31, vandq_u32(veorq_u32(sum, y), veorq_u32(sum, x)));
+                    sum
+                }};
+            }
+            macro_rules! add_s {
+                ($pos:expr, $x:expr, $y:expr) => {{
+                    let x = $x;
+                    let y = $y;
+                    let sum = x.wrapping_add(y);
+                    push_s!($pos, 31, (sum ^ y) & (sum ^ x));
+                    sum
+                }};
+            }
+            macro_rules! g_ns {
+                ($g:expr, $la:literal, $lb:literal, $lc:literal, $ld:literal, $mx:literal, $my:literal) => {{
+                    let t0 = add_n!(GS_BASE + G_STRIDE * $g + REC_C0, state[$la], state[$lb]);
+                    let st0 = add_s!(GS_BASE + G_STRIDE * $g + REC_C0, ss[$la], ss[$lb]);
+                    let a1 = add_n!(GS_BASE + G_STRIDE * $g + REC_C1, t0, ld_q::<{ 128 + 16 * $mx }>(neon_base));
+                    let sa1 = add_s!(GS_BASE + G_STRIDE * $g + REC_C1, st0, ld_w::<{ 128 + 16 * $mx }>(scalar_base));
+                    let d1 = xor_rotr_sri::<16, 16>(state[$ld], a1, rot8);
+                    let sd1 = (ss[$ld] ^ sa1).rotate_right(16);
+                    let c1s = add_n!(GS_BASE + G_STRIDE * $g + REC_C2, state[$lc], d1);
+                    let sc1 = add_s!(GS_BASE + G_STRIDE * $g + REC_C2, ss[$lc], sd1);
+                    let b1 = xor_rotr_sri::<12, 20>(state[$lb], c1s, rot8);
+                    let sb1 = (ss[$lb] ^ sc1).rotate_right(12);
+                    let t1 = add_n!(GS_BASE + G_STRIDE * $g + REC_C3, a1, b1);
+                    let st1 = add_s!(GS_BASE + G_STRIDE * $g + REC_C3, sa1, sb1);
+                    let a2 = add_n!(GS_BASE + G_STRIDE * $g + REC_C4, t1, ld_q::<{ 128 + 16 * $my }>(neon_base));
+                    let sa2 = add_s!(GS_BASE + G_STRIDE * $g + REC_C4, st1, ld_w::<{ 128 + 16 * $my }>(scalar_base));
+                    let d2 = xor_rotr_sri::<8, 24>(d1, a2, rot8);
+                    let sd2 = (sd1 ^ sa2).rotate_right(8);
+                    let c2s = add_n!(GS_BASE + G_STRIDE * $g + REC_C5, c1s, d2);
+                    let sc2 = add_s!(GS_BASE + G_STRIDE * $g + REC_C5, sc1, sd2);
+                    let bn = xor_rotr_sri::<7, 25>(b1, c2s, rot8);
+                    let sbn = (sb1 ^ sc2).rotate_right(7);
+                    push_n!(GS_BASE + G_STRIDE * $g + REC_LIN0, 32, bn);
+                    push_s!(GS_BASE + G_STRIDE * $g + REC_LIN0, 32, sbn);
+                    push_n!(GS_BASE + G_STRIDE * $g + REC_LIN1, 32, d2);
+                    push_s!(GS_BASE + G_STRIDE * $g + REC_LIN1, 32, sd2);
+                    state[$la] = a2; state[$lb] = bn; state[$lc] = c2s; state[$ld] = d2;
+                    ss[$la] = sa2; ss[$lb] = sbn; ss[$lc] = sc2; ss[$ld] = sd2;
+                }};
+            }
+            macro_rules! round_ns {
+                ($gb:literal, $m0:literal, $m1:literal, $m2:literal, $m3:literal, $m4:literal, $m5:literal, $m6:literal, $m7:literal,
+                 $m8:literal, $m9:literal, $m10:literal, $m11:literal, $m12:literal, $m13:literal, $m14:literal, $m15:literal) => {{
+                    g_ns!($gb, 0, 4, 8, 12, $m0, $m1); g_ns!($gb + 1, 1, 5, 9, 13, $m2, $m3);
+                    g_ns!($gb + 2, 2, 6, 10, 14, $m4, $m5); g_ns!($gb + 3, 3, 7, 11, 15, $m6, $m7);
+                    g_ns!($gb + 4, 0, 5, 10, 15, $m8, $m9); g_ns!($gb + 5, 1, 6, 11, 12, $m10, $m11);
+                    g_ns!($gb + 6, 2, 7, 8, 13, $m12, $m13); g_ns!($gb + 7, 3, 4, 9, 14, $m14, $m15);
+                }};
+            }
+            round_ns!(0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+            round_ns!(8, 2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8);
+            round_ns!(16, 3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1);
+            round_ns!(24, 10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6);
+            round_ns!(32, 12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4);
+            round_ns!(40, 9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7);
+            round_ns!(48, 11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13);
+
+            macro_rules! oh_ns {
+                ($w:literal) => {{
+                    push_n!(OUT_HI_BASE + 32 * $w, 32, veorq_u32(state[$w + 8], ld_q::<{ 16 * $w }>(neon_base)));
+                    push_s!(OUT_HI_BASE + 32 * $w, 32, ss[$w + 8] ^ ld_w::<{ 16 * $w }>(scalar_base));
+                }};
+            }
+            oh_ns!(0); oh_ns!(1); oh_ns!(2); oh_ns!(3);
+            oh_ns!(4); oh_ns!(5); oh_ns!(6); oh_ns!(7);
+            zip_stp_post(&mut p_w, even, pend);
+            stp_w_post(&mut sp_w, seven, spend);
+            core::arch::asm!(
+                "stp {x:q}, {y:q}, [{p}]",
+                x = in(vreg) zero, y = in(vreg) zero, p = in(reg) p_w,
+                options(nostack, preserves_flags),
+            );
+            core::arch::asm!(
+                "stp wzr, wzr, [{p}]",
+                p = in(reg) sp_w,
+                options(nostack, preserves_flags),
+            );
+            let mut p_cv = p_w.sub(1896);
+            let mut sp_cv = sp_w.sub(1896);
+            zip_stp_post(&mut p_cv, veorq_u32(state[0], state[8]), veorq_u32(state[1], state[9]));
+            zip_stp_post(&mut p_cv, veorq_u32(state[2], state[10]), veorq_u32(state[3], state[11]));
+            zip_stp_post(&mut p_cv, veorq_u32(state[4], state[12]), veorq_u32(state[5], state[13]));
+            zip_stp_post(&mut p_cv, veorq_u32(state[6], state[14]), veorq_u32(state[7], state[15]));
+            stp_w_post(&mut sp_cv, ss[0] ^ ss[8], ss[1] ^ ss[9]);
+            stp_w_post(&mut sp_cv, ss[2] ^ ss[10], ss[3] ^ ss[11]);
+            stp_w_post(&mut sp_cv, ss[4] ^ ss[12], ss[5] ^ ss[13]);
+            stp_w_post(&mut sp_cv, ss[6] ^ ss[14], ss[7] ^ ss[15]);
         }
     }
 
@@ -7242,17 +8284,51 @@ impl Blake3Setup {
                         deferred.fill_quad_to_r1(unit, a_scratch, b_scratch, primed, unit < r2_published_quads);
                     }
                 };
+                let ab_produce_10 = |q0: usize,
+                                     a_slots: [*mut u8; 3],
+                                     b_slots: [*mut u8; 3],
+                                     primed_mask: u8,
+                                     fold_one: &mut dyn FnMut(usize, *const u8, *const u8)| {
+                    if let Some(deferred) = &deferred_ab {
+                        unsafe {
+                            deferred.fill_10quads_to_r1(
+                                q0,
+                                a_slots,
+                                b_slots,
+                                primed_mask,
+                                r2_published_quads,
+                                fold_one,
+                            );
+                        }
+                    }
+                };
                 let r2_produce = |unit: usize, a_scratch: *mut u8, b_scratch: *mut u8, primed: bool| {
                     if let Some(deferred) = &deferred_ab {
                         deferred.fill_quad_to_r2(unit, a_scratch, b_scratch, primed, unit < r2_published_quads);
                     }
                 };
+                let r2_produce_5 = |q0: usize,
+                                    a_n: *mut u8,
+                                    b_n: *mut u8,
+                                    a_s: *mut u8,
+                                    b_s: *mut u8,
+                                    primed: bool,
+                                    fold_one: &mut dyn FnMut(usize, *const u8, *const u8)| {
+                    if let Some(deferred) = &deferred_ab {
+                        unsafe {
+                            deferred.fill_5quads_to_r2(q0, a_n, b_n, a_s, b_s, primed, fold_one);
+                        }
+                    }
+                };
+                let ab_4n1s = flock_core::zerocheck::univariate_skip_optimized::ab_4n1s_enabled();
                 let ab_producer = match &deferred_ab {
                     Some(deferred) if gpu_first_pass.is_some() && z_packed_lincheck.is_none() => {
                         debug_assert_eq!(deferred.n_quads() * DeferredAb::UNIT_BYTES, ab_bytes);
                         Some(flock_core::zerocheck::univariate_skip_optimized::Round1AbProducer {
                             unit_bytes: DeferredAb::UNIT_BYTES,
                             produce: &ab_produce,
+                            produce_5units: None,
+                            produce_10units: ab_4n1s.then_some(&ab_produce_10),
                         })
                     }
                     Some(deferred) => {
@@ -7298,6 +8374,8 @@ impl Blake3Setup {
                                 flock_core::zerocheck::univariate_skip_optimized::Round1AbProducer {
                                     unit_bytes: DeferredAb::UNIT_BYTES,
                                     produce: &r2_produce,
+                                    produce_5units: ab_4n1s.then_some(&r2_produce_5),
+                                    produce_10units: None,
                                 },
                             )
                         })
@@ -7319,6 +8397,8 @@ impl Blake3Setup {
                                         flock_core::zerocheck::univariate_skip_optimized::Round1AbProducer {
                                             unit_bytes: DeferredAb::UNIT_BYTES,
                                             produce: &r2_rebuild_only_produce,
+                                            produce_5units: None,
+                                            produce_10units: None,
                                         },
                                     )
                                 }
@@ -7352,6 +8432,15 @@ impl Blake3Setup {
                         }
                     }
                 };
+                let open_z_produce_5quads_soa = |q0: usize,
+                                                 zs_n: *mut u32,
+                                                 zs_s: *mut u32,
+                                                 fold_one: &mut dyn FnMut(usize, *const u32)| {
+                    if let Some(handle) = z_handle {
+                        // SAFETY: materialize hands two disjoint 512-F128 scratches.
+                        unsafe { handle.fill_z_5quads_soa_il(q0, zs_n, zs_s, fold_one) };
+                    }
+                };
                 let _open_z_rebuild = match z_handle {
                     Some(handle) if flock_core::pcs::open_z_rebuild_enabled() && z_packed.len() == handle.n_quads() * 4 * (K / 128) => {
                         // SAFETY: the z buffer keeps its allocation (the
@@ -7361,13 +8450,24 @@ impl Blake3Setup {
                         // driver's z rows (`DeferredAb::fill_z_quad` / `fill_z_quad_soa`).
                         Some(unsafe {
                             if flock_core::pcs::open_z_soa_enabled() {
-                                flock_core::pcs::open_z_rebuild_scope_with_soa(
-                                    z_packed.as_ptr(),
-                                    z_packed.len(),
-                                    handle.n_quads(),
-                                    &open_z_produce,
-                                    &open_z_produce_soa,
-                                )
+                                if soa_il && flock_core::pcs::open_z_4n1s_enabled() {
+                                    flock_core::pcs::open_z_rebuild_scope_with_soa_5quads(
+                                        z_packed.as_ptr(),
+                                        z_packed.len(),
+                                        handle.n_quads(),
+                                        &open_z_produce,
+                                        &open_z_produce_soa,
+                                        &open_z_produce_5quads_soa,
+                                    )
+                                } else {
+                                    flock_core::pcs::open_z_rebuild_scope_with_soa(
+                                        z_packed.as_ptr(),
+                                        z_packed.len(),
+                                        handle.n_quads(),
+                                        &open_z_produce,
+                                        &open_z_produce_soa,
+                                    )
+                                }
                             } else {
                                 flock_core::pcs::open_z_rebuild_scope(
                                     z_packed.as_ptr(),
@@ -9985,6 +11085,75 @@ mod chain_e2e_tests {
                 opt_h.fill_quad_to_r2(q, osa, osb, q > PUBLISHED, false);
                 assert_eq!(opt_r2, ref_r2, "R2 scratch mismatch init={init:#x} q={q}");
             }
+            // Phase 2b (R2 4N+1S): 5-quad hybrid builder across cached windows (both cold-primed and warm primed).
+            {
+                let mut an = vec![0x1234_5678u32; U32S];
+                let mut bn = vec![0x8765_4321u32; U32S];
+                let mut as_ = vec![0x1111_2222u32; U32S];
+                let mut bs_ = vec![0x3333_4444u32; U32S];
+                for (idx, q0) in [PUBLISHED, PUBLISHED + 5].into_iter().enumerate() {
+                    let mut seen = Vec::new();
+                    unsafe {
+                        opt_h.fill_5quads_to_r2(
+                            q0,
+                            an.as_mut_ptr().cast::<u8>(),
+                            bn.as_mut_ptr().cast::<u8>(),
+                            as_.as_mut_ptr().cast::<u8>(),
+                            bs_.as_mut_ptr().cast::<u8>(),
+                            idx > 0,
+                            &mut |k, ap, bp| {
+                                seen.push(k);
+                                let mut ref_u = vec![0x5555_5555u32; 2 * U32S];
+                                let (rsa, rsb) = (ref_u.as_mut_ptr().cast::<u8>(), ref_u.as_mut_ptr().add(U32S).cast::<u8>());
+                                ref_h.fill_quad_to_r2(q0 + k, rsa, rsb, false, false);
+                                let got_a = core::slice::from_raw_parts(ap.cast::<u32>(), U32S);
+                                let got_b = core::slice::from_raw_parts(bp.cast::<u32>(), U32S);
+                                assert_eq!(got_a, &ref_u[..U32S], "R2 4n1s a mismatch init={init:#x} q0={q0} k={k}");
+                                assert_eq!(got_b, &ref_u[U32S..], "R2 4n1s b mismatch init={init:#x} q0={q0} k={k}");
+                            },
+                        );
+                    }
+                    assert_eq!(seen, vec![0, 1, 2, 3, 4], "R2 4n1s callback order init={init:#x} q0={q0}");
+                }
+            }
+            // Phase 1b (R1 4N+1S 10-quad schedule): verify even->odd pairing, contiguous
+            // `odd == even + unit_bytes` (`emit_direct` invariant!), & bit-exactness
+            // across cold (mask=0) and warm (mask=7) passes.
+            {
+                let mut slab = vec![0xdead_beefu32; 6 * U32S];
+                let base = slab.as_mut_ptr().cast::<u8>();
+                let ub = U32S * 4;
+                let a_ptrs = unsafe { [base, base.add(ub), base.add(2 * ub)] };
+                let b_ptrs = unsafe { [base.add(3 * ub), base.add(4 * ub), base.add(5 * ub)] };
+                for primed_mask in [0u8, 0b111u8] {
+                    let mut seen = Vec::new();
+                    let mut saved_even: Option<(usize, *const u8, *const u8, Vec<u32>, Vec<u32>)> = None;
+                    unsafe {
+                        opt_h.fill_10quads_to_r1(PUBLISHED, a_ptrs, b_ptrs, primed_mask, PUBLISHED, &mut |k, ap, bp| {
+                            seen.push(k);
+                            let mut ref_u = vec![0x6666_6666u32; 2 * U32S];
+                            let (rsa, rsb) = (ref_u.as_mut_ptr().cast::<u8>(), ref_u.as_mut_ptr().add(U32S).cast::<u8>());
+                            ref_h.fill_quad_to_r2(PUBLISHED + k, rsa, rsb, false, false);
+                            let got_a = core::slice::from_raw_parts(ap.cast::<u32>(), U32S);
+                            let got_b = core::slice::from_raw_parts(bp.cast::<u32>(), U32S);
+                            assert_eq!(got_a, &ref_u[..U32S], "R1 10q a mismatch init={init:#x} mask={primed_mask} k={k}");
+                            assert_eq!(got_b, &ref_u[U32S..], "R1 10q b mismatch init={init:#x} mask={primed_mask} k={k}");
+                            if k % 2 == 0 {
+                                saved_even = Some((k, ap, bp, got_a.to_vec(), got_b.to_vec()));
+                            } else {
+                                let (ek, eap, ebp, ea_snap, eb_snap) = saved_even.take().expect("even must precede odd");
+                                assert_eq!(ek + 1, k, "even->odd pair broken");
+                                // Verify emit_direct contiguity AND that even slot was untouched before odd!
+                                assert_eq!(ap, eap.add(ub), "R1 10q odd a not contiguous after even a at k={k}");
+                                assert_eq!(bp, ebp.add(ub), "R1 10q odd b not contiguous after even b at k={k}");
+                                assert_eq!(core::slice::from_raw_parts(eap.cast::<u32>(), U32S), &ea_snap[..], "even a clobbered before odd");
+                                assert_eq!(core::slice::from_raw_parts(ebp.cast::<u32>(), U32S), &eb_snap[..], "even b clobbered before odd");
+                            }
+                        });
+                    }
+                    assert_eq!(seen, vec![0, 1, 2, 3, 8, 9, 4, 5, 6, 7], "R1 10q callback order");
+                }
+            }
             // Phase 3 (Opening): z rows (plain, soa, soa_il) across both uncached (< PUBLISHED) and cached (>= PUBLISHED).
             for q in 0..N_QUADS {
                 let (mut rz, mut oz) = (vec![0x5555_5555u32; U32S], vec![0x5555_5555u32; U32S]);
@@ -10005,6 +11174,22 @@ mod chain_e2e_tests {
                     opt_h.fill_z_quad_soa_il(q, oz.as_mut_ptr());
                 }
                 assert_eq!(oz, rz, "open fill_z_quad_soa_il mismatch init={init:#x} q={q}");
+            }
+            // Phase 3b (Opening 4N+1S): 5-quad hybrid builder across uncached, boundary-straddling, and cached windows.
+            for q0 in [0usize, 4, 6, 11] {
+                let mut zn = vec![0x8888_8888u32; U32S];
+                let mut zs = vec![0x9999_9999u32; U32S];
+                let mut seen = Vec::new();
+                unsafe {
+                    opt_h.fill_z_5quads_soa_il(q0, zn.as_mut_ptr(), zs.as_mut_ptr(), &mut |k, ptr| {
+                        seen.push(k);
+                        let mut rz = vec![0xaaaa_aaaau32; U32S];
+                        ref_h.fill_z_quad_soa_il(q0 + k, rz.as_mut_ptr());
+                        let got = core::slice::from_raw_parts(ptr, 1936);
+                        assert_eq!(got, &rz[..1936], "open fill_z_5quads_soa_il mismatch init={init:#x} q0={q0} k={k}");
+                    });
+                }
+                assert_eq!(seen, vec![0, 1, 2, 3, 4], "open fill_z_5quads_soa_il callback order init={init:#x} q0={q0}");
             }
             // Null-scratch fallback (complete_globals) also reads from cache bit-identically.
             for q in PUBLISHED..N_QUADS {
