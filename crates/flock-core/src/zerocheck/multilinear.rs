@@ -540,8 +540,8 @@ fn zc_cascade_fold4_pair_direct_enabled() -> bool {
 /// formula, with the nodes being the F_8 elements `0..2^k_skip` embedded into
 /// F_{2^128} via `φ_8`. Subtraction is XOR in characteristic 2.
 ///
-/// The default prefix/suffix pass takes linear time. Both node sets are
-/// translates of the same additive subspace and share one denominator.
+/// The linear-time product scan uses four-node cosets for 64 weights. Both
+/// node sets are translates of the same subspace and share one denominator.
 /// `FLOCK_NO_LAGRANGE_FAST=1` restores the reference implementation.
 pub fn lagrange_weights_naive(k_skip: usize, z: F128) -> Vec<F128> {
     let ell = 1usize << k_skip;
@@ -586,7 +586,62 @@ fn lagrange_fast_enabled() -> bool {
 /// common coset offset cancels. The φ_8 embedding preserves the product.
 const LAGRANGE_DEN_INV_F8: [u8; 9] = [0x01, 0x01, 0x7b, 0x45, 0x3c, 0x42, 0x6c, 0x03, 0x01];
 
+/// (P(c), Q(c)) for the sixteen four-node cosets with c = phi(4j).
+/// P(x) = x² + x and Q(x) = P(x) (P(x) + P(phi(2))) are additive.
+/// Compute these public constants in the AES subfield at compile time.
+const QUARTIC_OFFSETS: [(F128, F128); 16] = {
+    use crate::field::gf2_8::{clmul8_software, gf8_reduce};
+    let mut offsets = [(F128::ZERO, F128::ZERO); 16];
+    let mut j = 0;
+    while j < offsets.len() {
+        let c = (4 * j) as u8;
+        let pair = gf8_reduce(clmul8_software(c, c)) ^ c;
+        // In the AES subfield P(2) = 4 XOR 2 = 6.
+        let quad = gf8_reduce(clmul8_software(pair, pair ^ 6));
+        offsets[j] = (PHI_8_TABLE[pair as usize], PHI_8_TABLE[quad as usize]);
+        j += 1;
+    }
+    offsets
+};
+
+fn lagrange_weights_quartic64(z: F128) -> Vec<F128> {
+    let pair = z.square() + z;
+    let pair_delta = PHI_8_TABLE[6];
+    let quad = pair * (pair + pair_delta);
+    let factors = QUARTIC_OFFSETS.map(|(_, offset)| quad + offset);
+
+    // outside[j] includes the common inverse denominator and all factors
+    // outside coset j. Products remain defined even when a factor is zero.
+    let mut outside = [PHI_8_TABLE[LAGRANGE_DEN_INV_F8[6] as usize]; 16];
+    for j in 1..16 {
+        outside[j] = outside[j - 1] * factors[j - 1];
+    }
+    let mut suffix = F128::ONE;
+    for j in (1..16).rev() {
+        suffix *= factors[j];
+        outside[j - 1] *= suffix;
+    }
+
+    let mut weights = Vec::with_capacity(64);
+    for (j, &scale) in outside.iter().enumerate() {
+        let t = z + PHI_8_TABLE[4 * j];
+        let p = pair + QUARTIC_OFFSETS[j].0;
+        // Exclude one node in a pair by multiplying by the other pair's
+        // product and the surviving linear factor. Adjacent nodes differ by 1.
+        let first = scale * (p + pair_delta);
+        let second = scale * p;
+        let odd = first * t;
+        let last = second * (t + PHI_8_TABLE[2]);
+        weights.extend_from_slice(&[odd + first, odd, last + second, last]);
+    }
+    weights
+}
+
 fn lagrange_weights_fast(k_skip: usize, z: F128, node_offset: usize) -> Vec<F128> {
+    if k_skip == 6 {
+        // A common translation maps both supported cosets to the same nodes.
+        return lagrange_weights_quartic64(z + PHI_8_TABLE[node_offset]);
+    }
     let ell = 1usize << k_skip;
     let nodes = &PHI_8_TABLE[node_offset..node_offset + ell];
     let mut weights = Vec::with_capacity(ell);
