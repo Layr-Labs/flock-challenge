@@ -280,16 +280,15 @@ impl SplitEqGhash {
 /// φ_8 commutes with that linearity, which is what makes the bit-by-bit
 /// decomposition equal to the direct F_8-valued NTT extension.
 ///
-/// With the standard `k = 6` table (the ranked round one's) the extension
-/// runs as a 64 × 64 F128 matrix product instead (`FLOCK_NO_ZC_NTT_EXT_MATRIX`
-/// kills, see [`ntt_ext_matrix_k6`]): the same field elements.
+/// The standard six-bit domain uses XOR convolution in the subset basis.
+/// Other domains use the bit-plane transform with the supplied table.
 pub fn ntt_extend_f128_vec_ghash(in_s: &[F128], inv_table: &InvNttTableByteSingleGf8) -> Vec<F128> {
     if in_s.len() == NTT_EXT_ELL
         && inv_table.ell == NTT_EXT_ELL
         && ntt_ext_matrix_enabled()
         && std::ptr::eq(inv_table, InvNttTableByteSingleGf8::cached_standard_k6())
     {
-        return ntt_extend_matrix(in_s, ntt_ext_matrix_k6());
+        return ntt_extend_subset_k6(in_s, ntt_ext_subset_kernel());
     }
     ntt_extend_f128_vec_ghash_bitplanes(in_s, inv_table)
 }
@@ -305,6 +304,59 @@ fn ntt_ext_matrix_enabled() -> bool {
     true
 }
 
+/// Change between group elements g_i (g_i² = 1) and e_i = 1 + g_i.
+/// Expanding a monomial adds its coefficient to each subset. This transform
+/// is its own inverse in characteristic two.
+fn superset_sums_k6(values: &mut [F128]) {
+    debug_assert_eq!(values.len(), NTT_EXT_ELL);
+    for bit in 0..6 {
+        let half = 1 << bit;
+        for block in values.chunks_exact_mut(2 * half) {
+            let (low, high) = block.split_at_mut(half);
+            for (lo, &hi) in low.iter_mut().zip(high.iter()) {
+                *lo += hi;
+            }
+        }
+    }
+}
+
+/// Translation by a source node s permutes the input nodes by XOR with s
+/// and permutes the target coset in exactly the same way. Extending the
+/// single impulse at zero therefore determines every column.
+fn ntt_ext_subset_kernel() -> &'static [F128; NTT_EXT_ELL] {
+    static KERNEL: std::sync::OnceLock<[F128; NTT_EXT_ELL]> = std::sync::OnceLock::new();
+    KERNEL.get_or_init(|| {
+        let mut impulse = [0u8; NTT_EXT_ELL / 8];
+        impulse[0] = 1;
+        let mut column = [F8::ZERO; NTT_EXT_ELL];
+        InvNttTableByteSingleGf8::cached_standard_k6().apply(&impulse, &mut column);
+        let mut kernel = column.map(phi8);
+        superset_sums_k6(&mut kernel);
+        // The constant polynomial extends to one at every target node.
+        debug_assert_eq!(kernel[0], F128::ONE);
+        kernel
+    })
+}
+
+fn ntt_extend_subset_k6(input: &[F128], kernel: &[F128; NTT_EXT_ELL]) -> Vec<F128> {
+    let mut values = input.to_vec();
+    superset_sums_k6(&mut values);
+    // e_i² = 0: only disjoint subsets contribute. The empty kernel
+    // subset contributes the original value. Every other source index is
+    // smaller than mask, so descending writes preserve all unread inputs.
+    for mask in (1..NTT_EXT_ELL).rev() {
+        let mut acc = crate::field::F256Unreduced::ZERO;
+        let mut subset = mask;
+        while subset != 0 {
+            acc ^= kernel[subset].mul_unreduced(values[mask ^ subset]);
+            subset = (subset - 1) & mask;
+        }
+        values[mask] += acc.reduce();
+    }
+    superset_sums_k6(&mut values);
+    values
+}
+
 /// The standard `k = 6` extension as its matrix `Φ` (row-major, `Φ[λ][s]` at
 /// `64 λ + s`), built once per process (at the warm-up prove's first round
 /// one; nothing in it depends on the seed).
@@ -316,6 +368,7 @@ fn ntt_ext_matrix_enabled() -> bool {
 /// `out[λ] = Σ_s (Σ_b bit_b(v[s]) γ^b) φ₈(T(e_s)[λ]) = Σ_s v[s] · Φ[λ][s]`
 /// with `Φ[λ][s] = φ₈(T(e_s)[λ])`, the bit-plane extension of the unit
 /// vector `e_s` (ONE at `s`). Column `s` is built exactly that way.
+#[cfg(test)]
 fn ntt_ext_matrix_k6() -> &'static [F128] {
     static PHI: std::sync::OnceLock<Vec<F128>> = std::sync::OnceLock::new();
     PHI.get_or_init(|| {
@@ -335,6 +388,7 @@ fn ntt_ext_matrix_k6() -> &'static [F128] {
 }
 
 /// `out[λ] = Σ_s Φ[λ][s] · v[s]`, each row summed unreduced and reduced once.
+#[cfg(test)]
 fn ntt_extend_matrix(in_s: &[F128], phi: &[F128]) -> Vec<F128> {
     debug_assert_eq!(in_s.len(), NTT_EXT_ELL);
     debug_assert_eq!(phi.len(), NTT_EXT_ELL * NTT_EXT_ELL);
@@ -793,6 +847,16 @@ mod tests {
     fn ntt_extend_matrix_matches_bitplanes() {
         let table = InvNttTableByteSingleGf8::cached_standard_k6();
         let phi = super::ntt_ext_matrix_k6();
+        // Check the XOR translation assumption at every source and target.
+        for s in 0..64 {
+            let mut impulse = [F128::ZERO; 64];
+            impulse[s] = F128::ONE;
+            let actual = super::ntt_extend_f128_vec_ghash(&impulse, table);
+            for row in 0..64 {
+                assert_eq!(actual[row], phi[row * 64 + s]);
+                assert_eq!(actual[row], phi[(row ^ s) * 64]);
+            }
+        }
         let mut state = 0x4e54_5445_5854_4d58u64;
         let mut next = || {
             state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
