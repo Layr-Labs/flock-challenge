@@ -91,28 +91,85 @@ impl F128 {
     }
 
     fn inv_addition_chain(self) -> Self {
-        #[inline]
-        fn square_n(mut a: F128, n: usize) -> F128 {
-            for _ in 0..n {
-                a = a.square();
-            }
-            a
+        self.inv_chain_with(|x| x.square_n(24))
+    }
+
+    #[inline]
+    fn square_n(mut self, n: usize) -> Self {
+        for _ in 0..n {
+            self = self.square();
         }
+        self
+    }
+
+    /// Inverse of a public verifier challenge. Only this entry point uses
+    /// value-indexed table reads. Witness field elements use `inv`.
+    pub(crate) fn inv_public_challenge(self) -> Self {
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        {
+            self.inv_chain_with(frobenius_24_public)
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+        self.inv()
+    }
+
+    #[inline]
+    fn inv_chain_with(self, square_24: impl Fn(Self) -> Self) -> Self {
         // t_k = self^(2^k−1). The index chain is
         // 1,2,3,6,12,24,48,96,120,126,127; one last square gives the inverse.
         // 127 squares and ten general multiplies, including at self=ZERO.
-        let t2 = square_n(self, 1) * self;
-        let t3 = square_n(t2, 1) * self;
-        let t6 = square_n(t3, 3) * t3;
-        let t12 = square_n(t6, 6) * t6;
-        let t24 = square_n(t12, 12) * t12;
-        let t48 = square_n(t24, 24) * t24;
-        let t96 = square_n(t48, 48) * t48;
-        let t120 = square_n(t96, 24) * t24;
-        let t126 = square_n(t120, 6) * t6;
-        let t127 = square_n(t126, 1) * self;
-        square_n(t127, 1)
+        let t2 = self.square_n(1) * self;
+        let t3 = t2.square_n(1) * self;
+        let t6 = t3.square_n(3) * t3;
+        let t12 = t6.square_n(6) * t6;
+        let t24 = t12.square_n(12) * t12;
+        let t48 = square_24(t24) * t24;
+        let t96 = square_24(square_24(t48)) * t48;
+        let t120 = square_24(t96) * t24;
+        let t126 = t120.square_n(6) * t6;
+        let t127 = t126.square_n(1) * self;
+        t127.square_n(1)
     }
+}
+
+/// The 24th Frobenius power is linear over GF(2). Row i maps the
+/// four coefficients at degrees 4i..4i+3. Construct the polynomial
+/// basis images from F(x)^j using the portable field arithmetic at compile time.
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+fn frobenius_24_public(x: F128) -> F128 {
+    static TABLE: [[F128; 16]; 32] = {
+        let mut step = F128::generator();
+        let mut n = 0;
+        while n < 24 {
+            step = software::ghash_mul(step, step);
+            n += 1;
+        }
+        let mut image = F128::ONE;
+        let mut table = [[F128::ZERO; 16]; 32];
+        let mut row = 0;
+        while row < 32 {
+            let mut half = 1;
+            while half < 16 {
+                let mut i = 0;
+                while i < half {
+                    let old = table[row][i];
+                    table[row][half + i] = F128::new(old.lo ^ image.lo, old.hi ^ image.hi);
+                    i += 1;
+                }
+                image = software::ghash_mul(image, step);
+                half *= 2;
+            }
+            row += 1;
+        }
+        table
+    };
+    let mut low = F128::ZERO;
+    let mut high = F128::ZERO;
+    for i in 0..16 {
+        low += TABLE[i][((x.lo >> (4 * i)) & 15) as usize];
+        high += TABLE[16 + i][((x.hi >> (4 * i)) & 15) as usize];
+    }
+    low + high
 }
 
 impl Add for F128 {
@@ -236,7 +293,7 @@ impl BitXorAssign for F256Unreduced {
 /// Fold the upper 128 bits (r2:r3) into the lower 128 bits (r0:r1) mod p.
 /// x^128 ≡ x^7 + x^2 + x + 1, so U·x^128 ≡ U ^ (U<<1) ^ (U<<2) ^ (U<<7).
 #[inline]
-pub fn ghash_reduce(r0: u64, r1: u64, r2: u64, r3: u64) -> F128 {
+pub const fn ghash_reduce(r0: u64, r1: u64, r2: u64, r3: u64) -> F128 {
     let s1_lo = r2 << 1;
     let s1_hi = (r3 << 1) | (r2 >> 63);
     let s2_lo = r2 << 2;
@@ -416,6 +473,7 @@ mod tests {
             assert_eq!(x.inv_addition_chain(), want, "chain input={x:?}");
             assert_eq!(x.inv_fermat(), want, "rollback input={x:?}");
             assert_eq!(x.inv(), want, "selected input={x:?}");
+            assert_eq!(x.inv_public_challenge(), want, "public challenge={x:?}");
             if !x.is_zero() { assert_eq!(software::ghash_mul(x, want), F128::ONE); }
         }
     }

@@ -1494,6 +1494,64 @@ fn scales_hi_bits(qscales: &[F128; 4], depth: usize) -> u8 {
         | (((depth >= 3 && qscales[3].hi != 0) as u8) << 3)
 }
 
+/// The query index is little-endian in the coordinates of `alpha`. A short
+/// prefix of the high half therefore has fixed zero bits in its middle.
+fn query_weight_prefix(alpha: &[F128], count: usize) -> Vec<F128> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let depth = count.ilog2() as usize;
+    let half = 1usize << depth;
+    let tail = count - half;
+    let tail_width = tail.next_power_of_two();
+    if tail == 0 || alpha.len() != depth + 1 || tail_width == half || depth > 8 {
+        let mut weights = build_eq_table(alpha);
+        weights.truncate(count);
+        return weights;
+    }
+
+    // Below half the high bit is zero. Above it, bits between the
+    // enclosing tail block and the high bit are all zero for every query.
+    let high = alpha[depth];
+    let tail_bits = tail_width.trailing_zeros() as usize;
+    let mut tail_root = high;
+    for &r in &alpha[tail_bits..depth] {
+        tail_root *= F128::ONE + r;
+    }
+    let mut weights = vec![F128::ZERO; half + tail_width];
+    let (lo, hi) = weights.split_at_mut(half);
+    fill_weight_block(lo, &alpha[..depth], F128::ONE + high);
+    fill_weight_block(hi, &alpha[..tail_bits], tail_root);
+    weights.truncate(count);
+    weights
+}
+
+fn fill_weight_block(out: &mut [F128], point: &[F128], root: F128) {
+    out[0] = root;
+    for (j, &r) in point.iter().enumerate() {
+        let width = 1usize << j;
+        let (lo, hi) = out[..2 * width].split_at_mut(width);
+        crate::field::f128_slice::expand_eq_table_level(lo, hi, r);
+    }
+}
+
+#[test]
+fn query_weight_prefix_matches_full_table() {
+    for depth in 0..=9 {
+        let random: Vec<_> = (0..depth).map(|i| F128::new(
+            0x512407e8dbu64.wrapping_mul(1 + i as u64),
+            0xdfa9037390u64.rotate_left(7 * i as u32),
+        )).collect();
+        for point in [random, vec![F128::ZERO; depth], vec![F128::ONE; depth]] {
+            let all = build_eq_table(&point);
+            for count in 0..=all.len() + 1 {
+                assert_eq!(query_weight_prefix(&point, count), all[..count.min(all.len())],
+                    "depth={depth} count={count}");
+            }
+        }
+    }
+}
+
 pub(super) struct Dual {
     ntt: AdditiveNttF128,
     log_d: usize,
@@ -1537,14 +1595,7 @@ impl Dual {
         let mask = cache_len - 1;
         let inv_layers = depth + 1;
         let lane_weights = build_eq_table(lane_challenges);
-        let weights: Vec<F128> = if queries.is_empty() {
-            Vec::new()
-        } else {
-            build_eq_table(alpha)
-                .into_iter()
-                .take(queries.len())
-                .collect()
-        };
+        let weights = query_weight_prefix(alpha, queries.len());
         assert_eq!(queries.len(), weights.len());
         let ntt = AdditiveNttF128::standard(log_d);
         let mut stages = Vec::with_capacity(queries.len());
@@ -1894,14 +1945,7 @@ impl Dual {
                 }
             }
         }
-        let weights: Vec<F128> = if queries.is_empty() {
-            Vec::new()
-        } else {
-            build_eq_table(alpha)
-                .into_iter()
-                .take(queries.len())
-                .collect()
-        };
+        let weights = query_weight_prefix(alpha, queries.len());
         assert_eq!(queries.len(), weights.len());
         let ntt = AdditiveNttF128::standard(log_d);
         let tw_table_opt = if w6_c2_enabled() {
@@ -2476,6 +2520,20 @@ fn xor_slice_add_assign(dst: &mut [F128], src: &[F128]) {
     }
 }
 
+pub(super) fn xor_slice_add_assign_par(dst: &mut [F128], src: &[F128]) {
+    assert_eq!(dst.len(), src.len());
+    if dst.len() >= 16_384 {
+        use rayon::prelude::*;
+        dst.par_chunks_mut(4096)
+            .zip(src.par_chunks(4096))
+            .for_each(|(dst_chunk, src_chunk)| {
+                xor_slice_add_assign(dst_chunk, src_chunk);
+            });
+    } else {
+        xor_slice_add_assign(dst, src);
+    }
+}
+
 /// Largest prover state whose C2 fold skips the Rayon join (see
 /// [`Pending::fold`]).
 const C2_SEQ_MAX_STATE: usize = 1 << 15;
@@ -2577,17 +2635,7 @@ impl Pending {
             message.u_2 += correction.u_2;
             *sc.transcript.last_mut().expect("fold records a message") = message;
             assert_eq!(basis.len(), sc.combined_basis.len());
-            if sc.combined_basis.len() >= 16_384 {
-                use rayon::prelude::*;
-                sc.combined_basis
-                    .par_chunks_mut(4096)
-                    .zip(basis.par_chunks(4096))
-                    .for_each(|(dst_chunk, src_chunk)| {
-                        xor_slice_add_assign(dst_chunk, src_chunk);
-                    });
-            } else {
-                xor_slice_add_assign(&mut sc.combined_basis, &basis);
-            }
+            xor_slice_add_assign_par(&mut sc.combined_basis, &basis);
             crate::scratch::give_sparse_ntt_data(basis);
             (message, true)
         } else {
@@ -2600,6 +2648,27 @@ impl Pending {
             *sc.transcript.last_mut().expect("fold records a message") = message;
             (message, false)
         }
+    }
+
+    /// Completing fold that defers `dual.materialize` so the caller can run it
+    /// in the background (e.g. on `epool` while P-cores run the next commit).
+    pub(super) fn fold_split(mut self, r: F128, sc: &mut SumcheckProver) -> (SumcheckMessage, Dual, Vec<F128>) {
+        let d = self.dual.depth;
+        assert!(self.glued && self.challenges.len() + 1 == d);
+        self.challenges.push(r);
+        assert!(
+            sc.pending_glue.is_none()
+                && sc.pending_fold_basis.is_none()
+                && sc.pending_ood_eq.is_none()
+        );
+        let dual = &mut self.dual;
+        let challenges = &self.challenges;
+        let (mut message, correction) =
+            rayon::join(|| sc.fold(r), || dual.message(challenges));
+        message.u_0 += correction.u_0;
+        message.u_2 += correction.u_2;
+        *sc.transcript.last_mut().expect("fold records a message") = message;
+        (message, self.dual, self.challenges)
     }
 
     /// The completing fold when it is the last fold of the open
