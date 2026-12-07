@@ -13222,60 +13222,22 @@ impl SumcheckProver {
         inst.transcript.push(first_msg);
         (inst, first_msg)
     }
-    fn new_after_direct_fold2(
+    fn new_after_direct_folds(
         f: Vec<F128>,
         basis: Vec<F128>,
         target: F128,
-        transcript: [SumcheckMessage; 3],
+        initial_messages: &mut Vec<SumcheckMessage>,
+        last: SumcheckMessage,
     ) -> Self {
         assert_eq!(f.len(), basis.len());
+        initial_messages.push(last);
         Self {
             spare_f: Self::new_spare(f.len()),
             spare_b: Self::new_spare(f.len()),
             f,
             combined_basis: basis,
             t_r: target,
-            transcript: transcript.to_vec(),
-            pending_glue: None,
-            pending_fold_basis: None,
-            pending_ood_eq: None,
-        }
-    }
-
-    fn new_after_direct_fold4(
-        f: Vec<F128>,
-        basis: Vec<F128>,
-        target: F128,
-        transcript: [SumcheckMessage; 5],
-    ) -> Self {
-        assert_eq!(f.len(), basis.len());
-        Self {
-            spare_f: Self::new_spare(f.len()),
-            spare_b: Self::new_spare(f.len()),
-            f,
-            combined_basis: basis,
-            t_r: target,
-            transcript: transcript.to_vec(),
-            pending_glue: None,
-            pending_fold_basis: None,
-            pending_ood_eq: None,
-        }
-    }
-
-    fn new_after_direct_fold8(
-        f: Vec<F128>,
-        basis: Vec<F128>,
-        target: F128,
-        transcript: [SumcheckMessage; 7],
-    ) -> Self {
-        assert_eq!(f.len(), basis.len());
-        Self {
-            spare_f: Self::new_spare(f.len()),
-            spare_b: Self::new_spare(f.len()),
-            f,
-            combined_basis: basis,
-            t_r: target,
-            transcript: transcript.to_vec(),
+            transcript: std::mem::take(initial_messages),
             pending_glue: None,
             pending_fold_basis: None,
             pending_ood_eq: None,
@@ -14511,10 +14473,16 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     let fold4_round1 = direct_fold4_mode.then_some(round1_lookahead).flatten();
     let mut fold4_round2 = direct_fold4_mode.then_some(round2_lookahead).flatten();
     let mut fold4_round3 = direct_fold4_mode.then_some(round3_lookahead).flatten();
-    let mut fold4_challenges = Vec::with_capacity(5);
-    let mut fold4_initial_msgs = Vec::with_capacity(5);
+    // Direct folds produce messages before the large sumcheck state exists.
+    // This allocation follows the messages into that state and then the proof.
+    let mut initial_messages = Vec::new();
+    if direct_mode {
+        let folds = initial_k + config.recursive_ks.iter().sum::<usize>();
+        let ood = config.ood_samples.iter().skip(1).take(r).sum::<usize>();
+        initial_messages.reserve_exact(1 + folds + r + ood);
+        initial_messages.push(start_msg);
+    }
     let mut deferred_challenge = None;
-    let mut deferred_msg = None;
     for j in 0..initial_k {
         // Fold-challenge grinding: the L0 proximity-gap bad event lives on
         // each of these lane-fold challenges, so each one is individually
@@ -14535,12 +14503,11 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         let r = challenger.sample_f128();
         let _tf = std::time::Instant::now();
         let msg = if direct_fold8.is_some() {
-            match fold4_challenges.len() {
+            match j {
                 0..=4 => {
                     let msg =
                         fold_direct_fold8_factors_and_message(direct_fold8.as_mut().unwrap(), r);
-                    fold4_challenges.push(r);
-                    fold4_initial_msgs.push(msg);
+                    initial_messages.push(msg);
                     msg
                 }
                 5 => {
@@ -14559,11 +14526,11 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                         b_initial.take().unwrap(),
                         direct_fold8.take().unwrap().as_slice(),
                         [
-                            fold4_challenges[0],
-                            fold4_challenges[1],
-                            fold4_challenges[2],
-                            fold4_challenges[3],
-                            fold4_challenges[4],
+                            r_lane_fold[0],
+                            r_lane_fold[1],
+                            r_lane_fold[2],
+                            r_lane_fold[3],
+                            r_lane_fold[4],
                             r,
                         ],
                     );
@@ -14573,28 +14540,15 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                             crate::epool::helper_chunks_claimed().wrapping_sub(before)
                         );
                     }
-                    sc_prover = Some(SumcheckProver::new_after_direct_fold8(
-                        f8,
-                        b8,
-                        target,
-                        [
-                            start_msg,
-                            fold4_initial_msgs[0],
-                            fold4_initial_msgs[1],
-                            fold4_initial_msgs[2],
-                            fold4_initial_msgs[3],
-                            fold4_initial_msgs[4],
-                            msg,
-                        ],
+                    sc_prover = Some(SumcheckProver::new_after_direct_folds(
+                        f8, b8, target, &mut initial_messages, msg,
                     ));
-                    fold4_challenges.clear();
-                    fold4_initial_msgs.clear();
                     msg
                 }
                 _ => unreachable!(),
             }
         } else if direct_fold4.is_some() {
-            match fold4_challenges.len() {
+            match j {
                 0 => {
                     let msg = eval_lookahead(
                         fold4_round1
@@ -14602,8 +14556,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                             .expect("direct-fold4 round-1 lookahead"),
                         r,
                     );
-                    fold4_challenges.push(r);
-                    fold4_initial_msgs.push(msg);
+                    initial_messages.push(msg);
                     msg
                 }
                 1 => {
@@ -14611,11 +14564,10 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                         fold4_round2
                             .as_mut()
                             .expect("direct-fold4 round-2 lookahead"),
-                        fold4_challenges[0],
+                        r_lane_fold[0],
                         r,
                     );
-                    fold4_challenges.push(r);
-                    fold4_initial_msgs.push(msg);
+                    initial_messages.push(msg);
                     msg
                 }
                 2 => {
@@ -14623,12 +14575,11 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                         fold4_round3
                             .as_mut()
                             .expect("direct-fold4 round-3 lookahead"),
-                        fold4_challenges[0],
-                        fold4_challenges[1],
+                        r_lane_fold[0],
+                        r_lane_fold[1],
                         r,
                     );
-                    fold4_challenges.push(r);
-                    fold4_initial_msgs.push(msg);
+                    initial_messages.push(msg);
                     msg
                 }
                 3 => {
@@ -14637,26 +14588,15 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                         b_initial.take().unwrap(),
                         direct_fold4.take().unwrap().as_slice(),
                         [
-                            fold4_challenges[0],
-                            fold4_challenges[1],
-                            fold4_challenges[2],
+                            r_lane_fold[0],
+                            r_lane_fold[1],
+                            r_lane_fold[2],
                             r,
                         ],
                     );
-                    sc_prover = Some(SumcheckProver::new_after_direct_fold4(
-                        f4,
-                        b4,
-                        target,
-                        [
-                            start_msg,
-                            fold4_initial_msgs[0],
-                            fold4_initial_msgs[1],
-                            fold4_initial_msgs[2],
-                            msg,
-                        ],
+                    sc_prover = Some(SumcheckProver::new_after_direct_folds(
+                        f4, b4, target, &mut initial_messages, msg,
                     ));
-                    fold4_challenges.clear();
-                    fold4_initial_msgs.clear();
                     fold2_lookahead = Some(next_lookahead);
                     msg
                 }
@@ -14672,11 +14612,8 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                         r_a,
                         r,
                     );
-                    sc_prover = Some(SumcheckProver::new_after_direct_fold2(
-                        f2,
-                        b2,
-                        target,
-                        [start_msg, deferred_msg.take().unwrap(), msg],
+                    sc_prover = Some(SumcheckProver::new_after_direct_folds(
+                        f2, b2, target, &mut initial_messages, msg,
                     ));
                     fold2_lookahead = Some(next_lookahead);
                     msg
@@ -14693,7 +14630,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                 if let Some(prover) = sc_prover.as_mut() {
                     prover.push_lookahead_msg(msg);
                 } else {
-                    deferred_msg = Some(msg);
+                    initial_messages.push(msg);
                 }
                 deferred_challenge = Some(r);
                 msg
@@ -14716,8 +14653,8 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         "ranked initial_k must be even"
     );
     debug_assert!(
-        fold4_challenges.is_empty(),
-        "direct-fold4/fold8 must materialize"
+        initial_messages.is_empty(),
+        "initial messages must transfer into the sumcheck state"
     );
     let mut sc_prover = sc_prover.expect("initial direct mode must materialize");
     if trace {
