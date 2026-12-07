@@ -56,8 +56,7 @@ mod kernels;
 
 #[cfg(all(test, target_arch = "aarch64"))]
 use kernels::aarch64::{
-    bit_transpose_64bytes_neon, shift_reduce_inner_ab_fused_neon,
-    shift_reduce_inner_ab_fused_neon_checked, shift_reduce_inner_ab_neon,
+    bit_transpose_64bytes_neon, shift_reduce_inner_ab_fused_neon, shift_reduce_inner_ab_neon,
 };
 #[cfg(all(test, target_arch = "aarch64"))]
 use kernels::bit_transpose_64bytes_scalar;
@@ -83,9 +82,6 @@ use kernels::x86_64::shift_reduce_inner_ab_x86_sse;
 pub use kernels::{StaticBCertScope, static_b_cert_scope};
 pub(crate) use kernels::is_static_b_certified;
 
-// ---------------------------------------------------------------------------
-// Protocol constants — fixed by the optimization design.
-// ---------------------------------------------------------------------------
 
 /// Number of variables folded in round 1 for the shift_reduce variant.
 pub const K_SKIP: usize = 6;
@@ -150,12 +146,6 @@ fn c_s_inverse_literal_enabled() -> bool {
     false
 }
 
-// Fixed-inverse literals for the remaining preprocessing constants (port of
-// pepedesigner's unpromoted `755c0d7`). Each replaces a runtime field
-// inversion (Fermat / Euclid) or per-call challenge arithmetic with its exact
-// compile-time representation; each is verified against the runtime oracle by
-// `apple_fixed_inverse_literals_match_runtime_field_oracles`, and each has an
-// exact-`"1"` kill switch restoring the incumbent computation.
 #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "aes"))]
 #[inline]
 fn d_inv_literal_enabled() -> bool {
@@ -363,8 +353,6 @@ pub fn alpha_inv_f128() -> F128 {
     if alpha_inv_literal_enabled() {
         return ALPHA_INV_GHASH_LITERAL;
     }
-    // α in F_8 = byte 0x02 (the polynomial generator). Its inverse is α^254;
-    // F8::inv computes it via the standard extended Euclidean / power table.
     phi8(F8(0x02).inv())
 }
 
@@ -420,10 +408,6 @@ fn d_hi_inv() -> F128 {
     *D_HI_INV_CACHE.get_or_init(compute_d_hi_inv)
 }
 
-// ---------------------------------------------------------------------------
-// Convert table: γ^b · φ_8(v) for b ∈ [0, 16), v ∈ [0, 256).
-// 16 × 256 × 16 bytes = 64 KB. Computed once, cached via OnceLock.
-// ---------------------------------------------------------------------------
 
 const CONVERT_TABLE_SIZE: usize = 16 * 256;
 
@@ -449,27 +433,6 @@ fn convert_table() -> &'static [F128] {
     CONVERT_TABLE_CACHE.get_or_init(build_convert_table)
 }
 
-// ---------------------------------------------------------------------------
-// Mask → field tables for the eight-bank C drain.
-//
-// The C banks reduce to u16 masks (see `kernels::accumulate_c_banks`), so the
-// only field work left on the C side is `F128 { lo: mask } * eq_lo_scaled[x]`.
-// That map is F2-linear in the mask's 16 bits, so it is a pair of 256-row
-// lookups instead of a multiply:
-//
-//     F128 { lo: m } * eq  ==  T_lo[m & 0xff] + T_hi[m >> 8]
-//     T_lo[v] = F128 { lo: v } * eq,   T_hi[v] = F128 { lo: v << 8 } * eq
-//
-// `eq_lo_scaled` is fixed for the whole round-1 sweep, so the tables are built
-// ONCE per prove (not per kernel call) and shared read-only across every x_hi
-// worker: 2^n_lo * 512 * 16 B = 8 MiB at the ranked shape, of which only the
-// 8 KiB slice for the current `x_outer_lo` is hot. Building per call instead
-// would cost ~4 GiB of L1 stores per prove.
-//
-// Each row is built from the 16 basis elements `X^b * eq` by XOR doubling —
-// `X^b * eq` is `mul_by_x` applied b times, so the whole build is 15 shifts +
-// 510 XORs per `x_outer_lo`, ~0.5 M stores per prove.
-// ---------------------------------------------------------------------------
 
 /// F128 entries per `x_outer_lo`: two 256-row halves (low mask byte, high).
 const C_MASK_TABLE_STRIDE: usize = 512;
@@ -477,9 +440,6 @@ const C_MASK_TABLE_STRIDE: usize = 512;
 fn build_c_mask_tables(eq_lo_scaled: &[F128]) -> Vec<F128> {
     use rayon::prelude::*;
 
-    // Fully overwritten below (every index of both halves is written before it
-    // is read), so an uninitialized scratch buffer is sound and skips an 8 MiB
-    // zeroing pass.
     let mut tables = crate::scratch::take_f128(eq_lo_scaled.len() * C_MASK_TABLE_STRIDE);
     tables
         .par_chunks_mut(C_MASK_TABLE_STRIDE)
@@ -505,21 +465,6 @@ fn build_c_mask_tables(eq_lo_scaled: &[F128]) -> Vec<F128> {
     tables
 }
 
-// ---------------------------------------------------------------------------
-// Four-retained-coordinate C statistic for experimental direct-fold4.
-//
-// The incumbent eight banks retain the two small suffix coordinates.  The
-// direct-fold4 consumer needs the next two (the low medium coordinates) as
-// well.  Write b_med = q + 4h, q,h in [0,4).  For each q and small-bit bank K
-// we accumulate
-//
-//   eq_outer / D_hi * sum_h gamma^(4h) bit_K(C[q + 4h]).
-//
-// Re-applying eq([beta_0,beta_1], q) = gamma^q / D_lo collapses these 32
-// banks exactly to the incumbent eight-bank statistic.  Keeping this
-// identity explicit gives the Fold4 experiment a strong local oracle before
-// it is allowed onto the ranked proof path.
-// ---------------------------------------------------------------------------
 
 const N_C_FOLD4_GROUPS: usize = 4;
 const N_C_FOLD4_BANKS: usize = N_C_FOLD4_GROUPS * N_C_BANKS;
@@ -891,11 +836,6 @@ impl Round1AbInner {
     /// Donate the now-dead transform to a byte-oriented scratch consumer
     /// without changing the allocation's element type or deallocation layout.
     pub(crate) fn into_scratch_bytes(mut self) -> crate::scratch::ScratchBytes {
-        // Round1's backing is fully initialized: a cold provenance miss was
-        // raw-zeroed before any slice existed, while a hit names this exact
-        // allocation after a prior full R2 overwrite. R2 may read slices on
-        // portable targets, but cannot mint the next token until its complete
-        // overwrite has joined and called `mark_fully_initialized`.
         crate::scratch::ScratchBytes::from_initialized_f128_for_full_overwrite(
             core::mem::take(&mut self.storage),
             AB_COMPACT_R2_FULL_INIT_TAG,
@@ -1061,10 +1001,47 @@ pub fn precompute_round1_ab_inner_packed_padded_with_tail(
 /// buffers are complete for every later reader (zerocheck round two).  On
 /// the fused path the transform of a unit reads the scratch copy, which is
 /// still in L1, instead of streaming the rows back from DRAM.
+/// Callback producing five consecutive A/B units via hybrid 4-NEON + 1-scalar
+/// BLAKE3, invoking `fold_one(k, a, b)` for `k in 0..5` while each 16 KiB
+/// scratch pair is L1D-hot.
+pub type AbProduce5UnitsFn<'a> = dyn Fn(
+    usize,
+    *mut u8,
+    *mut u8,
+    *mut u8,
+    *mut u8,
+    bool,
+    &mut dyn FnMut(usize, *const u8, *const u8),
+) + Sync + 'a;
+
+/// Callback producing ten consecutive A/B units (`q0` even, 5 even/odd pairs)
+/// using three 16 KiB scratch slots `[S0, S1, S2]` so every even unit's slot
+/// stays intact until its paired odd unit finishes (for direct `AbStripeEmitter`
+/// parity). `primed_mask` bits `0/1/2` indicate whether `S0/S1/S2` are primed.
+pub type AbProduce10UnitsFn<'a> = dyn Fn(
+    usize,
+    [*mut u8; 3],
+    [*mut u8; 3],
+    u8,
+    &mut dyn FnMut(usize, *const u8, *const u8),
+) + Sync + 'a;
+
 #[derive(Clone, Copy)]
 pub struct Round1AbProducer<'a> {
     pub unit_bytes: usize,
     pub produce: &'a (dyn Fn(usize, *mut u8, *mut u8, bool) + Sync),
+    pub produce_5units: Option<&'a AbProduce5UnitsFn<'a>>,
+    pub produce_10units: Option<&'a AbProduce10UnitsFn<'a>>,
+}
+
+/// Kill switch for the hybrid 4-NEON + 1-scalar A/B scratch builder (R1 + R2):
+/// `FLOCK_NO_AB_4N1S=1` (any value) restores the 1-unit NEON producer. Read once
+/// per process. Bit-identical outputs either way.
+pub const ENV_NO_AB_4N1S: &str = "FLOCK_NO_AB_4N1S";
+
+pub fn ab_4n1s_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(ENV_NO_AB_4N1S).is_none())
 }
 
 /// Kill switch of the round-two A/B rebuild: with
@@ -1114,6 +1091,8 @@ pub(crate) struct Round2AbRebuild {
     /// The producer, its lifetime erased: only reachable while the scope
     /// that registered it lives (see [`round2_ab_rebuild_scope`]).
     produce: &'static AbProduceFn,
+    /// Optional 5-unit hybrid 4N+1S scratch-only producer.
+    produce_5units: Option<&'static AbProduce5UnitsFn<'static>>,
     /// Unique per registration (a worker scratch filled for one id is not
     /// primed for another).
     pub(crate) id: u64,
@@ -1130,6 +1109,42 @@ impl Round2AbRebuild {
     #[inline(always)]
     pub(crate) unsafe fn produce_into(&self, unit: usize, a_scratch: *mut u8, b_scratch: *mut u8, primed: bool) {
         (self.produce)(unit, a_scratch, b_scratch, primed)
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_produce_5units(&self) -> bool {
+        self.produce_5units.is_some()
+    }
+
+    /// Produce five consecutive units `q0..q0 + 5` via hybrid 4N+1S into two
+    /// disjoint scratch pairs `(a_n, b_n)` and `(a_s, b_s)`, invoking
+    /// `fold_one(k, a, b)` for `k in 0..5` while each pair is L1D-hot.
+    ///
+    /// # Safety
+    /// All four scratch pointers are disjoint and valid for `unit_bytes` bytes;
+    /// the registering scope is alive.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn produce_5units_into(
+        &self,
+        q0: usize,
+        a_n: *mut u8,
+        b_n: *mut u8,
+        a_s: *mut u8,
+        b_s: *mut u8,
+        primed: bool,
+        fold_one: &mut dyn FnMut(usize, *const u8, *const u8),
+    ) {
+        if let Some(p5) = self.produce_5units {
+            p5(q0, a_n, b_n, a_s, b_s, primed, fold_one);
+        } else {
+            let mut pr = primed;
+            for k in 0..5usize {
+                (self.produce)(q0 + k, a_n, b_n, pr);
+                pr = true;
+                fold_one(k, a_n.cast_const(), b_n.cast_const());
+            }
+        }
     }
 
     /// Publish every row past the prefix to the global buffers (the record
@@ -1211,7 +1226,7 @@ fn round2_ab_rebuild_geometry(total_bytes: usize) -> Option<(usize, usize, usize
     if hi_size * chunk_bytes != total_bytes {
         return None;
     }
-    let cap = hi_size * crate::gpu_commit::ZC_R2_CS_SHARE_CEIL_PCT / 100;
+    let cap = crate::gpu_commit::zc_r2_offer_ceil_chunks(hi_size);
     (cap > 0 && cap < hi_size).then_some((cap, hi_size, chunk_bytes))
 }
 
@@ -1243,13 +1258,14 @@ pub unsafe fn round2_ab_rebuild_scope<'a>(
     assert!(published <= len && len.is_multiple_of(producer.unit_bytes));
     let id = R2_AB_REBUILD_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: the registration (the only holder of this reference) is
-    // withdrawn when the scope drops, before `'a` ends; round two copies it
-    // out only while the prove that owns the scope runs.
     let produce: &'static AbProduceFn = unsafe {
         core::mem::transmute::<&'a (dyn Fn(usize, *mut u8, *mut u8, bool) + Sync + 'a), &'static AbProduceFn>(
             producer.produce,
         )
     };
+    let produce_5units: Option<&'static AbProduce5UnitsFn<'static>> = producer.produce_5units.map(|p| unsafe {
+        core::mem::transmute::<&'a AbProduce5UnitsFn<'a>, &'static AbProduce5UnitsFn<'static>>(p)
+    });
     let mut list = R2_AB_REBUILDS.lock().unwrap_or_else(|e| e.into_inner());
     list.push(Round2AbRebuild {
         a: a_packed as usize,
@@ -1259,6 +1275,7 @@ pub unsafe fn round2_ab_rebuild_scope<'a>(
         rebuild_from,
         unit_bytes: producer.unit_bytes,
         produce,
+        produce_5units,
         id,
     });
     Round2AbRebuildScope { id, _producer: core::marker::PhantomData }
@@ -1326,8 +1343,6 @@ pub unsafe fn precompute_round1_ab_inner_packed_padded_produced(
         produce_all_ab_units(producer, total_bytes / producer.unit_bytes);
     }
     // SAFETY: on the fused path the body never reads through these slices
-    // (every row comes from the producer's scratch); otherwise every unit
-    // was produced above and the buffers are no longer written.
     let (a_packed, b_packed) = unsafe {
         (
             core::slice::from_raw_parts(a_packed, total_bytes),
@@ -1542,27 +1557,14 @@ fn precompute_round1_ab_inner_packed_padded_body(
     };
 
     let (within_outer_mask, b_med_counts) = build_b_med_counts(padding);
-    // The BLAKE3 R1CS has two 8192-bit windows per 16384-bit block. Besides
-    // the full all-ones B rows at b_med 0/1 and the single-K0 tail, two mixed
-    // rows have fixed one-valued K subsets: K0..1 at first-window b_med 2 and
-    // K4..7 at second-window b_med 13. Restrict runtime sniffing to these five
-    // candidates; every other block enters the generic kernel directly.
     let blake3_static_layout = padding.k_log == 14 && padding.useful_bits_per_block == 15_409;
     let static_b_context = kernels::prepare_static_b_context(inv_table, blake3_static_layout);
     const OUTER_BYTES: usize = (1 << N_MEDIUM) * 64;
     debug_assert_eq!(OUTER_BYTES, (1 << N_INNER) * N_CHUNKS);
 
-    // Compact stores leave dead tail rows unwritten, yet the completion path
-    // forms ordinary block references spanning those rows. Admit sparse
-    // writes only on an exact allocation returned from a prior full R2
-    // overwrite. A cold miss still has scratch's uninitialized contract, so
-    // raw-zero the complete allocation before constructing any reference and
-    // force the historical full-store arm for that warmup/fail-safe proof.
     let storage_len = total_bytes / core::mem::size_of::<F128>();
     let from_backing = backing.is_some();
     let (mut storage, token_hit) = if let Some(mut b) = backing {
-        // Fully initialized by construction (`ExactTuneBacking::zeroed`):
-        // treat as a hit so the fill is skipped and the compact arm runs.
         assert_eq!(b.0.len(), storage_len);
         (core::mem::take(&mut b.0), true)
     } else if use_provenance {
@@ -1570,8 +1572,6 @@ fn precompute_round1_ab_inner_packed_padded_body(
     } else {
         (crate::scratch::take_f128(storage_len), false)
     };
-    // Allocation identity only (see `Round1AbInner::provenance_hit`): a
-    // tuner-supplied backing reports `token_hit` without any provenance.
     let provenance_hit = use_provenance && token_hit && !from_backing;
     if use_provenance && token_hit {
         AB_COMPACT_BACKING_TOKEN_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1580,7 +1580,6 @@ fn precompute_round1_ab_inner_packed_padded_body(
     }
     if !token_hit {
         // SAFETY: `storage` is exclusively owned and exposes exactly
-        // `total_bytes`; zero is a valid object representation for F128.
         unsafe { core::ptr::write_bytes(storage.as_mut_ptr().cast::<u8>(), 0, total_bytes) };
     }
     if use_provenance && crate::zc_timing_env_on() {
@@ -1592,23 +1591,6 @@ fn precompute_round1_ab_inner_packed_padded_body(
         unsafe { core::slice::from_raw_parts_mut(storage.as_mut_ptr() as *mut u8, total_bytes) };
 
     if zc_ab_pre_hetero_enabled() {
-        // QS5 hetero drain: feed the precompute through the shared two-pool
-        // chunk queue instead of a main-pool-only `par_chunks_mut`. The
-        // E-side of this queue is a broadcast on the SAME helper pool that is
-        // draining the deferred lincheck stripe, and rayon broadcasts on one
-        // pool run in submission order — so the four E-workers pick up
-        // precompute jobs at the exact moment the stripe releases them,
-        // with no new synchronization. Rationale (measured 2026-08-05, this
-        // hardware class): post-byte16 the commit window is BOUND by this
-        // precompute arm (arm 58.2 ms ≈ window 58.3 ms; the GPU graph
-        // finishes at 41–53 ms with 0.00 ms host wait), while the stripe
-        // releases the E-cluster at ~52 ms (E3) or ~40 ms (E4). Every
-        // E-core-second spent on the tail of THIS queue therefore shortens
-        // the window one-for-one — the inverse of the regime in which the
-        // hetero AB drain was measured dead (GPU-bound join, E-traffic
-        // raising the dominant arm). Chunk-claim order is nondeterministic
-        // but each chunk writes only its own disjoint 1 KiB, so the output
-        // bytes are identical to the incumbent path.
         let n_chunks = total_bytes / OUTER_BYTES;
         let ranked_fast_policy = ranked_ab_pre_fast_policy_hoist_shape(
             m,
@@ -1622,10 +1604,6 @@ fn precompute_round1_ab_inner_packed_padded_body(
             zc_ab_pre_fast_policy_hoist_enabled(),
         ) && kernels::fast_shift_reduce_enabled();
         if ranked_fast_policy {
-            // Resolve the process-wide direct-store switch once before the
-            // queue starts. The ranked/default arm is compiled without the
-            // per-chunk OnceLock probe, temporary buffer, or per-row bounce
-            // branches; the kill-switch arm retains the exact old behavior.
             if nt && ab_pre_nt_direct_enabled() {
                 precompute_ab_hetero::<{ kernels::AB_FAST_POLICY_FORCE_FAST }, true>(
                     a_packed,
@@ -1808,9 +1786,6 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
     tail: Option<&(dyn Fn() + Sync)>,
     producer: Option<Round1AbProducer<'_>>,
 ) {
-    // This is a private specialization contract, but keep it checked in
-    // release builds so a future caller cannot accidentally select
-    // non-temporal direct stores while requesting the cached-store mode.
     if FORCE_DIRECT {
         assert!(
             nt,
@@ -1819,39 +1794,24 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
     }
 
     const OUTER_BYTES: usize = (1 << N_MEDIUM) * 64;
-    // Process each queue-owned slab monotonically. This removes permutation
-    // generation and maximizes spatial locality; queue-level heterogeneity still
-    // distributes independent slabs dynamically.
     let chunks_per_job = ab_pre_chunks_per_job(n_chunks);
     let out_base = crate::epool::SyncPtr(out_bytes.as_mut_ptr());
-    // Resolve the rollback once before worker/row dispatch; no table setup.
     #[cfg(target_arch = "aarch64")]
     let transform_trim = ab_transform_trim_enabled();
     #[cfg(not(target_arch = "aarch64"))]
     let transform_trim = std::env::var_os("FLOCK_NO_TRANSFORM_TRIM").as_deref()
         != Some(std::ffi::OsStr::new("1"));
     if let Some(producer) = producer {
-        // Deferred A/B rows: each job produces its units one at a time into
-        // a worker-local scratch and transforms them from there, so the
-        // precompute never streams A/B back from DRAM.  Jobs keep the plain
-        // drain's size, rounded down to whole units; every chunk still
-        // writes only its own disjoint 1 KiB of output, so the bytes are
-        // identical to the plain drain's.
         let unit_bytes = producer.unit_bytes;
         let unit_chunks = unit_bytes / OUTER_BYTES;
         assert!(unit_chunks > 0 && unit_bytes.is_multiple_of(OUTER_BYTES));
         assert!(n_chunks.is_multiple_of(unit_chunks));
         let n_units = n_chunks / unit_chunks;
-        // Even, so unit pairs (2u, 2u + 1) always share a job and a thread
-        // (the producer may pair them; see `zc_ab_producer_fused_active`).
-        // 42 at the ranked shape, unchanged.
         let units_per_job = match chunks_per_job / unit_chunks {
             0 | 1 => 1,
             u => u & !1,
         };
         let n_jobs = n_units.div_ceil(units_per_job);
-        // Every chunk's static-B window run, when each has one: a worker
-        // with a unit form then writes those rows with one call per unit.
         let window_runs = ab_window_unit_runs::<FAST_POLICY, FORCE_DIRECT>(
             inv_table,
             within_outer_mask,
@@ -1866,6 +1826,12 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
             kernels::aarch64::is_static_b_certified(b_packed.as_ptr(), b_packed.len());
         #[cfg(not(target_arch = "aarch64"))]
         let static_b_certified = false;
+        #[cfg(target_arch = "aarch64")]
+        let use_ab_4n1s = ab_4n1s_enabled()
+            && producer.produce_10units.is_some()
+            && ab_pair_scratch_enabled();
+        #[cfg(not(target_arch = "aarch64"))]
+        let use_ab_4n1s = false;
         crate::epool::run_hetero_chunks_stateful_with_tail(
             n_jobs,
             || {
@@ -1875,7 +1841,7 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
                 (
                     [F8::ZERO; ELL],
                     [F8::ZERO; ELL],
-                    AbUnitScratch::new(unit_bytes),
+                    AbUnitScratch::new_with_extra(unit_bytes, use_ab_4n1s),
                     window_plan,
                     ab_window_unit_worker_plan(window_plan, static_b_certified).zip(window_runs),
                     ab_mixed_row_worker_plan(),
@@ -1887,7 +1853,44 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
                 let mixed_plan = *mixed_plan;
                 let unit_start = job * units_per_job;
                 let unit_end = (unit_start + units_per_job).min(n_units);
-                for unit in unit_start..unit_end {
+                let mut unit = unit_start;
+                if use_ab_4n1s && unit.is_multiple_of(2) {
+                    if let Some(produce10) = producer.produce_10units {
+                        while unit + 10 <= unit_end {
+                            let q0 = unit;
+                            scratch.fill_10units(q0, produce10, &mut |k, a_unit, b_unit| {
+                                let u = q0 + k;
+                                // SAFETY: this job owns the output of its units.
+                                unsafe {
+                                    precompute_ab_unit::<FAST_POLICY, FORCE_DIRECT>(
+                                        a_unit,
+                                        b_unit,
+                                        inv_table,
+                                        within_outer_mask,
+                                        b_med_counts,
+                                        blake3_static_layout,
+                                        static_b_context,
+                                        nt,
+                                        compact,
+                                        representation,
+                                        u * unit_chunks,
+                                        unit_chunks,
+                                        0,
+                                        out_base.ptr().add(u * unit_chunks * OUTER_BYTES),
+                                        a_col,
+                                        b_col,
+                                        window_plan,
+                                        window_unit,
+                                        mixed_plan,
+                                        static_b_certified,
+                                    );
+                                }
+                            });
+                            unit += 10;
+                        }
+                    }
+                }
+                while unit < unit_end {
                     let (a_unit, b_unit) =
                         scratch.fill(unit, |a, b, primed| (producer.produce)(unit, a, b, primed));
                     // SAFETY: this job owns the output of its units.
@@ -1915,6 +1918,7 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
                             static_b_certified,
                         );
                     }
+                    unit += 1;
                 }
             },
             tail,
@@ -1942,10 +1946,6 @@ fn precompute_ab_hetero<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
             let slab_len = chunk_end - chunk_start;
             for offset in 0..slab_len {
                 let x_outer = chunk_start + offset;
-                // aarch64: this drain walks its slab monotonically, so the
-                // next chunk's packed rows are known. Start their lines while
-                // this chunk is transformed; the hint addresses are inside
-                // the two packed slices because `next + 1 < n_chunks`.
                 #[cfg(target_arch = "aarch64")]
                 if offset + 8 < slab_len {
                     let next = (x_outer + 8) * OUTER_BYTES;
@@ -2032,19 +2032,25 @@ struct AbUnitScratch {
     offset: usize,
     unit_bytes: usize,
     paired: bool,
-    /// Per slot: a complete fill of this slot already wrote the per-block
-    /// constant chunks, so the producer may skip them (`primed`). Each of
-    /// the two paired slots is primed by its own first fill.
-    primed: [bool; 2],
+    /// Per slot (`0, 1` for paired + `2` for 4N+1S scalar slot): a complete
+    /// fill of this slot already wrote the per-block constant chunks (`primed`).
+    primed: [bool; 3],
+    has_slot2: bool,
 }
 
 impl AbUnitScratch {
+    #[allow(dead_code)]
     fn new(unit_bytes: usize) -> Self {
-        Self::with_pairing(unit_bytes, ab_pair_scratch_enabled())
+        Self::with_slots(unit_bytes, ab_pair_scratch_enabled(), false)
     }
 
-    fn with_pairing(unit_bytes: usize, paired: bool) -> Self {
-        let slots = if paired { 2 } else { 1 };
+    fn new_with_extra(unit_bytes: usize, extra_slot2: bool) -> Self {
+        let paired = ab_pair_scratch_enabled();
+        Self::with_slots(unit_bytes, paired, paired && extra_slot2)
+    }
+
+    fn with_slots(unit_bytes: usize, paired: bool, has_slot2: bool) -> Self {
+        let slots = if has_slot2 { 3 } else if paired { 2 } else { 1 };
         let len = 2 * slots * unit_bytes + 64;
         let storage = AB_UNIT_SCRATCH_CACHE
             .with(|cell| cell.take())
@@ -2057,7 +2063,8 @@ impl AbUnitScratch {
             offset,
             unit_bytes,
             paired,
-            primed: [false; 2],
+            primed: [false; 3],
+            has_slot2,
         }
     }
 
@@ -2070,8 +2077,9 @@ impl AbUnitScratch {
         if self.paired {
             let slot = unit & 1;
             let primed = self.primed[slot];
-            let all = &mut self.storage[self.offset..self.offset + 4 * unit_bytes];
-            let (a2, b2) = all.split_at_mut(2 * unit_bytes);
+            let stride = if self.has_slot2 { 3 * unit_bytes } else { 2 * unit_bytes };
+            let all = &mut self.storage[self.offset..self.offset + 2 * stride];
+            let (a2, b2) = all.split_at_mut(stride);
             let s = slot * unit_bytes;
             let (a, b) = (&mut a2[s..s + unit_bytes], &mut b2[s..s + unit_bytes]);
             produce(a.as_mut_ptr(), b.as_mut_ptr(), primed);
@@ -2084,6 +2092,40 @@ impl AbUnitScratch {
         produce(a.as_mut_ptr(), b.as_mut_ptr(), primed);
         self.primed[0] = true;
         (a, b)
+    }
+
+    /// Run `produce10` over 10 consecutive units `q0..q0 + 10` (`q0` even)
+    /// using three disjoint 16 KiB slots `[S0, S1, S2]`, invoking `fold_one`
+    /// as each unit completes.
+    #[inline(always)]
+    fn fill_10units(
+        &mut self,
+        q0: usize,
+        produce10: &AbProduce10UnitsFn<'_>,
+        fold_one: &mut dyn FnMut(usize, &[u8], &[u8]),
+    ) {
+        debug_assert!(self.has_slot2 && self.paired);
+        let u = self.unit_bytes;
+        let base = unsafe { self.storage.as_mut_ptr().add(self.offset) };
+        // Contiguous `[A0, A1, A2 | B0, B1, B2]` layout so both `(S0, S1)` and
+        // `(S1, S2)` satisfy `odd == even + u` for `AbStripeEmitter::emit_direct`.
+        let a_slots = unsafe { [base, base.add(u), base.add(2 * u)] };
+        let b_slots = unsafe { [base.add(3 * u), base.add(4 * u), base.add(5 * u)] };
+        let mask = (u8::from(self.primed[0]))
+            | (u8::from(self.primed[1]) << 1)
+            | (u8::from(self.primed[2]) << 2);
+        produce10(q0, a_slots, b_slots, mask, &mut |k, ap, bp| {
+            // SAFETY: `ap`/`bp` point to one of our 3 slots (`u` bytes) and
+            // `produce10` does not mutate that slot while `fold_one` runs.
+            let (a_s, b_s) = unsafe {
+                (
+                    core::slice::from_raw_parts(ap, u),
+                    core::slice::from_raw_parts(bp, u),
+                )
+            };
+            fold_one(k, a_s, b_s);
+        });
+        self.primed = [true, true, true];
     }
 }
 
@@ -2162,11 +2204,6 @@ fn ab_transform_trim_enabled() -> bool {
 fn ab_window_rows_plan_with_trim(trim: bool) -> AbWindowRows {
     use kernels::aarch64 as k;
     use kernels::aarch64::bstatic_horner_window_rows_impl as rows;
-    // The default instances: the main-pool Karatsuba rows and the helper
-    // rows, both with one bounds check per window and the complemented
-    // static-B basis. Every kill switch, `FLOCK_NO_TRANSFORM_TRIM` included,
-    // takes the plain instance (the same bytes): only these two forms of the
-    // main-pool and helper rows exist.
     const MAIN: u32 = k::AB_Z_VARIANT
         | k::ABV_INLINE_WINDOW
         | k::ABV_KARA_XOR16
@@ -2191,9 +2228,6 @@ fn ab_window_rows_plan_with_trim(trim: bool) -> AbWindowRows {
             rows::<0, false>
         }
     } else if k::ab_hz_helper_enabled() && k::ab_horner2_enabled() {
-        // Lean: only the hoisted helper instance exists; its kill switches
-        // take the plain instance, which writes the same rows, as every other
-        // AB kill switch does.
         if trim && k::ab_row_setup_hoist_enabled() && k::ab_hz_hoist_enabled() {
             rows::<HELPER, true>
         } else {
@@ -2375,7 +2409,7 @@ fn ab_window_unit_runs<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
 /// # Safety
 /// `out_unit` must be valid for `unit_chunks * OUTER_BYTES` bytes of writes
 /// that nothing else accesses during the call.
-#[inline(always)]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn precompute_ab_unit<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
     a_unit: &[u8],
@@ -2427,8 +2461,6 @@ unsafe fn precompute_ab_unit<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
         && b_med_counts == [16, 15]
     {
         // SAFETY: the caller's contract; `window_unit` already wrote rows
-        // `3..16` (even chunks) and `0..13` (odd chunks), leaving only
-        // residual mixed rows `b_med = 2` (even) and `b_med = 13` (odd).
         let out = unsafe { core::slice::from_raw_parts_mut(out_unit, unit_chunks * OUTER_BYTES) };
         kernels::aarch64::ab_mixed_rows_residual_unit(
             a_unit,
@@ -2490,11 +2522,7 @@ fn precompute_ab_one_chunk<const FAST_POLICY: u8, const FORCE_DIRECT: bool>(
     out_outer: &mut [u8],
     a_col: &mut [F8; ELL],
     b_col: &mut [F8; ELL],
-    // The worker's window-rows instance (see `ab_window_rows_worker_plan`);
-    // `None` picks it per chunk through the switch chain below.
     #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))] window_plan: Option<AbWindowRows>,
-    // The worker's mixed-row plan (see `ab_mixed_row_worker_plan`); 0 picks
-    // the mixed rows' route per row.
     mixed_plan: u8,
 ) {
     precompute_ab_one_chunk_with::<FAST_POLICY, FORCE_DIRECT>(
@@ -2544,35 +2572,18 @@ fn precompute_ab_one_chunk_with<const FAST_POLICY: u8, const FORCE_DIRECT: bool>
     #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))] window_run_done: bool,
     #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))] mixed_plan: u8,
 ) {
-    // `chunk_byte_base` is where this chunk's 1 KiB of rows starts inside
-    // `a_packed` / `b_packed`: `x_outer * OUTER_BYTES` for the complete
-    // buffers, a unit-local offset for a producer scratch.
     let within_hash_outer = x_outer & within_outer_mask;
     let n_b_med = b_med_counts[within_hash_outer] as usize;
     let first_b_med = representation.first_materialized_b_med(within_hash_outer);
-    // C1b changes only AB's materialized range. Keep n_b_med unchanged for
-    // static-B dispatch (especially mixed row 13), C and tail initialization.
     let ab_end = representation.materialized_b_med_end(within_hash_outer, n_b_med);
     debug_assert!(first_b_med <= n_b_med);
 
-    // NT arm: the kernel drains each 64-byte block to the big buffer with
-    // `stnp` (write-once lines, consumer runs after the commit root). By
-    // default the kernel stores non-temporally straight from its accumulator
-    // registers; `FLOCK_NO_ZC_AB_PRE_NT_DIRECT=1` restores the incumbent
-    // stack bounce (kernel `vst1q` into `tmp`, then an `ldp`/`stnp` copy —
-    // six extra memory ops and a store-to-load forward per row). Control arm
-    // (`FLOCK_NO_ZC_AB_PRE_NT=1`) is the incumbent cached kernel write.
-    // All three flavors are byte-identical.
     let direct = if FORCE_DIRECT {
         true
     } else {
         nt && ab_pre_nt_direct_enabled()
     };
     let mut tmp = [0u8; 64];
-    // Static-B window rows (every row the dispatcher would hand to the Horner
-    // static-B kernel) run as one unrolled sequence of direct per-arm calls,
-    // skipping the per-row sniff chain and jump table. Same kernels, same
-    // bytes; any layout the run does not cover keeps the per-row loop.
     #[cfg(target_arch = "aarch64")]
     let static_run = if blake3_static_layout && !(nt && !direct) {
         kernels::aarch64::bstatic_horner_window_run::<FAST_POLICY>(
@@ -2589,19 +2600,9 @@ fn precompute_ab_one_chunk_with<const FAST_POLICY: u8, const FORCE_DIRECT: bool>
     let (run_lo, run_hi) = static_run.map_or((ab_end, ab_end), |(lo, hi, _)| (lo, hi));
     #[cfg(not(target_arch = "aarch64"))]
     let (run_lo, run_hi) = (ab_end, ab_end);
-    // With `window_run_done` the unit's window-rows call already wrote rows
-    // `[run_lo, run_hi)` of this chunk.
     #[cfg(target_arch = "aarch64")]
     if let Some((_, _, partials)) = static_run.filter(|_| !window_run_done) {
-        // Same rows, same bytes: the Karatsuba table apply (18 loads per
-        // word) or, with `FLOCK_NO_ZC_AB_KARA=1`, the plain apply (32). The
-        // first arm runs the twelve-XOR Karatsuba recombination, the low-byte
-        // z form of static B words and one bounds check per window; any of
-        // `FLOCK_NO_ZC_AB_KARA_XOR16`, `FLOCK_NO_ZC_AB_BSTATIC_Z` or
-        // `FLOCK_NO_ZC_AB_ROW_SETUP_HOIST` (any value) takes the arms below.
         if let Some(rows) = window_plan {
-            // The instance `ab_window_rows_plan` picks on this thread, picked
-            // once per worker (`FLOCK_NO_ZC_AB_WINDOW_PLAN` picks it per chunk).
             rows(
                 within_hash_outer,
                 a_packed,
@@ -2613,7 +2614,6 @@ fn precompute_ab_one_chunk_with<const FAST_POLICY: u8, const FORCE_DIRECT: bool>
                 direct,
             );
         } else {
-            // The instance `ab_window_rows_plan` picks on this thread.
             (ab_window_rows_plan())(
                 within_hash_outer,
                 a_packed,
@@ -2641,9 +2641,6 @@ fn precompute_ab_one_chunk_with<const FAST_POLICY: u8, const FORCE_DIRECT: bool>
         } else {
             0
         };
-        // A certified mixed omission leaves just the residual products.
-        // Otherwise keep the worker's planned kernel, per-row route and
-        // generic fallback.
         #[cfg(target_arch = "aarch64")]
         let done = const_one_mask != 0
             && match (representation.omits_mixed_ones(), mixed_plan) {
@@ -2717,29 +2714,9 @@ fn precompute_ab_one_chunk_with<const FAST_POLICY: u8, const FORCE_DIRECT: bool>
         }
         if nt && !direct {
             // SAFETY: `b_med < n_b_med ≤ OUTER_BYTES / 64`, so the
-            // 64 destination bytes are in-bounds of `out_outer`.
             unsafe { store_nt_64(tmp.as_ptr(), out_outer.as_mut_ptr().add(b_med * 64)) };
         }
     }
-    // QS3 compacted store. The tail rows `[n_b_med, 16)` of this
-    // chunk are dead: every `ab_inner` consumer iterates exactly
-    // `0..n_b_med` — the AB completion (`accumulate_convert_ab`),
-    // the fused/split `accumulate_convert_with_s_hat_v` AB half,
-    // and the Fold4 AB arm all bound their per-`b_med` reads by the
-    // same `n_b_med`; C reads the packed witness, not `ab_inner`;
-    // and round two overwrites the whole donated buffer
-    // (`into_scratch_bytes` → compact `deltas`) before reading it.
-    // So zeroing the tail is pure write traffic. At the ranked
-    // BLAKE3 shape (k_log=14, useful=15_409) window 1 has
-    // `n_b_med = 15`, i.e. one dead 64-byte row per window-1 chunk:
-    // 2^18 chunks × 64 B = 16 MiB, ~3% of the 512 MiB precompute
-    // write surface. The AB precompute runs concurrently with the
-    // streamed GPU commit, which saturates the same memory system,
-    // so dropping these stores pays as CONTENTION RELIEF on the
-    // commit arm rather than on the precompute's own wall. The kill
-    // switch restores the incumbent zero-fill for a same-binary A/B;
-    // both leave the live region byte-identical, so the proof is
-    // unchanged.
     if !compact {
         if nt {
             let tail = &mut out_outer[n_b_med * 64..];
@@ -2755,17 +2732,6 @@ fn precompute_ab_one_chunk_with<const FAST_POLICY: u8, const FORCE_DIRECT: bool>
     }
 }
 
-// ---------------------------------------------------------------------------
-// Shift_reduce inner kernel (AB only — extract_c handles C separately).
-//
-// For one medium-position b_med and the 8 small-positions K ∈ 0..8:
-//   1. Look up NTT-extended A,B at chunk `chunk_byte_base + (b_med*8 + K)*8`.
-//   2. y_K[lane] = ntt_a[lane] · ntt_b[lane]  (in F_8).
-//   3. acc[lane] ^= (y_K[lane] as u16) << K   (no reduction yet).
-// At the end, reduce each acc[lane] back to a u8 in F_8.
-//
-// Output `out[lane]` is the F_8 representative of Σ_K x^K · y_K[lane] mod p.
-// ---------------------------------------------------------------------------
 
 fn shift_reduce_inner_ab<const FAST_POLICY: u8>(
     a_packed: &[u8],
@@ -2801,9 +2767,6 @@ fn shift_reduce_inner_ab<const FAST_POLICY: u8>(
     );
 }
 
-// ---------------------------------------------------------------------------
-// Main optimized round-1 prover message.
-// ---------------------------------------------------------------------------
 
 /// Compute the round-1 prover message via the full shift_reduce + extract_c
 /// optimization, in scalar Rust.
@@ -2837,7 +2800,6 @@ pub fn round1_shift_reduce_extract_c(
     round1_shift_reduce_extract_c_packed(&a_packed, &b_packed, &c_packed, m, k_skip, r, inv_table)
 }
 
-// Per-worker scratch + local accumulator. ~6 KB total, stack-allocated.
 struct WorkerState {
     partial_ab: [F128; ELL],
     partial_c: [F128; ELL],
@@ -2911,11 +2873,6 @@ fn process_one_x_hi(
 
         let eq_lo_val = eq_lo_scaled[x_outer_lo];
 
-        // Two paths: when n_b_med == 16 (the full case — true for every
-        // x_outer_lo on the dense path, and for most of them on the padded
-        // path too), use compile-time loop bounds so the SIMD XOR chain
-        // unrolls. The slow path handles the rare boundary window where
-        // n_b_med < 16.
         if n_b_med == (1 << N_MEDIUM) {
             for b_med in 0..(1 << N_MEDIUM) {
                 shift_reduce_inner_ab::<{ kernels::AB_FAST_POLICY_PROCESS }>(
@@ -2951,10 +2908,6 @@ fn process_one_x_hi(
                 &mut state.partial_c,
             );
         } else {
-            // Partial path: n_b_med ∈ (0, 1 << N_MEDIUM). At most one
-            // within_hash_outer value per [`PaddingSpec`] lands here (the
-            // window straddling the useful/padding boundary), so the tighter
-            // loop wins despite losing the SIMD chain unroll.
             for b_med in 0..n_b_med {
                 shift_reduce_inner_ab::<{ kernels::AB_FAST_POLICY_PROCESS }>(
                     a_packed,
@@ -2991,31 +2944,12 @@ fn process_one_x_hi(
         }
     }
 
-    // Outer fold by eq_hi.
     for lane in 0..ELL {
         state.local_res_ab[lane] += eq_hi_val * state.partial_ab[lane];
         state.local_res_c_s[lane] += eq_hi_val * state.partial_c[lane];
     }
 }
 
-// ---------------------------------------------------------------------------
-// Fusion: eight-bank C accumulator that produces s_hat_v_c AND the four-bank
-// (quad) sufficient statistic alongside round 1.
-//
-// The only structural change from `process_one_x_hi` is in the C-side inner
-// loop: instead of one `cf_c` accumulator collapsing all 3 small bits, all
-// three are kept as routing dims — `K = b_3[0] + 2 b_3[1] + 4 b_3[2]`, i.e.
-// eight single-bit banks instead of the previous even/odd (`0x55`/`0xAA`)
-// split on `b_3[0]` alone. `b_3[0]` is ring-switch's packed-prefix bit `b_7`;
-// `b_3[1]`, `b_3[2]` are the two PCS suffix coordinates the C claim retains.
-//
-// The banks are accumulated **α-free** (see `kernels::accumulate_c_banks`):
-// bank `K`'s raw value over the 16 `b_med` is just the u16 mask of bit `K`,
-// so the C side spends no convert-table gather at all. Re-applying `α^K` and
-// summing over the parity classes of `K` reconstructs the previous two banks
-// exactly — the same F_2-linearity of φ_8 the `0x55`/`0xAA` split relied on,
-// one level finer — so the wire `res_c_s` and `s_hat_v_c` are unchanged.
-// ---------------------------------------------------------------------------
 
 /// Number of α-free single-bit-`K` C banks: `K = b_3[0] + 2 b_3[1] + 4 b_3[2]`.
 const N_C_BANKS: usize = 8;
@@ -3060,8 +2994,6 @@ fn zero_c_fold4_q_banks() -> Box<[[F128; ELL]; N_C_BANKS]> {
 fn precomputed_ab_rows(ab_inner: &[u8], byte_base: usize) -> &[[u8; 64]; 1 << N_MEDIUM] {
     let bytes = &ab_inner[byte_base..byte_base + (1 << N_MEDIUM) * 64];
     // SAFETY: both source and target have alignment one and the slice above
-    // proves the complete 1024-byte extent. `[[u8; 64]; 16]` has no padding,
-    // so this changes only the borrow's shape, not its byte representation.
     unsafe { &*bytes.as_ptr().cast::<[[u8; 64]; 1 << N_MEDIUM]>() }
 }
 
@@ -3120,8 +3052,6 @@ fn process_one_x_hi_with_s_hat_v(
         let eq_lo_val = eq_lo_scaled[x_outer_lo];
         let c_tables =
             &mask_tables[x_outer_lo * C_MASK_TABLE_STRIDE..(x_outer_lo + 1) * C_MASK_TABLE_STRIDE];
-        // The C side reads the packed witness directly: the fused mask kernel
-        // subsumes the per-`b_med` `bit_transpose_64bytes` this path used to run.
         let c_rows: &[u8; (1 << N_MEDIUM) * 64] = (&c_packed
             [chunk_byte_base..chunk_byte_base + (1 << N_MEDIUM) * 64])
             .try_into()
@@ -3190,7 +3120,6 @@ fn process_one_x_hi_with_s_hat_v(
         }
     }
 
-    // Outer fold by eq_hi (per bank).
     for lane in 0..ELL {
         state.local_res_ab[lane] += eq_hi_val * state.partial_ab[lane];
     }
@@ -3232,12 +3161,6 @@ fn process_one_x_hi_with_precomputed_ab(
     let n_lo = n_lo_and_inner - N_INNER;
 
     if split_ab_c {
-        // AB's 64 KiB convert table is exactly the cache-residency boundary on
-        // the efficiency cores.  The old per-window AB→C alternation touched
-        // a disjoint 8 KiB C table between every two AB uses.  Complete the AB
-        // population first, then drain C in a second linear pass; the witness
-        // bytes read are unchanged and characteristic-two accumulation makes
-        // the reordering bit-exact.
         for x_outer_lo in 0..big_lo_size {
             let x_outer = x_outer_lo | (x_hi << n_lo);
             let within_hash_outer = x_outer & within_outer_mask;
@@ -3303,8 +3226,6 @@ fn process_one_x_hi_with_precomputed_ab(
             let eq_lo_val = eq_lo_scaled[x_outer_lo];
             let c_tables = &mask_tables
                 [x_outer_lo * C_MASK_TABLE_STRIDE..(x_outer_lo + 1) * C_MASK_TABLE_STRIDE];
-            // The C side reads the packed witness directly: the fused mask kernel
-            // subsumes the per-`b_med` `bit_transpose_64bytes` this path used to run.
             let c_rows: &[u8; (1 << N_MEDIUM) * 64] = (&c_packed
                 [chunk_byte_base..chunk_byte_base + (1 << N_MEDIUM) * 64])
                 .try_into()
@@ -3366,7 +3287,6 @@ fn process_one_x_hi_with_precomputed_ab_fold4_ab(
 
     let n_lo = n_lo_and_inner - N_INNER;
 
-    // Ranked AB policy: its 64 KiB table stays resident for the complete band.
     let t_ab = timing_cpu_ns.map(|_| std::time::Instant::now());
     for x_outer_lo in 0..big_lo_size {
         let x_outer = x_outer_lo | (x_hi << n_lo);
@@ -3405,45 +3325,6 @@ fn process_one_x_hi_with_precomputed_ab_fold4_ab(
     }
 }
 
-// ---------------------------------------------------------------------------
-// eq_lo tensor fold for the ranked AB completion drain.
-//
-// The drain above pays one GHASH multiply per lane per chunk:
-// `partial_ab[lane] += converted_ab[lane] * eq_lo_scaled[x_lo]`, i.e.
-// 2^n_hi * 2^n_lo * ELL = 33.5 M multiplies per prove at the ranked shape
-// (n_hi = 7, n_lo = 12, ELL = 64). None of them is necessary.
-//
-// `eq_lo` is a tensor product over its challenge bits (`build_eq` gives bit i
-// of the index to `r_lo[i]`), so splitting `x_lo = w·2^s + u` factors it
-// exactly:
-//
-//     eq_lo_scaled[w·2^s + u] == eq_top_scaled[w] * eq_bot[u]
-//     eq_top_scaled = build_eq(r_lo[s..]) · D^-1,  eq_bot = build_eq(r_lo[..s])
-//
-// F128 multiplication is F2-bilinear, so the `eq_top[w]` factor can be pushed
-// through the whole gather chain and pre-multiplied into the convert table
-// once per prove (`T_w[i] = convert[i] * eq_top_scaled[w]`, 2^(n_lo-s) tables
-// of 64 KiB), and the `eq_bot[u]` factor can be deferred out of the chunk loop
-// into 2^s per-worker banks:
-//
-//     bank[u][lane]    ^= gather(T_w, chunk)[lane]        (no multiply)
-//     partial_ab[lane]  = XOR_u eq_bot[u] * bank[u][lane]  (once per band)
-//
-// which is the same sum of the same products, re-associated — bit-identical,
-// not merely equal. The multiply count drops to
-// 2^(n_lo-s)·|convert| + 2^n_hi·2^s·ELL ≈ 1.2 M per prove.
-//
-// `s` trades table footprint against bank footprint. The default keeps
-// `AB_EQ_FOLD_TABLE_BITS` bits in the table index, so the ranked shape gets 32
-// tables (2 MiB total, small enough to stay resident in the efficiency
-// cluster's L2 as well as the performance cluster's) whose hot window is one
-// 64 KiB table per 2^s consecutive chunks — exactly the incumbent convert
-// table's residency — and 128 banks (128 KiB per worker, L2-resident on both
-// core types). Both pools of `run_hetero_chunks` run the same `s`; nothing in
-// the mechanism is core-type specific, and the E-core arm sees the same
-// 64 KiB hot table it sees today. `FLOCK_ZC_AB_EQ_FOLD_S` overrides it for
-// tuning sweeps.
-// ---------------------------------------------------------------------------
 
 /// Kill switch for the `eq_lo` tensor fold in the ranked AB completion:
 /// exactly `FLOCK_NO_ZC_AB_EQ_FOLD=1` restores the incumbent per-chunk
@@ -3567,9 +3448,6 @@ std::thread_local! {
 /// `r_lo[..s]` sub-product and the rest exactly the `r_lo[s..]` one.
 fn ab_eq_fold_factors(r_lo: &[F128], bank_bits: usize) -> (Vec<F128>, Vec<F128>) {
     let eq_bot = build_eq(&r_lo[..bank_bits]);
-    // Fused scaling (port of pepedesigner's unpromoted `755c0d7`): seeding
-    // the doubling root with `d_inv()` produces the scaled table in one pass
-    // — no intermediate buffer, no second traversal, bit-identical output.
     let eq_top_scaled = build_eq_scaled(&r_lo[bank_bits..], d_inv());
     (eq_bot, eq_top_scaled)
 }
@@ -3581,19 +3459,15 @@ fn build_ab_eq_fold_tables(eq_top_scaled: &[F128], convert: &[F128]) -> Vec<F128
     use rayon::prelude::*;
 
     debug_assert_eq!(convert.len(), CONVERT_TABLE_SIZE);
-    // Only the immutable factory table guarantees row b = x^b * row 0.
     let derive_rows = CONVERT_TABLE_CACHE
         .get()
         .is_some_and(|table| core::ptr::eq(convert, table.as_slice()));
-    // Fully overwritten below (one write per slot before any read), so an
-    // uninitialized scratch buffer is sound and skips a zeroing pass.
     let mut tables = crate::scratch::take_f128(eq_top_scaled.len() * CONVERT_TABLE_SIZE);
     tables
         .par_chunks_mut(CONVERT_TABLE_SIZE)
         .zip(eq_top_scaled.par_iter())
         .for_each(|(slot, scale)| {
             if derive_rows {
-                // Scaled images of the eight binary carry masks.
                 let deltas = [
                     *scale,
                     convert[3] * *scale,
@@ -3606,8 +3480,6 @@ fn build_ab_eq_fold_tables(eq_top_scaled: &[F128], convert: &[F128]) -> Vec<F128
                 ];
                 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
                 // SAFETY: each ST2 writes two adjacent F128 entries. The largest
-                // start is 15 * 256 + 254 = 4094 in the complete 4096-entry image.
-                // F128 has initialized lo/hi u64 lanes; no pointer escapes.
                 unsafe {
                     use core::arch::aarch64::*;
 
@@ -3621,7 +3493,6 @@ fn build_ab_eq_fold_tables(eq_top_scaled: &[F128], convert: &[F128]) -> Vec<F128
                             let delta = core::mem::transmute::<F128, uint64x2_t>(
                                 deltas[byte.trailing_zeros() as usize],
                             );
-                            // Clear the carry mask's bit zero for the even-byte step.
                             base = veorq_u64(veorq_u64(base, delta), scale_vec);
                         }
                         let odd = veorq_u64(base, scale_vec);
@@ -3703,6 +3574,137 @@ fn ab_k7_b6_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_K7_B6").is_none())
 }
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn ab_k7_lin_build_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_AB_K7_LIN_BUILD").as_deref() != Some(std::ffi::OsStr::new("1")))
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn store_f128_pair_q(
+    p: *mut F128,
+    a: core::arch::aarch64::uint64x2_t,
+    b: core::arch::aarch64::uint64x2_t,
+) {
+    unsafe {
+        core::arch::asm!(
+            "stp {a:q}, {b:q}, [{p}]",
+            p = in(reg) p,
+            a = in(vreg) a,
+            b = in(vreg) b,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn mul_by_x_pair_q(
+    a: core::arch::aarch64::uint64x2_t,
+    b: core::arch::aarch64::uint64x2_t,
+    red: core::arch::aarch64::uint64x2_t,
+) -> (core::arch::aarch64::uint64x2_t, core::arch::aarch64::uint64x2_t) {
+    use core::arch::aarch64::*;
+    unsafe {
+        let mut lo = vzip1q_u64(a, b);
+        let mut hi = vzip2q_u64(a, b);
+        let top = vandq_u64(
+            vreinterpretq_u64_s64(vshrq_n_s64::<63>(vreinterpretq_s64_u64(hi))),
+            red,
+        );
+        let carry = vshrq_n_u64::<63>(lo);
+        hi = vsliq_n_u64::<1>(carry, hi);
+        lo = veorq_u64(vshlq_n_u64::<1>(lo), top);
+        (vzip1q_u64(lo, hi), vzip2q_u64(lo, hi))
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(never)]
+unsafe fn build_ab_eq_fold_k7_slot_linear(
+    output: &mut [F128; CONVERT_TABLE_K7_SIZE],
+    scale: F128,
+    convert: &[F128],
+) {
+    use core::arch::aarch64::*;
+    unsafe {
+        let mut b0 = core::mem::transmute::<F128, uint64x2_t>(scale);
+        let mut b1 = core::mem::transmute::<F128, uint64x2_t>(convert[2] * scale);
+        let mut b2 = core::mem::transmute::<F128, uint64x2_t>(convert[4] * scale);
+        let mut b3 = core::mem::transmute::<F128, uint64x2_t>(convert[8] * scale);
+        let mut b4 = core::mem::transmute::<F128, uint64x2_t>(convert[16] * scale);
+        let mut b5 = core::mem::transmute::<F128, uint64x2_t>(convert[32] * scale);
+        let mut b6 = core::mem::transmute::<F128, uint64x2_t>(convert[64] * scale);
+        let mut b7 = core::mem::transmute::<F128, uint64x2_t>(convert[128] * scale);
+        let red = vdupq_n_u64(0x87);
+        let z = vdupq_n_u64(0);
+        let mut dst = output.as_mut_ptr();
+        for bank in 0..7usize {
+            let l0 = z;
+            let l1 = b0;
+            let l2 = b1;
+            let l3 = veorq_u64(l1, b1);
+            let l4 = b2;
+            let l5 = veorq_u64(l1, b2);
+            let l6 = veorq_u64(l2, b2);
+            let l7 = veorq_u64(l3, b2);
+            let l8 = b3;
+            let l9 = veorq_u64(l1, b3);
+            let l10 = veorq_u64(l2, b3);
+            let l11 = veorq_u64(l3, b3);
+            let l12 = veorq_u64(l4, b3);
+            let l13 = veorq_u64(l5, b3);
+            let l14 = veorq_u64(l6, b3);
+            let l15 = veorq_u64(l7, b3);
+
+            store_f128_pair_q(dst, l0, l1);
+            store_f128_pair_q(dst.add(2), l2, l3);
+            store_f128_pair_q(dst.add(4), l4, l5);
+            store_f128_pair_q(dst.add(6), l6, l7);
+            store_f128_pair_q(dst.add(8), l8, l9);
+            store_f128_pair_q(dst.add(10), l10, l11);
+            store_f128_pair_q(dst.add(12), l12, l13);
+            store_f128_pair_q(dst.add(14), l14, l15);
+
+            let h1 = b4;
+            let h2 = b5;
+            let h3 = veorq_u64(h1, b5);
+            let h4 = b6;
+            let h5 = veorq_u64(h1, b6);
+            let h6 = veorq_u64(h2, b6);
+            let h7 = veorq_u64(h3, b6);
+            let h8 = b7;
+            let h9 = veorq_u64(h1, b7);
+            let h10 = veorq_u64(h2, b7);
+            let h11 = veorq_u64(h3, b7);
+            let h12 = veorq_u64(h4, b7);
+            let h13 = veorq_u64(h5, b7);
+            let h14 = veorq_u64(h6, b7);
+            let h15 = veorq_u64(h7, b7);
+            let his = [h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15];
+            for (idx, &hv) in his.iter().enumerate() {
+                let p = dst.add((idx + 1) * 16);
+                store_f128_pair_q(p, hv, veorq_u64(l1, hv));
+                store_f128_pair_q(p.add(2), veorq_u64(l2, hv), veorq_u64(l3, hv));
+                store_f128_pair_q(p.add(4), veorq_u64(l4, hv), veorq_u64(l5, hv));
+                store_f128_pair_q(p.add(6), veorq_u64(l6, hv), veorq_u64(l7, hv));
+                store_f128_pair_q(p.add(8), veorq_u64(l8, hv), veorq_u64(l9, hv));
+                store_f128_pair_q(p.add(10), veorq_u64(l10, hv), veorq_u64(l11, hv));
+                store_f128_pair_q(p.add(12), veorq_u64(l12, hv), veorq_u64(l13, hv));
+                store_f128_pair_q(p.add(14), veorq_u64(l14, hv), veorq_u64(l15, hv));
+            }
+            dst = dst.add(256);
+            if bank < 6 {
+                (b0, b1) = mul_by_x_pair_q(b0, b1, red);
+                (b2, b3) = mul_by_x_pair_q(b2, b3, red);
+                (b4, b5) = mul_by_x_pair_q(b4, b5, red);
+                (b6, b7) = mul_by_x_pair_q(b6, b7, red);
+            }
+        }
+    }
+}
+
 /// 7-bank twin of [`build_ab_eq_fold_tables`]: builds only banks `0..7`
 /// (`28 KiB` per `w`) because `convert[b] = x^b * convert[0]` lets the sweep
 /// evaluate a 14-row span as two 7-row halves bridged by one `mul_by_x7`.
@@ -3714,12 +3716,17 @@ fn build_ab_eq_fold_tables_k7(eq_top_scaled: &[F128], convert: &[F128]) -> Vec<F
     let derive_rows = CONVERT_TABLE_CACHE
         .get()
         .is_some_and(|table| core::ptr::eq(convert, table.as_slice()));
+    let use_lin = derive_rows && ab_k7_lin_build_enabled();
     let mut tables = crate::scratch::take_f128(eq_top_scaled.len() * CONVERT_TABLE_K7_SIZE);
     tables
         .par_chunks_mut(CONVERT_TABLE_K7_SIZE)
         .zip(eq_top_scaled.par_iter())
         .for_each(|(slot, scale)| {
-            if derive_rows {
+            if use_lin {
+                let output: &mut [F128; CONVERT_TABLE_K7_SIZE] =
+                    slot.try_into().expect("complete 7-bank convert image");
+                unsafe { build_ab_eq_fold_k7_slot_linear(output, *scale, convert) };
+            } else if derive_rows {
                 let deltas = [
                     *scale,
                     convert[3] * *scale,
@@ -3731,7 +3738,6 @@ fn build_ab_eq_fold_tables_k7(eq_top_scaled: &[F128], convert: &[F128]) -> Vec<F
                     convert[255] * *scale,
                 ];
                 // SAFETY: each ST2 writes two adjacent F128 entries; largest
-                // start is `6 * 256 + 254 = 1790 < 1792 == CONVERT_TABLE_K7_SIZE`.
                 unsafe {
                     use core::arch::aarch64::*;
 
@@ -3918,8 +3924,6 @@ fn process_one_x_hi_range_with_precomputed_ab_fold4_ab_eq_folded_with(
             bank_bits,
             banks.len(),
         );
-    // With `hoist`, the per-index loop below keeps only the first-touch
-    // prefix; every later index is seeded and goes to the hoisted sweep.
     let split = match (hoist, store_first) {
         (false, _) => range_end,
         (true, true) => range_end.min(range_start + n_banks),
@@ -4037,8 +4041,6 @@ fn seeded_sweep_hoist_applies(
     let Some(hi_bits) = x_hi.checked_shl(n_lo_and_inner as u32) else {
         return false;
     };
-    // The index bits sit below the `x_hi` bits, so the OR of the row offset
-    // is a sum and grows with the index.
     within_outer_mask < HOIST_MAX_WINDOWS
         && b_med_counts.len() > within_outer_mask
         && bank_bits < usize::BITS as usize
@@ -4104,10 +4106,6 @@ fn seeded_sweep_hoisted<const U: bool>(
         }
         let chunk_byte_base = ((x_outer_lo << N_INNER) | x_hi_inner) * N_CHUNKS;
         // SAFETY: `seeded_sweep_hoist_applies` checked the last index of the
-        // range; the row block start, the table index and the bank index grow
-        // with `x_outer_lo` (the bank index stays below `1 << bank_bits`), so
-        // every index's 1 KiB row block, 4,096-entry table and 64-lane bank are
-        // inside their buffers, and distinct banks never alias.
         let (rows, table, bank) = unsafe {
             (
                 &*ab.add(chunk_byte_base).cast::<[[u8; 64]; 1 << N_MEDIUM]>(),
@@ -4473,7 +4471,6 @@ pub fn t56_prewarm_after_tune() {
         if crate::gpu_commit::zc_t56_prewarm_wanted() {
             let _ = std::thread::Builder::new().name("flock-zct56-prewarm".into()).spawn(|| {
                 crate::gpu_commit::zc_t56_prewarm();
-                // The tri pass 0 arm's kernel, on the same thread, after.
                 crate::gpu_commit::zc_t0_prewarm();
             });
         }
@@ -4497,8 +4494,6 @@ fn launch_ab_completion_gpu_prefix(
     if share == 0 {
         return None;
     }
-    // Kernel geometry: 4096 `x_lo` rows (1 KiB each) per chunk, at most 128
-    // chunks, and windows selected by the low four `x_lo` bits only.
     if n_lo != 12 || n_hi > 7 || r_outer.len() != n_lo + n_hi {
         return None;
     }
@@ -4511,9 +4506,6 @@ fn launch_ab_completion_gpu_prefix(
         return None;
     }
     let basis = ab_completion_convert_basis()?;
-    // Row (x_lo, b) is gathered iff the CPU sweep reads it: window
-    // `w = x_lo & within_outer_mask` (the x_hi bits sit above bit n_lo), span
-    // `[first_materialized_b_med(w), materialized_b_med_end(w, n_b_med))`.
     let mut bmask = [0u32; 16];
     for bot in 0..16usize {
         let w = bot & within_outer_mask;
@@ -4639,8 +4631,6 @@ where
     {
         bank_bits = Some(6);
     }
-    // GPU prefix arm (`FLOCK_NO_GPU_ZC_AB_COMPLETION` kills): submitted first
-    // so the GPU starts while the CPU builds its tables. Folded drain only.
     let gpu_prefix = if bank_bits.is_some() && n_hi > 0 {
         launch_ab_completion_gpu_prefix(ab_inner, r_outer, n_lo, n_hi, padding)
     } else {
@@ -4648,7 +4638,6 @@ where
     };
     let setup = || {
         if let Some(bank_bits) = bank_bits {
-            // The folded arm builds its low factors below and never reads eq.lo.
             let eq = SplitEqGhash {
                 n_lo,
                 n_hi,
@@ -4739,8 +4728,6 @@ where
                         &mut partial,
                     );
                     // SAFETY: each queue index owns one disjoint output slot and
-                    // the synchronous queue join publishes all writes before
-                    // reduction.
                     unsafe { *partials_base.ptr().add(x_hi) = partial };
                 },
                 tail,
@@ -4755,23 +4742,13 @@ where
             k7_spec,
         } => {
             let bank_len = eq_bot.len() * ELL;
-            // GPU prefix arm: in an admitted prove the GPU owns chunks
-            // `0..cpu_base` and the CPU queue starts at `cpu_base`; without the
-            // arm (or during its warm-up oracle probe) `cpu_base == 0` and the
-            // queue below is exactly the incumbent one.
             let cpu_base = gpu_prefix.as_ref().map_or(0, AbGpuPrefix::cpu_base);
             let cpu_chunks = hi_size - cpu_base;
-            // C fold tune fix: this prove's CPU queue length against an
-            // admitted prove's (the warm-up probe drains every chunk).
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             crate::gpu_commit::zc_fold_tune_note_ab_chunks(
                 hi_size - gpu_prefix.as_ref().map_or(0, AbGpuPrefix::gpu_chunks),
                 cpu_chunks,
             );
-            // Tail split (`FLOCK_NO_ZC_AB_TAIL_SPLIT=1` kills): the last
-            // `split` chunks of the queue are claimed as two half-ranges of
-            // `x_outer_lo` each, halving the queue's ragged-tail grain. The
-            // two half partials XOR to the whole chunk's partial exactly.
             let split = ab_tail_split_chunks(cpu_chunks, big_lo_size, 1usize << bank_bits);
             let whole = cpu_chunks - split;
             let half_lo = big_lo_size / 2;
@@ -4794,10 +4771,6 @@ where
                         let w_start = range.start >> bank_bits;
                         let w_end = range.end >> bank_bits;
                         // SAFETY: `ab_inner_bytes` covers `hi_size << (n_lo + N_INNER)`
-                        // 8-byte chunks (`1024 B` per `x_outer_lo`), `tables` holds
-                        // `(1 << (n_lo - bank_bits)) * CONVERT_TABLE_K7_SIZE` F128s,
-                        // `banks` holds `n_banks * ELL` F128s, and `f0 + 14 <= 16`,
-                        // `f1 + 14 <= 16`.
                         unsafe {
                             let ab_chunk_base = ab_inner_bytes
                                 .as_ptr()
@@ -4855,9 +4828,6 @@ where
                     };
                     let partial = fold_chunk(x_hi, range);
                     // SAFETY: each queue index owns one disjoint output slot
-                    // (whole chunks in `partials`, halves in
-                    // `half_partials`) and the synchronous queue join
-                    // publishes all writes before reduction.
                     unsafe {
                         if i < whole {
                             *partials_base.ptr().add(x_hi) = partial;
@@ -4868,7 +4838,6 @@ where
                 },
                 tail,
             );
-            // Reassemble each split chunk's partial (XOR is exact).
             let reassemble = |partials: &mut [[F128; ELL]]| {
                 for k in 0..split {
                     let (a, b) = (half_partials[2 * k], half_partials[2 * k + 1]);
@@ -4885,18 +4854,13 @@ where
                     reassemble(&mut partials);
                 }
                 Some(prefix) => {
-                    // The oracle probe compares against the CPU's complete
-                    // per-chunk partials, so reassemble before joining.
                     reassemble(&mut partials);
                     if !prefix.finish(&mut partials) {
-                        // GPU failed after admission: CPU computes its chunks
-                        // with the same kernel (the arm is now disabled).
                         crate::epool::run_hetero_chunks_caller_tail(
                             cpu_base,
                             |x_hi| {
                                 let partial = fold_chunk(x_hi, 0..big_lo_size);
                                 // SAFETY: one disjoint slot per index; the
-                                // synchronous join publishes the writes.
                                 unsafe { *partials_base.ptr().add(x_hi) = partial };
                             },
                             || {},
@@ -4989,8 +4953,6 @@ pub(crate) fn stage_c_prelude_for_tail_fill(
 /// (`m = 32`, `k_log = 14`). Everything else takes the exact CPU path.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn ranked_c_fold_shape(m: usize, k_log: usize) -> bool {
-    // `cfg!(test)` widens the gate so the end-to-end transcript oracle can
-    // drive the arm at a small shape. Production is the ranked shape only.
     (cfg!(test) || (m == 32 && k_log == 14))
         && !crate::lincheck::FOLD_IBLOCK.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -5005,9 +4967,6 @@ pub(crate) fn round1_c_prelude(
 ) -> Round1CPrelude {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        // Commit-tail fill adoption: an identical dispatch parked at
-        // commit-graph completion (exact challenge-vector + stripe match)
-        // short-circuits the build-and-launch below.
         if ranked_c_fold_shape(m, k_log) {
             if let Some((eq_outer, job, submitted)) =
                 crate::gpu_commit::adopt_staged_zc_fold(c_lincheck, r)
@@ -5022,8 +4981,6 @@ pub(crate) fn round1_c_prelude(
                 };
             }
         }
-        // Off the arm's shape no launch will consume a staged table, so keep
-        // the incumbent owned build there (same gate as the launch below).
         let eq_outer = if ranked_c_fold_shape(m, k_log) {
             crate::gpu_commit::zc_fold_eq_table(&r[k_log..])
         } else {
@@ -5073,8 +5030,6 @@ fn round1_c_inner_fold(
         gpu,
         submitted,
     } = prelude;
-    // Root stripe: fold the compacted root columns, then rebuild the full
-    // inner fold exactly (`lincheck::RootStripe`).
     let (useful_bits, roots) = crate::lincheck::stripe_fold_useful(c_lincheck, useful_bits);
     let mut out = round1_c_inner_fold_columns(
         eq_outer, gpu, submitted, c_lincheck, m, k_log, useful_bits,
@@ -5108,10 +5063,6 @@ fn round1_c_inner_fold_columns(
             claim_lo,
         );
         let suffix_ms = t_suffix.elapsed().as_secs_f64() * 1e3;
-        // C fold tune fix (`gpu_commit::ENV_NO_ZC_FOLD_TUNE_FIX`), warm-up
-        // window only: the head from the AB completion start, and the
-        // minimum of two warm replays of this same suffix (discarded) as
-        // the CPU price; the drain below publishes the split from them.
         if crate::gpu_commit::zc_fold_tune_take_replays() {
             let head_ab_ms = crate::gpu_commit::zc_fold_tune_head_ab_ms(t_suffix);
             let mut replay_ms = f64::INFINITY;
@@ -5133,8 +5084,6 @@ fn round1_c_inner_fold_columns(
         match job.finish_xor_into(&mut out, head_ms, suffix_ms) {
             Ok(()) => return out,
             Err(e) => {
-                // The prefix never landed and the CPU already skipped it.
-                // Redo exactly those claims here — slower, still exact.
                 if crate::gpu_commit::gpu_zerocheck_debug() {
                     eprintln!("[gpu-zc] prefix failed, CPU redo: {e}");
                 }
@@ -5215,9 +5164,6 @@ pub(crate) fn round1_c_fold4_from_lincheck_stripe(
     assert_eq!(c_lincheck.len(), (1usize << m) / 8);
 
     let c_inner = round1_c_inner_fold(prelude, c_lincheck, m, k_log, useful_bits);
-    // This runs only after the GPU result has landed or its failed prefix has
-    // been repaired on CPU. The same complete C inner fold feeds both the
-    // incumbent C/capture derivation and the omitted AB-region recovery.
     let recovered_ab = recover_identity_prefix.then(|| {
         let mut ab = round1_identity_prefix_ab_recovery(&c_inner, r, k_log, inv_table, recover_mixed_ones);
         if recover_output_window {
@@ -5228,8 +5174,6 @@ pub(crate) fn round1_c_fold4_from_lincheck_stripe(
     let inner_tail = &r[k_skip + 1..k_log];
     let fold4 = crate::pcs::ring_switch::s_hat_v_fold4_from_z_vec(&c_inner, inner_tail);
 
-    // Fold only retained coordinates 2 and 3 to recover the incumbent
-    // four-bank tensor (coordinates 0 and 1 remain bank selectors).
     let retained_hi_eq = build_eq(&inner_tail[2..4]);
     let n_packed = 1usize << crate::pcs::LOG_PACKING;
     let mut quad = vec![F128::ZERO; 4 * n_packed];
@@ -5244,10 +5188,6 @@ pub(crate) fn round1_c_fold4_from_lincheck_stripe(
     }
     let s_hat_v_c = crate::pcs::ring_switch::collapse_s_hat_v_quad(&quad, &inner_tail[..2]);
 
-    // RingSwitch leaves global bit k_skip as its 128-way prefix. Fold that
-    // bit at the original C point to recover C's 64 S-domain evaluations.
-    // The optimized round-one convention omits C_s; the common caller restores
-    // it before placing the message on the transcript.
     let prefix = r[k_skip];
     let mut res_c_s = [F128::ZERO; ELL];
     let c_s_inv = c_s_inv_f128();
@@ -5340,8 +5280,6 @@ pub(crate) fn round1_c_fold8_from_lincheck_stripe(
     assert_eq!(c_lincheck.len(), (1usize << m) / 8);
 
     let c_inner = round1_c_inner_fold(prelude, c_lincheck, m, k_log, useful_bits);
-    // Round-two C capture: only for the ranked producer whose omitted rows
-    // (identity prefix, output window) the AB message also takes from C.
     if r2_c_capture_enabled() && recover_identity_prefix && recover_output_window && m == 32 {
         r2_c_capture_store(&c_inner);
     }
@@ -5355,8 +5293,6 @@ pub(crate) fn round1_c_fold8_from_lincheck_stripe(
     let inner_tail = &r[k_skip + 1..k_log];
     let fold8 = crate::pcs::ring_switch::s_hat_v_fold8_from_z_vec(&c_inner, inner_tail);
 
-    // Fold retained coordinates 2..6 to recover the incumbent four-bank
-    // tensor (coordinates 0 and 1 remain bank selectors).
     let retained_hi_eq = build_eq(&inner_tail[2..6]);
     let n_packed = 1usize << crate::pcs::LOG_PACKING;
     let quad_len = 4 * n_packed;
@@ -5391,10 +5327,6 @@ pub(crate) fn round1_c_fold8_from_lincheck_stripe(
     };
     let s_hat_v_c = crate::pcs::ring_switch::collapse_s_hat_v_quad(&quad, &inner_tail[..2]);
 
-    // RingSwitch leaves global bit k_skip as its 128-way prefix. Fold that
-    // bit at the original C point to recover C's 64 S-domain evaluations.
-    // The optimized round-one convention omits C_s; the common caller restores
-    // it before placing the message on the transcript.
     let prefix = r[k_skip];
     let mut res_c_s = [F128::ZERO; ELL];
     let c_s_inv = c_s_inv_f128();
@@ -5676,8 +5608,6 @@ fn process_one_x_hi_with_precomputed_ab_fold4_c_q_pair(
         let odd_byte_base = if x_outer_lo_odd < big_lo_size {
             ((x_outer_lo_odd << N_INNER) | (x_hi << n_lo_and_inner)) * N_CHUNKS
         } else {
-            // The paired kernel is told the odd block has zero live rows, so
-            // aliasing the even in-bounds block here is semantically inert.
             even_byte_base
         };
         let c_rows_even: &[u8; (1 << N_MEDIUM) * ELL] = (&c_packed
@@ -5737,10 +5667,6 @@ fn build_b_med_counts(padding: &PaddingSpec) -> (usize, Vec<u8>) {
     const B_MED_WINDOW: usize = 1 << (K_SKIP + 3); // 512 bits per b_med
     const N_B_MED_MAX: usize = 1 << N_MEDIUM;
 
-    // For k_log < K_SKIP + N_INNER (= 13) the within-window granularity is
-    // coarser than the block itself — skipping at this granularity would be
-    // incorrect, so we fall back to "no skip". All hash modules use
-    // k_log ∈ {14, 15, 16}.
     if padding.k_log < K_SKIP + N_INNER {
         return (0, vec![N_B_MED_MAX as u8]);
     }
@@ -5831,9 +5757,6 @@ pub fn round1_shift_reduce_extract_c_packed_padded(
 
     let (within_outer_mask, b_med_counts) = build_b_med_counts(padding);
 
-    // Parallel fold: each worker accumulates a subset of x_hi values into its
-    // own WorkerState. Reduce step combines the per-worker `local_res_*` by
-    // per-lane F128 XOR.
     let (res_ab, res_c_s) = (0..hi_size)
         .into_par_iter()
         .fold(WorkerState::new, |mut state, x_hi| {
@@ -6129,12 +6052,6 @@ pub fn round1_shift_reduce_extract_c_packed_padded_with_precomputed_ab(
     let direct_ab_rows = /* FLOCK_NO_ZC_DIRECT_AB_ROWS unset under the ranked harness */ true;
     let c_drain4 = /* FLOCK_NO_ZC_C_DRAIN4 unset under the ranked harness */ true;
 
-    // The challenge-independent AB transform finishes while the commitment is
-    // still running. Its challenge-weighted completion is therefore a live
-    // prover phase, and each x_hi is independent. Drain those chunks through
-    // the shared P/E-core queue without changing the hot conversion kernel.
-    // A fixed per-index partial keeps the nondeterministic claim order out of
-    // the output; the final operation is XOR, so serial reduction is exact.
     let mut partials: Vec<([F128; ELL], [[F128; ELL]; N_C_BANKS])> =
         vec![([F128::ZERO; ELL], [[F128::ZERO; ELL]; N_C_BANKS]); hi_size];
     let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
@@ -6158,8 +6075,6 @@ pub fn round1_shift_reduce_extract_c_packed_padded_with_precomputed_ab(
             &mut state,
         );
         // SAFETY: the queue hands out each x_hi exactly once, so this task is
-        // the exclusive owner of partials[x_hi]. The queue's completion join
-        // publishes every write before the reduction below reads the vector.
         unsafe {
             *partials_base.ptr().add(x_hi) = (state.local_res_ab, state.local_res_c_s);
         }
@@ -6189,7 +6104,6 @@ pub fn round1_shift_reduce_extract_c_packed_padded_with_precomputed_ab(
 /// Resolve the Fold4-only lo/hi split tuning seam. Invalid values fail loudly:
 /// silently accepting a typo would make component profiles incomparable.
 fn fold4_n_hi_from_env() -> usize {
-    // FLOCK_EXPERIMENTAL_FOLD4_N_HI unset under the ranked harness (env_clear): compile-time default
     7
 }
 
@@ -6201,7 +6115,6 @@ fn fold4_q_partition_from_value(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 fn fold4_q_partition_from_env() -> bool {
-    // FLOCK_EXPERIMENTAL_FOLD4_Q_PARTITION unset under the ranked harness (env_clear): compile-time default
     fold4_q_partition_from_value(None)
 }
 
@@ -6213,7 +6126,6 @@ fn fold4_pair4_from_kill_value(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 fn fold4_pair4_from_env() -> bool {
-    // FLOCK_NO_OPEN_DIRECT_FOLD4_PAIR4 unset under the ranked harness (env_clear): compile-time default
     fold4_pair4_from_kill_value(None)
 }
 
@@ -6280,22 +6192,12 @@ fn round1_shift_reduce_extract_c_packed_padded_with_precomputed_ab_fold4_n_hi(
     assert_eq!(r.len(), m);
     assert_eq!(inv_table.k, k_skip);
 
-    // The 32-bank high fold is four times wider than the incumbent C fold.
-    // Keep only seven coordinates in the high factor: ranked work still has
-    // 128 independently scheduled chunks, while the final high scaling and
-    // deterministic partial storage shrink 4x versus the global n_hi=9 split
-    // (262,144 rather than 1,048,576 C-bank field mul-adds at the ranked
-    // shape). The low table remains small because Fold4 uses only 16 entries
-    // per x_outer_lo.
     let t_eq_setup = std::time::Instant::now();
     let eq = SplitEqGhash::with_n_hi(&r[k_skip + N_INNER..], fold4_n_hi);
     let big_lo_size = 1usize << eq.n_lo;
     let hi_size = 1usize << eq.n_hi;
     let n_lo_and_inner = eq.n_lo + N_INNER;
 
-    // AB still folds all four medium coordinates. C retains the low two and
-    // therefore absorbs only D_hi^-1; the local collapse oracle proves that
-    // re-applying the omitted low eq produces the incumbent D^-1 result.
     let eq_lo_scaled: Vec<F128> = eq.lo.iter().map(|v| *v * d_inv()).collect();
     let eq_lo_hi_scaled: Vec<F128> = eq.lo.iter().map(|v| *v * d_hi_inv()).collect();
     let convert = convert_table();
@@ -6312,9 +6214,6 @@ fn round1_shift_reduce_extract_c_packed_padded_with_precomputed_ab_fold4_n_hi(
     let timing_cpu_ns_ref = profile.then_some(&timing_cpu_ns);
     let (res_ab, banks, queue_jobs, queue_ms, reduce_ms) = if q_partition {
         type Fold4QPartial = Box<[[F128; ELL]; N_C_BANKS]>;
-        // Five interleaved jobs per x_hi keep AB single-pass while giving C
-        // four q-local 8 KiB working sets. Indexed slots preserve deterministic
-        // x_hi-major reduction regardless of epool completion order.
         let mut ab_partials: Vec<Option<[F128; ELL]>> =
             std::iter::repeat_with(|| None).take(hi_size).collect();
         let mut c_partials: Vec<Option<Fold4QPartial>> = std::iter::repeat_with(|| None)
@@ -6325,9 +6224,6 @@ fn round1_shift_reduce_extract_c_packed_padded_with_precomputed_ab_fold4_n_hi(
         let queue_jobs = hi_size * (1 + N_C_FOLD4_GROUPS);
         let t_queue = std::time::Instant::now();
         crate::epool::run_hetero_chunks(queue_jobs, |job| {
-            // Put all AB jobs first so a heterogeneous pool cannot leave a
-            // lone heavy AB job as the final E-core tail. The remaining tail
-            // consists entirely of uniform q-local C jobs.
             if job < hi_size {
                 let x_hi = job;
                 let mut partial_ab = [F128::ZERO; ELL];
@@ -6449,7 +6345,6 @@ fn round1_shift_reduce_extract_c_packed_padded_with_precomputed_ab_fold4_n_hi(
                 );
             }
             // SAFETY: each x_hi owns one indexed slot; the epool join
-            // publishes it before deterministic reduction.
             unsafe {
                 *partials_base.clone().ptr().add(x_hi) = Some((partial_ab, partial_c));
             }
