@@ -1153,7 +1153,58 @@ pub fn merkle_multi_proof_sorted(
         return Vec::new();
     }
     debug_assert!(sorted_unique_positions.windows(2).all(|w| w[0] < w[1]));
+    // Leaf-major reads lose locality in larger trees. Use the ordinary
+    // level-major traversal above the measured 16 MiB tree size.
+    if num_leaves <= (1 << 18)
+        && sorted_unique_positions.len() >= 2
+        && sorted_unique_positions.len() <= num_leaves / 64
+        && mp_frontier_cap_enabled()
+        && mp_proof_reserve_enabled()
+    {
+        return sparse_proof_from_neighbors(tree, num_leaves, sorted_unique_positions);
+    }
     multi_proof_from_active(tree, num_leaves, sorted_unique_positions.to_vec())
+}
+
+/// Emit an absent left sibling at the first queried leaf in its right
+/// subtree, and an absent right sibling at the last leaf in its left subtree.
+fn sparse_proof_from_neighbors(tree: &[Hash], leaves: usize, positions: &[usize]) -> Vec<Hash> {
+    let depth = leaves.ilog2() as usize;
+    let mut merges = [0usize; usize::BITS as usize];
+    for pair in positions.windows(2) {
+        // These leaves first have the same ancestor after this many ascents.
+        let height = (pair[0] ^ pair[1]).ilog2() as usize + 1;
+        merges[height] += 1;
+    }
+    let mut cursors = [0usize; usize::BITS as usize];
+    let mut active = positions.len();
+    let mut total = 0;
+    for level in 0..depth {
+        cursors[level] = total;
+        let pairs = merges[level + 1];
+        total += active - 2 * pairs;
+        active -= pairs;
+    }
+
+    let mut proof = vec![[0; 32]; total];
+    let mut left_mask = leaves - 1;
+    for (i, &leaf) in positions.iter().enumerate() {
+        // Strictly below the split bit, no other queried leaf crosses the
+        // boundary on that side. The exterior boundary spans the whole tree.
+        let right_mask = positions.get(i + 1).map_or(leaves - 1, |&next| {
+            (1usize << (leaf ^ next).ilog2()) - 1
+        });
+        let mut levels = (leaf & left_mask) | (!leaf & right_mask);
+        while levels != 0 {
+            let level = levels.trailing_zeros() as usize;
+            let level_start = 2 * (leaves - (leaves >> level));
+            proof[cursors[level]] = tree[level_start + ((leaf >> level) ^ 1)];
+            cursors[level] += 1;
+            levels &= levels - 1;
+        }
+        left_mask = right_mask;
+    }
+    proof
 }
 
 /// Kill switch for the frontier-capped multi-proof (`FLOCK_NO_MP_FRONTIER_CAP`,
@@ -1387,6 +1438,20 @@ mod tests {
             level_len >>= 1;
         }
         proof
+    }
+
+    #[test]
+    fn neighbor_proof_matches_frontier_for_all_small_subsets() {
+        for leaves in [2usize, 4, 8, 16] {
+            let tree: Vec<Hash> = (0..2 * leaves - 1).map(|i| [i as u8; 32]).collect();
+            for mask in 1usize..(1 << leaves) {
+                let positions: Vec<_> = (0..leaves).filter(|&i| mask & (1 << i) != 0).collect();
+                assert_eq!(
+                    sparse_proof_from_neighbors(&tree, leaves, &positions),
+                    multi_proof_two_buffer(&tree, leaves, positions),
+                );
+            }
+        }
     }
 
     #[test]
