@@ -1553,6 +1553,8 @@ impl AdditiveNttF128 {
         let base = data.as_mut_ptr() as usize;
         let n_jobs = (b_end - b_start) * tiles_per_block;
         let prefetch = tile_prefetch_enabled();
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        let use_3layer_2lane = kernels::ntt_3layer_2lane_enabled();
         // One compiled body for both fan-outs (see `ranked_suffix_hetero_enabled`).
         let job: &(dyn Fn(usize) + Sync) = &|job: usize| {
             let local = job / tiles_per_block;
@@ -1598,9 +1600,15 @@ impl AdditiveNttF128 {
                         } else {
                             #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
                             if let Some((ref tw4_prep, _)) = tw_prep {
-                                kernels::butterfly_fused_3layer_row_with_const_q::<true>(
-                                    block_base, EIGHTH4, NUM_NTTS, lanes, row, &tw4_prep[local],
-                                );
+                                if use_3layer_2lane {
+                                    kernels::butterfly_fused_3layer_row_with_const_q_2lane(
+                                        block_base, EIGHTH4, NUM_NTTS, lanes, row, &tw4_prep[local],
+                                    );
+                                } else {
+                                    kernels::butterfly_fused_3layer_row_with_const_q::<true>(
+                                        block_base, EIGHTH4, NUM_NTTS, lanes, row, &tw4_prep[local],
+                                    );
+                                }
                                 continue;
                             }
                             kernels::butterfly_fused_3layer_row_with_policy(
@@ -1622,9 +1630,15 @@ impl AdditiveNttF128 {
                         } else {
                             #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
                             if let Some((_, ref tw7_prep)) = tw_prep {
-                                kernels::butterfly_fused_3layer_row_with_const_q::<true>(
-                                    sub_base, EIGHTH7, NUM_NTTS, lanes, r, &tw7_prep[8 * local + b],
-                                );
+                                if use_3layer_2lane {
+                                    kernels::butterfly_fused_3layer_row_with_const_q_2lane(
+                                        sub_base, EIGHTH7, NUM_NTTS, lanes, r, &tw7_prep[8 * local + b],
+                                    );
+                                } else {
+                                    kernels::butterfly_fused_3layer_row_with_const_q::<true>(
+                                        sub_base, EIGHTH7, NUM_NTTS, lanes, r, &tw7_prep[8 * local + b],
+                                    );
+                                }
                                 continue;
                             }
                             kernels::butterfly_fused_3layer_row_with_policy(
