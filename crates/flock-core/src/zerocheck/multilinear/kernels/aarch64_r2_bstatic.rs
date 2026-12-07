@@ -7,7 +7,7 @@
 use core::arch::aarch64::*;
 use super::{
     FOLD7_BASES, HC_HEAD_PAIRS, Q7_INDEX_MASK, Q_INDEX_MASK, TriNeon,
-    clmul_products_q, mul_prep86_seeded_q_3reg_kpair, r2_fold_four_rows_sel,
+    clmul_products_q, r2_fold_four_rows_sel,
     r2_fold_two_rows_sel, r2_group_store_even_off, r2_head_group_store_even,
     r2_pair_fold_and_store_off, reduce_tri_binius_xor_q, store_anchor_pair_nt_off,
     store_delta_a_only_gpr_nt_off, store_delta_pair_gpr_nt_off, swap_halves_q,
@@ -71,13 +71,14 @@ unsafe fn mul_xb_imm<const B: u32>(mut v: uint64x2_t, k_pair: uint64x2_t) -> uin
     v
 }
 
-/// Fused `PMULL+EOR` accumulate without `pure` so LLVM keeps each group's
-/// products inside its own group instead of spilling across unrolled trips.
+/// Fused `PMULL+EOR` on `ll`/`hh` plus single-temp in-place `PMULL+PMULL2+EOR3`
+/// on `cross` (reuses dead `a_sw` and updates `acc.cross` in-place, cutting 1
+/// NEON op, halving cross latency chain, and freeing 1 Q-register per call).
 #[inline(always)]
-unsafe fn tri_acc_q_ordered(acc: &mut TriNeon, a: uint64x2_t, b: uint64x2_t) {
+unsafe fn tri_acc_eor3(acc: &mut TriNeon, a: uint64x2_t, b: uint64x2_t) {
     unsafe {
         let a_sw = swap_halves_q(a);
-        let (ll, hh, cross): (uint64x2_t, uint64x2_t, uint64x2_t);
+        let (ll, hh): (uint64x2_t, uint64x2_t);
         core::arch::asm!(
             "pmull {o:v}.1q, {a:v}.1d, {b:v}.1d",
             "eor {o:v}.16b, {o:v}.16b, {c:v}.16b",
@@ -92,15 +93,28 @@ unsafe fn tri_acc_q_ordered(acc: &mut TriNeon, a: uint64x2_t, b: uint64x2_t) {
             options(nomem, nostack, preserves_flags),
         );
         acc.hh = hh;
+        let mut cr = acc.cross;
         core::arch::asm!(
             "pmull {t:v}.1q, {a:v}.1d, {b:v}.1d",
-            "eor {t:v}.16b, {t:v}.16b, {c:v}.16b",
-            "pmull2 {o:v}.1q, {a:v}.2d, {b:v}.2d",
-            "eor {o:v}.16b, {o:v}.16b, {t:v}.16b",
-            a = in(vreg) a_sw, b = in(vreg) b, c = in(vreg) acc.cross, t = out(vreg) _, o = out(vreg) cross,
+            "pmull2 {a:v}.1q, {a:v}.2d, {b:v}.2d",
+            "eor3 {c:v}.16b, {c:v}.16b, {t:v}.16b, {a:v}.16b",
+            a = inout(vreg) a_sw => _, b = in(vreg) b, c = inout(vreg) cr, t = out(vreg) _,
             options(nomem, nostack, preserves_flags),
         );
-        acc.cross = cross;
+        acc.cross = cr;
+    }
+}
+
+#[inline(always)]
+unsafe fn flush8_tri(sums_ptr: *mut TriNeon, eq_ptr: *const F128, accs: [TriNeon; 8]) {
+    unsafe {
+        let zero = vdupq_n_u64(0);
+        let lambda = vld1q_u64(eq_ptr.cast::<u64>());
+        let lambda_sw = swap_halves_q(lambda);
+        for (k, acc) in accs.into_iter().enumerate() {
+            let v = reduce_tri_binius_xor_q(acc.ll, acc.cross, acc.hh, zero);
+            tri_acc_sw(&mut *sums_ptr.add(k), lambda, lambda_sw, v);
+        }
     }
 }
 
@@ -519,6 +533,16 @@ unsafe fn fold2_bstatic<const F7: bool, const VM_7: u8, const VM_8: u8>(
     }
 }
 
+/// Rho-factored Even/Odd split round-two static-B walk.
+///
+/// Within each 32-group window (`first`, `first + 32`), `r2_full_xb_rho_prep`
+/// guarantees `eq_lo[2*(first + 2*b + t) + 1] = eq_lo[2*(first + t) + 1] * x^b`
+/// for `t in {0, 1}`, `b in 0..16`. Splitting each window into an even pass
+/// flushed with `eq_lo[2*first + 1]` and an odd pass flushed with
+/// `eq_lo[2*first + 3]` eliminates all 108 `mul_prep86_seeded_q_3reg_kpair`
+/// calls and 54 `rho_prep` loads per block (using 5-op `mul_xb_imm` on both
+/// parities) while cutting Q-register spills nearly in half and replacing
+/// `cross` double-`eor` with single-temp in-place `eor3`.
 #[inline(never)]
 #[target_feature(enable = "aes")]
 #[allow(clippy::too_many_arguments)]
@@ -531,7 +555,7 @@ pub(super) unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_bstati
     anchors: *mut F128,
     deltas: *mut u8,
     eq_lo: *const F128,
-    rho_prep: *const F128,
+    _rho_prep: *const F128,
     lo_size: usize,
     sums_io: &mut [TriNeon; 8],
     head_ok_io: &mut bool,
@@ -540,97 +564,64 @@ pub(super) unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_bstati
         assert!(lo_size.is_multiple_of(128));
         let n_blocks = lo_size / 128;
         if n_blocks == 0 { return; }
-        let zero = vdupq_n_u64(0);
-        let tri_zero = TriNeon { ll: zero, cross: zero, hh: zero };
+        let sums_ptr = sums_io.as_mut_ptr();
         let k_pair = vcombine_u64(vdup_n_u64(0x86), vdup_n_u64(0x87));
-        let b_ones = core::mem::transmute::<F128, uint64x2_t>(F128::ONE);
-        let mut sums = *sums_io;
         let mut head_ok = *head_ok_io;
-        let (mut pa, mut pb, mut pn, mut pd, mut eq_p) = (a_packed, b_packed, anchors, deltas, eq_lo.add(1));
+        let (mut pa_blk, mut pb_blk, mut pn_blk, mut pd_blk, mut eq_p) =
+            (a_packed, b_packed, anchors, deltas, eq_lo.add(1));
 
-        macro_rules! bump_ptrs {
-            ($ab:expr, $anc:expr, $del:expr) => {{
-                pa = pa.wrapping_add($ab); pb = pb.wrapping_add($ab);
-                pn = pn.wrapping_add($anc); pd = pd.wrapping_add($del);
-                core::arch::asm!("// {0} {1} {2} {3}",
-                    inout(reg) pa, inout(reg) pb, inout(reg) pn, inout(reg) pd,
-                    options(pure, nomem, nostack, preserves_flags));
-            }};
+        macro_rules! mul_xb0 {
+            (0, $v:expr) => { $v };
+            ($b:literal, $v:expr) => { mul_xb_imm::<$b>($v, k_pair) };
         }
-
-        macro_rules! even_g {
-            ($c:literal, $a:literal, $b:literal,
+        macro_rules! tri_op {
+            (true,  $acc:expr, $a:expr, $b:expr) => { tri_set_q($acc, $a, $b) };
+            (false, $acc:expr, $a:expr, $b:expr) => { tri_acc_eor3($acc, $a, $b) };
+        }
+        macro_rules! grp_step {
+            ($first:tt, $pa:ident, $pb:ident, $pn:ident, $pd:ident,
+             $c:literal, $a:literal, $b:tt,
              $v0:literal, $v1:literal, $v2:literal, $v3:literal,
              $w0:literal, $w1:literal, $w2:literal, $w3:literal,
              $p1e:ident, $pie:ident, $p1o:ident, $pio:ident, $a0s:ident, $a3s:ident, $a4s:ident, $a5s:ident) => {{
-                let a0c = u64::from_le(core::ptr::read_unaligned(pa.add($c).cast::<u64>()));
-                let a1c = u64::from_le(core::ptr::read_unaligned(pa.add($c + 8).cast::<u64>()));
-                let b0c = u64::from_le(core::ptr::read_unaligned(pb.add($c).cast::<u64>()));
-                let b1c = u64::from_le(core::ptr::read_unaligned(pb.add($c + 8).cast::<u64>()));
+                let a0c = u64::from_le(core::ptr::read_unaligned($pa.add($c).cast::<u64>()));
+                let a1c = u64::from_le(core::ptr::read_unaligned($pa.add($c + 8).cast::<u64>()));
+                let b0c = u64::from_le(core::ptr::read_unaligned($pb.add($c).cast::<u64>()));
+                let b1c = u64::from_le(core::ptr::read_unaligned($pb.add($c + 8).cast::<u64>()));
                 let (a0, a1, b0, b1) = fold4_bstatic::<F7, $v0, $v1, $w0, $w1>(table_data, a0c, a1c, b0c, b1c);
-                store_anchor_pair_nt_off::<$a>(pn, a0, b0);
-                store_delta_pair_gpr_nt_off::<$c>(pd, a0c, a1c, b0c, b1c);
-                let a0w = mul_xb_imm::<$b>(a0, k_pair);
-                let a1w = mul_xb_imm::<$b>(a1, k_pair);
-                tri_acc_q_ordered(&mut $p1e, a1w, b1);
-                tri_acc_q_ordered(&mut $pie, veorq_u64(a0w, a1w), veorq_u64(b0, b1));
-                let a2c = u64::from_le(core::ptr::read_unaligned(pa.add($c + 16).cast::<u64>()));
-                let a3c = u64::from_le(core::ptr::read_unaligned(pa.add($c + 24).cast::<u64>()));
-                let b2c = u64::from_le(core::ptr::read_unaligned(pb.add($c + 16).cast::<u64>()));
-                let b3c = u64::from_le(core::ptr::read_unaligned(pb.add($c + 24).cast::<u64>()));
-                store_delta_pair_gpr_nt_off::<{ $c + 16 }>(pd, a2c, a3c, b2c, b3c);
+                store_anchor_pair_nt_off::<$a>($pn, a0, b0);
+                store_delta_pair_gpr_nt_off::<$c>($pd, a0c, a1c, b0c, b1c);
+                let a0w = mul_xb0!($b, a0);
+                let a1w = mul_xb0!($b, a1);
+                tri_op!($first, &mut $p1e, a1w, b1);
+                tri_op!($first, &mut $pie, veorq_u64(a0w, a1w), veorq_u64(b0, b1));
+                let a2c = u64::from_le(core::ptr::read_unaligned($pa.add($c + 16).cast::<u64>()));
+                let a3c = u64::from_le(core::ptr::read_unaligned($pa.add($c + 24).cast::<u64>()));
+                let b2c = u64::from_le(core::ptr::read_unaligned($pb.add($c + 16).cast::<u64>()));
+                let b3c = u64::from_le(core::ptr::read_unaligned($pb.add($c + 24).cast::<u64>()));
+                store_delta_pair_gpr_nt_off::<{ $c + 16 }>($pd, a2c, a3c, b2c, b3c);
                 let (a2, b2) = fold2_bstatic::<F7, $v2, $w2>(table_data, a2c, b2c);
-                store_anchor_pair_nt_off::<{ $a + 32 }>(pn, a2, b2);
-                let a2w = mul_xb_imm::<$b>(a2, k_pair);
-                tri_acc_q_ordered(&mut $a0s, a2w, b2);
+                store_anchor_pair_nt_off::<{ $a + 32 }>($pn, a2, b2);
+                let a2w = mul_xb0!($b, a2);
+                tri_op!($first, &mut $a0s, a2w, b2);
                 let (e_aw, e_b) = (veorq_u64(a0w, a2w), veorq_u64(b0, b2));
-                tri_acc_q_ordered(&mut $a3s, e_aw, e_b);
+                tri_op!($first, &mut $a3s, e_aw, e_b);
                 let (a3, b3) = fold2_bstatic::<F7, $v3, $w3>(table_data, a3c, b3c);
-                let a3w = mul_xb_imm::<$b>(a3, k_pair);
-                tri_acc_q_ordered(&mut $p1o, a3w, b3);
-                tri_acc_q_ordered(&mut $pio, veorq_u64(a2w, a3w), veorq_u64(b2, b3));
+                let a3w = mul_xb0!($b, a3);
+                tri_op!($first, &mut $p1o, a3w, b3);
+                tri_op!($first, &mut $pio, veorq_u64(a2w, a3w), veorq_u64(b2, b3));
                 let (o_aw, o_b) = (veorq_u64(a1w, a3w), veorq_u64(b1, b3));
-                tri_acc_q_ordered(&mut $a4s, o_aw, o_b);
-                tri_acc_q_ordered(&mut $a5s, veorq_u64(e_aw, o_aw), veorq_u64(e_b, o_b));
+                tri_op!($first, &mut $a4s, o_aw, o_b);
+                tri_op!($first, &mut $a5s, veorq_u64(e_aw, o_aw), veorq_u64(e_b, o_b));
             }};
         }
-
-        macro_rules! odd_g {
-            ($c:literal, $a:literal, $ro:literal,
-             $v0:literal, $v1:literal, $v2:literal, $v3:literal,
-             $w0:literal, $w1:literal, $w2:literal, $w3:literal,
-             $p1e:ident, $pie:ident, $p1o:ident, $pio:ident, $a0s:ident, $a3s:ident, $a4s:ident, $a5s:ident) => {{
-                let a0c = u64::from_le(core::ptr::read_unaligned(pa.add($c).cast::<u64>()));
-                let a1c = u64::from_le(core::ptr::read_unaligned(pa.add($c + 8).cast::<u64>()));
-                let b0c = u64::from_le(core::ptr::read_unaligned(pb.add($c).cast::<u64>()));
-                let b1c = u64::from_le(core::ptr::read_unaligned(pb.add($c + 8).cast::<u64>()));
-                let (a0, a1, b0, b1) = fold4_bstatic::<F7, $v0, $v1, $w0, $w1>(table_data, a0c, a1c, b0c, b1c);
-                store_anchor_pair_nt_off::<$a>(pn, a0, b0);
-                store_delta_pair_gpr_nt_off::<$c>(pd, a0c, a1c, b0c, b1c);
-                let p0 = vld1q_u64(rho_prep.add($ro).cast::<u64>());
-                let p1 = vld1q_u64(rho_prep.add($ro + 1).cast::<u64>());
-                let a0w = mul_prep86_seeded_q_3reg_kpair(p0, p1, a0, k_pair);
-                let a1w = mul_prep86_seeded_q_3reg_kpair(p0, p1, a1, k_pair);
-                tri_acc_q_ordered(&mut $p1e, a1w, b1);
-                tri_acc_q_ordered(&mut $pie, veorq_u64(a0w, a1w), veorq_u64(b0, b1));
-                let a2c = u64::from_le(core::ptr::read_unaligned(pa.add($c + 16).cast::<u64>()));
-                let a3c = u64::from_le(core::ptr::read_unaligned(pa.add($c + 24).cast::<u64>()));
-                let b2c = u64::from_le(core::ptr::read_unaligned(pb.add($c + 16).cast::<u64>()));
-                let b3c = u64::from_le(core::ptr::read_unaligned(pb.add($c + 24).cast::<u64>()));
-                store_delta_pair_gpr_nt_off::<{ $c + 16 }>(pd, a2c, a3c, b2c, b3c);
-                let (a2, b2) = fold2_bstatic::<F7, $v2, $w2>(table_data, a2c, b2c);
-                store_anchor_pair_nt_off::<{ $a + 32 }>(pn, a2, b2);
-                let a2w = mul_prep86_seeded_q_3reg_kpair(p0, p1, a2, k_pair);
-                tri_acc_q_ordered(&mut $a0s, a2w, b2);
-                let (e_aw, e_b) = (veorq_u64(a0w, a2w), veorq_u64(b0, b2));
-                tri_acc_q_ordered(&mut $a3s, e_aw, e_b);
-                let (a3, b3) = fold2_bstatic::<F7, $v3, $w3>(table_data, a3c, b3c);
-                let a3w = mul_prep86_seeded_q_3reg_kpair(p0, p1, a3, k_pair);
-                tri_acc_q_ordered(&mut $p1o, a3w, b3);
-                tri_acc_q_ordered(&mut $pio, veorq_u64(a2w, a3w), veorq_u64(b2, b3));
-                let (o_aw, o_b) = (veorq_u64(a1w, a3w), veorq_u64(b1, b3));
-                tri_acc_q_ordered(&mut $a4s, o_aw, o_b);
-                tri_acc_q_ordered(&mut $a5s, veorq_u64(e_aw, o_aw), veorq_u64(e_b, o_b));
+        macro_rules! barrier4 {
+            ($pa:ident, $pb:ident, $pn:ident, $pd:ident) => {{
+                core::arch::asm!(
+                    "// {0} {1} {2} {3}",
+                    inout(reg) $pa, inout(reg) $pb, inout(reg) $pn, inout(reg) $pd,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
             }};
         }
 
@@ -639,179 +630,193 @@ pub(super) unsafe fn fold_round2_compact_chunk_neon_lookahead_8_xb_ranked_bstati
             for r in (16..236).chain(core::iter::once(240)) {
                 let mask = BLAKE3_ROW_ONE_MASK[r];
                 if mask != 0 {
-                    let row = u64::from_le(core::ptr::read_unaligned(pb.add(r * 8).cast::<u64>()));
+                    let row = u64::from_le(core::ptr::read_unaligned(pb_blk.add(r * 8).cast::<u64>()));
                     debug_assert_eq!((!row) & mask, 0, "static-B violated row {r}");
                 }
             }
+            let b_ones = core::mem::transmute::<F128, uint64x2_t>(F128::ONE);
+            let zero = vdupq_n_u64(0);
+            let tz = TriNeon { ll: zero, cross: zero, hh: zero };
             for g in 0..HC_HEAD_PAIRS / 2 {
                 head_ok &= r2_head_group_store_even::<F7>(
-                    table_data, pa.wrapping_add(32 * g), pb.wrapping_add(32 * g),
-                    pn.wrapping_add(2 * g), pd.wrapping_add(16 * g), true,
+                    table_data, pa_blk.wrapping_add(32 * g), pb_blk.wrapping_add(32 * g),
+                    pn_blk.wrapping_add(2 * g), pd_blk.wrapping_add(16 * g), true,
                 );
             }
-            bump_ptrs!(128, 8, 64);
+            let (pa0, pb0, pn0, pd0) = (
+                pa_blk.wrapping_add(128), pb_blk.wrapping_add(128),
+                pn_blk.wrapping_add(8), pd_blk.wrapping_add(64),
+            );
 
-            let (mut p1_even, mut pinf_even) = (tri_zero, tri_zero);
-            let (mut p1_odd, mut pinf_odd) = (tri_zero, tri_zero);
-            let (mut w0, mut w3, mut w4, mut w5) = (tri_zero, tri_zero, tri_zero, tri_zero);
-
-            { // g=4 (even, B=2, deg0=true)
-                let a0c = u64::from_le(core::ptr::read_unaligned(pa.cast::<u64>()));
-                let a1c = u64::from_le(core::ptr::read_unaligned(pa.add(8).cast::<u64>()));
-                let (a0, a1) = r2_fold_two_rows_sel::<F7, true>(table_data, a0c, a1c);
-                store_anchor_pair_nt_off::<0>(pn, a0, b_ones);
-                store_delta_a_only_gpr_nt_off::<0>(pd, a0c, a1c);
-                let (a0w, a1w) = (mul_xb_imm::<2>(a0, k_pair), mul_xb_imm::<2>(a1, k_pair));
-                p1_even.ll = a1w;
-                let a2c = u64::from_le(core::ptr::read_unaligned(pa.add(16).cast::<u64>()));
-                let a3c = u64::from_le(core::ptr::read_unaligned(pa.add(24).cast::<u64>()));
-                let b2c = u64::from_le(core::ptr::read_unaligned(pb.add(16).cast::<u64>()));
-                let b3c = u64::from_le(core::ptr::read_unaligned(pb.add(24).cast::<u64>()));
-                let (a2, a3, b2, b3) = r2_fold_four_rows_sel::<F7, true>(table_data, a2c, a3c, b2c, b3c);
-                store_anchor_pair_nt_off::<32>(pn, a2, b2);
-                store_delta_pair_gpr_nt_off::<16>(pd, a2c, a3c, b2c, b3c);
-                let (a2w, a3w) = (mul_xb_imm::<2>(a2, k_pair), mul_xb_imm::<2>(a3, k_pair));
-                tri_set_q(&mut p1_odd, a3w, b3);
-                tri_set_q(&mut pinf_odd, veorq_u64(a2w, a3w), veorq_u64(b2, b3));
-                tri_set_q(&mut w0, a2w, b2);
-                let (e_aw, o_aw) = (veorq_u64(a0w, a2w), veorq_u64(a1w, a3w));
-                let (e_b, o_b) = (veorq_u64(b_ones, b2), veorq_u64(b_ones, b3));
-                tri_set_q(&mut w3, e_aw, e_b);
-                tri_set_q(&mut w4, o_aw, o_b);
-                tri_set_q(&mut w5, veorq_u64(e_aw, o_aw), veorq_u64(e_b, o_b));
-            }
-            odd_g!(32, 64, 4, 0x7f, 0x40, 0x7f, 0x7f, 0xff, 0x80, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            bump_ptrs!(64, 8, 64);
-            even_g!(0, 0, 3, 0x3f, 0x60, 0x7f, 0x7f, 0x7f, 0xc0, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(32, 64, 6, 0x3f, 0x60, 0x7f, 0x7f, 0x3f, 0xe0, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(64, 128, 4, 0x1f, 0x70, 0x7f, 0x7f, 0x3f, 0xe0, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(96, 192, 8, 0x0f, 0x78, 0x7f, 0x7f, 0x1f, 0xf0, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(128, 256, 5, 0x0f, 0x78, 0x7f, 0x7f, 0x0f, 0xf8, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(160, 320, 10, 0x07, 0x7c, 0x7f, 0x7f, 0x07, 0xfc, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(192, 384, 6, 0x03, 0x7e, 0x7f, 0x7f, 0x07, 0xfc, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(224, 448, 12, 0x03, 0x7e, 0x7f, 0x7f, 0x03, 0xfe, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(256, 512, 7, 0x01, 0x7f, 0x7f, 0x7f, 0x01, 0xff, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(288, 576, 14, 0x40, 0x7f, 0x7f, 0x7f, 0x80, 0xff, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(320, 640, 8, 0x40, 0x7f, 0x7f, 0x3f, 0x80, 0xff, 0xff, 0x7f, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(352, 704, 16, 0x60, 0x7f, 0x7f, 0x1f, 0xc0, 0xff, 0xff, 0x3f, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(384, 768, 9, 0x70, 0x7f, 0x7f, 0x1f, 0xe0, 0xff, 0xff, 0x1f, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(416, 832, 18, 0x70, 0x7f, 0x7f, 0x0f, 0xf0, 0xff, 0xff, 0x1f, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(448, 896, 10, 0x78, 0x7f, 0x7f, 0x07, 0xf0, 0xff, 0xff, 0x0f, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(480, 960, 20, 0x7c, 0x7f, 0x7f, 0x07, 0xf8, 0xff, 0xff, 0x07, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            bump_ptrs!(512, 64, 512);
-            even_g!(0, 0, 11, 0x7c, 0x7f, 0x7f, 0x03, 0xfc, 0xff, 0xff, 0x03, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(32, 64, 22, 0x7e, 0x7f, 0x7f, 0x01, 0xfe, 0xff, 0xff, 0x03, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(64, 128, 12, 0x7f, 0x7f, 0x7f, 0x01, 0xfe, 0xff, 0xff, 0x01, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(96, 192, 24, 0x7f, 0x7f, 0x7f, 0x40, 0xff, 0xff, 0xff, 0x80, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(128, 256, 13, 0x7f, 0x7f, 0x3f, 0x40, 0xff, 0xff, 0x7f, 0xc0, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(160, 320, 26, 0x7f, 0x7f, 0x3f, 0x60, 0xff, 0xff, 0x7f, 0xc0, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(192, 384, 14, 0x7f, 0x7f, 0x1f, 0x70, 0xff, 0xff, 0x3f, 0xe0, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(224, 448, 28, 0x7f, 0x7f, 0x0f, 0x70, 0xff, 0xff, 0x1f, 0xf0, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(256, 512, 15, 0x7f, 0x7f, 0x0f, 0x78, 0xff, 0xff, 0x0f, 0xf8, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(288, 576, 30, 0x7f, 0x7f, 0x07, 0x7c, 0xff, 0xff, 0x0f, 0xf8, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            bump_ptrs!(320, 40, 320);
+            // Half 0 — Even groups (g = 4, 6, ..., 30; flushed with eq_lo[2*first + 1])
             {
-                let lambda = vld1q_u64(eq_p.cast::<u64>()); eq_p = eq_p.wrapping_add(64);
-                let lambda_sw = swap_halves_q(lambda);
-                for (sum, acc) in sums.iter_mut().zip([p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5]) {
-                    let v = reduce_tri_binius_xor_q(acc.ll, acc.cross, acc.hh, zero);
-                    tri_acc_sw(sum, lambda, lambda_sw, v);
+                let (mut pa, mut pb, mut pn, mut pd) = (pa0, pb0, pn0, pd0);
+                barrier4!(pa, pb, pn, pd);
+                let (mut p1e, mut pie, mut p1o, mut pio) = (tz, tz, tz, tz);
+                let (mut w0, mut w3, mut w4, mut w5) = (tz, tz, tz, tz);
+                { // g=4 (even, B=2, deg0=true)
+                    let a0c = u64::from_le(core::ptr::read_unaligned(pa.cast::<u64>()));
+                    let a1c = u64::from_le(core::ptr::read_unaligned(pa.add(8).cast::<u64>()));
+                    let (a0, a1) = r2_fold_two_rows_sel::<F7, true>(table_data, a0c, a1c);
+                    store_anchor_pair_nt_off::<0>(pn, a0, b_ones);
+                    store_delta_a_only_gpr_nt_off::<0>(pd, a0c, a1c);
+                    let (a0w, a1w) = (mul_xb_imm::<2>(a0, k_pair), mul_xb_imm::<2>(a1, k_pair));
+                    p1e.ll = a1w;
+                    let a2c = u64::from_le(core::ptr::read_unaligned(pa.add(16).cast::<u64>()));
+                    let a3c = u64::from_le(core::ptr::read_unaligned(pa.add(24).cast::<u64>()));
+                    let b2c = u64::from_le(core::ptr::read_unaligned(pb.add(16).cast::<u64>()));
+                    let b3c = u64::from_le(core::ptr::read_unaligned(pb.add(24).cast::<u64>()));
+                    let (a2, a3, b2, b3) = r2_fold_four_rows_sel::<F7, true>(table_data, a2c, a3c, b2c, b3c);
+                    store_anchor_pair_nt_off::<32>(pn, a2, b2);
+                    store_delta_pair_gpr_nt_off::<16>(pd, a2c, a3c, b2c, b3c);
+                    let (a2w, a3w) = (mul_xb_imm::<2>(a2, k_pair), mul_xb_imm::<2>(a3, k_pair));
+                    tri_set_q(&mut p1o, a3w, b3);
+                    tri_set_q(&mut pio, veorq_u64(a2w, a3w), veorq_u64(b2, b3));
+                    tri_set_q(&mut w0, a2w, b2);
+                    let (e_aw, o_aw) = (veorq_u64(a0w, a2w), veorq_u64(a1w, a3w));
+                    let (e_b, o_b) = (veorq_u64(b_ones, b2), veorq_u64(b_ones, b3));
+                    tri_set_q(&mut w3, e_aw, e_b);
+                    tri_set_q(&mut w4, o_aw, o_b);
+                    tri_set_q(&mut w5, veorq_u64(e_aw, o_aw), veorq_u64(e_b, o_b));
                 }
+                grp_step!(false, pa,pb,pn,pd, 64,  128, 3, 0x3f,0x60,0x7f,0x7f, 0x7f,0xc0,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 128, 256, 4, 0x1f,0x70,0x7f,0x7f, 0x3f,0xe0,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 192, 384, 5, 0x0f,0x78,0x7f,0x7f, 0x0f,0xf8,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 256, 512, 6, 0x03,0x7e,0x7f,0x7f, 0x07,0xfc,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 320, 640, 7, 0x01,0x7f,0x7f,0x7f, 0x01,0xff,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 384, 768, 8, 0x40,0x7f,0x7f,0x3f, 0x80,0xff,0xff,0x7f, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 448, 896, 9, 0x70,0x7f,0x7f,0x1f, 0xe0,0xff,0xff,0x1f, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                pa = pa.wrapping_add(512); pb = pb.wrapping_add(512); pn = pn.wrapping_add(64); pd = pd.wrapping_add(512);
+                barrier4!(pa, pb, pn, pd);
+                grp_step!(false, pa,pb,pn,pd, 0,   0,   10, 0x78,0x7f,0x7f,0x07, 0xf0,0xff,0xff,0x0f, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 64,  128, 11, 0x7c,0x7f,0x7f,0x03, 0xfc,0xff,0xff,0x03, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 128, 256, 12, 0x7f,0x7f,0x7f,0x01, 0xfe,0xff,0xff,0x01, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 192, 384, 13, 0x7f,0x7f,0x3f,0x40, 0xff,0xff,0x7f,0xc0, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 256, 512, 14, 0x7f,0x7f,0x1f,0x70, 0xff,0xff,0x3f,0xe0, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 320, 640, 15, 0x7f,0x7f,0x0f,0x78, 0xff,0xff,0x0f,0xf8, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                flush8_tri(sums_ptr, eq_p, [p1e,pie,p1o,pio,w0,w3,w4,w5]);
             }
-            { // g=32 (even, B=0, first=true)
-                let a0c = u64::from_le(core::ptr::read_unaligned(pa.cast::<u64>()));
-                let a1c = u64::from_le(core::ptr::read_unaligned(pa.add(8).cast::<u64>()));
-                let b0c = u64::from_le(core::ptr::read_unaligned(pb.cast::<u64>()));
-                let b1c = u64::from_le(core::ptr::read_unaligned(pb.add(8).cast::<u64>()));
-                let (a0, a1, b0, b1) = fold4_bstatic::<F7, 0x7f, 0x7f, 0xff, 0xff>(table_data, a0c, a1c, b0c, b1c);
-                store_anchor_pair_nt_off::<0>(pn, a0, b0);
-                store_delta_pair_gpr_nt_off::<0>(pd, a0c, a1c, b0c, b1c);
-                tri_set_q(&mut p1_even, a1, b1);
-                tri_set_q(&mut pinf_even, veorq_u64(a0, a1), veorq_u64(b0, b1));
-                let a2c = u64::from_le(core::ptr::read_unaligned(pa.add(16).cast::<u64>()));
-                let a3c = u64::from_le(core::ptr::read_unaligned(pa.add(24).cast::<u64>()));
-                let b2c = u64::from_le(core::ptr::read_unaligned(pb.add(16).cast::<u64>()));
-                let b3c = u64::from_le(core::ptr::read_unaligned(pb.add(24).cast::<u64>()));
-                store_delta_pair_gpr_nt_off::<16>(pd, a2c, a3c, b2c, b3c);
-                let (a2, b2) = fold2_bstatic::<F7, 0x03, 0x07>(table_data, a2c, b2c);
-                store_anchor_pair_nt_off::<32>(pn, a2, b2);
-                tri_set_q(&mut w0, a2, b2);
-                let (e_aw, e_b) = (veorq_u64(a0, a2), veorq_u64(b0, b2));
-                tri_set_q(&mut w3, e_aw, e_b);
-                let (a3, b3) = fold2_bstatic::<F7, 0x7c, 0xfc>(table_data, a3c, b3c);
-                tri_set_q(&mut p1_odd, a3, b3);
-                tri_set_q(&mut pinf_odd, veorq_u64(a2, a3), veorq_u64(b2, b3));
-                let (o_aw, o_b) = (veorq_u64(a1, a3), veorq_u64(b1, b3));
-                tri_set_q(&mut w4, o_aw, o_b);
-                tri_set_q(&mut w5, veorq_u64(e_aw, o_aw), veorq_u64(e_b, o_b));
-            }
-            odd_g!(32, 64, 0, 0x7f, 0x7f, 0x03, 0x7e, 0xff, 0xff, 0x03, 0xfe, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            bump_ptrs!(64, 8, 64);
-            even_g!(0, 0, 1, 0x7f, 0x7f, 0x01, 0x7f, 0xff, 0xff, 0x01, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(32, 64, 2, 0x7f, 0x7f, 0x01, 0x7f, 0xff, 0xff, 0x01, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(64, 128, 2, 0x7f, 0x7f, 0x40, 0x7f, 0xff, 0xff, 0x80, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(96, 192, 4, 0x7f, 0x3f, 0x60, 0x7f, 0xff, 0x7f, 0xc0, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(128, 256, 3, 0x7f, 0x3f, 0x60, 0x7f, 0xff, 0x3f, 0xe0, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(160, 320, 6, 0x7f, 0x1f, 0x70, 0x7f, 0xff, 0x3f, 0xe0, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(192, 384, 4, 0x7f, 0x0f, 0x78, 0x7f, 0xff, 0x1f, 0xf0, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(224, 448, 8, 0x7f, 0x0f, 0x78, 0x7f, 0xff, 0x0f, 0xf8, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(256, 512, 5, 0x7f, 0x07, 0x7c, 0x7f, 0xff, 0x07, 0xfc, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(288, 576, 10, 0x7f, 0x03, 0x7e, 0x7f, 0xff, 0x07, 0xfc, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(320, 640, 6, 0x7f, 0x03, 0x7e, 0x7f, 0xff, 0x03, 0xfe, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(352, 704, 12, 0x7f, 0x01, 0x7f, 0x7f, 0xff, 0x01, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(384, 768, 7, 0x7f, 0x40, 0x7f, 0x7f, 0xff, 0x80, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(416, 832, 14, 0x7f, 0x40, 0x7f, 0x7f, 0xff, 0x80, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(448, 896, 8, 0x3f, 0x60, 0x7f, 0x7f, 0x7f, 0xc0, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(480, 960, 16, 0x1f, 0x70, 0x7f, 0x7f, 0x3f, 0xe0, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            bump_ptrs!(512, 64, 512);
-            even_g!(0, 0, 9, 0x1f, 0x70, 0x7f, 0x7f, 0x1f, 0xf0, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(32, 64, 18, 0x0f, 0x78, 0x7f, 0x7f, 0x1f, 0xf0, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(64, 128, 10, 0x07, 0x7c, 0x7f, 0x7f, 0x0f, 0xf8, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(96, 192, 20, 0x07, 0x7c, 0x7f, 0x7f, 0x07, 0xfc, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(128, 256, 11, 0x03, 0x7e, 0x7f, 0x7f, 0x03, 0xfe, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(160, 320, 22, 0x01, 0x7f, 0x7f, 0x7f, 0x03, 0xfe, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            even_g!(192, 384, 12, 0x01, 0x7f, 0x7f, 0x7f, 0x01, 0xff, 0xff, 0xff, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            odd_g!(224, 448, 24, 0x40, 0x7f, 0x7f, 0x3f, 0x80, 0xff, 0xff, 0x7f, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            bump_ptrs!(256, 32, 256);
-            even_g!(0, 0, 13, 0x40, 0x7f, 0x7f, 0x3f, 0xc0, 0xff, 0xff, 0x7f, p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5);
-            head_ok &= r2_group_store_even_off::<F7, 32, 48, 64, 96>(table_data, pa, pb, pn, pd, b_ones, true);
-            bump_ptrs!(64, 8, 64);
+
+            // Half 0 — Odd groups (g = 5, 7, ..., 31; flushed with eq_lo[2*first + 3])
             {
-                let a1_code = u64::from_le(core::ptr::read_unaligned(pa.add(8).cast::<u64>()));
-                let b1_code = u64::from_le(core::ptr::read_unaligned(pb.add(8).cast::<u64>()));
-                if (a1_code | b1_code) == 0 {
-                    let a0_code = u64::from_le(core::ptr::read_unaligned(pa.cast::<u64>()));
-                    let b0_code = u64::from_le(core::ptr::read_unaligned(pb.cast::<u64>()));
-                    let (a0, b0) = fold2_bstatic::<F7, 0x60, 0xc0>(table_data, a0_code, b0_code);
-                    store_anchor_pair_nt_off::<0>(pn, a0, b0);
-                    store_delta_pair_gpr_nt_off::<0>(pd, a0_code, 0, b0_code, 0);
-                    let a0w = mul_xb_imm::<14>(a0, k_pair);
-                    let (ll, cross, hh) = clmul_products_q(a0w, b0);
-                    for acc in [&mut pinf_even, &mut w3, &mut w5] {
-                        acc.ll = veorq_u64(acc.ll, ll); acc.cross = veorq_u64(acc.cross, cross); acc.hh = veorq_u64(acc.hh, hh);
+                let (mut pa, mut pb, mut pn, mut pd) = (
+                    pa0.wrapping_add(32), pb0.wrapping_add(32),
+                    pn0.wrapping_add(4), pd0.wrapping_add(32),
+                );
+                barrier4!(pa, pb, pn, pd);
+                let (mut p1e, mut pie, mut p1o, mut pio) = (tz, tz, tz, tz);
+                let (mut w0, mut w3, mut w4, mut w5) = (tz, tz, tz, tz);
+                grp_step!(true,  pa,pb,pn,pd, 0,   0,   2, 0x7f,0x40,0x7f,0x7f, 0xff,0x80,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 64,  128, 3, 0x3f,0x60,0x7f,0x7f, 0x3f,0xe0,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 128, 256, 4, 0x0f,0x78,0x7f,0x7f, 0x1f,0xf0,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 192, 384, 5, 0x07,0x7c,0x7f,0x7f, 0x07,0xfc,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 256, 512, 6, 0x03,0x7e,0x7f,0x7f, 0x03,0xfe,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 320, 640, 7, 0x40,0x7f,0x7f,0x7f, 0x80,0xff,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 384, 768, 8, 0x60,0x7f,0x7f,0x1f, 0xc0,0xff,0xff,0x3f, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 448, 896, 9, 0x70,0x7f,0x7f,0x0f, 0xf0,0xff,0xff,0x1f, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                pa = pa.wrapping_add(512); pb = pb.wrapping_add(512); pn = pn.wrapping_add(64); pd = pd.wrapping_add(512);
+                barrier4!(pa, pb, pn, pd);
+                grp_step!(false, pa,pb,pn,pd, 0,   0,   10, 0x7c,0x7f,0x7f,0x07, 0xf8,0xff,0xff,0x07, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 64,  128, 11, 0x7e,0x7f,0x7f,0x01, 0xfe,0xff,0xff,0x03, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 128, 256, 12, 0x7f,0x7f,0x7f,0x40, 0xff,0xff,0xff,0x80, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 192, 384, 13, 0x7f,0x7f,0x3f,0x60, 0xff,0xff,0x7f,0xc0, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 256, 512, 14, 0x7f,0x7f,0x0f,0x70, 0xff,0xff,0x1f,0xf0, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 320, 640, 15, 0x7f,0x7f,0x07,0x7c, 0xff,0xff,0x0f,0xf8, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                flush8_tri(sums_ptr, eq_p.add(2), [p1e,pie,p1o,pio,w0,w3,w4,w5]);
+            }
+            eq_p = eq_p.wrapping_add(64);
+            let (pa1, pb1, pn1, pd1) = (
+                pa0.wrapping_add(896), pb0.wrapping_add(896),
+                pn0.wrapping_add(112), pd0.wrapping_add(896),
+            );
+
+            // Half 1 — Even groups (g = 32, 34, ..., 60; flushed with eq_lo[2*first + 1])
+            {
+                let (mut pa, mut pb, mut pn, mut pd) = (pa1, pb1, pn1, pd1);
+                barrier4!(pa, pb, pn, pd);
+                let (mut p1e, mut pie, mut p1o, mut pio) = (tz, tz, tz, tz);
+                let (mut w0, mut w3, mut w4, mut w5) = (tz, tz, tz, tz);
+                grp_step!(true,  pa,pb,pn,pd, 0,   0,   0, 0x7f,0x7f,0x03,0x7c, 0xff,0xff,0x07,0xfc, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 64,  128, 1, 0x7f,0x7f,0x01,0x7f, 0xff,0xff,0x01,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 128, 256, 2, 0x7f,0x7f,0x40,0x7f, 0xff,0xff,0x80,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 192, 384, 3, 0x7f,0x3f,0x60,0x7f, 0xff,0x3f,0xe0,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 256, 512, 4, 0x7f,0x0f,0x78,0x7f, 0xff,0x1f,0xf0,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 320, 640, 5, 0x7f,0x07,0x7c,0x7f, 0xff,0x07,0xfc,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 384, 768, 6, 0x7f,0x03,0x7e,0x7f, 0xff,0x03,0xfe,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 448, 896, 7, 0x7f,0x40,0x7f,0x7f, 0xff,0x80,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                pa = pa.wrapping_add(512); pb = pb.wrapping_add(512); pn = pn.wrapping_add(64); pd = pd.wrapping_add(512);
+                barrier4!(pa, pb, pn, pd);
+                grp_step!(false, pa,pb,pn,pd, 0,   0,   8,  0x3f,0x60,0x7f,0x7f, 0x7f,0xc0,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 64,  128, 9,  0x1f,0x70,0x7f,0x7f, 0x1f,0xf0,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 128, 256, 10, 0x07,0x7c,0x7f,0x7f, 0x0f,0xf8,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 192, 384, 11, 0x03,0x7e,0x7f,0x7f, 0x03,0xfe,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 256, 512, 12, 0x01,0x7f,0x7f,0x7f, 0x01,0xff,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 320, 640, 13, 0x40,0x7f,0x7f,0x3f, 0xc0,0xff,0xff,0x7f, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                { // g=60 (even, B=14)
+                    let a1_code = u64::from_le(core::ptr::read_unaligned(pa.add(392).cast::<u64>()));
+                    let b1_code = u64::from_le(core::ptr::read_unaligned(pb.add(392).cast::<u64>()));
+                    if (a1_code | b1_code) == 0 {
+                        let a0_code = u64::from_le(core::ptr::read_unaligned(pa.add(384).cast::<u64>()));
+                        let b0_code = u64::from_le(core::ptr::read_unaligned(pb.add(384).cast::<u64>()));
+                        let (a0, b0) = fold2_bstatic::<F7, 0x60, 0xc0>(table_data, a0_code, b0_code);
+                        store_anchor_pair_nt_off::<768>(pn, a0, b0);
+                        store_delta_pair_gpr_nt_off::<384>(pd, a0_code, 0, b0_code, 0);
+                        let a0w = mul_xb_imm::<14>(a0, k_pair);
+                        let (ll, cross, hh) = clmul_products_q(a0w, b0);
+                        for acc in [&mut pie, &mut w3, &mut w5] {
+                            acc.ll = veorq_u64(acc.ll, ll);
+                            acc.cross = veorq_u64(acc.cross, cross);
+                            acc.hh = veorq_u64(acc.hh, hh);
+                        }
+                    } else {
+                        let (a0, a1, b0, b1, deg0) = r2_pair_fold_and_store_off::<F7, 384, 768>(
+                            table_data, pa, pb, pn, pd, true, b_ones, true,
+                        );
+                        let (a0w, a1w) = (mul_xb_imm::<14>(a0, k_pair), mul_xb_imm::<14>(a1, k_pair));
+                        tri_acc_eor3(&mut p1e, a1w, b1);
+                        if !deg0 { tri_acc_eor3(&mut pie, veorq_u64(a0w, a1w), veorq_u64(b0, b1)); }
+                        tri_acc_eor3(&mut w3, a0w, b0);
+                        tri_acc_eor3(&mut w4, a1w, b1);
+                        tri_acc_eor3(&mut w5, veorq_u64(a0w, a1w), veorq_u64(b0, b1));
                     }
-                } else {
-                    let (a0, a1, b0, b1, deg0) = r2_pair_fold_and_store_off::<F7, 0, 0>(table_data, pa, pb, pn, pd, true, b_ones, true);
-                    let (a0w, a1w) = (mul_xb_imm::<14>(a0, k_pair), mul_xb_imm::<14>(a1, k_pair));
-                    tri_acc_q_ordered(&mut p1_even, a1w, b1);
-                    if !deg0 { tri_acc_q_ordered(&mut pinf_even, veorq_u64(a0w, a1w), veorq_u64(b0, b1)); }
-                    tri_acc_q_ordered(&mut w3, a0w, b0);
-                    tri_acc_q_ordered(&mut w4, a1w, b1);
-                    tri_acc_q_ordered(&mut w5, veorq_u64(a0w, a1w), veorq_u64(b0, b1));
                 }
+                flush8_tri(sums_ptr, eq_p, [p1e,pie,p1o,pio,w0,w3,w4,w5]);
             }
+
+            // Half 1 — Odd groups (g = 33, 35, ..., 59; flushed with eq_lo[2*first + 3])
             {
-                let lambda = vld1q_u64(eq_p.cast::<u64>()); eq_p = eq_p.wrapping_add(64);
-                let lambda_sw = swap_halves_q(lambda);
-                for (sum, acc) in sums.iter_mut().zip([p1_even,pinf_even,p1_odd,pinf_odd,w0,w3,w4,w5]) {
-                    let v = reduce_tri_binius_xor_q(acc.ll, acc.cross, acc.hh, zero);
-                    tri_acc_sw(sum, lambda, lambda_sw, v);
-                }
+                let (mut pa, mut pb, mut pn, mut pd) = (
+                    pa1.wrapping_add(32), pb1.wrapping_add(32),
+                    pn1.wrapping_add(4), pd1.wrapping_add(32),
+                );
+                barrier4!(pa, pb, pn, pd);
+                let (mut p1e, mut pie, mut p1o, mut pio) = (tz, tz, tz, tz);
+                let (mut w0, mut w3, mut w4, mut w5) = (tz, tz, tz, tz);
+                grp_step!(true,  pa,pb,pn,pd, 0,   0,   0, 0x7f,0x7f,0x03,0x7e, 0xff,0xff,0x03,0xfe, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 64,  128, 1, 0x7f,0x7f,0x01,0x7f, 0xff,0xff,0x01,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 128, 256, 2, 0x7f,0x3f,0x60,0x7f, 0xff,0x7f,0xc0,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 192, 384, 3, 0x7f,0x1f,0x70,0x7f, 0xff,0x3f,0xe0,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 256, 512, 4, 0x7f,0x0f,0x78,0x7f, 0xff,0x0f,0xf8,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 320, 640, 5, 0x7f,0x03,0x7e,0x7f, 0xff,0x07,0xfc,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 384, 768, 6, 0x7f,0x01,0x7f,0x7f, 0xff,0x01,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 448, 896, 7, 0x7f,0x40,0x7f,0x7f, 0xff,0x80,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                pa = pa.wrapping_add(512); pb = pb.wrapping_add(512); pn = pn.wrapping_add(64); pd = pd.wrapping_add(512);
+                barrier4!(pa, pb, pn, pd);
+                grp_step!(false, pa,pb,pn,pd, 0,   0,   8,  0x1f,0x70,0x7f,0x7f, 0x3f,0xe0,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 64,  128, 9,  0x0f,0x78,0x7f,0x7f, 0x1f,0xf0,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 128, 256, 10, 0x07,0x7c,0x7f,0x7f, 0x07,0xfc,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 192, 384, 11, 0x01,0x7f,0x7f,0x7f, 0x03,0xfe,0xff,0xff, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                grp_step!(false, pa,pb,pn,pd, 256, 512, 12, 0x40,0x7f,0x7f,0x3f, 0x80,0xff,0xff,0x7f, p1e,pie,p1o,pio,w0,w3,w4,w5);
+                head_ok &= r2_group_store_even_off::<F7, 0, 16, 0, 32>(
+                    table_data, pa1.wrapping_add(864), pb1.wrapping_add(864),
+                    pn1.wrapping_add(108), pd1.wrapping_add(864), b_ones, true,
+                );
+                flush8_tri(sums_ptr, eq_p.add(2), [p1e,pie,p1o,pio,w0,w3,w4,w5]);
             }
-            bump_ptrs!(128, 4, 64);
+            eq_p = eq_p.wrapping_add(64);
+            pa_blk = pa1.wrapping_add(1024); pb_blk = pb1.wrapping_add(1024);
+            pn_blk = pn1.wrapping_add(116);  pd_blk = pd1.wrapping_add(960);
         }
-        *sums_io = sums;
         *head_ok_io = head_ok;
     }
 }
-
