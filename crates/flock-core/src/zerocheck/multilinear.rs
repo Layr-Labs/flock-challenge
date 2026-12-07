@@ -963,8 +963,8 @@ pub fn uni_skip_fold_and_round_pair_naive(
 ///
 ///   `data[j * 256 + v] = Σ_{b : bit b of v set} weights[8j + b]`
 ///
-/// where `weights = lagrange_weights_naive(k_skip, z)`. Built incrementally by
-/// XOR-composition over the set bits of `v` (one XOR per non-power-of-2 entry).
+/// where `weights = lagrange_weights_naive(k_skip, z)`. Each byte bank joins the subset sums
+/// of its low and high nibbles.
 ///
 /// Per-row fold then becomes one table lookup + XOR per byte (n_chunks lookups
 /// total instead of `ell` Lagrange multiplications).
@@ -982,21 +982,9 @@ impl UniSkipFoldTable {
         let weights = lagrange_weights_naive(k_skip, z);
 
         let mut data = vec![F128::ZERO; n_chunks * 256];
-        for j in 0..n_chunks {
-            let basis = &weights[8 * j..8 * j + 8];
-            // v = 0: zero (already initialized).
-            for b in 0..8 {
-                data[j * 256 + (1 << b)] = basis[b];
-            }
-            // Non-powers-of-2: composed by XOR of (v ^ lo_bit) and lo_bit entries.
-            for v in 3usize..256 {
-                if (v & (v - 1)) == 0 {
-                    continue; // skip powers of 2 (already written)
-                }
-                let lo_bit = v & v.wrapping_neg();
-                let parent = v ^ lo_bit;
-                data[j * 256 + v] = data[j * 256 + parent] + data[j * 256 + lo_bit];
-            }
+        let (banks, _) = data.as_chunks_mut::<256>();
+        for (bank, basis) in banks.iter_mut().zip(weights.as_chunks::<8>().0) {
+            crate::pcs::ring_switch::fill_byte_subset_sums(basis, bank);
         }
         Self { n_chunks, data }
     }
@@ -1024,22 +1012,14 @@ impl UniSkipFoldTable {
     /// `rho * T[v]` for all `v` -- the same bytes a full 2,048-product scale
     /// would write, at the cost of 64 field multiplications.
     pub(crate) fn scaled_linear(&self, rho: F128) -> Vec<F128> {
-        assert_eq!(self.data.len(), self.n_chunks * 256);
-        // Every bank writes its base and basis before rebuilding all other slots.
-        let mut scaled = crate::alloc_uninit_f128_vec(self.data.len());
-        for chunk in 0..self.n_chunks {
-            let base = chunk * 256;
-            scaled[base] = self.data[base];
-            for bit in 0..8 {
-                scaled[base + (1 << bit)] = rho * self.data[base + (1 << bit)];
-            }
-            for value in 3usize..256 {
-                if value.is_power_of_two() {
-                    continue;
-                }
-                let low_bit = value & value.wrapping_neg();
-                scaled[base + value] = scaled[base + (value ^ low_bit)] + scaled[base + low_bit];
-            }
+        assert_eq!(self.n_chunks.checked_mul(256), Some(self.data.len()));
+        let mut scaled = vec![F128::ZERO; self.data.len()];
+        let (banks, _) = scaled.as_chunks_mut::<256>();
+        for (src, dst) in self.data.as_chunks::<256>().0.iter().zip(banks) {
+            let basis = std::array::from_fn(|bit| rho * src[1 << bit]);
+            crate::pcs::ring_switch::fill_byte_subset_sums(&basis, dst);
+            // Keep the stored zero-index entry even for a manually populated table.
+            dst[0] = src[0];
         }
         scaled
     }

@@ -2475,6 +2475,12 @@ fn compose_nibble_join_enabled() -> bool {
     true
 }
 
+/// Write all XOR subsets of eight field weights in byte-index order.
+#[inline]
+pub(crate) fn fill_byte_subset_sums(weights: &[F128; 8], bank: &mut [F128; 256]) {
+    fill_composed_byte_bank(weights, bank);
+}
+
 /// The low and high nibbles select disjoint subsets of these eight generators.
 /// Their XOR gives every byte entry directly, without output-parent loads.
 #[cfg(target_arch = "aarch64")]
