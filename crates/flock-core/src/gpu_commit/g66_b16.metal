@@ -80,15 +80,21 @@ static inline void gf_mul_byte16_x2(uint4 va, uint4 vb,
                                     threadgroup const uint4* tab,
                                     thread uint4& ra, thread uint4& rb)
 {
-    uint4 a = uint4(0u);
-    uint4 b = uint4(0u);
-    for (int i = 7; i >= 0; i--) {
-        a = gf_shl16(a);
-        b = gf_shl16(b);
-        uint ha = (va[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
-        uint hb = (vb[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
-        a ^= tab[ha & 255u] ^ tab[256u + (ha >> 8u)];
-        b ^= tab[hb & 255u] ^ tab[256u + (hb >> 8u)];
+    threadgroup const uint4* tab_hi = tab + 256u;
+    const uchar4 aw = as_type<uchar4>(va.w);
+    const uchar4 bw = as_type<uchar4>(vb.w);
+    uint4 a = tab[aw.z] ^ tab_hi[aw.w];
+    uint4 b = tab[bw.z] ^ tab_hi[bw.w];
+    a = gf_shl16(a) ^ tab[aw.x] ^ tab_hi[aw.y];
+    b = gf_shl16(b) ^ tab[bw.x] ^ tab_hi[bw.y];
+    #pragma clang loop unroll(disable)
+    for (int w = 2; w >= 0; w--) {
+        const uchar4 ua = as_type<uchar4>(va[w]);
+        const uchar4 ub = as_type<uchar4>(vb[w]);
+        a = gf_shl16(a) ^ tab[ua.z] ^ tab_hi[ua.w];
+        b = gf_shl16(b) ^ tab[ub.z] ^ tab_hi[ub.w];
+        a = gf_shl16(a) ^ tab[ua.x] ^ tab_hi[ua.y];
+        b = gf_shl16(b) ^ tab[ub.x] ^ tab_hi[ub.y];
     }
     ra = a;
     rb = b;
@@ -113,13 +119,10 @@ static inline void gf_build_byte16_one_128(
     const uint4 f0 = gf_shl4(e0);
     const uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
     const uint4 f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
-    uint4 A = uint4(0u);
-    if (u & 1u)  { A ^= e0; }
-    if (u & 2u)  { A ^= e1; }
-    if (u & 4u)  { A ^= e2; }
-    if (u & 8u)  { A ^= e3; }
-    if (u & 16u) { A ^= f0; }
-    if (u & 32u) { A ^= f1; }
+    const uint4 A0   = ((u & 1u) ? e0 : uint4(0u)) ^ ((u & 2u) ? e1 : uint4(0u));
+    const uint4 A1_  = ((u & 4u) ? e2 : uint4(0u)) ^ ((u & 8u) ? e3 : uint4(0u));
+    const uint4 A_hi = ((u & 16u) ? f0 : uint4(0u)) ^ ((u & 32u) ? f1 : uint4(0u));
+    const uint4 A    = (A0 ^ A1_) ^ A_hi;
     const uint4 A2 = A ^ f2;
     threadgroup uint4* dst = &tab[(t << 8u) + u];
     dst[0u]   = A;
@@ -144,12 +147,10 @@ static inline void gf_build_byte16_pair_128(
     const uint4 f0  = gf_shl4(e0);
     const uint4 e1  = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
     const uint4 f1  = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
-    uint4 A = uint4(0u);
-    if (u & 1u)  { A ^= e0; }
-    if (u & 2u)  { A ^= e1; }
-    if (u & 4u)  { A ^= e2; }
-    if (u & 8u)  { A ^= e3; }
-    if (u & 16u) { A ^= f0; }
+    const uint4 A0   = ((u & 1u) ? e0 : uint4(0u)) ^ ((u & 2u) ? e1 : uint4(0u));
+    const uint4 A_hi = ((u & 4u) ? e2 : uint4(0u)) ^ ((u & 8u) ? e3 : uint4(0u))
+                     ^ ((u & 16u) ? f0 : uint4(0u));
+    const uint4 A    = A0 ^ A_hi;
     const uint4 A1 = A ^ f1, A2 = A ^ f2, A3 = A1 ^ f2;
     threadgroup uint4* dst = &tabB[(hidx << 9u) + (t << 8u) + u];
     dst[0u]   = A;
