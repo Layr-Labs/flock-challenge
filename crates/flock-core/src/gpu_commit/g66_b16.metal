@@ -113,13 +113,10 @@ static inline void gf_build_byte16_one_128(
     const uint4 f0 = gf_shl4(e0);
     const uint4 e1 = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
     const uint4 f1 = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
-    uint4 A = uint4(0u);
-    if (u & 1u)  { A ^= e0; }
-    if (u & 2u)  { A ^= e1; }
-    if (u & 4u)  { A ^= e2; }
-    if (u & 8u)  { A ^= e3; }
-    if (u & 16u) { A ^= f0; }
-    if (u & 32u) { A ^= f1; }
+    const uint4 z = uint4(0u);
+    const uint4 A = (select(z, e0, bool4(u & 1u)) ^ select(z, e1, bool4(u & 2u)))
+                  ^ (select(z, e2, bool4(u & 4u)) ^ select(z, e3, bool4(u & 8u)))
+                  ^ (select(z, f0, bool4(u & 16u)) ^ select(z, f1, bool4(u & 32u)));
     const uint4 A2 = A ^ f2;
     threadgroup uint4* dst = &tab[(t << 8u) + u];
     dst[0u]   = A;
@@ -131,11 +128,10 @@ static inline void gf_build_byte16_one_128(
 // 128-thread cooperative build of TWO 512-entry byte16 tables in parallel:
 // threads 0..63 build twl[k_lo] into tabB[0..511], threads 64..127 build
 // twl[k_hi] into tabB[512..1023], each SIMD group doing 32-lane linear stores.
-static inline void gf_build_byte16_pair_128(
+__attribute__((noinline)) static void gf_build_byte16_pair_128(
     threadgroup uint4* tabB, threadgroup const uint4* twl,
     uint k_lo, uint k_hi, uint lid)
 {
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint hidx = lid >> 6u;         // 0: tabB[0..511], 1: tabB[512..1023]
     const uint t    = (lid >> 5u) & 1u;  // 0: b*tw, 1: b*(tw*x^8)
     const uint u    = lid & 31u;         // entry bits 0..4
@@ -144,13 +140,12 @@ static inline void gf_build_byte16_pair_128(
     const uint4 f0  = gf_shl4(e0);
     const uint4 e1  = gf_mulx(e0), e2 = gf_mulx(e1), e3 = gf_mulx(e2);
     const uint4 f1  = gf_mulx(f0), f2 = gf_mulx(f1), f3 = gf_mulx(f2);
-    uint4 A = uint4(0u);
-    if (u & 1u)  { A ^= e0; }
-    if (u & 2u)  { A ^= e1; }
-    if (u & 4u)  { A ^= e2; }
-    if (u & 8u)  { A ^= e3; }
-    if (u & 16u) { A ^= f0; }
+    const uint4 z = uint4(0u);
+    const uint4 A = (select(z, e0, bool4(u & 1u)) ^ select(z, e1, bool4(u & 2u)))
+                  ^ (select(z, e2, bool4(u & 4u)) ^ select(z, e3, bool4(u & 8u)))
+                  ^ select(z, f0, bool4(u & 16u));
     const uint4 A1 = A ^ f1, A2 = A ^ f2, A3 = A1 ^ f2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup uint4* dst = &tabB[(hidx << 9u) + (t << 8u) + u];
     dst[0u]   = A;
     dst[32u]  = A1;

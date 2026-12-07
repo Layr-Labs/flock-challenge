@@ -3768,6 +3768,50 @@ pub(crate) mod witgen_simd {
         }
     }
 
+    /// [`store_group_rows`] for strictly ascending consecutive groups: blocks
+    /// 2 and 3 go out as `ST2` lane-1 stores of the two `trn` pairs (built in
+    /// `v30`/`v31`), through the walker `hi`, which points at block 2's group
+    /// and is post-incremented by `+2048` (to block 3) and then `-2032` (to
+    /// block 2's next group). No `zip2`, no address arithmetic. Same bytes.
+    #[inline(always)]
+    unsafe fn store_group_rows_walk<const WORD: usize>(
+        dst: *mut u32,
+        hi: &mut *mut u32,
+        w0: V4,
+        w1: V4,
+        w2: V4,
+        w3: V4,
+    ) {
+        let start = WORD & !3;
+        let window = (start / 128) * 128;
+        debug_assert_eq!(*hi, dst.wrapping_add(2 * U32_PER_BLOCK + start));
+        unsafe {
+            core::arch::asm!(
+                "trn1 v30.4s, {w0:v}.4s, {w1:v}.4s",
+                "trn1 v31.4s, {w2:v}.4s, {w3:v}.4s",
+                "stp d30, d31, [{p0}, #{off}]",
+                "st2 {{v30.d, v31.d}}[1], [{hi}], {up}",
+                "trn2 v30.4s, {w0:v}.4s, {w1:v}.4s",
+                "trn2 v31.4s, {w2:v}.4s, {w3:v}.4s",
+                "stp d30, d31, [{p1}, #{off}]",
+                "st2 {{v30.d, v31.d}}[1], [{hi}], {down}",
+                w0 = in(vreg) w0,
+                w1 = in(vreg) w1,
+                w2 = in(vreg) w2,
+                w3 = in(vreg) w3,
+                p0 = in(reg) dst.add(window),
+                p1 = in(reg) dst.add(U32_PER_BLOCK + window),
+                off = const ((WORD & !3) % 128) * 4,
+                hi = inout(reg) *hi,
+                up = in(reg) (U32_PER_BLOCK * 4) as isize,
+                down = in(reg) 16 - (U32_PER_BLOCK * 4) as isize,
+                out("v30") _,
+                out("v31") _,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
     /// One complete word group `start..start + 4` (`start = WORD & !3`) of
     /// a four-block scratch: block `j` receives lane `j` of `w0`, `w1`,
     /// `w2`, `w3` at words `j * U32_PER_BLOCK + start .. + 4`, the 16 bytes
@@ -3833,6 +3877,9 @@ pub(crate) mod witgen_simd {
         db: *mut u32,
         qa: [V4; 3],
         qb: [V4; 3],
+        // Block-2 walkers of the wide primed groups ([`store_group_rows_walk`]).
+        ha: *mut u32,
+        hb: *mut u32,
     }
 
     impl W32Pair {
@@ -3844,9 +3891,9 @@ pub(crate) mod witgen_simd {
                         self.qa[WORD % 4] = va;
                         if WORD < 472 { self.qb[WORD % 4] = vb; }
                     } else if self.wide {
-                        store_group_rows::<WORD>(self.da, self.qa[0], self.qa[1], self.qa[2], va);
+                        store_group_rows_walk::<WORD>(self.da, &mut self.ha, self.qa[0], self.qa[1], self.qa[2], va);
                         if WORD < 472 {
-                            store_group_rows::<WORD>(self.db, self.qb[0], self.qb[1], self.qb[2], vb);
+                            store_group_rows_walk::<WORD>(self.db, &mut self.hb, self.qb[0], self.qb[1], self.qb[2], vb);
                         }
                     } else {
                         let aa = uint32x4x4_t(self.qa[0], self.qa[1], self.qa[2], va);
@@ -5405,6 +5452,8 @@ pub(crate) mod witgen_simd {
                 db: sb,
                 qa: [zero; 3],
                 qb: [zero; 3],
+                ha: sa.wrapping_add(2 * U32_PER_BLOCK + 36),
+                hb: sb.wrapping_add(2 * U32_PER_BLOCK + 36),
                 b_end: if ELIDE_B_STAGE_TAIL && !full_scratch {
                     8 * ELIDE_B_TAIL_CHUNK
                 } else {
