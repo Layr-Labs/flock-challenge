@@ -4074,6 +4074,35 @@ pub(crate) fn induce_sumcheck_poly_via_ntt(
     (basis, enforced_sum)
 }
 
+/// At width 64 the two 32-column halves share the first five equality
+/// coordinates. Evaluate both against that table, then bind the sixth.
+fn ntt_opened_row_sum(rows: &[Vec<F128>], point: &[F128], alpha: &[F128]) -> F128 {
+    fn sum_rows(rows: &[Vec<F128>], alpha: &[F128], dot: impl Fn(&[F128]) -> F128 + Sync) -> F128 {
+        let term = |i: usize| dot(&rows[i]) * alpha[i];
+        if rows.len() >= 32 {
+            use rayon::prelude::*;
+            (0..rows.len()).into_par_iter().map(term).reduce(|| F128::ZERO, |a, b| a + b)
+        } else {
+            (0..rows.len()).map(term).fold(F128::ZERO, |a, b| a + b)
+        }
+    }
+
+    if point.len() == 6 && rows.iter().all(|r| r.len() == 64) {
+        let mut weights = [F128::ZERO; 32];
+        crate::lincheck::build_eq_table_into(&point[..5], &mut weights);
+        let last = point[5];
+        return sum_rows(rows, alpha, |row| {
+            let [lo, hi] = crate::field::f128_slice::fold_banked_slots2(&weights, row);
+            lo + last * (lo + hi)
+        });
+    }
+
+    let weights = build_eq_table(point);
+    sum_rows(rows, alpha, |row| {
+        row.iter().zip(&weights).fold(F128::ZERO, |acc, (&v, &w)| acc + v * w)
+    })
+}
+
 fn induce_sumcheck_poly_via_ntt_impl(
     log_msg_cols: usize,
     log_inv_rate: usize,
@@ -4108,7 +4137,6 @@ fn induce_sumcheck_poly_via_ntt_impl(
         assert_eq!(f.len(), n, "induction message witness length changed");
     }
 
-    let eq = build_eq_table(v_challenges);
     let alpha_pows: Vec<F128> = if n_queries == 0 {
         Vec::new()
     } else {
@@ -4117,33 +4145,7 @@ fn induce_sumcheck_poly_via_ntt_impl(
         table.into_iter().take(n_queries).collect()
     };
 
-    // Parallel per-query dot products, mirroring the dense variant's
-    // per-thread accumulation. Every term is independent and F128 addition
-    // is XOR (associative, commutative), so the parallel reduction is
-    // bit-identical to the serial fold regardless of association. This loop
-    // is the NTT variant's only serial stretch — n_queries · row_len
-    // multiplies on one worker while the rest of the pool idles between the
-    // per-level opens and the transpose.
-    const PAR_QUERY_THRESHOLD: usize = 32;
-    let query_term = |i: usize| -> F128 {
-        let dot: F128 = opened_rows[i]
-            .iter()
-            .zip(eq.iter())
-            .map(|(&r, &e)| r * e)
-            .fold(F128::ZERO, |a, v| a + v);
-        dot * alpha_pows[i]
-    };
-    let enforced_sum = if n_queries >= PAR_QUERY_THRESHOLD {
-        use rayon::prelude::*;
-        (0..n_queries)
-            .into_par_iter()
-            .map(query_term)
-            .reduce(|| F128::ZERO, |a, b| a + b)
-    } else {
-        (0..n_queries)
-            .map(query_term)
-            .fold(F128::ZERO, |a, b| a + b)
-    };
+    let enforced_sum = ntt_opened_row_sum(opened_rows, v_challenges, &alpha_pows);
 
     let (mut coeffs, intro_msg) = if log_block == 0 {
         assert!(round_f.is_none());
