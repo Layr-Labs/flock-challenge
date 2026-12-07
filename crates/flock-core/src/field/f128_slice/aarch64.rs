@@ -1472,6 +1472,72 @@ pub(super) unsafe fn round0(witness: &[F128], basis: &[F128]) -> (F128, F128) {
     }
 }
 
+/// [`round0`] fused with copying `witness_src` into `witness_dst`: loads each
+/// GPU-produced witness slot once, stores it into `witness_dst`, and feeds the
+/// same deferred-reduction [`KaraNeon`] streams as [`round0`]. Bit-identical
+/// to `witness_dst.copy_from_slice(witness_src); round0(witness_dst, basis)`.
+///
+/// # Safety
+/// Requires the `aes` target feature (PMULL). All three slices must have equal
+/// lengths divisible by two.
+#[target_feature(enable = "aes")]
+pub(super) unsafe fn round0_copy(
+    witness_src: &[F128],
+    witness_dst: &mut [F128],
+    basis: &[F128],
+) -> (F128, F128) {
+    unsafe {
+        debug_assert_eq!(witness_src.len(), witness_dst.len());
+        debug_assert_eq!(witness_src.len(), basis.len());
+        debug_assert!(witness_src.len().is_multiple_of(2));
+
+        let mut u0 = KaraNeon::zero();
+        let mut u2 = KaraNeon::zero();
+
+        let n = witness_src.len();
+        let main = n & !3;
+        let sp = witness_src.as_ptr();
+        let dp = witness_dst.as_mut_ptr();
+        let bp = basis.as_ptr();
+        let mut i = 0usize;
+        while i < main {
+            let (a0, a1) = load_pair_whole(sp.add(i));
+            let (a2, a3) = load_pair_whole(sp.add(i + 2));
+            vst1q_u64(dp.add(i).cast::<u64>(), a0);
+            vst1q_u64(dp.add(i + 1).cast::<u64>(), a1);
+            vst1q_u64(dp.add(i + 2).cast::<u64>(), a2);
+            vst1q_u64(dp.add(i + 3).cast::<u64>(), a3);
+            let (b0, b1) = load_pair_whole(bp.add(i));
+            let (b2, b3) = load_pair_whole(bp.add(i + 2));
+            let b02_lo = vuzp1q_u64(b0, b2);
+            let b02_hi = vuzp2q_u64(b0, b2);
+            let b02_mid = veorq_u64(b02_lo, b02_hi);
+            kara_acc_two_banks(&mut u0, a0, a2, b02_lo, b02_hi, b02_mid);
+            let s01 = veorq_u64(b0, b1);
+            let s23 = veorq_u64(b2, b3);
+            let s_lo = vuzp1q_u64(s01, s23);
+            let s_hi = vuzp2q_u64(s01, s23);
+            let s_mid = veorq_u64(s_lo, s_hi);
+            kara_acc_two_banks(&mut u2, veorq_u64(a0, a1), veorq_u64(a2, a3), s_lo, s_hi, s_mid);
+            i += 4;
+        }
+        while i < n {
+            let (a0, a1) = load_pair_whole(sp.add(i));
+            vst1q_u64(dp.add(i).cast::<u64>(), a0);
+            vst1q_u64(dp.add(i + 1).cast::<u64>(), a1);
+            let (b0, b1) = load_pair_whole(bp.add(i));
+            kara_acc_pair(&mut u0, &mut u2, a0, b0, veorq_u64(a0, a1), veorq_u64(b0, b1));
+            i += 2;
+        }
+
+        let reduced = reduce_wide_pair(kara_to_wide(u0), kara_to_wide(u2));
+        (
+            transmute::<uint64x2_t, F128>(reduced[0]),
+            transmute::<uint64x2_t, F128>(reduced[1]),
+        )
+    }
+}
+
 /// [`round0`] fused with the final additive basis update: for every slot,
 /// `basis[i] += delta(i)` is stored and the updated value feeds four
 /// macro-fused [`TriNeon`] streams, so the completed basis is never re-read.
