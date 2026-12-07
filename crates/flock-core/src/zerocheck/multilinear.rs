@@ -5941,6 +5941,9 @@ fn zc_tri_batch_inv_enabled() -> bool {
 /// inverts each input.
 fn tri_inverse_pair(a: F128, b: F128, batch: bool) -> (F128, F128) {
     if batch {
+        if let Some(pair) = super::univariate_skip_optimized::fixed_tri_inverses(a, b) {
+            return pair;
+        }
         let ab = a * b;
         if ab != F128::ZERO {
             let inv_ab = ab.inv();
@@ -5948,6 +5951,18 @@ fn tri_inverse_pair(a: F128, b: F128, batch: bool) -> (F128, F128) {
         }
     }
     (a.inv(), b.inv())
+}
+
+#[test]
+fn tri_inverses_match_field_arithmetic_on_fixed_and_neighboring_pairs() {
+    let [_, _, a, b] = super::univariate_skip_optimized::medium_challenges_ghash();
+    for (x, y) in [
+        (a, b), (b, a), (a + F128::ONE, b), (a, b + F128::ONE),
+        (F128::ZERO, b), (a, F128::ZERO), (F128::ZERO, F128::ZERO),
+    ] {
+        assert_eq!(tri_inverse_pair(x, y, true), (x.inv(), y.inv()));
+        assert_eq!(tri_inverse_pair(x, y, false), (x.inv(), y.inv()));
+    }
 }
 
 fn tri_finish(s: &[F128; 26], r_next: &[F128]) -> (F128, F128, Round3Lookahead, Lookahead2) {

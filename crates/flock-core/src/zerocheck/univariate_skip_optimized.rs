@@ -239,6 +239,20 @@ const MEDIUM_CHALLENGES_GHASH_LITERAL: [F128; 4] = [
     },
 ];
 
+/// The first tri-cascade finishes on the last two fixed medium coordinates.
+/// For beta = x^n / (1 + x^n), its reciprocal is 1 + x^-n. In the GHASH
+/// basis, division by x shifts right and XORs (x^127 + 0x43) if bit 0 was set.
+pub(super) fn fixed_tri_inverses(a: F128, b: F128) -> Option<(F128, F128)> {
+    if a == MEDIUM_CHALLENGES_GHASH_LITERAL[2] && b == MEDIUM_CHALLENGES_GHASH_LITERAL[3] {
+        Some((
+            F128::new(0x5a, 0xb000_0000_0000_0000),
+            F128::new(0x2d, 0x5b00_0000_0000_0000),
+        ))
+    } else {
+        None
+    }
+}
+
 const C_S_INV_GHASH_LITERAL: F128 = F128 {
     lo: 0x9904_8380_6bff_be0d,
     hi: 0x71af_641f_08db_d1a0,
