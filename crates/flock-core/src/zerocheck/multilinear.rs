@@ -52,7 +52,6 @@ mod kernels;
 /// and heap `r_next` vectors).
 #[inline(always)]
 pub(crate) fn zc_serial_opt_enabled() -> bool {
-    // FLOCK_NO_ZC_SERIAL_OPT unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -119,7 +118,6 @@ fn lookahead_inverse_reuse_enabled() -> bool {
 fn lookahead_kappa_and_retained_inv(r: F128, reuse: bool) -> (F128, Option<F128>) {
     if reuse {
         let r_inv = lookahead_point_inv(r);
-        // Characteristic two: (1+r)/r = 1 + r^-1.
         (F128::ONE + r_inv, Some(r_inv))
     } else {
         ((F128::ONE + r) * lookahead_point_inv(r), None)
@@ -148,7 +146,6 @@ fn lookahead_point_inv(r: F128) -> F128 {
             Some(&(point, inv)) if point == r => return inv,
             Some(_) => {}
             None => {
-                // Another thread may fill this slot first, with its point.
                 let &(point, inv) = slot.get_or_init(|| (r, r.inv()));
                 if point == r {
                     return inv;
@@ -209,9 +206,6 @@ use kernels::x86_64::{fold_and_message_x86_avx512, fold_round2_pair_x86_unchecke
 /// value-forced work). Read once per phase call, off the hot path.
 #[cfg(target_arch = "aarch64")]
 fn r2_degen_enabled() -> bool {
-    // This crate's own tests toggle the variable in-process; they keep the
-    // per-call read. Every other build keeps the first answer (one read per
-    // phase, several phases per prove).
     if cfg!(test) {
         return std::env::var_os("FLOCK_NO_R2_DEGEN").is_none_or(|v| v != *"1");
     }
@@ -228,7 +222,6 @@ fn r2_first_shift_skip_enabled() -> bool {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn r2_prescale_enabled() -> bool {
-    // FLOCK_OFF_R2_PRESCALE unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -242,7 +235,6 @@ fn cascade_k_fused_enabled() -> bool {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn zc_k_one_table_enabled() -> bool {
-    // FLOCK_OFF_ZC_K_ONE_TABLE unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -278,7 +270,6 @@ fn r2_dead_pair_skip_enabled() -> bool {
 /// fetched by the prefetcher). Same values in the live slots, same K
 /// outputs and messages. Read once per process.
 pub(crate) fn zc_r2_tail_compact_enabled() -> bool {
-    // FLOCK_NO_ZC_TAIL_COMPACT unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -291,7 +282,6 @@ pub(crate) fn zc_r2_tail_compact_enabled() -> bool {
 /// whole state in the tail-compacted layout. Same values, same messages.
 /// Read once per process.
 pub(crate) fn zc_r2_head_compact_enabled() -> bool {
-    // FLOCK_NO_ZC_HEAD_COMPACT unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -352,8 +342,6 @@ pub(crate) fn stage_round2_gpu_window_from_r1_challenges(
         pair_in_block_mask,
         useful_pairs_inclusive,
     );
-    // The upload above copies eq.lo/eq.hi into persistent GPU buffers, so the
-    // CPU-side tables are free to be re-used by the round-two sweep.
     stash_staged_r2_eq(&r[k_skip + 1..], eq);
 }
 
@@ -530,9 +518,6 @@ fn zc_cascade_fold4_pair_direct_enabled() -> bool {
     *ENABLED
 }
 
-// ---------------------------------------------------------------------------
-// Lagrange weights for the univariate-skip fold at z.
-// ---------------------------------------------------------------------------
 
 /// Lagrange weights `L_i(z)` for `i ∈ 0..2^k_skip` at the fold point `z`.
 ///
@@ -596,8 +581,6 @@ fn lagrange_weights_fast(k_skip: usize, z: F128, node_offset: usize) -> Vec<F128
         prefix *= z + node;
         weights.push(prefix);
     }
-    // weights[i] already includes the inverse denominator and every factor
-    // left of i. Multiply by each right suffix, which may itself be zero.
     let mut suffix = F128::ONE;
     for i in (1..ell).rev() {
         suffix *= z + nodes[i];
@@ -677,7 +660,6 @@ pub fn interpolate_at_z_combined(values_on_lambda: &[F128], k_skip: usize, z: F1
     let n_total = 2 * ell;
     let mut acc = F128::ZERO;
     for i in 0..ell {
-        // i-th Λ node = node index `ell + i` in PHI_8_TABLE.
         let node_idx = ell + i;
         let si = PHI_8_TABLE[node_idx];
         let mut num = F128::ONE;
@@ -724,9 +706,6 @@ pub fn eq_eval_binary_x(r: &[F128], x_bits: u32) -> F128 {
     acc
 }
 
-// ---------------------------------------------------------------------------
-// Fold a Boolean witness at z.
-// ---------------------------------------------------------------------------
 
 /// Evaluate the univariate-skip polynomial at the fold point `z`, given the
 /// precomputed Lagrange `weights`. Returns the multilinear extension table
@@ -757,9 +736,6 @@ pub fn fold_at_z_naive(witness: &[bool], m: usize, k_skip: usize, weights: &[F12
     folded
 }
 
-// ---------------------------------------------------------------------------
-// Naive round-2 prover message (AB-pair multilinear sumcheck).
-// ---------------------------------------------------------------------------
 
 /// Round-2 (and any subsequent round) prover message for the AB-pair
 /// multilinear sumcheck.
@@ -797,7 +773,6 @@ pub fn round_pair_naive_with_eq(
     let half = n / 2;
     assert_eq!(eq_remaining.len(), half);
 
-    // Reduction is F2-linear, so reduce each sum only after the loop.
     let mut g_one = F256Unreduced::ZERO;
     let mut g_inf = F256Unreduced::ZERO;
     for x_prime in 0..half {
@@ -807,7 +782,6 @@ pub fn round_pair_naive_with_eq(
         let b1 = b_mlv[2 * x_prime + 1];
         let eq_x = eq_remaining[x_prime];
         g_one ^= eq_x.mul_unreduced(a1 * b1);
-        // Char-2: (a_1 − a_0)(b_1 − b_0) = (a_0 + a_1)(b_0 + b_1).
         g_inf ^= eq_x.mul_unreduced((a0 + a1) * (b0 + b1));
     }
     (r_0 * g_one.reduce(), g_inf.reduce())
@@ -857,7 +831,6 @@ pub fn fold_in_place_and_round_pair_with_eq(
 /// tail round ([`fold_in_place_and_round_pair_with_eq`]). Read once.
 #[cfg(target_arch = "aarch64")]
 fn zc_tail_serial_kernel_enabled() -> bool {
-    // FLOCK_NO_ZC_TAIL_SERIAL_KERNEL unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -912,9 +885,6 @@ pub fn eq_drop_first(eq: &[F128]) -> Vec<F128> {
     eq.chunks_exact(2).map(|p| p[0] + p[1]).collect()
 }
 
-// ---------------------------------------------------------------------------
-// Naive fused (fold at z + round-2 message) for AB-pair.
-// ---------------------------------------------------------------------------
 
 /// Naive fold (at the univariate-skip challenge `z`) of `a` and `b`, plus the
 /// round-2 prover message on the resulting multilinear polynomials.
@@ -952,9 +922,6 @@ pub fn uni_skip_fold_and_round_pair_naive(
     (a_mlv, b_mlv, msg_1, msg_inf)
 }
 
-// ---------------------------------------------------------------------------
-// Optimized fused fold + round-2 message.
-// ---------------------------------------------------------------------------
 
 /// Precomputed fold table for the univariate-skip fold at a fixed `z`.
 ///
@@ -984,11 +951,9 @@ impl UniSkipFoldTable {
         let mut data = vec![F128::ZERO; n_chunks * 256];
         for j in 0..n_chunks {
             let basis = &weights[8 * j..8 * j + 8];
-            // v = 0: zero (already initialized).
             for b in 0..8 {
                 data[j * 256 + (1 << b)] = basis[b];
             }
-            // Non-powers-of-2: composed by XOR of (v ^ lo_bit) and lo_bit entries.
             for v in 3usize..256 {
                 if (v & (v - 1)) == 0 {
                     continue; // skip powers of 2 (already written)
@@ -1025,7 +990,6 @@ impl UniSkipFoldTable {
     /// would write, at the cost of 64 field multiplications.
     pub(crate) fn scaled_linear(&self, rho: F128) -> Vec<F128> {
         assert_eq!(self.data.len(), self.n_chunks * 256);
-        // Every bank writes its base and basis before rebuilding all other slots.
         let mut scaled = crate::alloc_uninit_f128_vec(self.data.len());
         for chunk in 0..self.n_chunks {
             let base = chunk * 256;
@@ -1265,13 +1229,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_with_deltas(
     #[cfg(target_arch = "aarch64")]
     let degen = r2_degen_enabled();
 
-    // GPU round-two products arm (see `ENV_NO_GPU_ZC_R2`): a measured
-    // prefix of the hi-chunks gets its message products computed on the
-    // otherwise-idle GPU while the CPU writes those chunks' anchors and
-    // deltas through the anchors-only sibling kernel (byte-identical
-    // stores). Partials for prefix chunks are merged after the join; the
-    // XOR reduce below is order-independent, so the output is bit-identical
-    // to the all-CPU sweep. `None` = the exact incumbent path.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let gpu_job = crate::gpu_commit::launch_zc_r2_products(
         a_packed,
@@ -1289,20 +1246,12 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_with_deltas(
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let t_cpu_sweep = std::time::Instant::now();
 
-    // Chunks drain through the hetero queue so the idle efficiency cores add
-    // throughput without an equal-band barrier penalty (see `epool`). Each
-    // chunk writes only its own anchors/deltas ranges and partials slot; the
-    // XOR reduce below is order-independent, so output is bit-identical to
-    // the rayon map-reduce.
     let mut partials: Vec<(F128, F128)> = vec![(F128::ZERO, F128::ZERO); hi_size];
     let anchors_base = crate::epool::SyncPtr(compact.anchors.as_mut_ptr());
     let deltas_base = crate::epool::SyncPtr(compact.deltas.full_overwrite_ptr());
     let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
     crate::epool::run_hetero_chunks(hi_size, |x_hi| {
         // SAFETY: the queue hands out each x_hi exactly once; chunk x_hi
-        // exclusively owns its anchors/deltas ranges and partials[x_hi]. The
-        // queue's completion join publishes the writes before the reduction
-        // below reads them.
         let anchors = unsafe {
             std::slice::from_raw_parts_mut(
                 anchors_base.ptr().add(x_hi * anchor_chunk_size),
@@ -1314,9 +1263,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_with_deltas(
             let pair_idx_base = x_hi * lo_size;
             let row_base = pair_idx_base * 2;
 
-            // GPU-covered prefix chunk: write the identical anchors and
-            // deltas, skip the products (the GPU partial replaces this
-            // chunk's slot after the join).
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             if x_hi < gpu_prefix {
                 unsafe {
@@ -1354,9 +1300,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_with_deltas(
 
             #[cfg(not(target_arch = "aarch64"))]
             let (p1, pinf) = {
-                // Keep the uninitialized destination outside Rust's slice
-                // model until every chunk has joined. This worker owns the
-                // exact `delta_chunk_size` raw range for `x_hi`.
                 let mut p1_acc = F256Unreduced::ZERO;
                 let mut pinf_acc = F256Unreduced::ZERO;
                 for x_lo in 0..lo_size {
@@ -1364,7 +1307,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_with_deltas(
                         anchors[2 * x_lo] = F128::ZERO;
                         anchors[2 * x_lo + 1] = F128::ZERO;
                         // SAFETY: this pair owns two complete n_chunks rows
-                        // inside the worker's disjoint raw destination.
                         unsafe {
                             core::ptr::write_bytes(deltas.add(2 * x_lo * n_chunks), 0, 2 * n_chunks)
                         };
@@ -1385,8 +1327,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_with_deltas(
                     anchors[2 * x_lo + 1] = b0;
                     for j in 0..n_chunks {
                         // SAFETY: the queue grants this worker exclusive
-                        // ownership of the chunk and each indexed byte is
-                        // written exactly once before publication.
                         unsafe {
                             deltas
                                 .add(2 * x_lo * n_chunks + j)
@@ -1410,9 +1350,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_with_deltas(
             }
         }
     });
-    // Drain the GPU products arm: merge prefix partials (timed proves),
-    // finish calibration (untimed warmup), or CPU-redo the skipped prefix
-    // products on any post-admission Metal failure.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if let Some(job) = gpu_job {
         let cpu_wall_ms = t_cpu_sweep.elapsed().as_secs_f64() * 1e3;
@@ -1425,27 +1362,19 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_with_deltas(
             } else {
                 None
             },
-            // This sweep has no lookahead state, so there is no parity split
-            // to cross-check; the summed oracle is the whole contract here.
             None,
             cpu_wall_ms,
             hi_size,
         );
         match res {
             crate::gpu_commit::ZcR2Result::Calibrated => {}
-            // (This sweep never launches R2-CS; its partials merge the same.)
             crate::gpu_commit::ZcR2Result::Prefix(vals)
             | crate::gpu_commit::ZcR2Result::PrefixCs { prefix: vals, .. } => {
-                // XOR the parities back together: this sweep only ever wanted
-                // the summed pair the arm used to return.
                 for (x_hi, v) in vals.iter().enumerate() {
                     partials[x_hi] = (v[0] + v[2], v[1] + v[3]);
                 }
             }
             crate::gpu_commit::ZcR2Result::Failed => {
-                // Redo exactly the skipped prefix products — slower, still
-                // exact. Throwaway anchor/delta scratch: the real ranges
-                // were already written by the anchors-only pass.
                 let mut scr_anchors = vec![F128::ZERO; anchor_chunk_size];
                 let mut scr_deltas = vec![0u8; delta_chunk_size];
                 for x_hi in 0..prefix {
@@ -1473,11 +1402,7 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_with_deltas(
         }
     }
 
-    // Every x_hi chunk has joined, including GPU-prefix anchor/delta writers.
-    // Publish full coverage before the compact object can expose byte slices.
     // SAFETY: the hetero queue and optional GPU-prefix fallback above have
-    // joined; their pairwise-disjoint x_hi ranges cover exactly
-    // `0..compact.deltas.len()`, including padding rows.
     unsafe { compact.deltas.mark_fully_initialized() };
 
     let (sum1, sum_inf) = partials
@@ -1557,7 +1482,6 @@ pub fn uni_skip_fold_and_round_pair_compact_padded_stream(
         let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
         crate::epool::run_hetero_chunks(hi_size, |x_hi| {
             // SAFETY: same exclusive per-chunk ownership contract as
-            // `uni_skip_fold_and_round_pair_compact_padded_with_deltas`.
             let (anchors, deltas) = unsafe {
                 (
                     anchors_base.ptr().add(x_hi * anchor_chunk_size),
@@ -1628,8 +1552,6 @@ pub fn uni_skip_fold_and_round_pair_compact_padded_stream(
             }
         });
         // SAFETY: every hetero job above owns a disjoint x_hi byte range;
-        // together they cover the full destination and the synchronous join
-        // publishes all writes before the compact state can expose a slice.
         unsafe { compact.deltas.mark_fully_initialized() };
         let (sum1, sum_inf) = partials
             .iter()
@@ -1686,7 +1608,6 @@ pub fn fold_compact_and_compute_round_pair_stream(
         let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
         crate::epool::run_hetero_chunks(hi_size, |x_hi| {
             // SAFETY: same exclusive per-chunk ownership contract as
-            // `fold_compact_and_compute_round_pair`.
             let (a_ptr, b_ptr) = unsafe {
                 (
                     a_base.ptr().add(x_hi * chunk_size),
@@ -1773,8 +1694,6 @@ pub fn fold_compact_and_compute_round_pair(
     assert_eq!(table.n_chunks, 8);
     assert_eq!(r_next.len(), n.trailing_zeros() as usize);
 
-    // Compose the sampled challenge into the resident 32 KiB byte table once.
-    // Linearity makes each later row reconstruction lookup/XOR-only.
     let scaled_table = table.scaled_linear(r_fold);
 
     let eq = SplitEqGhash::with_n_hi(&r_next[1..], COMPACT_RECONSTRUCTION_N_HI);
@@ -1785,39 +1704,11 @@ pub fn fold_compact_and_compute_round_pair(
     let eq_hi = &eq.hi;
     let eq_lo = &eq.lo;
 
-    // Unpinned takes: these buffers become the loop-round arm's no-copy
-    // wrap targets next round (and the T3 arm's output surface). The
-    // pinned slots already carry process-lifetime Metal views, and the
-    // ordinary pinned-first take preference can hand out exactly that
-    // collision on a worker where the pin is parked at this point in the
-    // prove — an overlapping second no-copy view is not legal. This is
-    // the diagnosed cause of the v7/v8/v9 scoreless job deaths.
     let mut a_out = crate::scratch::take_f128_unpinned(n);
     let mut b_out = crate::scratch::take_f128_unpinned(n);
     #[cfg(target_arch = "aarch64")]
     let degen = r2_degen_enabled();
 
-    // GPU T3 products arm (see `ENV_NO_GPU_ZC_T3`): a measured prefix of
-    // the hi-chunks gets its message products computed on the GPU (which
-    // redundantly reconstructs its chunks' pairs from the same compact
-    // inputs via the nibble-decomposed scaled table) while the CPU writes
-    // those chunks' reconstruction outputs through a products-skipping
-    // sibling kernel (byte-identical stores). Partials for prefix chunks
-    // are merged after the join; the XOR reduce below is order-independent,
-    // so the output is bit-identical to the all-CPU sweep. `None` = the
-    // exact incumbent path.
-    // PARKED pending a wrap-budget probe: three archives carrying this
-    // integration died scoreless on the runner while a frontier-content
-    // draw from the same account scored cleanly in the same window, and
-    // halving the calibration did not change the outcome. The untouched
-    // suspect is this arm's +1.5 GiB of per-process no-copy wrap surface
-    // (the promoted r2 arm's 1 GiB is the largest proven-survivable
-    // wrap budget; the loop arm adds only 0.5 GiB and ships alone to
-    // bisect). The kernel, oracle test, and CPU sibling stay in-tree —
-    // re-enable by restoring this launch once the budget is understood.
-    // UN-PARKED (v11): the scoreless deaths were the job-wall timeout, not
-    // this arm — the static warmup latch frees minutes of wall and both
-    // arms' once-per-process costs fit in a fraction of it.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     const ZC_T3_INTEGRATION_PARKED: bool = true;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1839,7 +1730,6 @@ pub fn fold_compact_and_compute_round_pair(
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let t_cpu_sweep = std::time::Instant::now();
 
-    // Hetero-queue drain, same contract as the compact materialization above.
     let mut partials: Vec<(F128, F128)> = vec![(F128::ZERO, F128::ZERO); hi_size];
     let a_base = crate::epool::SyncPtr(a_out.as_mut_ptr());
     let b_base = crate::epool::SyncPtr(b_out.as_mut_ptr());
@@ -1855,9 +1745,6 @@ pub fn fold_compact_and_compute_round_pair(
         {
             let base = x_hi * chunk_size;
 
-            // GPU-covered prefix chunk: write the identical reconstruction
-            // outputs, skip the products (the GPU partial replaces this
-            // chunk's slot after the join).
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             if x_hi < gpu_prefix {
                 unsafe {
@@ -1924,9 +1811,6 @@ pub fn fold_compact_and_compute_round_pair(
             }
         }
     });
-    // Drain the GPU products arm: merge prefix partials (timed proves),
-    // finish calibration (untimed warmup), or CPU-redo the skipped prefix
-    // products on any post-admission Metal failure.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if let Some(job) = gpu_job {
         let cpu_wall_ms = t_cpu_sweep.elapsed().as_secs_f64() * 1e3;
@@ -1948,10 +1832,6 @@ pub fn fold_compact_and_compute_round_pair(
                 partials[..prefix].copy_from_slice(&vals);
             }
             crate::gpu_commit::ZcT3Result::Failed => {
-                // Redo exactly the skipped prefix products — slower, still
-                // exact. The full kernel rewrites the same reconstruction
-                // values into the real output ranges (byte-identical
-                // stores), so reusing them as targets is safe.
                 for x_hi in 0..prefix {
                     let base = x_hi * chunk_size;
                     let (p1, pinf) = unsafe {
@@ -1982,19 +1862,6 @@ pub fn fold_compact_and_compute_round_pair(
     (a_out, b_out, r_next[0] * sum1, sum_inf)
 }
 
-// ---------------------------------------------------------------------------
-// Two-challenge symbolic lookahead ("variant K"): rounds 2..4 in two passes.
-//
-// Round three's message is a *quadratic in ρ₁*, so its three coefficients can
-// be accumulated during round two — before ρ₁ exists — and evaluated the
-// instant the challenge is drawn. That turns the round-3 pass from a
-// materializing 1.5 GiB → 1 GiB sweep into six scalars, and lets rounds 3 and
-// 4 share a single double-fold pass straight out of the compact state.
-//
-// Everything here is *value*-identical to the incumbent route: F128 is an
-// exact field, the transcript order is untouched, and only the association of
-// the sums changes.
-// ---------------------------------------------------------------------------
 
 /// Deferred round-three message: `G₃(1)` coefficients in `c[0..3]`, `G₃(∞)`
 /// in `c[3..6]`, each in the basis `{1, ρ, ρ²}`.
@@ -2040,7 +1907,6 @@ pub(crate) fn round2_lookahead_chunk_geometry(m: usize) -> Option<(usize, usize)
     let n_vars = m - K_SKIP - 1;
     let hi_size = 1usize << lookahead_n_hi(n_vars);
     let lo_size = (1usize << n_vars) / hi_size;
-    // Two rows of eight bytes per pair.
     Some((hi_size, 2 * lo_size * 8))
 }
 
@@ -2115,7 +1981,6 @@ fn r2_rebuild_chunk(
         let primed = s.primed_id.get() == rebuild.id;
         for j in 0..units {
             // SAFETY: slot `j` of both halves holds `unit` bytes; the
-            // registering prove is running (round two holds its rebuild).
             unsafe { rebuild.produce_into(x_hi * units + j, a.add(j * unit), b.add(j * unit), primed) };
         }
         s.primed_id.set(rebuild.id);
@@ -2126,7 +1991,6 @@ fn r2_rebuild_chunk(
 /// Any value restores chunk-wide A/B materialization before round two.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn r2_ab_quad_enabled() -> bool {
-    // FLOCK_NO_R2_AB_QUAD unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -2179,7 +2043,6 @@ fn r2_c_capture_terms(table: &UniSkipFoldTable, rows: &[F128], mlv_challenges: &
 /// are identical between quads, and the chunk is exclusively CPU owned.
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
 fn r2_quad_hoist_enabled() -> bool {
-    // FLOCK_NO_R2_QUAD_HOIST unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -2192,7 +2055,6 @@ unsafe fn r2_rebuild_quad_walk(
     pair_base: usize, tail: bool, head: *const std::sync::atomic::AtomicBool,
     xb_rho: *const F128, skip_pure: bool, static_b_certified: bool,
 ) -> [F128; 8] {
-    // R2 C capture: only the window-scaled walk leaves groups out.
     assert!(!skip_pure || !xb_rho.is_null());
     let unit = r.unit_bytes;
     assert!(unit > 0 && unit.is_multiple_of(2048));
@@ -2200,21 +2062,25 @@ unsafe fn r2_rebuild_quad_walk(
     let pairs = unit / 16;
     let units = 16 * lo / unit;
     if !xb_rho.is_null() && r2_quad_hoist_enabled() {
+        let use_4n1s = crate::zerocheck::univariate_skip_optimized::ab_4n1s_enabled()
+            && r.has_produce_5units()
+            && units >= 5;
+        let want_half = if use_4n1s { 2 * unit } else { unit };
         return R2_AB_SCRATCH.with(|s| {
-            if s.bytes.get() != unit {
+            if s.bytes.get() != want_half {
                 let old = s.ptr.replace(core::ptr::null_mut());
                 if !old.is_null() {
                     let layout =
                         std::alloc::Layout::from_size_align(2 * s.bytes.get(), R2AbScratch::ALIGN).expect("layout");
                     unsafe { std::alloc::dealloc(old, layout) };
                 }
-                let layout = std::alloc::Layout::from_size_align(2 * unit, R2AbScratch::ALIGN).expect("layout");
+                let layout = std::alloc::Layout::from_size_align(2 * want_half, R2AbScratch::ALIGN).expect("layout");
                 let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
                 if ptr.is_null() {
                     std::alloc::handle_alloc_error(layout);
                 }
                 s.ptr.set(ptr);
-                s.bytes.set(unit);
+                s.bytes.set(want_half);
                 s.primed_id.set(0);
             }
             let a_mut = s.ptr.get();
@@ -2230,7 +2096,42 @@ unsafe fn r2_rebuild_quad_walk(
             } {
                 let mut acc =
                     unsafe { kernels::aarch64::R2XbRankedAcc::new_with_static_b(static_b_certified) };
-                for j in 0..units {
+                let mut j = 0usize;
+                if use_4n1s {
+                    let a_s = unsafe { a_mut.add(2 * unit) };
+                    let b_s = unsafe { a_mut.add(3 * unit) };
+                    while j + 5 <= units {
+                        let j0 = j;
+                        unsafe {
+                            r.produce_5units_into(
+                                base_unit + j0,
+                                a_mut,
+                                b_mut,
+                                a_s,
+                                b_s,
+                                primed,
+                                &mut |k, a_p, b_p| {
+                                    let at = (j0 + k) * pairs;
+                                    let blocks = at / 128;
+                                    acc.fold_unit(
+                                        table,
+                                        fold7 as *const u8,
+                                        a_p,
+                                        b_p,
+                                        anchors.add(blocks * kernels::aarch64::HC_ANCHORS_PER_BLOCK),
+                                        deltas.add(blocks * kernels::aarch64::HC_DELTA_BYTES_PER_BLOCK),
+                                        eq.add(at),
+                                        xb_rho,
+                                        pairs,
+                                    );
+                                },
+                            );
+                        }
+                        primed = true;
+                        j += 5;
+                    }
+                }
+                while j < units {
                     unsafe { r.produce_into(base_unit + j, a_mut, b_mut, primed) };
                     primed = true;
                     let at = j * pairs;
@@ -2248,6 +2149,7 @@ unsafe fn r2_rebuild_quad_walk(
                             pairs,
                         );
                     }
+                    j += 1;
                 }
                 unsafe { acc.finish(head, out.as_mut_ptr()) };
             } else {
@@ -2284,8 +2186,6 @@ unsafe fn r2_rebuild_quad_walk(
     }
     let mut out = [F128::ZERO; 8];
     for j in 0..units {
-        // One scratch slot is reused. r2_rebuild_chunk marks it primed
-        // only after the first complete write for this registration.
         let (a, b) = r2_rebuild_chunk(r, x_hi * units + j, unit);
         let at = j * pairs;
         let blocks = at / 128;
@@ -2305,8 +2205,6 @@ unsafe fn r2_rebuild_quad_walk(
             let ep = eq.add(at);
             let pp = if prep.is_null() { prep } else { prep.add(at) };
             if !xb_rho.is_null() {
-                // Each unit contains whole 32-group windows. Their rho
-                // table is common; lambda comes from this unit's eq slice.
                 kernels::aarch64::fold_round2_compact_chunk_neon_lookahead_8_xb_certified(
                     table, fold7 as *const u8, a, b, ap, dp, ep, xb_rho,
                     pairs, true, tail, head, skip_pure, static_b_certified, part.as_mut_ptr());
@@ -2386,9 +2284,6 @@ fn zc_k_premap_bytes(n_pairs: usize) -> usize {
     }
     let k_hi = 1usize << cascade_k_pass_n_hi(n_pairs.trailing_zeros() as usize - 2);
     let prefix_pairs = share.min(k_hi) * (n_pairs / k_hi);
-    // The R2-CS kernel stores through this view too: with the measured
-    // R2-CS share (`gpu_commit::ENV_NO_ZC_R2_CS_SHARE`) it covers that
-    // share's ceiling, which lies above the K share (0 otherwise).
     let r2_pairs = crate::gpu_commit::zc_r2_cs_view_chunks(k_hi) * (n_pairs / k_hi);
     prefix_pairs.max(r2_pairs).min(n_pairs) * 32
 }
@@ -2409,9 +2304,6 @@ pub(crate) fn round2_anchors_premapped_early(m: usize, k_skip: usize) -> Option<
     if bytes == 0 {
         return None;
     }
-    // K view hand-over (`gpu_commit::ENV_NO_ZC_K_HANDOVER`): the anchors the
-    // previous prove's K pass kept, with their view already mapped and now
-    // published as this prove's premap.
     if let Some(anchors) = crate::gpu_commit::zc_k_handover_take(2 * n_pairs, bytes) {
         return Some(anchors);
     }
@@ -2467,8 +2359,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
         deltas_len,
         "donated compact delta backing has the wrong byte length"
     );
-    // Anchors taken (and the K view premapped) before round one, see
-    // `round2_anchors_premapped_early`; else taken here.
     let (anchors, premapped) = match anchors_premapped {
         Some(a) if a.len() == 2 * n_pairs => (a, true),
         other => {
@@ -2487,10 +2377,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
         head_compact: false,
         head_b: F128::ZERO,
     };
-    // K pass GPU prefix arm (`FLOCK_NO_ZC_K_PREMAP` kills this step): map
-    // its view of the anchors prefix now, while round two runs, so the K
-    // command buffer does not wait for the mapping. The dense prefix covers
-    // every compacted layout's prefix.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if !premapped {
         let bytes = zc_k_premap_bytes(n_pairs);
@@ -2507,12 +2393,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     let hi_size = 1usize << eq.n_hi;
     assert_eq!(lo_size * hi_size, n_pairs);
     assert!(lo_size >= 2, "lookahead sweep pairs two x_lo per group");
-    // Round-two A/B rebuild (`univariate_skip_optimized::ENV_NO_R2_AB_REBUILD`):
-    // the AB arm published only chunks `..rebuild_from` of A and B, and every
-    // walk below rebuilds a later chunk's rows into worker scratch before it
-    // reads them (the GPU arm reads the prefix only). A prefix that is not
-    // whole chunks of this sweep gets the rest published first: the record
-    // path.
     let chunk_ab_bytes = 2 * lo_size * n_chunks;
     let rebuild = crate::zerocheck::univariate_skip_optimized::round2_ab_rebuild_take(a_packed, b_packed).and_then(|r| {
         if r.published.is_multiple_of(chunk_ab_bytes)
@@ -2526,14 +2406,9 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
             None
         }
     });
-    // CPU walks rebuild chunks `rebuild_from..`; the GPU arm reads chunks
-    // below `ab_ready` only.
     let rebuild_from = rebuild.map_or(hi_size, |r| r.rebuild_from / chunk_ab_bytes);
     #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(unused_variables))]
     let ab_ready = rebuild.map_or(hi_size, |r| r.published / chunk_ab_bytes);
-    // Chunk `x_hi`'s a and b rows: in the buffers, or (past the published
-    // prefix) rebuilt into this worker's scratch, valid until its next
-    // rebuild.
     let r2_rows = |x_hi: usize| -> (*const u8, *const u8) {
         match &rebuild {
             Some(r) if x_hi >= rebuild_from => r2_rebuild_chunk(r, x_hi, chunk_ab_bytes),
@@ -2543,9 +2418,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
             },
         }
     };
-    // `eq₂(2y) = (1+r₁)·eq₃(y)` and `eq₂(2y+1) = r₁·eq₃(y)`, so the sweep uses
-    // the odd lane as the group's single weight and the two constants below
-    // put every aggregate back on its own scale, once, off the hot path.
     let (kappa, retained_r1_inv) =
         lookahead_kappa_and_retained_inv(r1, lookahead_inverse_reuse_enabled());
     let eq_hi = &eq.hi;
@@ -2557,13 +2429,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     let degen = r2_degen_enabled();
     #[cfg(target_arch = "aarch64")]
     let periodic_padding = r2_periodic_padding_enabled();
-    // Dead-pair skip. The K pass substitutes zeros for pairs 121..128 of
-    // each 128-pair block, which equals the dense state only because the
-    // fold table's index-0 entries are zero (`scaled_linear` copies them).
-    // Its block loop needs 128-pair-aligned producer and K chunks. The delta
-    // backing must already be initialized memory (the donated round-one
-    // buffer), so the skipped bytes stay valid and the completion mark below
-    // stays true; a fresh backing keeps the full overwrite.
     #[cfg(target_arch = "aarch64")]
     let skip_dead = k_pass_only
         && r2_dead_pair_skip_enabled()
@@ -2595,9 +2460,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     #[cfg(all(target_arch = "aarch64", not(target_feature = "sha3")))]
     let horner_prescale = false;
 
-    // R2 C capture (`univariate_skip_optimized::ENV_NO_R2_C_CAPTURE`): round
-    // one's kept C rows (taken here in every case, so none outlives this
-    // round), used only on the ranked head-compacted window-scaled walk.
     let r2_capture = crate::zerocheck::univariate_skip_optimized::r2_c_capture_take();
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     let pure_wanted = r2_capture.is_some()
@@ -2617,11 +2479,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     #[cfg(not(all(target_arch = "aarch64", target_feature = "sha3")))]
     let pure_wanted = false;
 
-    // R2-CS (`gpu_commit::ENV_NO_ZC_R2_CS`): the compact layout this sweep
-    // writes when the arm runs, decided here (the same expressions as
-    // `tail_compact` and `head_compact` below with the arm admitted) so the
-    // arm's kernel can store the same bytes at the same offsets. Only the
-    // ranked walk: dead pairs skipped, prefix chunks on the prescaled walk.
     #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3"))]
     let cs_layout = if crate::gpu_commit::zc_r2_cs_enabled()
         && skip_dead
@@ -2668,11 +2525,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     #[cfg(all(target_os = "macos", target_arch = "aarch64", not(target_feature = "sha3")))]
     let cs_layout: Option<crate::gpu_commit::ZcR2CsLayout> = None;
 
-    // R2-CS stores a timed prefix through this prove's existing views of
-    // the two allocations, never a new one: the K premap above (anchors) and
-    // round one's handed-over view of the donated deltas backing; the launch
-    // checks that both exist and cover its prefix. `cs_live` = (anchors
-    // base, deltas base, deltas bytes).
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let cs_live = cs_layout.map(|_| {
         (
@@ -2682,11 +2534,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
         )
     });
 
-    // Same GPU round-two products arm as the incumbent sweep: it still
-    // receives byte-identical anchors/deltas for every chunk and still owns
-    // the *summed* `(p1, pinf)` for its prefix. The CPU keeps producing the
-    // odd-parity halves on those chunks (the GPU's sums are not parity-split),
-    // which is what makes `W1`/`W2` recoverable everywhere.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let gpu_job = crate::gpu_commit::launch_zc_r2_products_cs(
         a_packed,
@@ -2703,18 +2550,12 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
         ab_ready,
         pure_wanted,
     );
-    // R2-CS owns this timed launch's prefix chunks (the CPU skips them).
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let r2cs = gpu_job.as_ref().is_some_and(|j| j.cs_active());
-    // R2-CS calibration launch: (chunks, layout) for its compact-state oracle.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let cs_calib = gpu_job.as_ref().and_then(|j| j.cs_calibration());
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let gpu_prefix = gpu_job.as_ref().map_or(0, |j| j.cpu_split());
-    // The GPU arm now returns its round-two products parity-split, so on an
-    // offloaded chunk the CPU can skip the odd-parity pair as well as the even
-    // one instead of recomputing the odd half for `W1`/`W2`. The kill switch
-    // restores the incumbent division of labour within the same binary.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let odd_on_gpu = gpu_prefix > 0 && zc_r2_odd_offload_enabled();
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -2723,11 +2564,7 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     let t_cpu_sweep = std::time::Instant::now();
 
     let mut partials: Vec<(F128, F128)> = crate::alloc_uninit_vec(hi_size);
-    // [p1_odd, pinf_odd, W0, W3, W4, W5], eq_hi-weighted, one slot per chunk.
     let mut la_partials: Vec<[F128; 6]> = crate::alloc_uninit_vec(hi_size);
-    // The fold table in seven pieces (`FLOCK_NO_R2_FOLD7`), for the full
-    // chunks' ranked walks on the performance-core workers: one lookup fewer
-    // per row, the same folded rows (none when a byte bank is not linear).
     #[cfg(target_arch = "aarch64")]
     let fold7 = if kernels::aarch64::r2_fold7_enabled() {
         kernels::aarch64::r2_fold7_table(&table.data)
@@ -2736,10 +2573,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     };
     #[cfg(target_arch = "aarch64")]
     let fold7_addr = fold7.as_ref().map_or(0usize, |t| t.as_ptr() as usize);
-    // Tail-compacted layout: the dead-pair skip is on, every chunk's
-    // producer runs its ranked periodic walk (the lookahead, prescaled and
-    // Horner producers all rebase per block there) and the one-table fused
-    // K kernel is the reader.
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     let tail_compact = skip_dead
         && periodic_padding
@@ -2749,13 +2582,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     #[cfg(not(all(target_arch = "aarch64", target_feature = "sha3")))]
     let tail_compact = false;
     compact.tail_compact = tail_compact;
-    // Full chunks (the suffix after the round-two GPU prefix, stolen prefix
-    // chunks, every chunk without the arm) on the window-scaled walk
-    // (`FLOCK_NO_R2_FULL_XB` keeps the prepared-weight walk): it needs the
-    // fixed medium weights (`horner_weights`, which also pins the ranked
-    // periodic block shape), the dead pairs skipped and the odd groups'
-    // weights a constant multiple of the even ones' (checked when the table
-    // is built). Same state bytes and slots as the prepared-weight walk.
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     let xb_rho = if horner_weights && skip_dead && kernels::aarch64::r2_full_xb_enabled() {
         kernels::aarch64::r2_full_xb_rho_prep(eq_lo)
@@ -2768,19 +2594,12 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     let full_xb = xb_rho_addr != 0;
     #[cfg(all(target_arch = "aarch64", not(target_feature = "sha3")))]
     let full_xb = false;
-    // The full-sweep group weights `eq_lo[2u + 1]` in prepared form, shared
-    // by every chunk's ranked loop (skipped when `full_xb` uses window-scaled
-    // weights; null without SHA3 or under `full_xb`, keeping fallbacks on the
-    // parent loop).
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     let eq_prep = if full_xb { Vec::new() } else { kernels::aarch64::round2_eq_prep(eq_lo) };
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     let eq_prep_addr = if full_xb { 0usize } else { eq_prep.as_ptr() as usize };
     #[cfg(all(target_arch = "aarch64", not(target_feature = "sha3")))]
     let eq_prep_addr = 0usize;
-    // Head-compacted layout on top: every chunk's producer must be one of the
-    // two ranked walks that write it (the full lookahead walk, or the
-    // prescaled ranked-invariant walk on GPU-offloaded chunks).
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let gpu_used = gpu_prefix > 0;
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -2801,8 +2620,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     let head_fail_addr = if head_compact { &head_fail as *const std::sync::atomic::AtomicBool as usize } else { 0 };
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     if tail_compact {
-        // Room for the deepest rebase of either chunking (this one and the
-        // K pass's) in front of the first block.
         compact.tail_base_blocks = (lo_size / 128).max(cascade_k_pairs_per_chunk(n_pairs) / 128);
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
@@ -2828,13 +2645,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     #[cfg(not(all(target_arch = "aarch64", target_feature = "sha3")))]
     let (anchor_chunk_stride, delta_chunk_stride, anchor_base, delta_base) =
         (anchor_chunk_size, delta_chunk_size, 0usize, 0usize);
-    // R2-CS: the arm stores the prefix chunks at the planned layout, which
-    // is this sweep's by construction (same expressions, arm admitted). Were
-    // it not, the CPU walks every chunk and the whole round is redone
-    // serially once the arm has joined (`cs_redo_all`, below).
-    // R2 C capture: the CPU's walks can leave the capture's groups out only
-    // on the head-compacted window-scaled walk; a GPU prefix that left them
-    // out while the CPU cannot is redone with the whole round below.
     let pure_cpu = pure_wanted && full_xb && head_compact;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let gpu_pure = gpu_job.as_ref().is_some_and(|j| j.pure_active());
@@ -2851,8 +2661,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
         }) || (gpu_pure && !pure_cpu));
     #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3"))]
     let r2cs = r2cs && !cs_redo_all;
-    // Every chunk the CPU walks is then a full window-scaled walk, and every
-    // GPU chunk whose sums are used left the same groups out.
     #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3"))]
     let skip_pure = pure_cpu
         && !cs_redo_all
@@ -2886,14 +2694,10 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     let deltas_base = crate::epool::SyncPtr(unsafe { compact.deltas.full_overwrite_ptr().add(delta_base) });
     let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
     let la_base = crate::epool::SyncPtr(la_partials.as_mut_ptr());
-    // `stolen`: R2-CS steal (`gpu_commit::ENV_NO_R2_STEAL`), a prefix chunk
-    // the CPU took from the GPU, walked in full as a chunk after the prefix.
     let chunk_body = |x_hi: usize, stolen: bool| {
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let _ = stolen;
         // SAFETY: the queue (or the steal's claim) hands out each x_hi
-        // exactly once; chunk x_hi exclusively owns its anchors/deltas ranges
-        // and both partial slots.
         let (anchors, deltas) = unsafe {
             (
                 anchors_base.ptr().add(x_hi * anchor_chunk_stride),
@@ -2905,8 +2709,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
         let mut out = [F128::ZERO; 8];
         let head_fail_ptr = head_fail_addr as *const std::sync::atomic::AtomicBool;
 
-        // R2-CS: the arm owns this prefix chunk outright (compact state,
-        // products, lookahead terms); its slots are filled after the join.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if r2cs && x_hi < gpu_prefix && !stolen {
             // SAFETY: exclusive owner of both partial slots (see above).
@@ -2925,8 +2727,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
             let full = true;
             unsafe {
                 let t = table.data.as_ptr().cast::<u8>();
-                // Round-two A/B rebuild: a chunk past the published prefix
-                // reads its rows from this worker's scratch, rebuilt now.
                 debug_assert_eq!(row_base * n_chunks, x_hi * chunk_ab_bytes);
                 #[cfg(target_feature = "sha3")]
                 let quad = rebuild.as_ref().filter(|r| {
@@ -2952,9 +2752,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
                 if quad.is_none() {
                 let (ap, bp) = r2_rows(x_hi);
                 if full && full_xb {
-                    // Full chunk on the window-scaled walk
-                    // (`FLOCK_NO_R2_FULL_XB`): the seven-piece table on the
-                    // performance-core workers, the byte banks on the helpers.
                     #[cfg(target_feature = "sha3")]
                     kernels::aarch64::fold_round2_compact_chunk_neon_lookahead_8_xb_certified(
                         t,
@@ -3134,8 +2931,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
         #[cfg(not(target_arch = "aarch64"))]
         {
             let anchors = unsafe { std::slice::from_raw_parts_mut(anchors, anchor_chunk_size) };
-            // Round-two A/B rebuild: past the published prefix, the rebuilt
-            // chunk (its rows from 0).
             let (rows_a, rows_b, rows_base) = if rebuild.is_some() && x_hi >= rebuild_from {
                 let (pa, pb) = r2_rows(x_hi);
                 // SAFETY: the scratch holds `chunk_ab_bytes` bytes of each.
@@ -3165,8 +2960,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
         }
 
         let eq_h = eq_hi[x_hi];
-        // `out[0..2]` carry the even lane on the odd lane's weight; κ restores
-        // `eq₂(2y)` exactly (field arithmetic, no rounding).
         let p1 = kappa * out[0] + out[2];
         let pinf = kappa * out[1] + out[3];
         // SAFETY: exclusive owner of both partial slots (see above).
@@ -3182,10 +2975,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
             ];
         }
     };
-    // R2-CS steal (`gpu_commit::ENV_NO_R2_STEAL`): the queue walks the chunks
-    // after the prefix; each main-pool worker that finds them claimed then
-    // takes the GPU's chunks from the top of the prefix until the prefix's
-    // signal has been seen. Otherwise the record's queue over every chunk.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let steal = gpu_job.as_ref().and_then(|j| j.steal()).filter(|_| r2cs);
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -3201,21 +2990,12 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     crate::epool::run_hetero_chunks(hi_size, |x_hi| chunk_body(x_hi, false));
 
-    // Drain the GPU products arm. The arm returns `[p1_even, pinf_even,
-    // p1_odd, pinf_odd]`; XORing the parities back together reproduces the
-    // summed pair the incumbent contract delivered, and the odd half is
-    // adopted as the lookahead's `W1`/`W2` state exactly when the CPU was told
-    // to skip it.
-    // R2 C capture: the arm failed after the CPU left the capture's groups
-    // out of its chunks; the whole round is redone without the capture below.
     #[allow(unused_mut)]
     let mut capture_gpu_failed = false;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if let Some(job) = gpu_job {
         let cpu_wall_ms = t_cpu_sweep.elapsed().as_secs_f64() * 1e3;
         let calib = job.is_calibration();
-        // R2-CS steal: the GPU's chunks are those below the lowest chunk the
-        // CPU took (the CPU walked the rest of the prefix).
         let prefix = job.steal().map_or(job.cpu_split(), |s| s.taken().0);
         let res = crate::gpu_commit::zc_r2_wait(
             job,
@@ -3244,10 +3024,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
                 }
             }
             crate::gpu_commit::ZcR2Result::PrefixCs { prefix: vals, lookahead, head_bad } => {
-                // R2-CS: the arm owned these chunks outright, so their
-                // lookahead slots 2..6 are its [W0, W3, W4, W5] as well, and its
-                // head-pair flag joins the CPU walk's. (Without `r2cs` the CPU
-                // walked them after all: the incumbent merge.)
                 for (x_hi, (v, w)) in vals.iter().zip(&lookahead).enumerate() {
                     partials[x_hi] = (v[0] + v[2], v[1] + v[3]);
                     if r2cs {
@@ -3263,14 +3039,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
             }
             crate::gpu_commit::ZcR2Result::Failed if skip_pure => capture_gpu_failed = true,
             crate::gpu_commit::ZcR2Result::Failed => {
-                // Redo exactly the skipped prefix products — slower, still
-                // exact. Throwaway anchor/delta scratch: the real ranges were
-                // already written by the lookahead pass. The full-lookahead
-                // monomorphization is used so the odd-parity slots are
-                // recovered too when the CPU sweep skipped them. R2-CS: the
-                // sweep skipped these chunks outright, so the redo writes their
-                // real compact state and lookahead slots with the sweep's own
-                // walk.
                 let mut scr_anchors = vec![F128::ZERO; anchor_chunk_size];
                 let mut scr_deltas = vec![0u8; delta_chunk_size];
                 for x_hi in 0..prefix {
@@ -3334,9 +3102,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
         }
     }
 
-    // R2-CS stored at a layout this sweep does not write (never at the
-    // ranked shape, see `cs_redo_all`): the arm has joined, so redo the whole
-    // round serially with the full walk, every store and every slot.
     #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3"))]
     if cs_redo_all {
         for x_hi in 0..hi_size {
@@ -3378,11 +3143,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
         }
     }
 
-    // R2 C capture: a capture group whose b rows are not all ones (the head
-    // flag), or a failed arm: redo the whole round serially without the
-    // capture, every store and every slot, in the head-compacted layout or,
-    // after a head failure, the tail-compacted one (never at the ranked shape
-    // with a satisfying witness).
     #[allow(unused_mut)]
     let mut capture_sums = skip_pure;
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
@@ -3446,10 +3206,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
         }
     }
 
-    // A head pair whose b rows are not all ones: the head-compacted state
-    // cannot hold its b anchor and delta, so rewrite the whole state (anchors
-    // and deltas only; the products above stand, they do not depend on the
-    // layout) in the tail-compacted layout with the full lookahead walk.
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     if head_compact && compact.head_compact && head_fail.load(std::sync::atomic::Ordering::Relaxed) {
         compact.head_compact = false;
@@ -3458,8 +3214,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
         let d_base = unsafe { compact.deltas.full_overwrite_ptr().add(compact.delta_offset(0)) };
         let a_stride = lo_size / 128 * kernels::aarch64::TC_ANCHORS_PER_BLOCK;
         let d_stride = lo_size / 128 * kernels::aarch64::TC_DELTA_BYTES_PER_BLOCK;
-        // Serial: this path never runs at the ranked shape, and a plain loop
-        // adds no queue instantiation to the build.
         for x_hi in 0..hi_size {
             let pair_idx_base = x_hi * lo_size;
             let (ap, bp) = r2_rows(x_hi);
@@ -3489,11 +3243,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
         }
     }
 
-    // R2-CS calibration (warm-up prove, after every writer joined): the
-    // arm's scratch compact state against the CPU's final compact state,
-    // every live slot of the calibration chunks at the state's own
-    // `anchor_index` / `delta_offset`; the verdict admits R2-CS for the
-    // process (the lookahead partials were compared at the drain).
     #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3"))]
     if let Some((chunks, layout)) = cs_calib {
         let laid_out = compact.head_compact == layout.hc
@@ -3504,7 +3253,6 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
         let deltas_ptr = compact.deltas.full_overwrite_ptr().cast_const();
         let res = if laid_out {
             // SAFETY: the joined sweep wrote the state; `deltas_ptr` spans
-            // `compact.deltas.len()` bytes.
             unsafe {
                 crate::gpu_commit::zc_r2_cs_oracle(
                     chunks * lo_size,
@@ -3535,12 +3283,7 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
         crate::gpu_commit::zc_r2_cs_verdict(res.is_ok(), chunks, hi_size);
     }
 
-    // Both the standard and lookahead round-two producers promise identical
-    // full delta coverage. Only after the CPU/GPU writers join may the compact
-    // reconstruction expose the byte backing to its readers.
     // SAFETY: the lookahead writer has the same complete delta-store contract
-    // as the standard writer. All hetero workers and the optional GPU-prefix
-    // fallback have joined, covering every byte including padding rows.
     unsafe { compact.deltas.mark_fully_initialized() };
 
     #[allow(unused_mut)]
@@ -3555,16 +3298,12 @@ pub(crate) fn uni_skip_fold_and_round_pair_compact_padded_lookahead_for(
             *a += *v;
         }
     }
-    // Every aggregate was accumulated on the odd lane's weight `r₁·eq₃`, so a
-    // single `r₁⁻¹` puts all six back on `eq₃`.
     let r1_inv = retained_r1_inv.unwrap_or_else(|| r1.inv());
     #[allow(unused_mut)]
     let mut w1 = r1_inv * agg[0];
     let w2 = r1_inv * agg[1];
     #[allow(unused_mut)]
     let mut w0 = r1_inv * agg[2];
-    // R2 C capture: the left-out groups' exact terms, from round one's kept
-    // C rows (`r2_c_capture_terms`).
     if capture_sums && let Some(rows) = r2_capture.as_deref() {
         let (g1, t0, t1) = r2_c_capture_terms(table, rows, mlv_challenges);
         sum1 += g1;
@@ -3609,7 +3348,6 @@ fn round2_lookahead_chunk_scalar(
             anchors[2 * x_lo] = F128::ZERO;
             anchors[2 * x_lo + 1] = F128::ZERO;
             // SAFETY: the caller passes the unique raw destination for this
-            // x_hi chunk; this pair owns two complete n_chunks rows.
             unsafe { core::ptr::write_bytes(deltas.add(2 * x_lo * n_chunks), 0, 2 * n_chunks) };
             return None;
         }
@@ -3627,7 +3365,6 @@ fn round2_lookahead_chunk_scalar(
         anchors[2 * x_lo + 1] = b0;
         for j in 0..n_chunks {
             // SAFETY: each indexed byte belongs to this chunk/pair and is
-            // written exactly once before the outer join publishes it.
             unsafe {
                 deltas
                     .add(2 * x_lo * n_chunks + j)
@@ -3648,7 +3385,6 @@ fn round2_lookahead_chunk_scalar(
         }
         let (a0, a1, b0, b1) = even.unwrap_or((F128::ZERO, F128::ZERO, F128::ZERO, F128::ZERO));
         let (a2, a3, b2, b3) = odd.unwrap_or((F128::ZERO, F128::ZERO, F128::ZERO, F128::ZERO));
-        // One weight per group: the odd lane. See the NEON kernel's doc.
         let wt = eq_lo[2 * u + 1];
         let (a0w, a1w, a2w, a3w) = (wt * a0, wt * a1, wt * a2, wt * a3);
         if even.is_some() {
@@ -3707,8 +3443,6 @@ pub(crate) fn fold2_compact_and_round4_into(
     assert_eq!(b_out.len(), n_groups);
     assert_eq!(r_next4.len(), n_groups.trailing_zeros() as usize);
 
-    // λ₀+λ₁ = 1+ρ₂ and λ₂+λ₃ = ρ₂ in characteristic two, so the anchors need a
-    // single ordinary ρ₂ fold and only the two deltas carry ρ₁.
     let lambda1 = rho1 * (F128::ONE + rho2);
     let lambda3 = rho1 * rho2;
     let table_l1 = table.scaled_linear(lambda1);
@@ -3730,14 +3464,12 @@ pub(crate) fn fold2_compact_and_round4_into(
     let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
     crate::epool::run_hetero_chunks(hi_size, |x_hi| {
         // SAFETY: exclusive per-chunk ownership; the queue join publishes the
-        // writes before the reduction below reads them.
         let (a_ptr, b_ptr) = unsafe {
             (
                 a_base.ptr().add(x_hi * out_chunk),
                 b_base.ptr().add(x_hi * out_chunk),
             )
         };
-        // Each output chunk covers `out_chunk` groups = 2·out_chunk pairs.
         let pair_base = 2 * x_hi * out_chunk;
 
         #[cfg(target_arch = "aarch64")]
@@ -3805,16 +3537,6 @@ pub(crate) fn fold2_compact_and_round4_into(
     (r_next4[0] * sum1, sum_inf)
 }
 
-// ---------------------------------------------------------------------------
-// Cascaded lookahead (variant K, one level deeper): rounds 2..6 in three
-// passes. The K double-fold materializes each round-4 output group in
-// registers before its store — exactly the position the round-2 sweep was in
-// before the round-3 promotion — so round FIVE's message (a quadratic in the
-// not-yet-sampled ρ₃) can be accumulated during the K pass, and rounds 5 and
-// 6 then share one plain composed double-fold. Everything is value-identical
-// to the incumbent route: exact F128, untouched transcript order, pure
-// reassociation.
-// ---------------------------------------------------------------------------
 
 /// Local eq split for the cascaded K pass. Identical to [`COMPACT_RECONSTRUCTION_N_HI`] at
 /// the ranked shape; clamped so the lo half always keeps at least one
@@ -3827,47 +3549,6 @@ fn cascade_k_pass_n_hi(n_vars: usize) -> usize {
     COMPACT_RECONSTRUCTION_N_HI.min(n_vars.saturating_sub(1))
 }
 
-/// Cascade K pass: [`fold2_compact_and_round4_into`] **plus** the deferred
-/// round-five coefficients, in the same single pass over the compact state.
-///
-/// The output tables, every store, and the round-four wire message are
-/// value-identical to the incumbent K pass; the sweep merely also accumulates
-/// six aggregates over round-five groups `y'` (`a_i = a_out[4y'+i]`):
-///
-/// ```text
-/// W0' = Σ_y' eq₅(y')·a2b2   W1' = Σ eq₅·a3b3      W2' = Σ eq₅·(a2+a3)(b2+b3)
-/// W3' = Σ_y' eq₅(y')·e_a e_b   W4' = Σ eq₅·o_a o_b   W5' = Σ eq₅·(e+o)_a(e+o)_b
-/// e = out[4y']+out[4y'+2],  o = out[4y'+1]+out[4y'+3]
-/// ```
-///
-/// `W1'` and `W2'` cost **zero extra multiplies**: they are the odd-parity
-/// half of the two round-four accumulators, because the K pass's eq table is
-/// built over `r_next4[1..]` (LSB-first), so `eq₄(2y'+1) = r'·eq₅(y')` with
-/// `r' = r_next4[1]` and `eq₅.hi ≡ eq₄.hi`. The kernel reports the round-four
-/// sums split by parity and the driver divides the odd half by `r'` once —
-/// the exact mechanism the round-2 lookahead uses with `r₁`.
-///
-/// Returns `(round4_msg_1, round4_msg_inf, la5)` where `la5` evaluates via
-/// [`eval_round3_lookahead`] (the deferred-quadratic shape is round-agnostic)
-/// at the later-sampled ρ₃ to the round-five message, with no memory pass.
-///
-/// Requires `r_next4[1] ≠ 0`; the caller falls back to the incumbent route
-/// otherwise (probability 2⁻¹²⁸ for a sampled challenge; at the ranked shape
-/// this slot is the protocol constant β₀ ≠ 0).
-pub(crate) fn fold2_compact_and_round45_into(
-    compact: &UniSkipCompactFold,
-    table: &UniSkipFoldTable,
-    rho1: F128,
-    rho2: F128,
-    r_next4: &[F128],
-    a_out: &mut [F128],
-    b_out: &mut [F128],
-) -> (F128, F128, Round3Lookahead) {
-    let (m1, minf, la, _, _) =
-        fold2_compact_and_round45_into_packed(compact, table, rho1, rho2, r_next4, a_out, b_out, false);
-    (m1, minf, la)
-}
-
 /// Kill switch for the dead-tail-packed K output (`FLOCK_NO_ZC_K_DEAD_PACK`,
 /// any value): the K pass writes every output, the structural zeros
 /// included, and the tri pass reads them back. Packed, the K pass writes 61
@@ -3875,7 +3556,6 @@ pub(crate) fn fold2_compact_and_round45_into(
 /// pass reads those 61, taking the three zeros as zero registers. Same
 /// values, same messages. Read once per process.
 pub(crate) fn zc_k_dead_pack_enabled() -> bool {
-    // FLOCK_NO_ZC_K_DEAD_PACK unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -3889,7 +3569,6 @@ pub(crate) fn zc_k_dead_pack_enabled() -> bool {
 /// value and reruns the pass unpacked if one is not one. Same values, same
 /// messages. Read once per process.
 pub(crate) fn zc_k_bone_pack_enabled() -> bool {
-    // FLOCK_NO_ZC_K_BONE_PACK unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -4004,7 +3683,6 @@ fn fold2_compact_and_round45_into_packed_b(
     let r_par = r_next4[1];
     assert_ne!(r_par, F128::ZERO, "cascade requires a non-zero r_next4[1]");
     assert!(!compact.tail_compact || compact.dead_tail);
-    // Every K chunk's per-block rebase stays inside the buffers.
     assert!(!compact.tail_compact || compact.tail_base_blocks >= cascade_k_pairs_per_chunk(n_pairs) / 128);
 
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
@@ -4036,17 +3714,11 @@ fn fold2_compact_and_round45_into_packed_b(
         lo_size >= 2,
         "cascade sweep pairs two round-4 pairs per group"
     );
-    // `eq₄(2y') = (1+r')·eq₅(y')` and `eq₄(2y'+1) = r'·eq₅(y')`: the sweep
-    // uses the odd lane as the group's single weight; the two constants below
-    // put every aggregate back on its own scale, once, off the hot path.
     let (kappa, retained_r_inv) =
         lookahead_kappa_and_retained_inv(r_par, lookahead_inverse_reuse_enabled());
     let eq_hi = &eq.hi;
     let eq_lo = &eq.lo;
     let out_chunk = 2 * lo_size;
-    // A dead-pair state needs every chunk to start on a 128-pair block and
-    // hold whole blocks (16 round-five groups each); the producer checked
-    // the same split through `cascade_k_pairs_per_chunk`.
     assert!(
         !compact.dead_tail
             || (cfg!(target_arch = "aarch64")
@@ -4057,9 +3729,6 @@ fn fold2_compact_and_round45_into_packed_b(
     #[cfg(target_arch = "aarch64")]
     let degen = r2_degen_enabled();
 
-    // Weight each kernel output once. The odd-lane terms are shared by the
-    // round-4 result and round-5 lookahead; kappa is common to all chunks and
-    // can be applied after summing their even-lane terms.
     let mut partials: Vec<[F128; 8]> = if zc_serial_opt_enabled() {
         crate::alloc_uninit_vec(hi_size)
     } else {
@@ -4068,8 +3737,6 @@ fn fold2_compact_and_round45_into_packed_b(
     let a_base = crate::epool::SyncPtr(a_out.as_mut_ptr());
     let b_base = crate::epool::SyncPtr(b_out.as_mut_ptr());
     let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
-    // Packed: one-table fused kernel on a dead-tail state, every chunk a
-    // whole number of four-block (256-output) superblocks.
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     let pack = pack && compact.dead_tail && one_table && out_chunk.is_multiple_of(256);
     #[cfg(not(all(target_arch = "aarch64", target_feature = "sha3")))]
@@ -4082,8 +3749,6 @@ fn fold2_compact_and_round45_into_packed_b(
         one_table && kernels::aarch64::zc_k_xb_enabled() && kernels::aarch64::k_full_xb_weights(eq_lo, lo_size);
     #[cfg(not(all(target_arch = "aarch64", target_feature = "sha3")))]
     let k_xb = false;
-    // `FLOCK_NO_ZC_K_XB_ONE_SKIP=1` (exactly): the packed walk scales its
-    // window-position-0 a rows by `x^0 = 1` again (the record's instance).
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     let k_one_skip = k_xb && kernels::aarch64::zc_k_xb_one_skip_enabled();
     if crate::env_once_sweep!(std::env::var_os("FLOCK_ZC_K_XB_DEBUG").is_some()) && one_table {
@@ -4099,9 +3764,6 @@ fn fold2_compact_and_round45_into_packed_b(
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     let eq_prep = if one_table && !k_xb { kernels::aarch64::round2_eq_prep(eq_lo) } else { Vec::new() };
-    // The scaled table in seven pieces (`FLOCK_ZC_K_FOLD7=1`, off by default) for the packed
-    // chunks on the performance-core workers: one lookup fewer per tree, the
-    // same values (none when a byte bank is not linear).
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     let fold7 = if one_table && pack && kernels::aarch64::zc_k_fold7_enabled() {
         kernels::aarch64::r2_fold7_table(&table_l1)
@@ -4110,21 +3772,12 @@ fn fold2_compact_and_round45_into_packed_b(
     };
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     let fold7_addr = fold7.as_ref().map_or(0usize, |t| t.as_ptr() as usize);
-    // b-one pack (packed outputs only): each 64-output block's b takes
-    // `B_PACK_BLOCK` entries; a kernel that meets a skipped b output that is
-    // not one says so, and the whole pass is rerun without it.
     let bpack = bpack && pack;
     #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     let b_block = kernels::aarch64::B_PACK_BLOCK;
     #[cfg(not(all(target_arch = "aarch64", target_feature = "sha3")))]
     let b_block = 61;
     let b_failed = std::sync::atomic::AtomicBool::new(false);
-    // K pass GPU prefix arm (`FLOCK_NO_ZC_K_GPU` kills): the GPU folds the
-    // fixed leading chunks `0..cpu_base` into its own buffers, submitted
-    // before the CPU queue, which starts at `cpu_base`. Only on the
-    // tail-compacted b-one-packed pass (the arm's layouts). During the arm's
-    // first launch (oracle probe) `cpu_base == 0` and the queue is exactly the
-    // incumbent one.
     #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3"))]
     let gpu_job = {
         let share = crate::gpu_commit::gpu_zc_k_share().min(hi_size);
@@ -4167,24 +3820,18 @@ fn fold2_compact_and_round45_into_packed_b(
     let cpu_base = 0usize;
     let chunk_body = |x_hi: usize| {
         // SAFETY: exclusive per-chunk ownership; the queue join publishes the
-        // writes before the reduction below reads them. Packed: each of a
-        // chunk's `out_chunk / 256` superblocks takes 244 entries.
         let (a_ptr, b_ptr) = unsafe {
             let o = if pack { x_hi * out_chunk / 256 * 244 } else { x_hi * out_chunk };
             let ob = if bpack { x_hi * out_chunk / 64 * b_block } else { o };
             (a_base.ptr().add(o), b_base.ptr().add(ob))
         };
-        // Each output chunk covers `out_chunk` groups = 2·out_chunk pairs.
         let pair_base = 2 * x_hi * out_chunk;
         let mut outv = [F128::ZERO; 8];
 
         #[cfg(target_arch = "aarch64")]
         unsafe {
-            // Tail-compacted state: whole 128-pair blocks of 244 anchors and
-            // 1984 delta bytes (chunks start on a block, asserted above).
             #[cfg(target_feature = "sha3")]
             let (anchors, deltas) = if compact.tail_compact {
-                // `anchor_index` / `delta_offset` of the chunk's first pair.
                 (
                     compact.anchors.as_ptr().add(compact.anchor_index(pair_base)),
                     compact.deltas.as_ptr().add(compact.delta_offset(pair_base)),
@@ -4312,7 +3959,6 @@ fn fold2_compact_and_round45_into_packed_b(
     };
     crate::epool::run_hetero_chunks(hi_size - cpu_base, |i| chunk_body(cpu_base + i));
 
-    // Join the GPU prefix (it was submitted first and is normally done).
     #[allow(unused_mut)]
     let mut gpu_prefix: Option<KGpuPrefix> = None;
     #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3"))]
@@ -4322,13 +3968,8 @@ fn fold2_compact_and_round45_into_packed_b(
         match crate::gpu_commit::zc_k_wait(job, hi_size) {
             crate::gpu_commit::ZcKResult::Prefix { parts, a, b, len_a, len_b, b_ones } => {
                 if !b_ones {
-                    // A b output of the GPU's chunks that the pack skips is
-                    // not one: the pass reruns without the b-one pack, as
-                    // for the CPU's chunks.
                     b_failed.store(true, std::sync::atomic::Ordering::Relaxed);
                 } else if calibration {
-                    // Oracle probe: the CPU folded every chunk; the GPU's
-                    // outputs and weighted sums must equal the CPU's.
                     if !b_failed.load(std::sync::atomic::Ordering::Relaxed) {
                         // SAFETY: the joined job's buffers hold `len_a` / `len_b` entries.
                         let (ga, gb) = unsafe {
@@ -4340,10 +3981,6 @@ fn fold2_compact_and_round45_into_packed_b(
                             && gb == &b_out[..len_b]
                             && parts.as_slice() == &partials[..chunks];
                         crate::gpu_commit::zc_k_verdict(equal, chunks, hi_size);
-                        // With the 5+6 GPU arm on, an admitted probe hands its
-                        // buffers (byte-equal to the CPU's outputs above) to
-                        // the 5+6 pass, so that arm's own first launch, its
-                        // oracle, chains on them in this prove too.
                         if equal && crate::gpu_commit::gpu_zc_t56_enabled() {
                             gpu_prefix = Some(KGpuPrefix { a, b, len_a, len_b });
                         }
@@ -4354,8 +3991,6 @@ fn fold2_compact_and_round45_into_packed_b(
                 }
             }
             crate::gpu_commit::ZcKResult::Failed => {
-                // The GPU failed after admission: the CPU folds the prefix
-                // chunks with the same kernel (the arm is now disabled).
                 crate::epool::run_hetero_chunks(cpu_base, &chunk_body);
             }
         }
@@ -4372,8 +4007,6 @@ fn fold2_compact_and_round45_into_packed_b(
     }
     let sum1 = kappa * agg[0] + agg[2];
     let sum_inf = kappa * agg[1] + agg[3];
-    // Every aggregate was accumulated on the odd lane's weight `r'·eq₅`, so a
-    // single `r'⁻¹` puts all six back on `eq₅`.
     let r_inv = retained_r_inv.unwrap_or_else(|| r_par.inv());
     let w1 = r_inv * agg[2];
     let w2 = r_inv * agg[3];
@@ -4413,8 +4046,6 @@ fn fold2_round45_chunk_scalar(
     let mut pinf_odd = F256Unreduced::ZERO;
     let mut w = [F256Unreduced::ZERO; 4];
 
-    // Materialize the chunk's composed outputs first (identical expressions
-    // to the incumbent scalar path)…
     for g_local in 0..out_chunk {
         let g = x_hi * out_chunk + g_local;
         let anc = &compact.anchors[4 * g..4 * g + 4];
@@ -4430,7 +4061,6 @@ fn fold2_round45_chunk_scalar(
         a_out[g_local] = a;
         b_out[g_local] = b;
     }
-    // …then sweep round-five groups with the shared odd-lane weight.
     for t in 0..lo_size / 2 {
         let o = 4 * t;
         let (a0, a1, a2, a3) = (a_out[o], a_out[o + 1], a_out[o + 2], a_out[o + 3]);
@@ -4490,8 +4120,6 @@ pub(crate) fn fold2_plain_and_round6_into(
     let log_n = n.trailing_zeros() as usize;
     assert_eq!(r_next6.len(), log_n - 2);
 
-    // Same clamp rationale as the K pass: the message consumes composed
-    // outputs two at a time, so the lo half must keep ≥ 1 variable.
     let n_vars = r_next6.len() - 1;
     let n_hi = SplitEqGhash::MAX_N_HI.min(n_vars.saturating_sub(1));
     let eq = SplitEqGhash::with_n_hi(&r_next6[1..], n_hi);
@@ -4505,9 +4133,6 @@ pub(crate) fn fold2_plain_and_round6_into(
     let eq_lo = &eq.lo;
     let eq_hi = &eq.hi;
 
-    // Same NT policy as the plain tail: the composed output (2^22 F128 = 64
-    // MiB per array at the ranked shape) is a ping-pong buffer not read until
-    // the next round's barrier, so `stnp` elides the write-allocate RFOs.
     #[cfg(target_arch = "aarch64")]
     let nt_stores = {
         use std::sync::OnceLock;
@@ -4572,8 +4197,6 @@ pub(crate) fn fold2_plain_and_round6_into(
             }
         };
 
-    // Same scheduling policy as the plain tail: DRAM-bound sizes drain
-    // through the hetero E-core queue, LLC-resident ones stay on rayon.
     #[cfg(target_arch = "aarch64")]
     let hetero = quarter >= zc_tail_hetero_low_floor() && zc_tail_hetero_enabled();
     #[cfg(not(target_arch = "aarch64"))]
@@ -4634,15 +4257,6 @@ pub(crate) fn fold2_plain_and_round6_into(
     (r_next6[0] * sum1, sum_inf)
 }
 
-// ---------------------------------------------------------------------------
-// Cascaded lookahead, level three: rounds 2..8 in four passes. The composed
-// rounds-5/6 fold materializes each output group in registers before its
-// store — the same position the K pass was in before the round-5 promotion —
-// so round SEVEN's message (a quadratic in the not-yet-sampled ρ₅) can be
-// accumulated during the composed-5/6 pass, and rounds 7 and 8 then share one
-// more plain composed double-fold. Everything is value-identical to the
-// cascade2 route: exact F128, untouched transcript order, pure reassociation.
-// ---------------------------------------------------------------------------
 
 /// [`fold2_plain_and_round6_into`] **plus** the deferred round-seven
 /// coefficients, in the same single pass over the composed-5/6 traversal.
@@ -4691,9 +4305,6 @@ pub(crate) fn fold2_plain_and_round67_into(
     let r_par = r_next6[1];
     assert_ne!(r_par, F128::ZERO, "cascade requires a non-zero r_next6[1]");
 
-    // Same clamp rationale as the plain composed pass — and the lookahead
-    // sweep consumes composed outputs four at a time (two round-6 pairs = one
-    // round-7 group), so the lo half must keep ≥ 1 variable.
     let n_vars = r_next6.len() - 1;
     let n_hi = SplitEqGhash::MAX_N_HI.min(n_vars.saturating_sub(1));
     let eq = SplitEqGhash::with_n_hi(&r_next6[1..], n_hi);
@@ -4701,9 +4312,6 @@ pub(crate) fn fold2_plain_and_round67_into(
     let hi_size = 1usize << eq.n_hi;
     assert!(lo_size >= 2, "composed lookahead requires lo_size ≥ 2");
     assert_eq!(lo_size * hi_size * 2, quarter);
-    // `eq₆(2y'') = (1+r'')·eq₇(y'')` and `eq₆(2y''+1) = r''·eq₇(y'')`: the
-    // sweep uses the odd lane as the group's single weight; the two constants
-    // below put every aggregate back on its own scale, once, off the hot path.
     let (kappa, retained_r_inv) =
         lookahead_kappa_and_retained_inv(r_par, lookahead_inverse_reuse_enabled());
 
@@ -4731,8 +4339,6 @@ pub(crate) fn fold2_plain_and_round67_into(
         }
     }
 
-    // Same NT policy as the plain composed pass: decided once from the
-    // round's output size (identical stores either way).
     #[cfg(target_arch = "aarch64")]
     let nt_stores = {
         use std::sync::OnceLock;
@@ -4805,7 +4411,6 @@ pub(crate) fn fold2_plain_and_round67_into(
                     b_out[o + 1] = b1;
                     b_out[o + 2] = b2;
                     b_out[o + 3] = b3;
-                    // One weight per round-7 group: the odd lane.
                     let wt = eq_lo[2 * t + 1];
                     let (a0w, a1w, a2w, a3w) = (wt * a0, wt * a1, wt * a2, wt * a3);
                     acc[0] ^= a1w.mul_unreduced(b1);
@@ -4832,14 +4437,11 @@ pub(crate) fn fold2_plain_and_round67_into(
             }
         };
 
-    // Same scheduling policy as the plain composed pass.
     #[cfg(target_arch = "aarch64")]
     let hetero = quarter >= zc_tail_hetero_low_floor() && zc_tail_hetero_enabled();
     #[cfg(not(target_arch = "aarch64"))]
     let hetero = false;
 
-    // Per-chunk `[p1_even, pinf_even, p1_odd, pinf_odd, W0'', W3'', W4'',
-    // W5'']`, eq_hi-weighted after the κ recombination below.
     let partials: Vec<[F128; 8]> = if hetero {
         let mut partials: Vec<[F128; 8]> = if zc_serial_opt_enabled() {
         crate::alloc_uninit_vec(hi_size)
@@ -4889,15 +4491,12 @@ pub(crate) fn fold2_plain_and_round67_into(
     let mut agg = [F128::ZERO; 8];
     for (x_hi, outv) in partials.iter().enumerate() {
         let eq_h = eq_hi[x_hi];
-        // The odd terms are shared by the round-6 sum and round-7 lookahead.
         for (aslot, &v) in agg.iter_mut().zip(outv.iter()) {
             *aslot += eq_h * v;
         }
     }
     let sum1 = kappa * agg[0] + agg[2];
     let sum_inf = kappa * agg[1] + agg[3];
-    // Every aggregate was accumulated on the odd lane's weight `r''·eq₇`, so
-    // a single `r''⁻¹` puts all six back on `eq₇`.
     let r_inv = retained_r_inv.unwrap_or_else(|| r_par.inv());
     let w1 = r_inv * agg[2];
     let w2 = r_inv * agg[3];
@@ -4912,12 +4511,6 @@ pub(crate) fn fold2_plain_and_round67_into(
     (r_next6[0] * sum1, sum_inf, la7)
 }
 
-// ---------------------------------------------------------------------------
-//
-//
-//
-//
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Lookahead2 {
@@ -5080,12 +4673,8 @@ pub(crate) fn fold_cascade_t_into_packed_prefix(
 ) -> (F128, F128, Round3Lookahead, Lookahead2) {
     let (m1, minf, la, la2, carried) =
         fold_cascade_t_into_packed_prefix_gpu(a, b, packed, bpacked, prefix, a_out, b_out, rhos, r_next, false);
-    // With `gpu` off, a prefix comes back only from the tri pass 0 carry
-    // (`gpu_commit::ENV_NO_ZC_T0_CARRY`); this wrapper's callers read every
-    // output entry, so write the carried leading outputs in.
     if let Some(p) = carried {
         // SAFETY: the arm's buffers are rewritten only by the next prove's
-        // pass 0; the carried chunks were observed complete.
         let (pa, pb) = unsafe { p.slices() };
         a_out[..pa.len()].copy_from_slice(pa);
         b_out[..pb.len()].copy_from_slice(pb);
@@ -5138,7 +4727,6 @@ unsafe fn tri_partial_prefix(
 ) -> &[[F128; 26]] {
     let prefix = &rows[..len];
     // SAFETY: caller establishes initialization and exclusive completion;
-    // MaybeUninit<T> has exactly T's layout and alignment.
     unsafe { std::slice::from_raw_parts(prefix.as_ptr().cast(), prefix.len()) }
 }
 
@@ -5152,7 +4740,6 @@ unsafe fn tri_partials_assume_init(
 ) -> Vec<[F128; 26]> {
     let mut rows = std::mem::ManuallyDrop::new(rows);
     // SAFETY: caller establishes initialization; element layouts, lengths and
-    // capacities are identical, and ManuallyDrop transfers the allocation once.
     let initialized: Vec<[F128; 26]> = unsafe {
         Vec::from_raw_parts(rows.as_mut_ptr().cast(), rows.len(), rows.capacity())
     };
@@ -5203,7 +4790,6 @@ fn tri0_gpu_queue(
     weigh: Option<&[F128]>,
 ) -> Option<KGpuPrefix> {
     let calibration = job.calibration();
-    // Raw rows for the oracle below.
     let weigh = weigh.filter(|_| !calibration);
     let force = if calibration { 0 } else { crate::gpu_commit::gpu_zc_t0_force().min(job.offer()) };
     let carry = !calibration && force == 0 && crate::gpu_commit::gpu_zc_t0_carry_enabled();
@@ -5237,7 +4823,6 @@ fn tri0_gpu_queue(
                 g.2 += 1;
                 (g.0 - 1, true)
             } else if !calibration && g.1 <= force {
-                // Test hook: the rest is the GPU's; wait for it.
                 g.0 += 1;
                 if job.wait_chunk(g.0 - 1) {
                     g.2 += 1;
@@ -5255,14 +4840,11 @@ fn tri0_gpu_queue(
         };
         if from_gpu {
             let (ga, gb, slots) = job.chunk_out(x_hi);
-            // Tri partials weighted on their producers: this worker weighs
-            // the GPU's row (`FLOCK_NO_TRI_WEIGHT_WORKERS`).
             let slots = match weigh {
                 Some(eq_hi) => tri_weigh(eq_hi[x_hi], slots),
                 None => slots,
             };
             // SAFETY: exclusive owner of chunk `x_hi`'s output ranges and
-            // partial slot (claimed above); the queue join publishes them.
             unsafe {
                 if !carry {
                     std::ptr::copy_nonoverlapping(ga.as_ptr(), a_base.ptr().add(x_hi * chunk_out), chunk_out);
@@ -5275,8 +4857,6 @@ fn tri0_gpu_queue(
         }
     });
     let (g0, _, taken) = claims.into_inner().unwrap_or_else(|e| e.into_inner());
-    // Carry: the GPU-taken chunks are `0..g0` (no forced claims), all of
-    // them observed complete; hand them to the next pass uncopied.
     let carried = if carry && taken > 0 {
         assert_eq!(g0, taken, "tri pass 0 carry: GPU chunks are not a prefix");
         let (a, b) = job.outputs();
@@ -5441,20 +5021,15 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     let nt_stores = out_n >= (1usize << 20) && /* FLOCK_ZC_NT_LEGACY unset under the ranked harness */ true;
     let rho_c = if depth == 3 { rhos[2] } else { F128::ZERO };
-    // The group weights `eq_lo[4y + 3]` as prepared pairs, one table per
-    // pass shared by every chunk.
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     let eq_prep = kernels::aarch64::round2_eq_prep(eq_lo);
 
-    // Chunk `x_hi`'s input entries: `chunk_in` logical inputs, 244 entries
-    // per 256 of them when packed.
     let per_chunk = if packed {
         assert!(chunk_in.is_multiple_of(256));
         chunk_in / 256 * 244
     } else {
         chunk_in
     };
-    // The packed tri kernel tells the b layout from the slice length.
     let per_chunk_b = if bpacked { chunk_in / 64 * 56 } else { per_chunk };
     let (pre_a, pre_b) = prefix.unwrap_or((&[], &[]));
     assert!(pre_a.len() <= a.len() && pre_b.len() <= b.len());
@@ -5501,7 +5076,6 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
     let mut gpu_prefix: Option<KGpuPrefix> = None;
     #[cfg(test)]
     let hetero = hetero || TRI_PARTIAL_TEST_MODE.with(|m| m.get() != 0);
-    // Tri partials weighted on their producers (`FLOCK_NO_TRI_WEIGHT_WORKERS`).
     let ww = tri_weight_workers_enabled();
     let timing = tri_combine_timing();
     #[allow(unused_mut)]
@@ -5511,24 +5085,6 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
         let a_base = crate::epool::SyncPtr(a_out.as_mut_ptr());
         let b_base = crate::epool::SyncPtr(b_out.as_mut_ptr());
         let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
-        // 5+6 GPU prefix arm (`FLOCK_NO_ZC_T56_GPU` kills): the GPU folds
-        // chunks `0..cpu_base` (those wholly inside the K arm's prefix) from
-        // the K arm's buffers into its own, submitted before the CPU queue,
-        // which starts at `cpu_base`. During the arm's first launch (oracle)
-        // `cpu_base == 0` and the queue is exactly the incumbent one.
-        // Late-GPU steal (`FLOCK_NO_ZC_T56_LOOP=1` keeps the record's join
-        // below): in an admitted prove the launch, the share and the CPU
-        // queue are the record's. If the GPU's buffer is complete when the
-        // queue has drained, that is all. If not, the CPU does not wait: it
-        // folds the GPU's chunks itself from the top of the share downward
-        // and asks at every claim whether the buffer has completed.
-        //
-        // The seam: the boundary `lo` and the completion flag change only
-        // under the claim lock; once completion is seen the boundary never
-        // moves again. The kernel skips a chunk only at or above a boundary
-        // value the CPU wrote, and every value written is the chunk the CPU
-        // claimed with it, so a chunk below the final `lo` was never skipped
-        // (the completed buffer folded it) and never claimed (no CPU write).
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let loop_arm = match prefix {
             Some((pa, pb))
@@ -5552,7 +5108,6 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
         if let Some((pa, pb, share)) = loop_arm {
             let fold = |x_hi: usize| {
                 // SAFETY: exclusive per-chunk ownership (queue index or
-                // claim); the queue join publishes the writes.
                 let (a_o, b_o) = unsafe {
                     (
                         std::slice::from_raw_parts_mut(a_base.ptr().add(x_hi * chunk_out), chunk_out),
@@ -5563,16 +5118,10 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
                 let outv = chunk(&a_in, &b_in, a_o, b_o);
                 let outv = if ww { tri_weigh(eq_hi[x_hi], outv) } else { outv };
                 // SAFETY: exclusive owner of this row; write a complete value
-                // without forming a reference to uninitialized storage.
                 unsafe {
                     partials_base.ptr().add(x_hi).write(std::mem::MaybeUninit::new(outv));
                 }
             };
-            // The record's launch and queue: the GPU's share first, the CPU
-            // folds the chunks after it in ascending order. Once the main-pool
-            // P-cores exhaust `cpu_base..hi_size`, they seamlessly steal
-            // downward from the GPU's top via `run_hetero_chunks_then` without
-            // waiting for E-cores or launching a second pool barrier.
             let job = crate::gpu_commit::launch_zc_t56_loop(pa, pb, share, rhos[0], rhos[1], eq_lo);
             let cpu_base = job.as_ref().map_or(0, |j| j.chunks());
             let claims = std::sync::Mutex::new((cpu_base, false));
@@ -5593,11 +5142,6 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
                                 g.1 = true;
                                 return;
                             }
-                            // Test builds only (see `t56_loop_hold`, the
-                            // constant 0 otherwise): do not steal below
-                            // chunk `n`; wait for the GPU instead, so a slow
-                            // GPU still keeps `min(n, share)` chunks and
-                            // that path can be checked.
                             if g.0 <= t56_loop_hold() {
                                 while !job.done() {
                                     std::hint::spin_loop();
@@ -5645,13 +5189,7 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
                         (lo, gpu_done) = rem.into_inner().unwrap_or_else(|e| e.into_inner());
                     }
                 }
-                // Without the completion seen, the CPU folded every
-                // chunk and nothing of the GPU's is read.
                 assert!(gpu_done || lo == 0, "5+6 steal ended early");
-                // A buffer that signalled and still reports an error is not
-                // trusted (the record's join checks the status too): the CPU
-                // folds what it had left to the GPU; `finish` turns the arm
-                // off.
                 let gpu_ok = gpu_done && !job.failed();
                 if gpu_done && !gpu_ok {
                     crate::epool::run_hetero_chunks(lo, &fold);
@@ -5659,13 +5197,9 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
                 let taken = if gpu_ok { lo } else { 0 };
                 let t_rows = timing.then(std::time::Instant::now);
                 if ww && taken >= 64 {
-                    // Tri partials weighted on their producers: the GPU's
-                    // rows (each finished from its banks, then weighted) by
-                    // the pool, eight rows per claim, instead of the caller.
                     let rows = |g: usize| {
                         for c in 8 * g..(8 * g + 8).min(taken) {
                             // SAFETY: row `c` belongs to claim `g` alone; the
-                            // run's join publishes it.
                             unsafe {
                                 partials_base
                                     .ptr()
@@ -5690,7 +5224,6 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
             }
             return {
                 // SAFETY: the joined CPU suffix/steals and the copied GPU
-                // prefix partition every row; failure paths recompute the rest.
                 let partials = unsafe { tri_partials_assume_init(partials) };
                 let t_comb = timing.then(std::time::Instant::now);
                 let s = tri_combine(&partials, eq_hi, ww);
@@ -5728,10 +5261,7 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
         let cpu_base = gpu_job.as_ref().map_or(0, crate::gpu_commit::ZcT56Job::cpu_base);
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let cpu_base = 0usize;
-        // One queue closure for both drains below (CPU chunks from `base`).
         let base = std::sync::atomic::AtomicUsize::new(cpu_base);
-        // Tri partials weighted on their producers, unless a launch here is a
-        // calibration (its oracle compares raw rows).
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let ww_h = std::sync::atomic::AtomicBool::new(ww && !gpu_job.as_ref().is_some_and(|j| j.calibration()));
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -5756,11 +5286,6 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
         };
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let t_cpu = std::time::Instant::now();
-        // Tri pass 0 GPU arm (`FLOCK_NO_ZC_T0_GPU` kills): this pass's
-        // leading inputs are the 5+6 arm's buffers; the GPU folds the chunks
-        // wholly inside them from chunk 0 up while the queue claims from the
-        // top, and the queue takes a chunk from the GPU only once its encoder
-        // has signalled (see `tri0_gpu_queue`).
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let t0_job = match prefix {
             Some((pa, pb))
@@ -5786,17 +5311,12 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             Some(job) => {
                 let weigh = if ww_h.load(std::sync::atomic::Ordering::Relaxed) { Some(eq_hi.as_slice()) } else { None };
-                // Carry (`ENV_NO_ZC_T0_CARRY`): the GPU-taken leading
-                // outputs stay in the arm's buffers; returned below for tri
-                // pass 1, which reads them in place of `a_out` / `b_out`'s
-                // leading entries (not written in that case).
                 if let Some(p) = tri0_gpu_queue(job, hi_size, chunk_out, a_base, b_base, partials_base, &body, weigh) {
                     gpu_prefix = Some(p);
                 }
             }
             _ => crate::epool::run_hetero_chunks(hi_size - cpu_base, &body),
         }
-        // Join the GPU prefix (submitted first; normally done).
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(job) = gpu_job {
             let calibration = job.calibration();
@@ -5805,8 +5325,6 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
             match crate::gpu_commit::zc_t56_wait(job, hi_size, cpu_ms) {
                 crate::gpu_commit::ZcT56Result::Prefix { parts, a, b, len } => {
                     if calibration {
-                        // Oracle: the CPU folded every chunk; the GPU's
-                        // outputs and slots must equal the CPU's.
                         // SAFETY: the joined job's buffers hold `len` entries each.
                         let (ga, gb) =
                             unsafe { (std::slice::from_raw_parts(a, len), std::slice::from_raw_parts(b, len)) };
@@ -5814,13 +5332,8 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
                             && ga == &a_out[..len]
                             && gb == &b_out[..len]
                             // SAFETY: calibration uses cpu_base=0; the CPU
-                            // queue has completed every row before this oracle.
                             && parts.as_slice() == unsafe { tri_partial_prefix(&partials, chunks) };
                         crate::gpu_commit::zc_t56_verdict(equal, chunks, hi_size);
-                        // With the tri pass 0 arm on, an admitted oracle hands
-                        // its buffers (byte-equal to the CPU's outputs above)
-                        // to pass 0, so that arm's own first launch, its
-                        // oracle, chains on them in this prove too.
                         if equal && crate::gpu_commit::gpu_zc_t0_enabled() {
                             gpu_prefix = Some(KGpuPrefix { a, b, len_a: len, len_b: len });
                         }
@@ -5836,22 +5349,17 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
                     }
                 }
                 crate::gpu_commit::ZcT56Result::Failed => {
-                    // The GPU failed after admission: the CPU folds the
-                    // prefix chunks (the arm is now disabled).
                     base.store(0, std::sync::atomic::Ordering::Relaxed);
                     crate::epool::run_hetero_chunks(cpu_base, &body);
                 }
             }
         }
         // SAFETY: each CPU row is assigned in full; admitted GPU prefix rows
-        // are copied in full, and any failed prefix was recomputed on the CPU.
-        // The tri0 queue likewise writes each claimed row before returning.
         (unsafe { tri_partials_assume_init(partials) }, ww_h.into_inner())
     } else if hi_size == 1 {
         let (a_in, b_in) = inputs(0);
         (vec![chunk(&a_in, &b_in, a_out, b_out)], false)
     } else if zc_tri_caller_first_enabled() {
-        // The `par_chunks_mut(chunk_out)` grid below: `hi_size` chunks.
         let mut partials: Vec<[F128; 26]> = if zc_serial_opt_enabled() {
             crate::alloc_uninit_vec(hi_size)
         } else {
@@ -5862,8 +5370,6 @@ pub(crate) fn fold_cascade_t_into_packed_prefix_gpu(
         let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
         crate::epool::run_caller_first_chunks(hi_size, &|x_hi| {
             // SAFETY: the drain runs each `x_hi` exactly once; its output
-            // ranges are disjoint per chunk, and the drain publishes every
-            // write before the combine below reads them.
             let (a_o, b_o) = unsafe {
                 (
                     std::slice::from_raw_parts_mut(a_base.ptr().add(x_hi * chunk_out), chunk_out),
@@ -5931,7 +5437,6 @@ fn t56_loop_hold() -> usize {
 /// `FLOCK_NO_ZC_TRI_BATCH_INV` (any value) inverts the two challenges
 /// separately, as before. Same inverses. Read once per process.
 fn zc_tri_batch_inv_enabled() -> bool {
-    // FLOCK_NO_ZC_TRI_BATCH_INV unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -6042,10 +5547,6 @@ pub fn uni_skip_fold_and_round_pair_optimized_packed_padded(
     assert_eq!(b_packed.len(), n_out * n_chunks);
     assert_eq!(mlv_challenges.len(), m - k_skip);
 
-    // Uninit alloc — the parallel loop below writes every slot (dense path)
-    // or explicitly writes F128::ZERO at padding holes (padded path).
-    // Saves ~22 ms of sequential zero-fill at m=29 (256 MB total) that would
-    // otherwise cap the parallel speedup of this phase at ~2.5× on 8 cores.
     let mut a_folded: Vec<F128> = crate::scratch::take_f128(n_out);
     let mut b_folded: Vec<F128> = crate::scratch::take_f128(n_out);
 
@@ -6059,8 +5560,6 @@ pub fn uni_skip_fold_and_round_pair_optimized_packed_padded(
     let eq_lo = &eq.lo;
     let (pair_in_block_mask, useful_pairs_inclusive) = round2_pair_skip(padding, k_skip);
 
-    // Parallel: each worker writes one disjoint chunk of a_folded/b_folded
-    // and returns its (sum1, sum_inf) contribution. Reduce by F128 XOR.
     let (sum1, sum_inf) = a_folded
         .par_chunks_mut(chunk_size)
         .zip(b_folded.par_chunks_mut(chunk_size))
@@ -6163,7 +5662,6 @@ pub fn uni_skip_fold_and_round_pair_optimized_packed_padded(
                     x_lo += 4;
                 }
 
-                // Small instances can leave a 1- or 2-pair tail.
                 while x_lo < lo_size {
                     let x0l = 2 * x_lo;
                     let x1l = x0l + 1;
@@ -6212,7 +5710,6 @@ pub fn uni_skip_fold_and_round_pair_optimized_packed_padded(
                     let x0l = 2 * x_lo;
                     let x1l = x0l + 1;
                     if ((pair_idx_base + x_lo) & pair_in_block_mask) >= useful_pairs_inclusive {
-                        // See aarch64 branch above for why this zero write is needed.
                         a_chunk[x0l] = F128::ZERO;
                         a_chunk[x1l] = F128::ZERO;
                         b_chunk[x0l] = F128::ZERO;
@@ -6250,9 +5747,6 @@ pub fn uni_skip_fold_and_round_pair_optimized_packed_padded(
     (a_folded, b_folded, mlv_challenges[0] * sum1, sum_inf)
 }
 
-// ---------------------------------------------------------------------------
-// Subsequent multilinear rounds (3..(m−k_skip+1)): fold + next message.
-// ---------------------------------------------------------------------------
 
 /// In-place fold of a single multilinear polynomial table at `challenge`.
 /// Pairs `(a[2x], a[2x+1])` collapse to `a[x] = a[2x] + challenge · (a[2x+1] + a[2x])`.
@@ -6362,7 +5856,6 @@ pub fn fold_and_compute_round_pair_optimized(
     r_next: &[F128],
 ) -> (Vec<F128>, Vec<F128>, F128, F128) {
     let half = a.len() / 2;
-    // Uninit alloc — `_into` writes every slot of a_new/b_new.
     let mut a_new = crate::alloc_uninit_f128_vec(half);
     let mut b_new = crate::alloc_uninit_f128_vec(half);
     let (m1, mi) = fold_and_compute_round_pair_into(a, b, &mut a_new, &mut b_new, r_fold, r_next);
@@ -6455,12 +5948,6 @@ fn fold_and_compute_round_pair_into_with_n_hi(
     let lo_size = 1usize << eq.n_lo;
     let hi_size = 1usize << eq.n_hi;
     assert!(lo_size >= 2, "fold_and_compute requires lo_size ≥ 2");
-    // Rounds whose outputs are past LLC size write ping-pong buffers that are
-    // not read until the next round's barrier and cannot stay cache-resident;
-    // ordinary stores only add write-allocate (RFO) read traffic. Route those
-    // rounds through the kernel's `stnp` arm (the same best-effort hint the
-    // round-2 producer uses); LLC-resident later rounds keep normal stores so
-    // their outputs stay hot for the next round. 2^22 F128 = 64 MiB per array.
     #[cfg(target_arch = "aarch64")]
     let nt_stores = {
         use std::sync::OnceLock;
@@ -6468,7 +5955,6 @@ fn fold_and_compute_round_pair_into_with_n_hi(
         half >= (1usize << 19)
             && *NT_ENABLED.get_or_init(|| std::env::var_os("FLOCK_ZC_NT_LEGACY").is_none())
     };
-    // Total non-bound multilinear vars is log_n - 1; eq covers log_n - 2 of those.
     assert_eq!(lo_size * hi_size * 2, half);
 
     let chunk_in = 4 * lo_size; // read chunk per worker
@@ -6476,10 +5962,6 @@ fn fold_and_compute_round_pair_into_with_n_hi(
     let eq_lo = &eq.lo;
     let eq_hi = &eq.hi;
 
-    // Per-chunk fused fold+message: reads one disjoint 4·lo_size input chunk,
-    // writes the corresponding 2·lo_size output chunk, returns the chunk's
-    // unscaled message partials. Shared by the rayon sweep and the hetero
-    // E-core drain (H2).
     let chunk_partial =
         |a_in: &[F128], b_in: &[F128], a_out: &mut [F128], b_out: &mut [F128]| -> (F128, F128) {
             {
@@ -6489,7 +5971,6 @@ fn fold_and_compute_round_pair_into_with_n_hi(
                     target_feature = "vpclmulqdq"
                 ))]
                 // SAFETY: chunk geometry supplies two inputs per output and two
-                // outputs per eq_lo value; features are guaranteed by the cfg.
                 let (p1, pinf) =
                     unsafe { fold_and_message_x86_avx512(a_in, b_in, a_out, b_out, r_fold, eq_lo) };
 
@@ -6506,17 +5987,11 @@ fn fold_and_compute_round_pair_into_with_n_hi(
                     )
                 )))]
                 let (p1, pinf) = {
-                    // Fold a_in→a_out and b_in→b_out at r_fold. The field layer
-                    // selects the architecture kernel; this loop only consumes
-                    // the resulting values to build the message.
                     crate::field::f128_slice::fold_pairs(a_in, 0, a_out, r_fold);
                     crate::field::f128_slice::fold_pairs(b_in, 0, b_out, r_fold);
 
                     let mut p1_acc = F256Unreduced::ZERO;
                     let mut pinf_acc = F256Unreduced::ZERO;
-                    // x86: 4-wide deferred-reduction accumulators for the unrolled loop;
-                    // the 2-wide tail still uses the scalar `*_acc` above, folded in
-                    // before the final reduce.
                     #[cfg(all(
                         target_arch = "x86_64",
                         target_feature = "avx512f",
@@ -6526,17 +6001,11 @@ fn fold_and_compute_round_pair_into_with_n_hi(
                     let (mut p1_wide, mut pinf_wide) =
                         unsafe { (WideGhashX4::zero(), WideGhashX4::zero()) };
 
-                    // Unroll 4 x_lo's per iteration when lo_size % 4 == 0 (the common
-                    // case for the fused path; falls back to 2-wide for lo_size==2 at
-                    // the smallest fused round). 16 independent r_fold muls and 8
-                    // independent msg muls in flight gives the M4 OoO engine and
-                    // 2/cy PMULL throughput maximum ILP.
                     assert!(lo_size & 1 == 0, "lo_size must be even");
                     let mut x_lo = 0;
                     if lo_size.is_multiple_of(4) {
                         while x_lo + 4 <= lo_size {
                             let x_lo_a = x_lo;
-                            // Read the just-folded pairs: (a0,a1) = (a_out[2·x_lo], a_out[2·x_lo+1]).
                             let o = 2 * x_lo;
                             let a0_a = a_out[o];
                             let a1_a = a_out[o + 1];
@@ -6555,7 +6024,6 @@ fn fold_and_compute_round_pair_into_with_n_hi(
                             let b0_d = b_out[o + 6];
                             let b1_d = b_out[o + 7];
 
-                            // 8 reduced msg muls (g1 = a1·b1, g_inf = (a0+a1)(b0+b1)).
                             let g1_a = a1_a * b1_a;
                             let g1_b = a1_b * b1_b;
                             let g1_c = a1_c * b1_c;
@@ -6564,17 +6032,12 @@ fn fold_and_compute_round_pair_into_with_n_hi(
                             let g_inf_b = (a0_b + a1_b) * (b0_b + b1_b);
                             let g_inf_c = (a0_c + a1_c) * (b0_c + b1_c);
                             let g_inf_d = (a0_d + a1_d) * (b0_d + b1_d);
-                            // Deferred-reduction accumulate: on x86 widen all 8 products
-                            // 4 lanes at a time (eq_lo[x_lo_a..x_lo_a+4] is contiguous),
-                            // reduced once after the loop; else scalar mul_unreduced.
                             #[cfg(all(
                                 target_arch = "x86_64",
                                 target_feature = "avx512f",
                                 target_feature = "vpclmulqdq"
                             ))]
                             // SAFETY: vpclmulqdq+avx512f guaranteed by the cfg gate; the
-                            // four eq values eq_lo[x_lo_a..x_lo_a+4] are in bounds (the
-                            // 4-wide loop runs only while x_lo + 4 <= lo_size == eq_lo.len()).
                             unsafe {
                                 let eq4 = f128x4_loadu(eq_lo[x_lo_a..].as_ptr());
                                 p1_wide.mul_acc(eq4, f128x4_set(g1_a, g1_b, g1_c, g1_d));
@@ -6604,8 +6067,6 @@ fn fold_and_compute_round_pair_into_with_n_hi(
                             x_lo += 4;
                         }
                     }
-                    // 2-wide tail (handles lo_size == 2 case and any remainder when
-                    // 4-wide loop is skipped or doesn't cover everything).
                     while x_lo + 2 <= lo_size {
                         let x_lo_a = x_lo;
                         let x_lo_b = x_lo + 1;
@@ -6633,9 +6094,6 @@ fn fold_and_compute_round_pair_into_with_n_hi(
                         x_lo += 2;
                     }
 
-                    // Merge the 4-wide deferred accumulators with the scalar tail, then
-                    // reduce once (reduction is F2-linear, so this equals the scalar
-                    // Σ mul_unreduced then reduce).
                     #[cfg(all(
                         target_arch = "x86_64",
                         target_feature = "avx512f",
@@ -6654,26 +6112,12 @@ fn fold_and_compute_round_pair_into_with_n_hi(
             }
         };
 
-    // H2: drain the DRAM-bound rounds (outputs past LLC) through the hetero
-    // E-core queue — the same contract as the T3 compact reconstruction.
     #[cfg(target_arch = "aarch64")]
     let hetero = half >= zc_tail_hetero_low_floor() && zc_tail_hetero_enabled();
     #[cfg(not(target_arch = "aarch64"))]
     let hetero = false;
 
     let (sum1, sum_inf) = if hetero {
-        // GPU loop-round products arm (see `ENV_NO_GPU_ZC_LOOP`): a
-        // measured prefix of the hi-chunks gets its message products
-        // computed on the GPU (which folds its chunks' pairs redundantly
-        // via ρ-nibble tables) while the CPU writes those chunks' folded
-        // outputs through the exact field-layer `fold_pairs` kernel,
-        // skipping just the products. Only engaged on the LARGEST loop
-        // round (half ≥ 2^24): the share is calibrated at that round's
-        // chunk size, and a measured local A/B showed the same share
-        // makes the GPU the straggler on the next (half-size) round
-        // (12.6 → 33.7 ms) — per-size recalibration is not worth a
-        // second sync for an LLC-adjacent round. `None` = the exact
-        // incumbent path.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         const ZC_LOOP_INTEGRATION_PARKED: bool = false;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -6700,9 +6144,6 @@ fn fold_and_compute_round_pair_into_with_n_hi(
                 )
             };
 
-            // GPU-covered prefix chunk: write the identical folded
-            // outputs via the field-layer fold, skip the products (the
-            // GPU partial replaces this chunk's slot after the join).
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             if x_hi < gpu_prefix {
                 let a_in = &a[x_hi * chunk_in..(x_hi + 1) * chunk_in];
@@ -6725,9 +6166,6 @@ fn fold_and_compute_round_pair_into_with_n_hi(
             }
         });
 
-        // Drain the GPU products arm: merge prefix partials (timed
-        // proves), finish calibration (untimed warmup), or CPU-redo the
-        // skipped prefix products on any post-admission Metal failure.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(job) = gpu_job {
             let cpu_wall_ms = t_cpu_sweep.elapsed().as_secs_f64() * 1e3;
@@ -6749,9 +6187,6 @@ fn fold_and_compute_round_pair_into_with_n_hi(
                     partials[..prefix].copy_from_slice(&vals);
                 }
                 crate::gpu_commit::ZcLoopResult::Failed => {
-                    // Redo exactly the skipped prefix products — slower,
-                    // still exact. The fused chunk rewrites the same
-                    // folded values (byte-identical stores).
                     for x_hi in 0..prefix {
                         let (a_out, b_out) = unsafe {
                             (
@@ -6784,17 +6219,12 @@ fn fold_and_compute_round_pair_into_with_n_hi(
                 (s1 + c1, sinf + cinf)
             })
     } else if hi_size > 1 && zc_tail_caller_first_enabled() {
-        // Caller-first drain of the same `x_hi` chunk grid (see
-        // `zc_tail_caller_first_enabled`): each chunk writes its own output
-        // ranges and its own partial slot; the sums are XORs of the same
-        // per-chunk terms, so the order cannot change a bit.
         let mut partials: Vec<(F128, F128)> = vec![(F128::ZERO, F128::ZERO); hi_size];
         let a_base = crate::epool::SyncPtr(a_out.as_mut_ptr());
         let b_base = crate::epool::SyncPtr(b_out.as_mut_ptr());
         let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
         crate::epool::run_caller_first_chunks(hi_size, &|x_hi| {
             // SAFETY: the drain runs each `x_hi` exactly once; output ranges
-            // are disjoint per chunk and published before the sum below.
             let (a_o, b_o) = unsafe {
                 (
                     std::slice::from_raw_parts_mut(a_base.ptr().add(x_hi * chunk_out), chunk_out),
