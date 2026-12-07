@@ -336,6 +336,36 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                 ]
             };
         }
+        macro_rules! fuse_row {
+            ($o3:expr, $o7:expr, $o2:expr, $o6:expr, $o1:expr, $o5:expr, $o0:expr, $o4:expr $(,)?) => {{
+                if V & ABV_SEQ_FUSE != 0 {
+                    let mut acc = fuse_products(&$o3);
+                    acc = fuse_acc(&acc, &$o7);
+                    fuse_absorb_first_one(&mut acc, &$o2);
+                    acc = fuse_acc(&acc, &$o6);
+                    let p = fuse_products(&$o1);
+                    let p = fuse_acc(&p, &$o5);
+                    fuse_fold_k1(&mut acc, &p);
+                    acc = fuse_acc(&acc, &$o0);
+                    acc = fuse_acc(&acc, &$o4);
+                    acc
+                } else {
+                    let o3 = $o3;
+                    let o7 = $o7;
+                    let mut acc = fuse_seed(&o3, &o7);
+                    let o2 = $o2;
+                    let o6 = $o6;
+                    fuse_absorb_first(&mut acc, &o2, &o6);
+                    let o1 = $o1;
+                    let o5 = $o5;
+                    fuse_absorb_k1(&mut acc, &o1, &o5);
+                    let o0 = $o0;
+                    let o4 = $o4;
+                    fuse_absorb_k0(&mut acc, &o0, &o4);
+                    acc
+                }
+            }};
+        }
         let carry_not = vreinterpretq_u8_u16(vdupq_n_u16(!HORNER_CARRY_X16));
         let acc = match BLK {
             3 => {
@@ -358,23 +388,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_s!(3, 1, [(6, 7)], []));
-                    let o5 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_g!(3)),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7)),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_g!(2)),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6)),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_s!(3, 1, [(6, 7)], [])),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(5, 3, true)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 5, bimg_s!(3, 5, [(5, 6)], [7]))
-                    };
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g7!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_sk!(3, 4, [(0, 1), (2, 3), (4, 5)], []));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                        opnds!(plain, plain_sw, kplain, 0, bimg_g7!(0)),
+                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_sk!(3, 4, [(0, 1), (2, 3), (4, 5)], [])),
+                    )
                 }
             }
             4 => {
@@ -397,23 +424,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_s!(4, 1, [(5, 6)], [7]));
-                    let o5 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_g!(3)),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7)),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_g!(2)),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6)),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_s!(4, 1, [(5, 6)], [7])),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(5, 4, true)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 5, bimg_sk!(4, 5, [(4, 5), (6, 7)], []))
-                    };
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_sk!(4, 0, [(0, 1), (2, 3), (4, 5)], []));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_sk!(4, 4, [(0, 1), (2, 3)], [4]));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                        opnds!(plain, plain_sw, kplain, 0, bimg_sk!(4, 0, [(0, 1), (2, 3), (4, 5)], [])),
+                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_sk!(4, 4, [(0, 1), (2, 3)], [4])),
+                    )
                 }
             }
             5 => {
@@ -436,23 +460,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_sk!(5, 1, [(3, 4), (5, 6)], [7]));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_sk!(5, 5, [(2, 3), (4, 5), (6, 7)], []));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_lz!(5, 0, 4, bimg_sk!(5, 0, [(0, 1), (2, 3)], [])));
-                    let o4 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_g!(3)),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7)),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_g!(2)),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6)),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_sk!(5, 1, [(3, 4), (5, 6)], [7])),
+                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_sk!(5, 5, [(2, 3), (4, 5), (6, 7)], [])),
+                        opnds!(plain, plain_sw, kplain, 0, bimg_lz!(5, 0, 4, bimg_sk!(5, 0, [(0, 1), (2, 3)], []))),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(4, 3, false)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 4, bimg_lz!(5, 4, 3, bimg_s!(5, 4, [(0, 1)], [2])))
-                    };
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                    )
                 }
             }
             6 => {
@@ -475,23 +496,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_sk!(6, 1, [(2, 3), (4, 5), (6, 7)], []));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_lz!(6, 0, 3, bimg_s!(6, 0, [(0, 1)], [2])));
-                    let o4 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_g!(3)),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7)),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_g!(2)),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6)),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_sk!(6, 1, [(2, 3), (4, 5), (6, 7)], [])),
+                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5)),
+                        opnds!(plain, plain_sw, kplain, 0, bimg_lz!(6, 0, 3, bimg_s!(6, 0, [(0, 1)], [2]))),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(4, 2, false)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 4, bimg_lz!(6, 4, 2, bimg_s!(6, 4, [(0, 1)], [])))
-                    };
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                    )
                 }
             }
             7 => {
@@ -514,23 +532,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_s!(7, 0, [], [0]));
-                    let o4 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_g!(3)),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7)),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_g!(2)),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6)),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_g!(1)),
+                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5)),
+                        opnds!(plain, plain_sw, kplain, 0, bimg_s!(7, 0, [], [0])),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(4, 1, true)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 4, bimg_s!(7, 4, [], [7]))
-                    };
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                    )
                 }
             }
             8 => {
@@ -553,23 +568,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g7!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_sk!(8, 7, [(0, 1), (2, 3), (4, 5)], []));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_s!(8, 0, [], [7]));
-                    let o4 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_g7!(3)),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_sk!(8, 7, [(0, 1), (2, 3), (4, 5)], [])),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_g!(2)),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6)),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_g!(1)),
+                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5)),
+                        opnds!(plain, plain_sw, kplain, 0, bimg_s!(8, 0, [], [7])),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(4, 2, true)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 4, bimg_s!(8, 4, [(6, 7)], []))
-                    };
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                    )
                 }
             }
             9 => {
@@ -592,23 +604,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_sk!(9, 3, [(0, 1), (2, 3)], [4]));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_sk!(9, 7, [(0, 1), (2, 3)], [4]));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_s!(9, 0, [(5, 6)], [7]));
-                    let o4 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_sk!(9, 3, [(0, 1), (2, 3)], [4])),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_sk!(9, 7, [(0, 1), (2, 3)], [4])),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_g!(2)),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6)),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_g!(1)),
+                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5)),
+                        opnds!(plain, plain_sw, kplain, 0, bimg_s!(9, 0, [(5, 6)], [7])),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(4, 4, true)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 4, bimg_sk!(9, 4, [(4, 5), (6, 7)], []))
-                    };
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                    )
                 }
             }
             10 => {
@@ -631,23 +640,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_lz!(10, 3, 4, bimg_sk!(10, 3, [(0, 1), (2, 3)], [])));
-                    let o7 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_lz!(10, 3, 4, bimg_sk!(10, 3, [(0, 1), (2, 3)], []))),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(7, 3, false)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 7, bimg_lz!(10, 7, 3, bimg_s!(10, 7, [(0, 1)], [2])))
-                    };
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_sk!(10, 0, [(4, 5), (6, 7)], []));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_sk!(10, 4, [(3, 4), (5, 6)], [7]));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                        opnds!(plain, plain_sw, kplain, 2, bimg_g!(2)),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6)),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_g!(1)),
+                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5)),
+                        opnds!(plain, plain_sw, kplain, 0, bimg_sk!(10, 0, [(4, 5), (6, 7)], [])),
+                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_sk!(10, 4, [(3, 4), (5, 6)], [7])),
+                    )
                 }
             }
             11 => {
@@ -670,23 +676,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_lz!(11, 3, 2, bimg_s!(11, 3, [(0, 1)], [])));
-                    let o7 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_lz!(11, 3, 2, bimg_s!(11, 3, [(0, 1)], []))),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(7, 2, false)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 7, bimg_lz!(11, 7, 2, bimg_s!(11, 7, [(0, 1)], [])))
-                    };
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_sk!(11, 0, [(2, 3), (4, 5), (6, 7)], []));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                        opnds!(plain, plain_sw, kplain, 2, bimg_g!(2)),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6)),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_g!(1)),
+                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5)),
+                        opnds!(plain, plain_sw, kplain, 0, bimg_sk!(11, 0, [(2, 3), (4, 5), (6, 7)], [])),
+                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4)),
+                    )
                 }
             }
             12 => {
@@ -709,23 +712,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_s!(12, 3, [], [0]));
-                    let o7 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_s!(12, 3, [], [0])),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(7, 1, true)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 7, bimg_s!(12, 7, [], [7]))
-                    };
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                        opnds!(plain, plain_sw, kplain, 2, bimg_g!(2)),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6)),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_g!(1)),
+                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5)),
+                        opnds!(plain, plain_sw, kplain, 0, bimg_g!(0)),
+                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4)),
+                    )
                 }
             }
             13 => {
@@ -748,23 +748,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_s!(13, 3, [(6, 7)], []));
-                    let o7 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_s!(13, 3, [(6, 7)], [])),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(7, 2, true)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 7, bimg_s!(13, 7, [(6, 7)], []))
-                    };
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g7!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g7!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                        opnds!(plain, plain_sw, kplain, 2, bimg_g7!(2)),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_g7!(6)),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_g!(1)),
+                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5)),
+                        opnds!(plain, plain_sw, kplain, 0, bimg_g!(0)),
+                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4)),
+                    )
                 }
             }
             14 => {
@@ -787,23 +784,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_s!(14, 3, [(5, 6)], [7]));
-                    let o7 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_s!(14, 3, [(5, 6)], [7])),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(7, 4, true)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 7, bimg_sk!(14, 7, [(4, 5), (6, 7)], []))
-                    };
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_sk!(14, 2, [(0, 1), (2, 3), (4, 5)], []));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_sk!(14, 6, [(0, 1), (2, 3)], [4]));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                        opnds!(plain, plain_sw, kplain, 2, bimg_sk!(14, 2, [(0, 1), (2, 3), (4, 5)], [])),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_sk!(14, 6, [(0, 1), (2, 3)], [4])),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_g!(1)),
+                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5)),
+                        opnds!(plain, plain_sw, kplain, 0, bimg_g!(0)),
+                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4)),
+                    )
                 }
             }
             15 => {
@@ -826,23 +820,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_sk!(15, 3, [(3, 4), (5, 6)], [7]));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_sk!(15, 7, [(3, 4), (5, 6)], [7]));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_lz!(15, 2, 4, bimg_sk!(15, 2, [(0, 1), (2, 3)], [])));
-                    let o6 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_sk!(15, 3, [(3, 4), (5, 6)], [7])),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_sk!(15, 7, [(3, 4), (5, 6)], [7])),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_lz!(15, 2, 4, bimg_sk!(15, 2, [(0, 1), (2, 3)], []))),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(6, 4, false)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 6, bimg_lz!(15, 6, 4, bimg_sk!(15, 6, [(0, 1), (2, 3)], [])))
-                    };
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                        opnds!(plain, plain_sw, kplain, 1, bimg_g!(1)),
+                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5)),
+                        opnds!(plain, plain_sw, kplain, 0, bimg_g!(0)),
+                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4)),
+                    )
                 }
             }
             16 => {
@@ -865,23 +856,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_sk!(16, 3, [(2, 3), (4, 5), (6, 7)], []));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_lz!(16, 2, 3, bimg_s!(16, 2, [(0, 1)], [2])));
-                    let o6 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_sk!(16, 3, [(2, 3), (4, 5), (6, 7)], [])),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7)),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_lz!(16, 2, 3, bimg_s!(16, 2, [(0, 1)], [2]))),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(6, 2, false)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 6, bimg_lz!(16, 6, 2, bimg_s!(16, 6, [(0, 1)], [])))
-                    };
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                        opnds!(plain, plain_sw, kplain, 1, bimg_g!(1)),
+                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5)),
+                        opnds!(plain, plain_sw, kplain, 0, bimg_g!(0)),
+                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4)),
+                    )
                 }
             }
             17 => {
@@ -904,23 +892,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_s!(17, 2, [], [0]));
-                    let o6 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_g!(3)),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7)),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_s!(17, 2, [], [0])),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(6, 1, false)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 6, bimg_s!(17, 6, [], [0]))
-                    };
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                        opnds!(plain, plain_sw, kplain, 1, bimg_g!(1)),
+                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5)),
+                        opnds!(plain, plain_sw, kplain, 0, bimg_g!(0)),
+                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4)),
+                    )
                 }
             }
             18 => {
@@ -943,23 +928,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_s!(18, 2, [], [7]));
-                    let o6 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_g!(3)),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7)),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_s!(18, 2, [], [7])),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(6, 2, true)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 6, bimg_s!(18, 6, [(6, 7)], []))
-                    };
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g7!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                        opnds!(plain, plain_sw, kplain, 1, bimg_g!(1)),
+                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_g7!(5)),
+                        opnds!(plain, plain_sw, kplain, 0, bimg_g!(0)),
+                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4)),
+                    )
                 }
             }
             19 => {
@@ -982,23 +964,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_s!(19, 2, [(5, 6)], [7]));
-                    let o6 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_g!(3)),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7)),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_s!(19, 2, [(5, 6)], [7])),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(6, 3, true)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 6, bimg_s!(19, 6, [(5, 6)], [7]))
-                    };
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_sk!(19, 1, [(0, 1), (2, 3), (4, 5)], []));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_sk!(19, 5, [(0, 1), (2, 3), (4, 5)], []));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                        opnds!(plain, plain_sw, kplain, 1, bimg_sk!(19, 1, [(0, 1), (2, 3), (4, 5)], [])),
+                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_sk!(19, 5, [(0, 1), (2, 3), (4, 5)], [])),
+                        opnds!(plain, plain_sw, kplain, 0, bimg_g!(0)),
+                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4)),
+                    )
                 }
             }
             20 => {
@@ -1021,23 +1000,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_sk!(20, 2, [(4, 5), (6, 7)], []));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_sk!(20, 6, [(3, 4), (5, 6)], [7]));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_sk!(20, 1, [(0, 1), (2, 3)], [4]));
-                    let o5 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_g!(3)),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7)),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_sk!(20, 2, [(4, 5), (6, 7)], [])),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_sk!(20, 6, [(3, 4), (5, 6)], [7])),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_sk!(20, 1, [(0, 1), (2, 3)], [4])),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(5, 4, false)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 5, bimg_lz!(20, 5, 4, bimg_sk!(20, 5, [(0, 1), (2, 3)], [])))
-                    };
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                        opnds!(plain, plain_sw, kplain, 0, bimg_g!(0)),
+                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4)),
+                    )
                 }
             }
             21 => {
@@ -1060,23 +1036,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_sk!(21, 2, [(2, 3), (4, 5), (6, 7)], []));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_sk!(21, 6, [(2, 3), (4, 5), (6, 7)], []));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_lz!(21, 1, 3, bimg_s!(21, 1, [(0, 1)], [2])));
-                    let o5 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_g!(3)),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7)),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_sk!(21, 2, [(2, 3), (4, 5), (6, 7)], [])),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_sk!(21, 6, [(2, 3), (4, 5), (6, 7)], [])),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_lz!(21, 1, 3, bimg_s!(21, 1, [(0, 1)], [2]))),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(5, 3, false)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 5, bimg_lz!(21, 5, 3, bimg_s!(21, 5, [(0, 1)], [2])))
-                    };
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                        opnds!(plain, plain_sw, kplain, 0, bimg_g!(0)),
+                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4)),
+                    )
                 }
             }
             22 => {
@@ -1099,23 +1072,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_lz!(22, 1, 2, bimg_s!(22, 1, [(0, 1)], [])));
-                    let o5 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_g!(3)),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7)),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_g!(2)),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6)),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_lz!(22, 1, 2, bimg_s!(22, 1, [(0, 1)], []))),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(5, 1, false)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 5, bimg_s!(22, 5, [], [0]))
-                    };
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                        opnds!(plain, plain_sw, kplain, 0, bimg_g!(0)),
+                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4)),
+                    )
                 }
             }
             23 => {
@@ -1138,23 +1108,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_s!(23, 1, [], [7]));
-                    let o5 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_g!(3)),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7)),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_g!(2)),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6)),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_s!(23, 1, [], [7])),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(5, 1, true)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 5, bimg_s!(23, 5, [], [7]))
-                    };
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                        opnds!(plain, plain_sw, kplain, 0, bimg_g!(0)),
+                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_g!(4)),
+                    )
                 }
             }
             24 => {
@@ -1177,23 +1144,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_s!(24, 1, [(6, 7)], []));
-                    let o5 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_g!(3)),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7)),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_g!(2)),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6)),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_s!(24, 1, [(6, 7)], [])),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(5, 3, true)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 5, bimg_s!(24, 5, [(5, 6)], [7]))
-                    };
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_g7!(0));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_sk!(24, 4, [(0, 1), (2, 3), (4, 5)], []));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                        opnds!(plain, plain_sw, kplain, 0, bimg_g7!(0)),
+                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_sk!(24, 4, [(0, 1), (2, 3), (4, 5)], [])),
+                    )
                 }
             }
             25 => {
@@ -1216,23 +1180,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_sk!(25, 1, [(4, 5), (6, 7)], []));
-                    let o5 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_g!(3)),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7)),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_g!(2)),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6)),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_sk!(25, 1, [(4, 5), (6, 7)], [])),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(5, 4, true)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 5, bimg_sk!(25, 5, [(4, 5), (6, 7)], []))
-                    };
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_sk!(25, 0, [(0, 1), (2, 3)], [4]));
-                    let o4 = opnds!(scaled, scaled_sw, kscaled, 4, bimg_sk!(25, 4, [(0, 1), (2, 3)], [4]));
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                        opnds!(plain, plain_sw, kplain, 0, bimg_sk!(25, 0, [(0, 1), (2, 3)], [4])),
+                        opnds!(scaled, scaled_sw, kscaled, 4, bimg_sk!(25, 4, [(0, 1), (2, 3)], [4])),
+                    )
                 }
             }
             26 => {
@@ -1255,23 +1216,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_sk!(26, 1, [(3, 4), (5, 6)], [7]));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_sk!(26, 5, [(2, 3), (4, 5), (6, 7)], []));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_lz!(26, 0, 4, bimg_sk!(26, 0, [(0, 1), (2, 3)], [])));
-                    let o4 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_g!(3)),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7)),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_g!(2)),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6)),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_sk!(26, 1, [(3, 4), (5, 6)], [7])),
+                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_sk!(26, 5, [(2, 3), (4, 5), (6, 7)], [])),
+                        opnds!(plain, plain_sw, kplain, 0, bimg_lz!(26, 0, 4, bimg_sk!(26, 0, [(0, 1), (2, 3)], []))),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(4, 3, false)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 4, bimg_lz!(26, 4, 3, bimg_s!(26, 4, [(0, 1)], [2])))
-                    };
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                    )
                 }
             }
             27 => {
@@ -1294,23 +1252,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_lz!(27, 0, 2, bimg_s!(27, 0, [(0, 1)], [])));
-                    let o4 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_g!(3)),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_g!(7)),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_g!(2)),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6)),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_g!(1)),
+                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5)),
+                        opnds!(plain, plain_sw, kplain, 0, bimg_lz!(27, 0, 2, bimg_s!(27, 0, [(0, 1)], []))),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(4, 2, false)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 4, bimg_lz!(27, 4, 2, bimg_s!(27, 4, [(0, 1)], [])))
-                    };
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                    )
                 }
             }
             28 => {
@@ -1333,23 +1288,20 @@ fn bstatic_horner_blk_body<const BLK: usize, const V: u32, const HOIST: bool>(
                     horner_absorb_k0::<V>(&mut acc, &lo0, &hi0, carry_not);
                     acc
                 } else {
-                    let o3 = opnds!(plain, plain_sw, kplain, 3, bimg_g!(3));
-                    let o7 = opnds!(scaled, scaled_sw, kscaled, 7, bimg_g7!(7));
-                    let mut acc = fuse_seed(&o3, &o7);
-                    let o2 = opnds!(plain, plain_sw, kplain, 2, bimg_g!(2));
-                    let o6 = opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6));
-                    fuse_absorb_first(&mut acc, &o2, &o6);
-                    let o1 = opnds!(plain, plain_sw, kplain, 1, bimg_g!(1));
-                    let o5 = opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5));
-                    fuse_absorb_k1(&mut acc, &o1, &o5);
-                    let o0 = opnds!(plain, plain_sw, kplain, 0, bimg_s!(28, 0, [], [0]));
-                    let o4 = if V & ABV_SPARSE_SCALE != 0 {
+                    fuse_row!(
+                        opnds!(plain, plain_sw, kplain, 3, bimg_g!(3)),
+                        opnds!(scaled, scaled_sw, kscaled, 7, bimg_g7!(7)),
+                        opnds!(plain, plain_sw, kplain, 2, bimg_g!(2)),
+                        opnds!(scaled, scaled_sw, kscaled, 6, bimg_g!(6)),
+                        opnds!(plain, plain_sw, kplain, 1, bimg_g!(1)),
+                        opnds!(scaled, scaled_sw, kscaled, 5, bimg_g!(5)),
+                        opnds!(plain, plain_sw, kplain, 0, bimg_s!(28, 0, [], [0])),
+                        if V & ABV_SPARSE_SCALE != 0 {
                         opnds_ss!(4, 1, true)
                     } else {
                         opnds!(scaled, scaled_sw, kscaled, 4, bimg_s!(28, 4, [], [7]))
-                    };
-                    fuse_absorb_k0(&mut acc, &o0, &o4);
-                    acc
+                    },
+                    )
                 }
             }
             _ => unreachable!("no static-B Horner plan for this arm"),
@@ -1588,10 +1540,10 @@ pub(crate) fn bstatic_horner_window_unit_impl<const V: u32, const HOIST: bool>(
                     const BASE: u32 = AB_UNIT_MAIN | ABV_Z_OUT3;
                     if ab_fuse_enabled() {
                         if const { V & ABV_TRANSFORM_TRIM != 0 } {
-                            if ab_sparse_scale_enabled() && ab_kara_lanez_enabled() && ab_sparse_z_enabled() {
+                            if ab_sparse_scale_enabled() && ab_kara_lanez_enabled() && ab_sparse_z_enabled() && ab_zsc_mt_enabled() {
                                 if const { V & ABV_BSTATIC_CERTIFIED != 0 } {
                                     bstatic_horner_window_unit_nt::<
-                                        { BASE | AB_FUSE_FORM | ABV_TRANSFORM_TRIM | ABV_SPARSE_SCALE | ABV_KARA_LANEZ | ABV_BSTATIC_Z_SPARSE | ABV_BSTATIC_CERTIFIED },
+                                        { BASE | AB_FUSE_FORM | ABV_TRANSFORM_TRIM | ABV_Z_SCALED | ABV_Z_MT | ABV_SEQ_FUSE | ABV_BSTATIC_Z_SPARSE | ABV_BSTATIC_CERTIFIED },
                                         true,
                                         true,
                                     >(
@@ -1631,9 +1583,9 @@ pub(crate) fn bstatic_horner_window_unit_impl<const V: u32, const HOIST: bool>(
                 if ab_fuse_e_enabled() {
                     if const { V & ABV_TRANSFORM_TRIM != 0 } {
                         if const { V & ABV_BSTATIC_CERTIFIED != 0 } {
-                            if ab_hz_sparse_enabled() {
+                            if ab_hz_sparse_enabled() && ab_zsc_mt_enabled() {
                                 bstatic_horner_window_unit_nt::<
-                                    { AB_UNIT_HELPER | AB_FUSE_FORM | ABV_TRANSFORM_TRIM | ABV_BSTATIC_CERTIFIED | ABV_HZ_SPARSE },
+                                    { AB_UNIT_HELPER | AB_FUSE_FORM | ABV_TRANSFORM_TRIM | ABV_BSTATIC_CERTIFIED | ABV_HZ_SPARSE | ABV_SEQ_FUSE },
                                     HOIST,
                                     true,
                                 >(
@@ -2482,4 +2434,78 @@ fn ab_window_unit_lanez_matches_parent() {
         }
     }
     assert_eq!(checked, 4 * 5 * 2);
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn ab_window_unit_zsc_mt_matches_parent() {
+    use crate::ntt::AdditiveNttGf8;
+    const OUTER_BYTES: usize = 16 * 64;
+    const V_PARENT: u32 = AB_UNIT_MAIN
+        | ABV_Z_OUT3
+        | AB_FUSE_FORM
+        | ABV_TRANSFORM_TRIM
+        | ABV_SPARSE_SCALE
+        | ABV_KARA_LANEZ
+        | ABV_BSTATIC_Z_SPARSE
+        | ABV_BSTATIC_CERTIFIED;
+    const V_ZSC_MT: u32 = AB_UNIT_MAIN
+        | ABV_Z_OUT3
+        | AB_FUSE_FORM
+        | ABV_TRANSFORM_TRIM
+        | ABV_Z_SCALED
+        | ABV_Z_MT
+        | ABV_SEQ_FUSE
+        | ABV_BSTATIC_Z_SPARSE
+        | ABV_BSTATIC_CERTIFIED;
+    const V_E_SEQ: u32 = AB_UNIT_HELPER
+        | AB_FUSE_FORM
+        | ABV_TRANSFORM_TRIM
+        | ABV_BSTATIC_CERTIFIED
+        | ABV_HZ_SPARSE
+        | ABV_SEQ_FUSE;
+    let table = InvNttTableByteSingleGf8::new(
+        &AdditiveNttGf8::new(6, F8::ZERO),
+        &AdditiveNttGf8::new(6, F8(1 << 6)),
+    );
+    let partials = bstatic_partials(&table);
+    let p = [partials, partials];
+    let mut state = 0x513B_57A7_1C00_BEEFu64;
+    let mut next = || -> u64 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let n = 16usize;
+    for case in 0..4usize {
+        let mut a = vec![0u8; n * OUTER_BYTES];
+        let mut b = vec![0u8; n * OUTER_BYTES];
+        for c in 0..n {
+            let w = c & 1;
+            for b_med in 0..16usize {
+                let blk = w * 16 + b_med;
+                for k in 0..N_CHUNKS {
+                    let off = c * OUTER_BYTES + b_med * 64 + k * N_CHUNKS;
+                    let aw = match case { 1 => 0, 2 => u64::MAX, _ => next() };
+                    a[off..off + 8].copy_from_slice(&aw.to_le_bytes());
+                    let mut bw = match case { 3 => 0, _ => next() };
+                    if blk <= 30 {
+                        let (mask, expected) = BSTATIC_MASKS[blk][k];
+                        bw = (bw & !mask) | expected;
+                    }
+                    b[off..off + 8].copy_from_slice(&bw.to_le_bytes());
+                }
+            }
+        }
+        let mut want = vec![0x3cu8; n * OUTER_BYTES];
+        let mut got_p = vec![0x3cu8; n * OUTER_BYTES];
+        let mut got_e = vec![0x3cu8; n * OUTER_BYTES];
+        bstatic_horner_window_unit_nt::<V_PARENT, true, true>(0, 1, &a, &b, &table, 0, p, &mut want);
+        bstatic_horner_window_unit_nt::<V_ZSC_MT, true, true>(0, 1, &a, &b, &table, 0, p, &mut got_p);
+        bstatic_horner_window_unit_nt::<V_E_SEQ, true, true>(0, 1, &a, &b, &table, 0, p, &mut got_e);
+        assert_eq!(got_p, want, "ZSC_MT mismatch case={case}");
+        assert_eq!(got_e, want, "E_SEQ mismatch case={case}");
+    }
 }
