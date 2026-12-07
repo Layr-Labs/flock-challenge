@@ -796,6 +796,15 @@ fn ab_k7_x7_bridge_enabled() -> bool {
     true
 }
 
+/// Kill switch: `FLOCK_NO_AB_K7_W2=1` restores the single-`w` K7 sweep instead
+/// of the 2-way `w`-fused zig-zag sweep with next-bank `prfm pldl1keep`.
+fn ab_k7_w2_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_AB_K7_W2").as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
 /// 1-PMULL `((v * x^7) mod (x^128 + x^7 + x^2 + x + 1)) ^ row6` (`STORE=true`):
 /// replaces 3-PMULL `mul_xb_xor1_u8` with `ushr #57` + `shl #7` + 1 `pmull2` +
 /// `zip1` + `eor3` (`-66.7%` PMULLs).
@@ -1085,6 +1094,270 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
         }
     }
 
+    #[inline(always)]
+    unsafe fn load8_1_w2(t: *const u8, w: usize) -> [uint8x16_t; 8] {
+        unsafe {
+            [
+                ab_ld::<true, 0>(t, w),
+                ab_ld::<true, 8>(t, w),
+                ab_ld::<true, 16>(t, w),
+                ab_ld::<true, 24>(t, w),
+                ab_ld::<true, 32>(t, w),
+                ab_ld::<true, 40>(t, w),
+                ab_ld::<true, 48>(t, w),
+                ab_ld::<true, 56>(t, w),
+            ]
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn fold8_eor3_w2(te: *const u8, to: *const u8, we: usize, wo: usize, x: &mut [uint8x16_t; 8]) {
+        unsafe {
+            x[0] = xor3_u8(x[0], ab_ld::<true, 0>(te, we), ab_ld::<true, 0>(to, wo));
+            x[1] = xor3_u8(x[1], ab_ld::<true, 8>(te, we), ab_ld::<true, 8>(to, wo));
+            x[2] = xor3_u8(x[2], ab_ld::<true, 16>(te, we), ab_ld::<true, 16>(to, wo));
+            x[3] = xor3_u8(x[3], ab_ld::<true, 24>(te, we), ab_ld::<true, 24>(to, wo));
+            x[4] = xor3_u8(x[4], ab_ld::<true, 32>(te, we), ab_ld::<true, 32>(to, wo));
+            x[5] = xor3_u8(x[5], ab_ld::<true, 40>(te, we), ab_ld::<true, 40>(to, wo));
+            x[6] = xor3_u8(x[6], ab_ld::<true, 48>(te, we), ab_ld::<true, 48>(to, wo));
+            x[7] = xor3_u8(x[7], ab_ld::<true, 56>(te, we), ab_ld::<true, 56>(to, wo));
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn fold8_eor2_w2(t: *const u8, w: usize, x: &mut [uint8x16_t; 8]) {
+        unsafe {
+            x[0] = veorq_u8(x[0], ab_ld::<true, 0>(t, w));
+            x[1] = veorq_u8(x[1], ab_ld::<true, 8>(t, w));
+            x[2] = veorq_u8(x[2], ab_ld::<true, 16>(t, w));
+            x[3] = veorq_u8(x[3], ab_ld::<true, 24>(t, w));
+            x[4] = veorq_u8(x[4], ab_ld::<true, 32>(t, w));
+            x[5] = veorq_u8(x[5], ab_ld::<true, 40>(t, w));
+            x[6] = veorq_u8(x[6], ab_ld::<true, 48>(t, w));
+            x[7] = veorq_u8(x[7], ab_ld::<true, 56>(t, w));
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn pair16_w2<const E: usize, const O: usize>(
+        mid: *const u8,
+        te: *const u8,
+        to: *const u8,
+        lo: &mut [uint8x16_t; 8],
+        hi: &mut [uint8x16_t; 8],
+    ) {
+        unsafe {
+            let (e0, e1) = ab_row_pair::<E>(mid);
+            let (o0, o1) = ab_row_pair::<O>(mid);
+            fold8_eor3_w2(te, to, e0, o0, lo);
+            fold8_eor3_w2(te, to, e1, o1, hi);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn bridge16_w2<const STORE: bool>(
+        lo: &mut [uint8x16_t; 8],
+        hi: &mut [uint8x16_t; 8],
+        slot: *const u8,
+        t6: *const u8,
+        r6_0: usize,
+        r6_1: usize,
+        k87: uint64x2_t,
+    ) {
+        unsafe {
+            macro_rules! bp {
+                ($arr:ident, $i0:literal, $i1:literal, $off:literal, $w6:expr, $s0:literal, $s1:literal) => {{
+                    let r0 = ab_ld::<true, $s0>(t6, $w6);
+                    let r1 = ab_ld::<true, $s1>(t6, $w6);
+                    if STORE {
+                        $arr[$i0] = mul_x7_xor1_u8($arr[$i0], k87, r0);
+                        $arr[$i1] = mul_x7_xor1_u8($arr[$i1], k87, r1);
+                    } else {
+                        let (b0, b1) = load_bank_pair_u8::<$off>(slot);
+                        $arr[$i0] = mul_x7_xor2_u8($arr[$i0], k87, b0, r0);
+                        $arr[$i1] = mul_x7_xor2_u8($arr[$i1], k87, b1, r1);
+                    }
+                }};
+            }
+            bp!(lo, 0, 1, 0, r6_0, 0, 8);
+            bp!(lo, 2, 3, 32, r6_0, 16, 24);
+            bp!(lo, 4, 5, 64, r6_0, 32, 40);
+            bp!(lo, 6, 7, 96, r6_0, 48, 56);
+            bp!(hi, 0, 1, 128, r6_1, 0, 8);
+            bp!(hi, 2, 3, 160, r6_1, 16, 24);
+            bp!(hi, 4, 5, 192, r6_1, 32, 40);
+            bp!(hi, 6, 7, 224, r6_1, 48, 56);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn prfm_ab_keep(p: *const u8) {
+        unsafe {
+            core::arch::asm!(
+                "prfm pldl1keep, [{p}]",
+                "prfm pldl1keep, [{p}, #128]",
+                "prfm pldl1keep, [{p}, #256]",
+                "prfm pldl1keep, [{p}, #384]",
+                "prfm pldl1keep, [{p}, #512]",
+                "prfm pldl1keep, [{p}, #640]",
+                "prfm pldl1keep, [{p}, #768]",
+                p = in(reg) p,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    /// 2-way `w`-fused K7 sweep (`w0, w1`) in zig-zag order (`w0_hi -> w1_hi -> bridge -> w1_lo -> w0_lo`):
+    /// halves `mul_x7` bridges (-50% PMULLs/shift ops) and halves `banks` RMW traffic (-50% `ldp`/`stp`),
+    /// with zero inner-loop spills and `prfm pldl1keep` hiding DRAM latency on both `ab` streams.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sweep_w2_pair<const STORE: bool>(
+        ab0_base: *const u8,
+        ab1_base: *const u8,
+        tw0: *const u8,
+        tw1: *const u8,
+        banks_base: *mut u8,
+        n_banks: usize,
+        f0_bytes: usize,
+        f1_bytes: usize,
+        k87: uint64x2_t,
+    ) {
+        unsafe {
+            for u in 0..n_banks {
+                let first_off = if (u & 1) == 0 { f0_bytes } else { f1_bytes };
+                if u + 1 < n_banks {
+                    let nxt_off = if ((u + 1) & 1) == 0 { f0_bytes } else { f1_bytes };
+                    prfm_ab_keep(ab0_base.add((u + 1) * 1024 + nxt_off));
+                    prfm_ab_keep(ab1_base.add((u + 1) * 1024 + nxt_off));
+                }
+                let mut m0 = ab0_base.add(u * 1024 + first_off + 7 * 64);
+                let mut m1 = ab1_base.add(u * 1024 + first_off + 7 * 64);
+                let mut slot = banks_base.add(u * 1024);
+                for _ in 0..4 {
+                    let (mut lo, mut hi) = {
+                        let (r13_0, r13_1) = ab_row_pair::<13>(m0);
+                        let mut lo = load8_1_w2(tw0.add(6 * 4096), r13_0);
+                        let mut hi = load8_1_w2(tw0.add(6 * 4096), r13_1);
+                        pair16_w2::<7, 8>(m0, tw0, tw0.add(4096), &mut lo, &mut hi);
+                        pair16_w2::<9, 10>(m0, tw0.add(2 * 4096), tw0.add(3 * 4096), &mut lo, &mut hi);
+                        pair16_w2::<11, 12>(m0, tw0.add(4 * 4096), tw0.add(5 * 4096), &mut lo, &mut hi);
+                        (lo, hi)
+                    };
+                    {
+                        let (b13_0, b13_1) = ab_row_pair::<13>(m1);
+                        fold8_eor2_w2(tw1.add(6 * 4096), b13_0, &mut lo);
+                        fold8_eor2_w2(tw1.add(6 * 4096), b13_1, &mut hi);
+                        pair16_w2::<7, 8>(m1, tw1, tw1.add(4096), &mut lo, &mut hi);
+                        pair16_w2::<9, 10>(m1, tw1.add(2 * 4096), tw1.add(3 * 4096), &mut lo, &mut hi);
+                        pair16_w2::<11, 12>(m1, tw1.add(4 * 4096), tw1.add(5 * 4096), &mut lo, &mut hi);
+                        let (b6_0, b6_1) = ab_row_pair::<6>(m1);
+                        bridge16_w2::<STORE>(&mut lo, &mut hi, slot, tw1.add(6 * 4096), b6_0, b6_1, k87);
+                        pair16_w2::<0, 1>(m1, tw1, tw1.add(4096), &mut lo, &mut hi);
+                        pair16_w2::<2, 3>(m1, tw1.add(2 * 4096), tw1.add(3 * 4096), &mut lo, &mut hi);
+                        pair16_w2::<4, 5>(m1, tw1.add(4 * 4096), tw1.add(5 * 4096), &mut lo, &mut hi);
+                    }
+                    {
+                        let (r6_0, r6_1) = ab_row_pair::<6>(m0);
+                        fold8_eor2_w2(tw0.add(6 * 4096), r6_0, &mut lo);
+                        fold8_eor2_w2(tw0.add(6 * 4096), r6_1, &mut hi);
+                        pair16_w2::<0, 1>(m0, tw0, tw0.add(4096), &mut lo, &mut hi);
+                        pair16_w2::<2, 3>(m0, tw0.add(2 * 4096), tw0.add(3 * 4096), &mut lo, &mut hi);
+                        pair16_w2::<4, 5>(m0, tw0.add(4 * 4096), tw0.add(5 * 4096), &mut lo, &mut hi);
+                    }
+                    for i in 0..8 {
+                        vst1q_u8(slot.add(i * 16), lo[i]);
+                    }
+                    for i in 0..8 {
+                        vst1q_u8(slot.add(128 + i * 16), hi[i]);
+                    }
+                    m0 = m0.add(16);
+                    m1 = m1.add(16);
+                    slot = slot.add(256);
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sweep_w2_range<const STORE: bool>(
+        ab_chunk_base: *const u8,
+        tables_base: *const u8,
+        banks_base: *mut u8,
+        w_start: usize,
+        w_end: usize,
+        bank_bits: usize,
+        f0_bytes: usize,
+        f1_bytes: usize,
+    ) {
+        unsafe {
+            let n_banks = 1usize << bank_bits;
+            let k87 = vdupq_n_u64(0x87);
+            let ab_w_stride = n_banks * 1024;
+            let mut w = w_start;
+            if STORE && w + 1 < w_end {
+                let tw0 = tables_base.add(w * 7 * 4096);
+                let ab0 = ab_chunk_base.add((w << bank_bits) * 1024);
+                sweep_w2_pair::<true>(
+                    ab0,
+                    ab0.add(ab_w_stride),
+                    tw0,
+                    tw0.add(7 * 4096),
+                    banks_base,
+                    n_banks,
+                    f0_bytes,
+                    f1_bytes,
+                    k87,
+                );
+                w += 2;
+            }
+            while w + 1 < w_end {
+                let tw0 = tables_base.add(w * 7 * 4096);
+                let ab0 = ab_chunk_base.add((w << bank_bits) * 1024);
+                sweep_w2_pair::<false>(
+                    ab0,
+                    ab0.add(ab_w_stride),
+                    tw0,
+                    tw0.add(7 * 4096),
+                    banks_base,
+                    n_banks,
+                    f0_bytes,
+                    f1_bytes,
+                    k87,
+                );
+                w += 2;
+            }
+            if w < w_end {
+                let xb7 = vdupq_n_u64(1u64 << 7);
+                if STORE && w == w_start {
+                    sweep_one_w::<true, true, true>(
+                        ab_chunk_base.add((w << bank_bits) * 1024),
+                        tables_base.add(w * 7 * 4096),
+                        banks_base,
+                        n_banks,
+                        f0_bytes,
+                        f1_bytes,
+                        xb7,
+                        k87,
+                    );
+                } else {
+                    sweep_one_w::<false, true, true>(
+                        ab_chunk_base.add((w << bank_bits) * 1024),
+                        tables_base.add(w * 7 * 4096),
+                        banks_base,
+                        n_banks,
+                        f0_bytes,
+                        f1_bytes,
+                        xb7,
+                        k87,
+                    );
+                }
+            }
+        }
+    }
+
     #[inline(never)]
     #[target_feature(enable = "aes")]
     #[allow(clippy::too_many_arguments)]
@@ -1141,6 +1414,11 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
         let banks_base = banks as *mut u8;
         let tables_base = tables7 as *const u8;
         match (ab_k7_ldp_enabled(), ab_k7_x7_bridge_enabled()) {
+            (true, true) if ab_k7_w2_enabled() && w_end - w_start >= 2 => {
+                sweep_w2_range::<STORE_FIRST>(
+                    ab_chunk_base, tables_base, banks_base, w_start, w_end, bank_bits, f0_bytes, f1_bytes,
+                );
+            }
             (true, true) => sweep_w_range::<STORE_FIRST, true, true>(
                 ab_chunk_base, tables_base, banks_base, w_start, w_end, bank_bits, f0_bytes, f1_bytes,
             ),
@@ -4152,70 +4430,6 @@ unsafe fn accumulate_raw_one_k<const R: i32, const MUL_X2: bool>(
     }
 }
 
-/// Low-instruction twin of [`fused_apply_one_k`]. `a_table`/`a_table_sw`
-/// select the plain or the `x^4`-scaled inverse-NTT image.
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn fused_apply_one_k_fast<const R: i32, const MUL_X2: bool>(
-    a_table: *const u8,
-    a_table_sw: *const u8,
-    b_table: *const u8,
-    b_table_sw: *const u8,
-    a_row: *const u8,
-    b_row: *const u8,
-    acc0_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc0_hi: &mut core::arch::aarch64::uint16x8_t,
-    acc1_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc1_hi: &mut core::arch::aarch64::uint16x8_t,
-    acc2_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc2_hi: &mut core::arch::aarch64::uint16x8_t,
-    acc3_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc3_hi: &mut core::arch::aarch64::uint16x8_t,
-) {
-    unsafe {
-        let a_word = u64::from_le(core::ptr::read_unaligned(a_row.cast::<u64>()));
-        let b_word = u64::from_le(core::ptr::read_unaligned(b_row.cast::<u64>()));
-        let (da0, da1, da2, da3) = apply_word_into_4_regs(a_table, a_table_sw, a_word);
-        let (db0, db1, db2, db3) = apply_word_into_4_regs(b_table, b_table_sw, b_word);
-        accumulate_raw_one_k::<R, MUL_X2>(
-            da0, da1, da2, da3, db0, db1, db2, db3, acc0_lo, acc0_hi, acc1_lo, acc1_hi, acc2_lo,
-            acc2_hi, acc3_lo, acc3_hi,
-        );
-    }
-}
-
-/// Low-instruction twin of [`fused_apply_one_k_with_b`].
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn fused_apply_one_k_with_b_fast<const R: i32, const MUL_X2: bool>(
-    a_table: *const u8,
-    a_table_sw: *const u8,
-    a_row: *const u8,
-    db0: core::arch::aarch64::uint8x16_t,
-    db1: core::arch::aarch64::uint8x16_t,
-    db2: core::arch::aarch64::uint8x16_t,
-    db3: core::arch::aarch64::uint8x16_t,
-    acc0_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc0_hi: &mut core::arch::aarch64::uint16x8_t,
-    acc1_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc1_hi: &mut core::arch::aarch64::uint16x8_t,
-    acc2_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc2_hi: &mut core::arch::aarch64::uint16x8_t,
-    acc3_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc3_hi: &mut core::arch::aarch64::uint16x8_t,
-) {
-    unsafe {
-        let a_word = u64::from_le(core::ptr::read_unaligned(a_row.cast::<u64>()));
-        let (da0, da1, da2, da3) = apply_word_into_4_regs(a_table, a_table_sw, a_word);
-        accumulate_raw_one_k::<R, MUL_X2>(
-            da0, da1, da2, da3, db0, db1, db2, db3, acc0_lo, acc0_hi, acc1_lo, acc1_hi, acc2_lo,
-            acc2_hi, acc3_lo, acc3_hi,
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Karatsuba form of the collapsed inverse-NTT table apply.
 //
@@ -5572,45 +5786,6 @@ fn ab_sparse_x4_apply_matches_scaled_apply() {
     assert_eq!(checked, 256 * 20 + 8 * 4000);
 }
 
-/// Test access: one static-B word `(blk, k)` of a plan whose varying bytes
-/// are `0..NB`, through the partial path (per-byte rows) and through the
-/// partial image plus [`apply_word_z_low`]; `w` must match the plan's
-/// static bytes.
-#[cfg(all(test, target_arch = "aarch64"))]
-pub(crate) fn ab_bstatic_z_low_forms<const NB: u32>(
-    inv_table: &InvNttTableByteSingleGf8,
-    blk: usize,
-    k: usize,
-    w: u64,
-) -> ([u8; 64], [u8; 64]) {
-    use core::arch::aarch64::*;
-    let partials = bstatic_partials(inv_table);
-    let kara = ab_kara_tables(inv_table);
-    let plain = inv_table.data_ptr();
-    let mut out = ([0u8; 64], [0u8; 64]);
-    unsafe {
-        let pp = partials[blk * 8 + k].as_ptr();
-        let mut d = [vld1q_u8(pp), vld1q_u8(pp.add(16)), vld1q_u8(pp.add(32)), vld1q_u8(pp.add(48))];
-        {
-            let [d0, d1, d2, d3] = &mut d;
-            xor_vary_ext::<0, 1>(plain, w, [d0, d1, d2, d3]);
-            if NB == 3 {
-                xor_vary_ext::<2, 8>(plain, w, [d0, d1, d2, d3]);
-            }
-            if NB == 4 {
-                xor_vary_ext::<2, 3>(plain, w, [d0, d1, d2, d3]);
-            }
-        }
-        let z = apply_word_z_low::<NB>(plain, kara, w);
-        let e = [veorq_u8(vld1q_u8(pp), z.0), veorq_u8(vld1q_u8(pp.add(16)), z.1), veorq_u8(vld1q_u8(pp.add(32)), z.2), veorq_u8(vld1q_u8(pp.add(48)), z.3)];
-        for i in 0..4 {
-            vst1q_u8(out.0.as_mut_ptr().add(16 * i), d[i]);
-            vst1q_u8(out.1.as_mut_ptr().add(16 * i), e[i]);
-        }
-    }
-    out
-}
-
 /// Row-body variant bit (with [`ABV_Z`]): the `x^4` image uses it too.
 #[cfg(target_arch = "aarch64")]
 pub(crate) const ABV_Z_SCALED: u32 = 16;
@@ -6081,54 +6256,6 @@ pub(crate) fn ab_mixed_hz_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os(ENV_NO_ZC_AB_MIXED_HZ).is_none()) && ab_hz_helper_enabled()
 }
 
-/// Test access: one mixed const-one row (`window 0, b_med 2` mask `0x03`
-/// when `w0`, else `window 1, b_med 13` mask `0xf0`) through the plain apply
-/// and through the half-pair z apply.
-#[cfg(all(test, target_arch = "aarch64"))]
-pub(crate) fn ab_mixed_row_plain_and_hz(
-    a_packed: &[u8],
-    b_packed: &[u8],
-    inv_table: &InvNttTableByteSingleGf8,
-    byte_base_b: usize,
-    w0: bool,
-) -> ([u8; 64], [u8; 64]) {
-    let mut out = ([0u8; 64], [0u8; 64]);
-    if w0 {
-        shift_reduce_inner_mixed_const_b_h4::<0x03, false, 0x03, 0>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.0, false);
-        shift_reduce_inner_mixed_const_b_h4::<0x03, false, 0x03, { ABV_HZ }>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.1, false);
-    } else {
-        shift_reduce_inner_mixed_const_b_h4::<0xf0, false, 0, 0>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.0, false);
-        shift_reduce_inner_mixed_const_b_h4::<0xf0, false, 0, { ABV_HZ }>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.1, false);
-    }
-    out
-}
-
-/// Test access: one mixed const-one row (as [`ab_mixed_row_plain_and_hz`])
-/// through the incumbent production z form (`AB_Z_VARIANT | ABV_KARA_XOR16`)
-/// and through the same form with [`ABV_KARA_SLOT`] and [`ABV_Z_MT`]. (The
-/// plain form of window 0's row drops A K0/K1 bytes 5..7, which the z forms
-/// keep, so it is compared only on rows of the ranked shape.)
-#[cfg(all(test, target_arch = "aarch64"))]
-pub(crate) fn ab_mixed_row_incumbent_and_slot_mt(
-    a_packed: &[u8],
-    b_packed: &[u8],
-    inv_table: &InvNttTableByteSingleGf8,
-    byte_base_b: usize,
-    w0: bool,
-) -> ([u8; 64], [u8; 64]) {
-    const V0: u32 = AB_Z_VARIANT | ABV_KARA_XOR16;
-    const V: u32 = V0 | ABV_KARA_SLOT | ABV_Z_MT;
-    let mut out = ([0u8; 64], [0u8; 64]);
-    if w0 {
-        shift_reduce_inner_mixed_const_b_h4::<0x03, false, 0x03, V0>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.0, false);
-        shift_reduce_inner_mixed_const_b_h4::<0x03, false, 0x03, V>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.1, false);
-    } else {
-        shift_reduce_inner_mixed_const_b_h4::<0xf0, false, 0, V0>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.0, false);
-        shift_reduce_inner_mixed_const_b_h4::<0xf0, false, 0, V>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.1, false);
-    }
-    out
-}
-
 /// Bytes of one image's sigma table (256 x 32).
 #[cfg(target_arch = "aarch64")]
 pub(crate) const AB_HZ_IMAGE_BYTES: usize = 256 * 32;
@@ -6460,62 +6587,6 @@ unsafe fn apply_word_into_4_regs_v<const V: u32, const SCALED: bool>(
     }
 }
 
-/// Test access: one word through the plain apply and through the Karatsuba
-/// apply of the plain (`scaled = false`) or `x^4`-scaled image.
-#[cfg(all(test, target_arch = "aarch64"))]
-pub(crate) fn ab_apply_word_forms<const V: u32>(
-    inv_table: &InvNttTableByteSingleGf8,
-    scaled: bool,
-    word: u64,
-) -> ([u8; 64], [u8; 64]) {
-    use core::arch::aarch64::*;
-    let kara = ab_kara_tables(inv_table);
-    let (t, s, k) = if scaled {
-        (
-            inv_table.scaled_x4_data_ptr(),
-            inv_table.scaled_x4_half_swapped_data_ptr(),
-            kara.wrapping_add(AB_KARA_IMAGE_BYTES),
-        )
-    } else {
-        (inv_table.data_ptr(), inv_table.half_swapped_data_ptr(), kara)
-    };
-    let mut out = ([0u8; 64], [0u8; 64]);
-    // SAFETY: both applies read inside their table images only.
-    unsafe {
-        let p = apply_word_into_4_regs(t, s, word);
-        let q = if scaled { apply_word_kara::<V, true>(k, word) } else { apply_word_kara::<V, false>(k, word) };
-        for (dst, v) in [(&mut out.0, p), (&mut out.1, q)] {
-            vst1q_u8(dst.as_mut_ptr(), v.0);
-            vst1q_u8(dst.as_mut_ptr().add(16), v.1);
-            vst1q_u8(dst.as_mut_ptr().add(32), v.2);
-            vst1q_u8(dst.as_mut_ptr().add(48), v.3);
-        }
-    }
-    out
-}
-
-/// Test access: one word through the half-pair z apply of the plain
-/// (`scaled = false`) or `x^4`-scaled image.
-#[cfg(all(test, target_arch = "aarch64"))]
-pub(crate) fn ab_apply_word_hz_form(inv_table: &InvNttTableByteSingleGf8, scaled: bool, word: u64) -> [u8; 64] {
-    use core::arch::aarch64::*;
-    let hz = ab_hz_tables(inv_table);
-    let mut out = [0u8; 64];
-    // SAFETY: the apply reads inside the table image and its sigma table only.
-    unsafe {
-        let v = if scaled {
-            apply_word_hz(inv_table.scaled_x4_data_ptr(), hz.add(AB_HZ_IMAGE_BYTES), word)
-        } else {
-            apply_word_hz(inv_table.data_ptr(), hz, word)
-        };
-        vst1q_u8(out.as_mut_ptr(), v.0);
-        vst1q_u8(out.as_mut_ptr().add(16), v.1);
-        vst1q_u8(out.as_mut_ptr().add(32), v.2);
-        vst1q_u8(out.as_mut_ptr().add(48), v.3);
-    }
-    out
-}
-
 /// Pre-resolved state shared by every static-B kernel call in one AB
 /// precompute. The references are process-stable because the partials live in
 /// `OnceLock`s; carrying them here removes both hot-path acquires from each
@@ -6612,45 +6683,6 @@ pub(crate) fn bstatic_horner_window_run<const FAST_POLICY: u8>(
         StaticBContext::LegacyPerCall => bstatic_partials(inv_table),
     };
     Some((lo, hi, partials))
-}
-
-/// Checked static-structure dispatcher. Sniffs the 8 b-words (8 scalar loads
-/// vs 512 table loads) and routes to a fast path when the block matches the
-/// BLAKE3 static structure; generic otherwise. Output is bit-identical for
-/// any witness.
-///
-/// `bstatic_w` is the BLAKE3 outer-window index (0 or 1) for the byte-level
-/// static-B path, or `usize::MAX` to disable it. Block-level sniffs run first.
-#[cfg(all(test, target_arch = "aarch64"))]
-#[inline(always)]
-pub(crate) fn shift_reduce_inner_ab_fused_neon_checked(
-    a_packed: &[u8],
-    b_packed: &[u8],
-    inv_table: &InvNttTableByteSingleGf8,
-    chunk_byte_base: usize,
-    b_med: usize,
-    out: &mut [u8; 64],
-    check_all_ones: bool,
-    check_single_k0: bool,
-    const_one_mask: u8,
-    bstatic_w: usize,
-    static_b_context: Option<StaticBContext>,
-    nt_store: bool,
-) {
-    shift_reduce_inner_ab_fused_neon_checked_with_fast_policy::<{ super::AB_FAST_POLICY_PROCESS }>(
-        a_packed,
-        b_packed,
-        inv_table,
-        chunk_byte_base,
-        b_med,
-        out,
-        check_all_ones,
-        check_single_k0,
-        const_one_mask,
-        bstatic_w,
-        static_b_context,
-        nt_store,
-    );
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -8107,6 +8139,58 @@ pub(crate) unsafe fn fold_bank_major_64x64_neon(
             vst1q_u64(op.add(2 * (lane + 2)), reduce_kara(ll2, mm2, hh2, k87));
             vst1q_u64(op.add(2 * (lane + 3)), reduce_kara(ll3, mm3, hh3, k87));
             lane += 4;
+        }
+    }
+}
+
+#[cfg(test)]
+mod ab_k7_w2_tests {
+    use super::*;
+
+    #[test]
+    fn sweep_ab_nomul_k7_w2_matches_w1_across_shapes() {
+        let mut s = 0x5EED_AB72_1111_2222u64;
+        let mut nxt = || -> u64 {
+            s = s.wrapping_add(0x9e3779b97f4a7c15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            z ^ (z >> 31)
+        };
+        let mut ab = vec![0u8; 4096 * 1024];
+        for c in ab.chunks_exact_mut(8) {
+            c.copy_from_slice(&nxt().to_le_bytes());
+        }
+        let tables: Vec<F128> = (0..64 * 7 * 256).map(|_| F128::new(nxt(), nxt())).collect();
+        for &(bank_bits, w_start, w_end, f0, f1) in &[
+            (6usize, 0usize, 64usize, 2usize, 0usize),
+            (6, 32, 64, 2, 0),
+            (6, 0, 32, 2, 0),
+            (6, 1, 6, 1, 2),
+            (5, 0, 7, 2, 1),
+            (2, 0, 5, 0, 2),
+            (1, 0, 3, 2, 0),
+            (1, 0, 1, 2, 0),
+        ] {
+            let n_banks = 1usize << bank_bits;
+            let init: Vec<F128> = (0..n_banks * 64).map(|_| F128::new(nxt(), nxt())).collect();
+            let (mut b_w2_t, mut b_w1_t) = (init.clone(), init.clone());
+            let (mut b_w2_f, mut b_w1_f) = (init.clone(), init.clone());
+            unsafe {
+                sweep_ab_nomul_k7_chunk::<true>(ab.as_ptr(), tables.as_ptr(), b_w2_t.as_mut_ptr(), w_start, w_end, bank_bits, f0, f1);
+                sweep_ab_nomul_k7_chunk::<false>(ab.as_ptr(), tables.as_ptr(), b_w2_f.as_mut_ptr(), w_start, w_end, bank_bits, f0, f1);
+                // Oracle: invoke single-w range via step-by-1 calls (each w_end - w_start == 1 takes sweep_w_range).
+                for w in w_start..w_end {
+                    if w == w_start {
+                        sweep_ab_nomul_k7_chunk::<true>(ab.as_ptr(), tables.as_ptr(), b_w1_t.as_mut_ptr(), w, w + 1, bank_bits, f0, f1);
+                    } else {
+                        sweep_ab_nomul_k7_chunk::<false>(ab.as_ptr(), tables.as_ptr(), b_w1_t.as_mut_ptr(), w, w + 1, bank_bits, f0, f1);
+                    }
+                    sweep_ab_nomul_k7_chunk::<false>(ab.as_ptr(), tables.as_ptr(), b_w1_f.as_mut_ptr(), w, w + 1, bank_bits, f0, f1);
+                }
+            }
+            assert_eq!(b_w2_t, b_w1_t, "STORE_FIRST=true mismatch ({bank_bits}, {w_start}..{w_end})");
+            assert_eq!(b_w2_f, b_w1_f, "STORE_FIRST=false mismatch ({bank_bits}, {w_start}..{w_end})");
         }
     }
 }
