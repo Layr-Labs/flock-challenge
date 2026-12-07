@@ -14493,8 +14493,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         };
         (Some(prover), msg)
     };
-    challenger.observe_f128(start_msg.u_0);
-    challenger.observe_f128(start_msg.u_2);
+    challenger.observe_f128_pair(start_msg.u_0, start_msg.u_2);
 
     let mut r_lane_fold = Vec::with_capacity(initial_k);
     let mut t_grind0 = std::time::Duration::ZERO;
@@ -14707,8 +14706,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                 _tf.elapsed().as_secs_f64() * 1e3
             );
         }
-        challenger.observe_f128(msg.u_0);
-        challenger.observe_f128(msg.u_2);
+        challenger.observe_f128_pair(msg.u_0, msg.u_2);
         r_lane_fold.push(r);
     }
     debug_assert!(
@@ -14787,8 +14785,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             };
             challenger.observe_f128(y);
             ood_values.push(y);
-            challenger.observe_f128(intro.u_0);
-            challenger.observe_f128(intro.u_2);
+            challenger.observe_f128_pair(intro.u_0, intro.u_2);
             let beta = challenger.sample_f128();
             if factorized {
                 sc_prover.glue_factorized_ood(beta);
@@ -15005,8 +15002,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         };
         (None, msg)
     };
-    challenger.observe_f128(intro_msg_0.u_0);
-    challenger.observe_f128(intro_msg_0.u_2);
+    challenger.observe_f128_pair(intro_msg_0.u_0, intro_msg_0.u_2);
     let beta_0 = challenger.sample_f128();
     if let Some(pending) = pending_c2.as_mut() {
         pending.glue(beta_0, &mut sc_prover);
@@ -15071,8 +15067,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             } else {
                 sc_prover.fold(ri)
             };
-            challenger.observe_f128(msg.u_0);
-            challenger.observe_f128(msg.u_2);
+            challenger.observe_f128_pair(msg.u_0, msg.u_2);
             level_rs.push(ri);
         }
         assert!(
@@ -15277,8 +15272,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                 };
                 challenger.observe_f128(y);
                 ood_values.push(y);
-                challenger.observe_f128(intro.u_0);
-                challenger.observe_f128(intro.u_2);
+                challenger.observe_f128_pair(intro.u_0, intro.u_2);
                 let beta = challenger.sample_f128();
                 if factorized {
                     sc_prover.glue_factorized_ood(beta);
@@ -15501,8 +15495,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             let (basis_i_induced, enforced_sum_i) = full_deep_i.expect("deep induction");
             sc_prover.introduce_new(basis_i_induced, enforced_sum_i)
         };
-        challenger.observe_f128(intro_msg_i.u_0);
-        challenger.observe_f128(intro_msg_i.u_2);
+        challenger.observe_f128_pair(intro_msg_i.u_0, intro_msg_i.u_2);
         let beta_i = challenger.sample_f128();
         if let Some(pending) = pending_c2.as_mut() {
             pending.glue(beta_i, &mut sc_prover);
