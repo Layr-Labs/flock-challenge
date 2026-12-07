@@ -872,6 +872,11 @@ pub(crate) fn r1cs_parts_gather<'a>(
     commitment: &Commitment,
     proof: &'a flock_core::proof::R1csProofLigerito,
 ) -> Option<GatherBundle<'a>> {
+    let prefix = take_publish_prefix(commitment)?;
+    Some(gather_open(prefix, &proof.pcs_open))
+}
+
+pub(crate) fn take_publish_prefix(commitment: &Commitment) -> Option<Vec<u8>> {
     if !gather_publish_enabled()
         || !fast_pcs_open_encode_enabled()
         || !flat_rows_bulk_enabled()
@@ -880,14 +885,52 @@ pub(crate) fn r1cs_parts_gather<'a>(
     {
         return None;
     }
-    let prefix = {
-        let mut slot = PRE_ENCODED.lock().ok()?;
-        if slot.as_ref()?.root != commitment.root {
-            return None;
+    let mut slot = PRE_ENCODED.lock().ok()?;
+    if slot.as_ref()?.root != commitment.root {
+        return None;
+    }
+    Some(slot.take()?.bytes)
+}
+
+/// Stream the canonical encoding through the mapping boundary. Return the
+/// initialized head length so a short file can be trimmed before its rename.
+pub(crate) fn encode_mapped_open(
+    prefix: &[u8],
+    open: &BatchOpeningProofLigerito,
+    head: &mut [u8],
+    tail: &mut Vec<u8>,
+) -> usize {
+    struct SplitWriter<'a> {
+        head: &'a mut [u8],
+        tail: &'a mut Vec<u8>,
+    }
+
+    impl io::Write for SplitWriter<'_> {
+        #[inline]
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let n = bytes.len().min(self.head.len());
+            let (dst, remaining) = std::mem::take(&mut self.head).split_at_mut(n);
+            dst.copy_from_slice(&bytes[..n]);
+            self.head = remaining;
+            if n < bytes.len() {
+                self.tail.extend_from_slice(&bytes[n..]);
+            }
+            Ok(bytes.len())
         }
-        slot.take()?.bytes
-    };
-    let p = &proof.pcs_open;
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let capacity = head.len();
+    let mut writer = SplitWriter { head, tail };
+    io::Write::write_all(&mut writer, prefix).expect("in-memory prefix write");
+    encode_pcs_open_fields(&mut writer, open, put_rows);
+    capacity - writer.head.len()
+}
+
+pub(crate) fn gather_open(prefix: Vec<u8>, p: &BatchOpeningProofLigerito) -> GatherBundle<'_> {
     let mut g = GatherBundle {
         prefix,
         arena: take_gather_arena_scratch(64 * 1024),
@@ -953,7 +996,7 @@ pub(crate) fn r1cs_parts_gather<'a>(
             std::mem::size_of_val(fold_grinding_nonces.as_slice()),
         )
     });
-    Some(g)
+    g
 }
 
 pub(crate) fn warm_gather_publish(
@@ -1360,6 +1403,20 @@ mod tests {
                 },
             };
             let incumbent = bincode::serialize(&proof).expect("bincode serialize");
+            if cfg!(target_endian = "little") {
+                let prefix = b"prefix";
+                let expected = [prefix.as_slice(), incumbent.as_slice()].concat();
+                for split in [0, 1, 6, 9, expected.len() / 2, expected.len() - 1,
+                              expected.len(), expected.len() + 3] {
+                    let mut head = vec![0xa5; split];
+                    let mut tail = Vec::new();
+                    let used = encode_mapped_open(prefix, &proof, &mut head, &mut tail);
+                    assert_eq!(used, expected.len().min(split));
+                    assert_eq!(&head[..used], &expected[..used]);
+                    assert_eq!(tail, expected[used..]);
+                    assert!(head[used..].iter().all(|&v| v == 0xa5));
+                }
+            }
             let mut generic = Vec::new();
             encode_pcs_open_into(&mut generic, &proof);
             assert_eq!(generic, incumbent, "generic writer encoder diverged");
