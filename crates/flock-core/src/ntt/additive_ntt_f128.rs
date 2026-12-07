@@ -767,6 +767,20 @@ impl AdditiveNttF128 {
         }
     }
 
+    /// Borrow the complete immutable standard plan for repeated PCS operations.
+    /// Keep the per-construction evaluation copy when sharing is disabled.
+    pub(crate) fn standard_plan(dim: usize) -> std::borrow::Cow<'static, Self> {
+        static PLANS: [OnceLock<AdditiveNttF128>; MAX_PRECOMPUTED_TWIDDLE_LOG + 1] =
+            [const { OnceLock::new() }; MAX_PRECOMPUTED_TWIDDLE_LOG + 1];
+        if let Some(slot) = PLANS.get(dim)
+            && ntt_evals_shared_enabled()
+        {
+            std::borrow::Cow::Borrowed(slot.get_or_init(|| Self::standard(dim)))
+        } else {
+            std::borrow::Cow::Owned(Self::standard(dim))
+        }
+    }
+
     pub fn log_domain_size(&self) -> usize {
         self.evals.len()
     }

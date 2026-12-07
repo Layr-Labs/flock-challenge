@@ -14735,7 +14735,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     let log_msg_cols_1 = n1 - log_num_interleaved_1;
     let log_inv_rate_1 = config.log_inv_rates[1];
     let _t = std::time::Instant::now();
-    let ntt_1 = AdditiveNttF128::standard(log_msg_cols_1 + log_inv_rate_1);
+    let ntt_1 = AdditiveNttF128::standard_plan(log_msg_cols_1 + log_inv_rate_1);
     // Borrow the folded evaluations directly: `ligero_commit` copies its
     // input into its own scratch codeword (`replicate_message_fill`), so the
     // previous `sc_prover.f().to_vec()` materialized a second 2^(n1) copy
@@ -15182,7 +15182,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         let log_msg_cols_next = n_next - log_num_interleaved_next;
         let log_inv_rate_next = config.log_inv_rates[i + 2];
         let _t = std::time::Instant::now();
-        let ntt_next = AdditiveNttF128::standard(log_msg_cols_next + log_inv_rate_next);
+        let ntt_next = AdditiveNttF128::standard_plan(log_msg_cols_next + log_inv_rate_next);
         // Same borrow-instead-of-copy as the wtns_1 commit above.
         let wtns_next = ligero_commit(
             sc_prover.f(),

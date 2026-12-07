@@ -1495,7 +1495,7 @@ fn scales_hi_bits(qscales: &[F128; 4], depth: usize) -> u8 {
 }
 
 pub(super) struct Dual {
-    ntt: AdditiveNttF128,
+    ntt: std::borrow::Cow<'static, AdditiveNttF128>,
     log_d: usize,
     log_inv_rate: usize,
     depth: usize,
@@ -1546,7 +1546,7 @@ impl Dual {
                 .collect()
         };
         assert_eq!(queries.len(), weights.len());
-        let ntt = AdditiveNttF128::standard(log_d);
+        let ntt = AdditiveNttF128::standard_plan(log_d);
         let mut stages = Vec::with_capacity(queries.len());
         let mut scales = Vec::with_capacity(queries.len());
         let mut positions = Vec::with_capacity(queries.len());
@@ -1903,7 +1903,7 @@ impl Dual {
                 .collect()
         };
         assert_eq!(queries.len(), weights.len());
-        let ntt = AdditiveNttF128::standard(log_d);
+        let ntt = AdditiveNttF128::standard_plan(log_d);
         let tw_table_opt = if w6_c2_enabled() {
             ntt.precomputed_twiddle_table()
                 .filter(|t| t.len() >= (1usize << log_d) - 1)
