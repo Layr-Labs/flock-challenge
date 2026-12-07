@@ -15,89 +15,87 @@
 use core::arch::aarch64::*;
 
 core::arch::global_asm!(include_str!("blake3_neon8_macos.S"), options(raw));
+core::arch::global_asm!(include_str!("blake3_neon8_hybrid_macos.S"), options(raw));
 
 unsafe extern "C" {
     fn flock_blake3_hash8_neon_1024(data: *const u8, out: *mut u8, groups: usize);
+    fn flock_b3_leaf128_8n2s(
+        data: *const u8,
+        out: *mut u8,
+        groups: usize,
+        tbl: *const u8,
+        flags: u32,
+    );
+    fn flock_b3_block64_8n2s(
+        data: *const u8,
+        out: *mut u8,
+        groups: usize,
+        tbl: *const u8,
+        flags: u32,
+    );
+    fn flock_b3_leaf1024_8n2s(
+        data: *const u8,
+        out: *mut u8,
+        groups: usize,
+        tbl: *const u8,
+        flags: u32,
+    );
+    fn flock_b3_pow_8n2s_u32(
+        pre: *const u8,
+        base: u32,
+        steps: usize,
+        found: *const std::sync::atomic::AtomicU64,
+        stop: *const std::sync::atomic::AtomicBool,
+        poll_mask: usize,
+    ) -> u64;
 }
 
-/// Kill switch: `FLOCK_NO_BLAKE3_HYBRID=1` restores the pure-NEON BLAKE3 kernels
-/// (`blake3_neon8_macos.S` for 1 KiB leaves, 16-way `round4` for 128 B leaves & 64 B parents).
+/// Kill switch: `FLOCK_NO_BLAKE3_ASM=1` disables the hand-scheduled `sri.4s`
+/// 8N+2S assembly kernels and restores the Rust `compress_8n_2s_blocks_opt` path.
 #[inline]
-fn blake3_hybrid_enabled() -> bool {
-    // FLOCK_NO_BLAKE3_HYBRID unset under the ranked harness (env_clear): compile-time default
-    true
+fn blake3_asm_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_BLAKE3_ASM").as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
 }
 
-/// Kill switch: `FLOCK_NO_BLAKE3_HYBRID_OPT=1` restores the original inlined
-/// hybrid 8N+2S BLAKE3 kernels.
+/// Kill switch: `FLOCK_NO_POW_ASM=1` disables the hand-scheduled `sri.4s`
+/// 8N+2S PoW scan assembly kernel and restores `pow_scan_reg_12n3s_u32`.
 #[inline]
-fn blake3_hybrid_opt_enabled() -> bool {
-    // FLOCK_NO_BLAKE3_HYBRID_OPT unset under the ranked harness (env_clear): compile-time default
-    true
+fn pow_asm_enabled() -> bool {
+    #[cfg(feature = "hash-count")]
+    {
+        return false;
+    }
+    #[cfg(not(feature = "hash-count"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("FLOCK_NO_POW_ASM").as_deref() != Some(std::ffi::OsStr::new("1"))
+        })
+    }
 }
 
 /// Hash as many complete groups of 1 KiB leaves as fit in `out`.
 ///
-/// With hybrid NEON+scalar enabled (default), processes 10 leaves per iteration
-/// (`8` NEON via 2×4-lane + `2` independent scalar integer lanes interleaved
-/// across half-rounds to fill the idle integer ALU pipes on Apple P & E cores),
-/// followed by 8-leaf / 4-leaf / 1-leaf tails so all `out.len()` leaves are hashed.
+/// Processes 10 leaves per iteration (`8` NEON via 2×4-lane + `2` sequential
+/// scalar integer lanes), followed by 8-leaf / 4-leaf / 1-leaf tails so all
+/// `out.len()` leaves are hashed.
 #[inline]
 pub(super) fn hash_complete_groups(data: &[u8], out: &mut [[u8; 32]]) -> usize {
     debug_assert_eq!(data.len(), out.len() * 1024);
     if out.is_empty() {
         return 0;
     }
-    if blake3_hybrid_enabled() {
-        if blake3_hybrid_opt_enabled() {
-            return hash_leaf1024_hybrid::<true>(data, out);
-        }
-        return hash_leaf1024_hybrid::<false>(data, out);
-    }
-    let groups = out.len() / 8;
-    if groups == 0 {
-        return 0;
-    }
-
-    // SAFETY: each group consumes exactly 8 * 1024 initialized bytes and
-    // writes exactly 8 * 32 bytes. `groups` is floor(out.len() / 8), and
-    // the debug assertion records the data/output correspondence established
-    // by the Merkle caller. The kernel is compiled only for Apple AArch64,
-    // where NEON is mandatory.
-    unsafe {
-        flock_blake3_hash8_neon_1024(data.as_ptr(), out.as_mut_ptr().cast(), groups);
-    }
-    groups * 8
+    hash_leaf1024_hybrid(data, out)
 }
 
 const IV: [u32; 8] = [
     0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
 ];
 
-const MSG_SCHEDULE: [[u8; 16]; 7] = [
-    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-    [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8],
-    [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1],
-    [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6],
-    [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4],
-    [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7],
-    [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13],
-];
 
-// Leaf byte offsets are computed at compile time; parent words retain their indices.
-const LEAF_MSG_SCHEDULE: [[u8; 16]; 7] = {
-    let mut offsets = MSG_SCHEDULE;
-    let mut row = 0;
-    while row < 7 {
-        let mut word = 0;
-        while word < 16 {
-            offsets[row][word] *= 16;
-            word += 1;
-        }
-        row += 1;
-    }
-    offsets
-};
 
 #[inline(always)]
 unsafe fn rotate16(x: uint32x4_t) -> uint32x4_t {
@@ -180,77 +178,7 @@ unsafe fn store_cv4(state: &mut [uint32x4_t; 16], out: *mut u8) {
     }
 }
 
-#[inline(always)]
-unsafe fn round4<const BYTE_OFFSETS: bool>(
-    v0: &mut [uint32x4_t; 16],
-    v1: &mut [uint32x4_t; 16],
-    v2: &mut [uint32x4_t; 16],
-    v3: &mut [uint32x4_t; 16],
-    m0: &[uint32x4_t; 16],
-    m1: &[uint32x4_t; 16],
-    m2: &[uint32x4_t; 16],
-    m3: &[uint32x4_t; 16],
-    schedule: &[u8; 16],
-) {
-    macro_rules! message {
-        ($m:ident, $index:ident) => {
-            if BYTE_OFFSETS {
-                $m.as_ptr().byte_add($index).read()
-            } else {
-                *$m.get_unchecked($index)
-            }
-        };
-    }
-    macro_rules! g4 {
-        ($a:literal, $b:literal, $c:literal, $d:literal, $x:expr, $y:expr) => {{
-            let x = $x as usize;
-            let y = $y as usize;
-            unsafe {
-                v0[$a] = vaddq_u32(vaddq_u32(v0[$a], v0[$b]), message!(m0, x));
-                v1[$a] = vaddq_u32(vaddq_u32(v1[$a], v1[$b]), message!(m1, x));
-                v2[$a] = vaddq_u32(vaddq_u32(v2[$a], v2[$b]), message!(m2, x));
-                v3[$a] = vaddq_u32(vaddq_u32(v3[$a], v3[$b]), message!(m3, x));
-                v0[$d] = rotate16(veorq_u32(v0[$d], v0[$a]));
-                v1[$d] = rotate16(veorq_u32(v1[$d], v1[$a]));
-                v2[$d] = rotate16(veorq_u32(v2[$d], v2[$a]));
-                v3[$d] = rotate16(veorq_u32(v3[$d], v3[$a]));
-                v0[$c] = vaddq_u32(v0[$c], v0[$d]);
-                v1[$c] = vaddq_u32(v1[$c], v1[$d]);
-                v2[$c] = vaddq_u32(v2[$c], v2[$d]);
-                v3[$c] = vaddq_u32(v3[$c], v3[$d]);
-                v0[$b] = rotate12(veorq_u32(v0[$b], v0[$c]));
-                v1[$b] = rotate12(veorq_u32(v1[$b], v1[$c]));
-                v2[$b] = rotate12(veorq_u32(v2[$b], v2[$c]));
-                v3[$b] = rotate12(veorq_u32(v3[$b], v3[$c]));
-                v0[$a] = vaddq_u32(vaddq_u32(v0[$a], v0[$b]), message!(m0, y));
-                v1[$a] = vaddq_u32(vaddq_u32(v1[$a], v1[$b]), message!(m1, y));
-                v2[$a] = vaddq_u32(vaddq_u32(v2[$a], v2[$b]), message!(m2, y));
-                v3[$a] = vaddq_u32(vaddq_u32(v3[$a], v3[$b]), message!(m3, y));
-                v0[$d] = rotate8(veorq_u32(v0[$d], v0[$a]));
-                v1[$d] = rotate8(veorq_u32(v1[$d], v1[$a]));
-                v2[$d] = rotate8(veorq_u32(v2[$d], v2[$a]));
-                v3[$d] = rotate8(veorq_u32(v3[$d], v3[$a]));
-                v0[$c] = vaddq_u32(v0[$c], v0[$d]);
-                v1[$c] = vaddq_u32(v1[$c], v1[$d]);
-                v2[$c] = vaddq_u32(v2[$c], v2[$d]);
-                v3[$c] = vaddq_u32(v3[$c], v3[$d]);
-                v0[$b] = rotate7(veorq_u32(v0[$b], v0[$c]));
-                v1[$b] = rotate7(veorq_u32(v1[$b], v1[$c]));
-                v2[$b] = rotate7(veorq_u32(v2[$b], v2[$c]));
-                v3[$b] = rotate7(veorq_u32(v3[$b], v3[$c]));
-            }
-        }};
-    }
 
-    g4!(0, 4, 8, 12, schedule[0], schedule[1]);
-    g4!(1, 5, 9, 13, schedule[2], schedule[3]);
-    g4!(2, 6, 10, 14, schedule[4], schedule[5]);
-    g4!(3, 7, 11, 15, schedule[6], schedule[7]);
-    g4!(0, 5, 10, 15, schedule[8], schedule[9]);
-    g4!(1, 6, 11, 12, schedule[10], schedule[11]);
-    g4!(2, 7, 8, 13, schedule[12], schedule[13]);
-    g4!(3, 4, 9, 14, schedule[14], schedule[15]);
-}
 
 
 /// Hash complete groups of sixteen contiguous 64-byte BLAKE3 parent blocks.
@@ -539,201 +467,6 @@ unsafe fn g3s_c_only(
     }
 }
 
-/// Kill switch: `FLOCK_NO_POW_HYBRID=1` restores the pure-NEON 12-way PoW scan
-/// (`pow_scan_reg_inner`).
-#[inline]
-fn pow_hybrid_enabled() -> bool {
-    // FLOCK_NO_POW_HYBRID unset under the ranked harness (env_clear): compile-time default
-    true
-}
-
-#[inline(always)]
-unsafe fn add_pow_neon<const M: usize>(
-    acc: uint32x4_t,
-    dv_ptr: *const uint32x4_t,
-    n8: uint32x4_t,
-) -> uint32x4_t {
-    unsafe {
-        if M < 8 {
-            vaddq_u32(acc, load_v4_opaque::<M>(dv_ptr))
-        } else if M == 8 {
-            vaddq_u32(acc, n8)
-        } else {
-            acc
-        }
-    }
-}
-
-#[inline(always)]
-fn add_pow_scalar<const M: usize>(a: u32, b: u32, d64: &[u64; 4], n: u32) -> u32 {
-    let ab = a.wrapping_add(b);
-    if M < 8 {
-        let m = d64[M >> 1];
-        unsafe {
-            if M & 1 == 0 {
-                let out: u32;
-                core::arch::asm!(
-                    "add {out:w}, {ab:w}, {m:w}",
-                    out = lateout(reg) out, ab = in(reg) ab, m = in(reg) m,
-                    options(pure, nomem, nostack, preserves_flags),
-                );
-                out
-            } else {
-                let ab64: u64 = ab as u64;
-                let out64: u64;
-                core::arch::asm!(
-                    "add {out:x}, {ab:x}, {m:x}, lsr #32",
-                    out = lateout(reg) out64, ab = in(reg) ab64, m = in(reg) m,
-                    options(pure, nomem, nostack, preserves_flags),
-                );
-                out64 as u32
-            }
-        }
-    } else if M == 8 {
-        ab.wrapping_add(n)
-    } else {
-        ab
-    }
-}
-
-#[inline(always)]
-unsafe fn nhalf_pow<
-    const A0: usize, const B0: usize, const C0: usize, const D0: usize,
-    const A1: usize, const B1: usize, const C1: usize, const D1: usize,
-    const A2: usize, const B2: usize, const C2: usize, const D2: usize,
-    const A3: usize, const B3: usize, const C3: usize, const D3: usize,
-    const X0: usize, const Y0: usize, const X1: usize, const Y1: usize,
-    const X2: usize, const Y2: usize, const X3: usize, const Y3: usize,
->(
-    v: &mut [uint32x4_t; 16],
-    dv: *const uint32x4_t,
-    n8: uint32x4_t,
-    tbl: uint8x16_t,
-) {
-    unsafe {
-        v[A0] = add_pow_neon::<X0>(vaddq_u32(v[A0], v[B0]), dv, n8);
-        v[A1] = add_pow_neon::<X1>(vaddq_u32(v[A1], v[B1]), dv, n8);
-        v[A2] = add_pow_neon::<X2>(vaddq_u32(v[A2], v[B2]), dv, n8);
-        v[A3] = add_pow_neon::<X3>(vaddq_u32(v[A3], v[B3]), dv, n8);
-        v[D0] = rotate16(veorq_u32(v[D0], v[A0]));
-        v[D1] = rotate16(veorq_u32(v[D1], v[A1]));
-        v[D2] = rotate16(veorq_u32(v[D2], v[A2]));
-        v[D3] = rotate16(veorq_u32(v[D3], v[A3]));
-        v[C0] = vaddq_u32(v[C0], v[D0]);
-        v[C1] = vaddq_u32(v[C1], v[D1]);
-        v[C2] = vaddq_u32(v[C2], v[D2]);
-        v[C3] = vaddq_u32(v[C3], v[D3]);
-        v[B0] = rotate12(veorq_u32(v[B0], v[C0]));
-        v[B1] = rotate12(veorq_u32(v[B1], v[C1]));
-        v[B2] = rotate12(veorq_u32(v[B2], v[C2]));
-        v[B3] = rotate12(veorq_u32(v[B3], v[C3]));
-        v[A0] = add_pow_neon::<Y0>(vaddq_u32(v[A0], v[B0]), dv, n8);
-        v[A1] = add_pow_neon::<Y1>(vaddq_u32(v[A1], v[B1]), dv, n8);
-        v[A2] = add_pow_neon::<Y2>(vaddq_u32(v[A2], v[B2]), dv, n8);
-        v[A3] = add_pow_neon::<Y3>(vaddq_u32(v[A3], v[B3]), dv, n8);
-        v[D0] = rotate8_tbl(veorq_u32(v[D0], v[A0]), tbl);
-        v[D1] = rotate8_tbl(veorq_u32(v[D1], v[A1]), tbl);
-        v[D2] = rotate8_tbl(veorq_u32(v[D2], v[A2]), tbl);
-        v[D3] = rotate8_tbl(veorq_u32(v[D3], v[A3]), tbl);
-        v[C0] = vaddq_u32(v[C0], v[D0]);
-        v[C1] = vaddq_u32(v[C1], v[D1]);
-        v[C2] = vaddq_u32(v[C2], v[D2]);
-        v[C3] = vaddq_u32(v[C3], v[D3]);
-        v[B0] = rotate7(veorq_u32(v[B0], v[C0]));
-        v[B1] = rotate7(veorq_u32(v[B1], v[C1]));
-        v[B2] = rotate7(veorq_u32(v[B2], v[C2]));
-        v[B3] = rotate7(veorq_u32(v[B3], v[C3]));
-    }
-}
-
-#[inline(always)]
-unsafe fn nhalf_pow_r7_trunc(
-    v: &mut [uint32x4_t; 16],
-    dv: *const uint32x4_t,
-    tbl: uint8x16_t,
-) {
-    unsafe {
-        // Only output word 0 = v[0] ^ v[8] is live: G(0,5,10,15: Z, Z) -> a only;
-        // G(2,7,8,13: d3, d4) -> c only.
-        v[0] = vaddq_u32(v[0], v[5]);
-        v[2] = vaddq_u32(vaddq_u32(v[2], v[7]), load_v4_opaque::<3>(dv));
-        v[15] = rotate16(veorq_u32(v[15], v[0]));
-        v[13] = rotate16(veorq_u32(v[13], v[2]));
-        v[10] = vaddq_u32(v[10], v[15]);
-        v[8] = vaddq_u32(v[8], v[13]);
-        v[5] = rotate12(veorq_u32(v[5], v[10]));
-        v[7] = rotate12(veorq_u32(v[7], v[8]));
-        v[0] = vaddq_u32(v[0], v[5]);
-        v[2] = vaddq_u32(vaddq_u32(v[2], v[7]), load_v4_opaque::<4>(dv));
-        v[13] = rotate8_tbl(veorq_u32(v[13], v[2]), tbl);
-        v[8] = vaddq_u32(v[8], v[13]);
-    }
-}
-
-#[inline(always)]
-fn shalf_pow<
-    const A0: usize, const B0: usize, const C0: usize, const D0: usize,
-    const A1: usize, const B1: usize, const C1: usize, const D1: usize,
-    const A2: usize, const B2: usize, const C2: usize, const D2: usize,
-    const A3: usize, const B3: usize, const C3: usize, const D3: usize,
-    const X0: usize, const Y0: usize, const X1: usize, const Y1: usize,
-    const X2: usize, const Y2: usize, const X3: usize, const Y3: usize,
->(
-    s: &mut [u32; 16],
-    d64: &[u64; 4],
-    n: u32,
-) {
-    s[A0] = add_pow_scalar::<X0>(s[A0], s[B0], d64, n);
-    s[A1] = add_pow_scalar::<X1>(s[A1], s[B1], d64, n);
-    s[A2] = add_pow_scalar::<X2>(s[A2], s[B2], d64, n);
-    s[A3] = add_pow_scalar::<X3>(s[A3], s[B3], d64, n);
-    s[D0] = (s[D0] ^ s[A0]).rotate_right(16);
-    s[D1] = (s[D1] ^ s[A1]).rotate_right(16);
-    s[D2] = (s[D2] ^ s[A2]).rotate_right(16);
-    s[D3] = (s[D3] ^ s[A3]).rotate_right(16);
-    s[C0] = s[C0].wrapping_add(s[D0]);
-    s[C1] = s[C1].wrapping_add(s[D1]);
-    s[C2] = s[C2].wrapping_add(s[D2]);
-    s[C3] = s[C3].wrapping_add(s[D3]);
-    s[B0] = (s[B0] ^ s[C0]).rotate_right(12);
-    s[B1] = (s[B1] ^ s[C1]).rotate_right(12);
-    s[B2] = (s[B2] ^ s[C2]).rotate_right(12);
-    s[B3] = (s[B3] ^ s[C3]).rotate_right(12);
-    s[A0] = add_pow_scalar::<Y0>(s[A0], s[B0], d64, n);
-    s[A1] = add_pow_scalar::<Y1>(s[A1], s[B1], d64, n);
-    s[A2] = add_pow_scalar::<Y2>(s[A2], s[B2], d64, n);
-    s[A3] = add_pow_scalar::<Y3>(s[A3], s[B3], d64, n);
-    s[D0] = (s[D0] ^ s[A0]).rotate_right(8);
-    s[D1] = (s[D1] ^ s[A1]).rotate_right(8);
-    s[D2] = (s[D2] ^ s[A2]).rotate_right(8);
-    s[D3] = (s[D3] ^ s[A3]).rotate_right(8);
-    s[C0] = s[C0].wrapping_add(s[D0]);
-    s[C1] = s[C1].wrapping_add(s[D1]);
-    s[C2] = s[C2].wrapping_add(s[D2]);
-    s[C3] = s[C3].wrapping_add(s[D3]);
-    s[B0] = (s[B0] ^ s[C0]).rotate_right(7);
-    s[B1] = (s[B1] ^ s[C1]).rotate_right(7);
-    s[B2] = (s[B2] ^ s[C2]).rotate_right(7);
-    s[B3] = (s[B3] ^ s[C3]).rotate_right(7);
-}
-
-#[inline(always)]
-fn shalf_pow_r7_trunc(s: &mut [u32; 16], d64: &[u64; 4], n: u32) -> u32 {
-    s[0] = s[0].wrapping_add(s[5]);
-    s[2] = add_pow_scalar::<3>(s[2], s[7], d64, n);
-    s[15] = (s[15] ^ s[0]).rotate_right(16);
-    s[13] = (s[13] ^ s[2]).rotate_right(16);
-    s[10] = s[10].wrapping_add(s[15]);
-    s[8] = s[8].wrapping_add(s[13]);
-    s[5] = (s[5] ^ s[10]).rotate_right(12);
-    s[7] = (s[7] ^ s[8]).rotate_right(12);
-    s[0] = s[0].wrapping_add(s[5]);
-    s[2] = add_pow_scalar::<4>(s[2], s[7], d64, n);
-    s[13] = (s[13] ^ s[2]).rotate_right(8);
-    s[8] = s[8].wrapping_add(s[13]);
-    s[0] ^ s[8]
-}
-
 #[inline(always)]
 fn s_init_pow_r1(fx: &PowFixed, n: u32) -> [u32; 16] {
     let mut s = fx.c;
@@ -752,226 +485,6 @@ fn s_init_pow_r1(fx: &PowFixed, n: u32) -> [u32; 16] {
     s
 }
 
-/// Hybrid 8-NEON + 2-Scalar (10-way) PoW scanner for `start + len <= u32::MAX`:
-/// - Eliminates `12N`'s 735 Q-reg stack spills via 2 NEON states + `load_v4_opaque`
-///   constants + pinned `ROT8_TBL_BYTES` + zero `nonce_hi` (`n9 == 0`) elision.
-/// - Fills the idle 6 integer ALU pipes (4 on E-cores) with 2 interleaved scalar
-///   lanes whose 8 digest words pack into 4 `u64` GPRs (`add x, x, x, lsr #32`,
-///   zero GPR spills).
-#[inline(never)]
-unsafe fn pow_scan_reg_8n2s_u32(
-    fx: &PowFixed,
-    start: u64,
-    len: u64,
-    mask: u32,
-) -> Option<u64> {
-    unsafe {
-        let tbl = vld1q_u8(ROT8_TBL_BYTES.as_ptr());
-        let dv: [uint32x4_t; 8] = core::array::from_fn(|j| vdupq_n_u32(fx.dw[j]));
-        let cb: [uint32x4_t; 16] = core::array::from_fn(|i| vdupq_n_u32(fx.c[i]));
-        let dv_ptr = dv.as_ptr();
-        let cb_ptr = cb.as_ptr();
-        let p05 = vdupq_n_u32(fx.p05);
-        let maskv = vdupq_n_u32(mask);
-        let step10 = vdupq_n_u32(10);
-        let d64: [u64; 4] = [
-            (fx.dw[0] as u64) | ((fx.dw[1] as u64) << 32),
-            (fx.dw[2] as u64) | ((fx.dw[3] as u64) << 32),
-            (fx.dw[4] as u64) | ((fx.dw[5] as u64) << 32),
-            (fx.dw[6] as u64) | ((fx.dw[7] as u64) << 32),
-        ];
-
-        let end = start + len;
-        let mut base = start;
-        let b0 = base as u32;
-        let init_n0: [u32; 4] = [b0, b0.wrapping_add(1), b0.wrapping_add(2), b0.wrapping_add(3)];
-        let init_n1: [u32; 4] = [b0.wrapping_add(4), b0.wrapping_add(5), b0.wrapping_add(6), b0.wrapping_add(7)];
-        let mut n8_0 = vld1q_u32(init_n0.as_ptr());
-        let mut n8_1 = vld1q_u32(init_n1.as_ptr());
-
-        const Z: usize = 9;
-        const N: usize = 8;
-
-        while base + 10 <= end {
-            #[cfg(feature = "hash-count")]
-            crate::challenger::fs_count::POW_SHA256
-                .fetch_add(10, std::sync::atomic::Ordering::Relaxed);
-
-            // Init v0, v1 from stack-resident cb via opaque loads + Round 1 nonce G(0,5,10,15).
-            let c1 = load_v4_opaque::<1>(cb_ptr);
-            let c2 = load_v4_opaque::<2>(cb_ptr);
-            let c3 = load_v4_opaque::<3>(cb_ptr);
-            let c4 = load_v4_opaque::<4>(cb_ptr);
-            let c5 = load_v4_opaque::<5>(cb_ptr);
-            let c6 = load_v4_opaque::<6>(cb_ptr);
-            let c7 = load_v4_opaque::<7>(cb_ptr);
-            let c8 = load_v4_opaque::<8>(cb_ptr);
-            let c9 = load_v4_opaque::<9>(cb_ptr);
-            let c10 = load_v4_opaque::<10>(cb_ptr);
-            let c11 = load_v4_opaque::<11>(cb_ptr);
-            let c12 = load_v4_opaque::<12>(cb_ptr);
-            let c13 = load_v4_opaque::<13>(cb_ptr);
-            let c14 = load_v4_opaque::<14>(cb_ptr);
-            let c15 = load_v4_opaque::<15>(cb_ptr);
-
-            let mut a0 = vaddq_u32(p05, n8_0);
-            let mut a1 = vaddq_u32(p05, n8_1);
-            let mut d0 = rotate16(veorq_u32(c15, a0));
-            let mut d1 = rotate16(veorq_u32(c15, a1));
-            let mut cc0 = vaddq_u32(c10, d0);
-            let mut cc1 = vaddq_u32(c10, d1);
-            let mut bb0 = rotate12(veorq_u32(c5, cc0));
-            let mut bb1 = rotate12(veorq_u32(c5, cc1));
-            a0 = vaddq_u32(a0, bb0);
-            a1 = vaddq_u32(a1, bb1);
-            d0 = rotate8_tbl(veorq_u32(d0, a0), tbl);
-            d1 = rotate8_tbl(veorq_u32(d1, a1), tbl);
-            cc0 = vaddq_u32(cc0, d0);
-            cc1 = vaddq_u32(cc1, d1);
-            bb0 = rotate7(veorq_u32(bb0, cc0));
-            bb1 = rotate7(veorq_u32(bb1, cc1));
-
-            let mut v0 = [a0, c1, c2, c3, c4, bb0, c6, c7, c8, c9, cc0, c11, c12, c13, c14, d0];
-            let mut v1 = [a1, c1, c2, c3, c4, bb1, c6, c7, c8, c9, cc1, c11, c12, c13, c14, d1];
-
-            // Scalar A (nonce = base + 8) interleaved across v0/v1 Rounds 2..4.
-            let na = (base as u32).wrapping_add(8);
-            let mut s = s_init_pow_r1(fx, na);
-            // Step 1..2: NEON R2_col (v0, v1) + SA R2_col, R2_diag
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 2,6, 3,Z, 7,0, 4,Z>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 2,6, 3,Z, 7,0, 4,Z>(&mut s, &d64, na);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 2,6, 3,Z, 7,0, 4,Z>(&mut v1, dv_ptr, n8_1, tbl);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 1,Z, Z,5, Z,Z, Z,N>(&mut s, &d64, na);
-            hybrid_fence(&mut v1[0], &mut s[0]);
-            // Step 3..4: NEON R2_diag (v0, v1) + SA R3_col, R3_diag
-            nhalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 1,Z, Z,5, Z,Z, Z,N>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 3,4, Z,Z, Z,2, 7,Z>(&mut s, &d64, na);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 1,Z, Z,5, Z,Z, Z,N>(&mut v1, dv_ptr, n8_1, tbl);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 6,5, Z,0, Z,Z, N,1>(&mut s, &d64, na);
-            hybrid_fence(&mut v1[0], &mut s[0]);
-            // Step 5..6: NEON R3_col (v0, v1) + SA R4_col, R4_diag
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 3,4, Z,Z, Z,2, 7,Z>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,7, Z,Z, Z,3, Z,Z>(&mut s, &d64, na);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 3,4, Z,Z, Z,2, 7,Z>(&mut v1, dv_ptr, n8_1, tbl);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 4,0, Z,2, 5,N, 1,6>(&mut s, &d64, na);
-            hybrid_fence(&mut v1[0], &mut s[0]);
-            // Step 7..8: NEON R3_diag (v0, v1) + SA R5_col, R5_diag
-            nhalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 6,5, Z,0, Z,Z, N,1>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, Z,Z, Z,Z, Z,N>(&mut s, &d64, na);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 6,5, Z,0, Z,Z, N,1>(&mut v1, dv_ptr, n8_1, tbl);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 7,2, 5,3, 0,1, 6,4>(&mut s, &d64, na);
-            hybrid_fence(&mut v1[0], &mut s[0]);
-            // Step 9..10: NEON R4_col (v0, v1) + SA R6_col, R6_diag
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,7, Z,Z, Z,3, Z,Z>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, Z,5, N,Z, Z,1>(&mut s, &d64, na);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,7, Z,Z, Z,3, Z,Z>(&mut v1, dv_ptr, n8_1, tbl);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, Z,3, 0,Z, 2,6, 4,7>(&mut s, &d64, na);
-            hybrid_fence(&mut v1[0], &mut s[0]);
-            // Step 11..12: NEON R4_diag (v0, v1) + SA R7_col, R7_trunc
-            nhalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 4,0, Z,2, 5,N, 1,6>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, 5,0, 1,Z, N,6>(&mut s, &d64, na);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 4,0, Z,2, 5,N, 1,6>(&mut v1, dv_ptr, n8_1, tbl);
-            let mut ta = shalf_pow_r7_trunc(&mut s, &d64, na) & mask;
-            hybrid_fence(&mut v1[0], &mut ta);
-
-            // Scalar B (nonce = base + 9) interleaved across v0/v1 Rounds 5..7.
-            let nb = na.wrapping_add(1);
-            s = s_init_pow_r1(fx, nb);
-            // Step 13..14: NEON R5_col (v0, v1) + SB R2_col, R2_diag
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, Z,Z, Z,Z, Z,N>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 2,6, 3,Z, 7,0, 4,Z>(&mut s, &d64, nb);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, Z,Z, Z,Z, Z,N>(&mut v1, dv_ptr, n8_1, tbl);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 1,Z, Z,5, Z,Z, Z,N>(&mut s, &d64, nb);
-            hybrid_fence(&mut v1[0], &mut s[0]);
-            // Step 15..16: NEON R5_diag (v0, v1) + SB R3_col, R3_diag
-            nhalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 7,2, 5,3, 0,1, 6,4>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 3,4, Z,Z, Z,2, 7,Z>(&mut s, &d64, nb);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 7,2, 5,3, 0,1, 6,4>(&mut v1, dv_ptr, n8_1, tbl);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 6,5, Z,0, Z,Z, N,1>(&mut s, &d64, nb);
-            hybrid_fence(&mut v1[0], &mut s[0]);
-            // Step 17..18: NEON R6_col (v0, v1) + SB R4_col, R4_diag
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, Z,5, N,Z, Z,1>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,7, Z,Z, Z,3, Z,Z>(&mut s, &d64, nb);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, Z,5, N,Z, Z,1>(&mut v1, dv_ptr, n8_1, tbl);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 4,0, Z,2, 5,N, 1,6>(&mut s, &d64, nb);
-            hybrid_fence(&mut v1[0], &mut s[0]);
-            // Step 19..20: NEON R6_diag (v0, v1) + SB R5_col, R5_diag
-            nhalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, Z,3, 0,Z, 2,6, 4,7>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, Z,Z, Z,Z, Z,N>(&mut s, &d64, nb);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, Z,3, 0,Z, 2,6, 4,7>(&mut v1, dv_ptr, n8_1, tbl);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 7,2, 5,3, 0,1, 6,4>(&mut s, &d64, nb);
-            hybrid_fence(&mut v1[0], &mut s[0]);
-            // Step 21..22: NEON R7_col (v0, v1) + SB R6_col, R6_diag
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, 5,0, 1,Z, N,6>(&mut v0, dv_ptr, n8_0, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, Z,5, N,Z, Z,1>(&mut s, &d64, nb);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, 5,0, 1,Z, N,6>(&mut v1, dv_ptr, n8_1, tbl);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, Z,3, 0,Z, 2,6, 4,7>(&mut s, &d64, nb);
-            hybrid_fence(&mut v1[0], &mut s[0]);
-            // Step 23..24: NEON R7_trunc (v0, v1) + SB R7_col, R7_trunc
-            nhalf_pow_r7_trunc(&mut v0, dv_ptr, tbl);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, 5,0, 1,Z, N,6>(&mut s, &d64, nb);
-            hybrid_fence(&mut v0[0], &mut s[0]);
-            nhalf_pow_r7_trunc(&mut v1, dv_ptr, tbl);
-            let mut tb = shalf_pow_r7_trunc(&mut s, &d64, nb) & mask;
-            hybrid_fence(&mut v1[0], &mut tb);
-
-            let t0 = vandq_u32(veorq_u32(v0[0], v0[8]), maskv);
-            let t1 = vandq_u32(veorq_u32(v1[0], v1[8]), maskv);
-            if vminvq_u32(vminq_u32(t0, t1)) == 0 || ta == 0 || tb == 0 {
-                let mut words = [0u32; 8];
-                vst1q_u32(words[0..4].as_mut_ptr(), t0);
-                vst1q_u32(words[4..8].as_mut_ptr(), t1);
-                for (i, w) in words.iter().enumerate() {
-                    if *w == 0 {
-                        return Some(base + i as u64);
-                    }
-                }
-                if ta == 0 {
-                    return Some(base + 8);
-                }
-                return Some(base + 9);
-            }
-            n8_0 = vaddq_u32(n8_0, step10);
-            n8_1 = vaddq_u32(n8_1, step10);
-            base += 10;
-        }
-        // Tail (< 10 lanes): exact scalar check.
-        while base < end {
-            #[cfg(feature = "hash-count")]
-            crate::challenger::fs_count::POW_SHA256
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let n = base as u32;
-            let mut s = s_init_pow_r1(fx, n);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 2,6, 3,Z, 7,0, 4,Z>(&mut s, &d64, n);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 1,Z, Z,5, Z,Z, Z,N>(&mut s, &d64, n);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, 3,4, Z,Z, Z,2, 7,Z>(&mut s, &d64, n);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 6,5, Z,0, Z,Z, N,1>(&mut s, &d64, n);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,7, Z,Z, Z,3, Z,Z>(&mut s, &d64, n);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 4,0, Z,2, 5,N, 1,6>(&mut s, &d64, n);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, Z,Z, Z,Z, Z,N>(&mut s, &d64, n);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, 7,2, 5,3, 0,1, 6,4>(&mut s, &d64, n);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, Z,5, N,Z, Z,1>(&mut s, &d64, n);
-            shalf_pow::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, Z,3, 0,Z, 2,6, 4,7>(&mut s, &d64, n);
-            shalf_pow::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, Z,Z, 5,0, 1,Z, N,6>(&mut s, &d64, n);
-            if (shalf_pow_r7_trunc(&mut s, &d64, n) & mask) == 0 {
-                return Some(base);
-            }
-            base += 1;
-        }
-        None
-    }
-}
 
 /// Kill switch: `FLOCK_NO_GRIND_HYBRID=1` disables the 15-way (`12N+3S`) hybrid
 /// PoW kernel, falling back to `pow_scan_reg_8n2s_u32` / `pow_scan_reg_inner`.
@@ -1353,10 +866,97 @@ unsafe fn pow_scan_reg_12n3s_u32(
     }
 }
 
+/// Pre-broadcast PoW scan context shared with `flock_b3_pow_8n2s_u32`.
+/// Built once per thread in `pow_scan_reg_stream` so inner chunks pay zero
+/// broadcast cost.
+#[repr(C, align(16))]
+struct PowAsmPre {
+    c: [u32; 16],
+    dw: [u32; 8],
+    p05: u32,
+    mask: u32,
+    _pad: [u32; 2],
+    dv: [uint32x4_t; 8],
+    cb: [uint32x4_t; 16],
+    p05v: uint32x4_t,
+    maskv: uint32x4_t,
+    tbl: uint8x16_t,
+}
+
+impl PowAsmPre {
+    #[inline]
+    unsafe fn new(fx: &PowFixed, mask: u32) -> Self {
+        const {
+            assert!(core::mem::offset_of!(PowAsmPre, c) == 0);
+            assert!(core::mem::offset_of!(PowAsmPre, dw) == 64);
+            assert!(core::mem::offset_of!(PowAsmPre, p05) == 96);
+            assert!(core::mem::offset_of!(PowAsmPre, mask) == 100);
+            assert!(core::mem::offset_of!(PowAsmPre, dv) == 112);
+            assert!(core::mem::offset_of!(PowAsmPre, cb) == 240);
+            assert!(core::mem::offset_of!(PowAsmPre, p05v) == 496);
+            assert!(core::mem::offset_of!(PowAsmPre, maskv) == 512);
+            assert!(core::mem::offset_of!(PowAsmPre, tbl) == 528);
+            assert!(core::mem::size_of::<PowAsmPre>() == 544);
+        }
+        unsafe {
+            Self {
+                c: fx.c,
+                dw: fx.dw,
+                p05: fx.p05,
+                mask,
+                _pad: [0; 2],
+                dv: core::array::from_fn(|j| vdupq_n_u32(fx.dw[j])),
+                cb: core::array::from_fn(|i| vdupq_n_u32(fx.c[i])),
+                p05v: vdupq_n_u32(fx.p05),
+                maskv: vdupq_n_u32(mask),
+                tbl: vld1q_u8(ROT8_TBL_BYTES.as_ptr()),
+            }
+        }
+    }
+}
+
+/// Scalar tail check for `< 10` remaining nonces after `flock_b3_pow_8n2s_u32`.
+#[inline]
+fn pow_scan_scalar_tail_u32(fx: &PowFixed, mut base: u64, end: u64, mask: u32) -> Option<u64> {
+    const Z: usize = 9;
+    const N: usize = 8;
+    let dw = &fx.dw;
+    macro_rules! s_col {
+        ($s:expr, $n:expr, $x0:expr, $y0:expr, $x1:expr, $y1:expr, $x2:expr, $y2:expr, $x3:expr, $y3:expr) => {
+            shalf_pow_u32::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, $x0,$y0, $x1,$y1, $x2,$y2, $x3,$y3>($s, dw, $n)
+        };
+    }
+    macro_rules! s_diag {
+        ($s:expr, $n:expr, $x0:expr, $y0:expr, $x1:expr, $y1:expr, $x2:expr, $y2:expr, $x3:expr, $y3:expr) => {
+            shalf_pow_u32::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, $x0,$y0, $x1,$y1, $x2,$y2, $x3,$y3>($s, dw, $n)
+        };
+    }
+    while base < end {
+        let n = base as u32;
+        let mut s = s_init_pow_r1(fx, n);
+        s_col!(&mut s, n, 2, 6, 3, Z, 7, 0, 4, Z);
+        s_diag!(&mut s, n, 1, Z, Z, 5, Z, Z, Z, N);
+        s_col!(&mut s, n, 3, 4, Z, Z, Z, 2, 7, Z);
+        s_diag!(&mut s, n, 6, 5, Z, 0, Z, Z, N, 1);
+        s_col!(&mut s, n, Z, 7, Z, Z, Z, 3, Z, Z);
+        s_diag!(&mut s, n, 4, 0, Z, 2, 5, N, 1, 6);
+        s_col!(&mut s, n, Z, Z, Z, Z, Z, Z, Z, N);
+        s_diag!(&mut s, n, 7, 2, 5, 3, 0, 1, 6, 4);
+        s_col!(&mut s, n, Z, Z, Z, 5, N, Z, Z, 1);
+        s_diag!(&mut s, n, Z, 3, 0, Z, 2, 6, 4, 7);
+        s_col!(&mut s, n, Z, Z, 5, 0, 1, Z, N, 6);
+        if (pow_s_r7_trunc(&s, dw) & mask) == 0 {
+            return Some(base);
+        }
+        base += 1;
+    }
+    None
+}
+
 /// Persistent per-thread streaming PoW scan (any-valid-nonce): hoists `PowPrepared`
-/// and all 27 NEON broadcasts once per thread, claims disjoint `15 * 2^20`-nonce
+/// and all NEON broadcasts once per thread, claims disjoint `15 * 2^20`-nonce
 /// tickets (zero per-chunk atomic contention), and polls `found`/`stop`/`check_gpu`
-/// every `check_iters` 15-nonce steps.
+/// periodically.
 #[inline(never)]
 pub(crate) fn pow_scan_reg_stream(
     prep: &PowPrepared,
@@ -1384,10 +984,78 @@ pub(crate) fn pow_scan_reg_stream(
             s.store(true, Ordering::Release);
         }
     };
+    let use_asm = pow_asm_enabled();
     let hybrid12 = grind_hybrid_enabled();
     unsafe {
         let fx = &prep.fx;
         let mask = prep.mask;
+        if use_asm {
+            let pre = PowAsmPre::new(fx, mask);
+            let stop_ptr = stop.map_or(core::ptr::null(), |s| s as *const _);
+            let poll_mask = ((check_iters as usize) * 2).next_power_of_two().saturating_sub(1);
+            let gpu_chunk_steps = ((check_iters * 15) / 10).max(1) as usize;
+            loop {
+                let tid = next_tid.fetch_add(1, Ordering::Relaxed);
+                let start = base_offset.saturating_add(tid.saturating_mul(TICKET_STRIDE));
+                let u32_end = start.checked_add(TICKET_STRIDE).filter(|&e| e <= u32::MAX as u64);
+                if let Some(end) = u32_end {
+                    let total_steps = ((end - start) / 10) as usize;
+                    if check_gpu.is_none() {
+                        let hit = flock_b3_pow_8n2s_u32(
+                            (&pre as *const PowAsmPre).cast(),
+                            start as u32,
+                            total_steps,
+                            found as *const _,
+                            stop_ptr,
+                            poll_mask,
+                        );
+                        if hit != u64::MAX {
+                            publish(hit);
+                            return;
+                        }
+                        if should_stop(&mut check_gpu) {
+                            return;
+                        }
+                    } else {
+                        let mut base = start;
+                        while base + 10 <= end {
+                            let steps = (((end - base) / 10) as usize).min(gpu_chunk_steps);
+                            let hit = flock_b3_pow_8n2s_u32(
+                                (&pre as *const PowAsmPre).cast(),
+                                base as u32,
+                                steps,
+                                core::ptr::null(),
+                                core::ptr::null(),
+                                usize::MAX,
+                            );
+                            if hit != u64::MAX {
+                                publish(hit);
+                                return;
+                            }
+                            base += (steps as u64) * 10;
+                            if should_stop(&mut check_gpu) {
+                                return;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let sub = check_iters * 12;
+                let mut cur = start;
+                let end = start.saturating_add(TICKET_STRIDE);
+                while cur < end {
+                    if should_stop(&mut check_gpu) {
+                        return;
+                    }
+                    let len = sub.min(end - cur);
+                    if let Some(hit) = pow_scan_reg_inner(fx, cur, len, mask) {
+                        publish(hit);
+                        return;
+                    }
+                    cur += len;
+                }
+            }
+        }
         let dv: [uint32x4_t; 8] = core::array::from_fn(|j| vdupq_n_u32(fx.dw[j]));
         let cb: [uint32x4_t; 16] = core::array::from_fn(|i| vdupq_n_u32(fx.c[i]));
         let p05 = vdupq_n_u32(fx.p05);
@@ -1429,13 +1097,7 @@ pub(crate) fn pow_scan_reg_stream(
                         return;
                     }
                     let len = sub.min(end - cur);
-                    let hit = if pow_hybrid_enabled()
-                        && cur.checked_add(len).is_some_and(|e| e <= u32::MAX as u64)
-                    {
-                        pow_scan_reg_8n2s_u32(fx, cur, len, mask)
-                    } else {
-                        pow_scan_reg_inner(fx, cur, len, mask)
-                    };
+                    let hit = pow_scan_reg_inner(fx, cur, len, mask);
                     if let Some(hit) = hit {
                         publish(hit);
                         return;
@@ -1464,12 +1126,31 @@ pub(crate) fn pow_scan_reg(
     let fx = pow_fixed(state_digest);
     let mask = word0_mask(bits);
     if start.checked_add(len).is_some_and(|e| e <= u32::MAX as u64) {
+        if pow_asm_enabled() {
+            let steps = (len / 10) as usize;
+            if steps > 0 {
+                let hit = unsafe {
+                    let pre = PowAsmPre::new(&fx, mask);
+                    flock_b3_pow_8n2s_u32(
+                        (&pre as *const PowAsmPre).cast(),
+                        start as u32,
+                        steps,
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        usize::MAX,
+                    )
+                };
+                if hit != u64::MAX {
+                    return Some(hit);
+                }
+            }
+            let tail_start = start + (steps as u64) * 10;
+            return pow_scan_scalar_tail_u32(&fx, tail_start, start + len, mask);
+        }
         if grind_hybrid_enabled() {
             return unsafe { pow_scan_reg_12n3s_u32(&fx, start, len, mask) };
         }
-        if pow_hybrid_enabled() {
-            return unsafe { pow_scan_reg_8n2s_u32(&fx, start, len, mask) };
-        }
+
     }
     unsafe { pow_scan_reg_inner(&fx, start, len, mask) }
 }
@@ -1652,198 +1333,24 @@ unsafe fn transpose_block4_strided(base: *const u8, stride: usize, out: &mut [ui
     }
 }
 
-/// Hash complete groups of sixteen contiguous 128-byte Merkle leaves: each
-/// leaf is one two-block BLAKE3 chunk (counter zero, `CHUNK_START` on block
-/// zero, `CHUNK_END` on block one, no `ROOT`), i.e. the same chaining value
-/// upstream `hash_many::<128>` returns for the recursive-commit leaf shape.
-/// Four independent four-lane states per round overlap arithmetic chains.
-/// Returns the number of outputs written; the caller hashes the tail.
+/// Hash contiguous 128-byte Merkle leaves: each leaf is one two-block BLAKE3
+/// chunk (`CHUNK_START` on block 0, `CHUNK_END` on block 1, no `ROOT`).
+/// Returns the number of outputs written (`out.len()`).
 pub(super) fn hash_complete_leaf128_groups(data: &[u8], out: &mut [[u8; 32]]) -> usize {
     debug_assert_eq!(data.len(), out.len() * 128);
     if out.is_empty() {
         return 0;
     }
-    if blake3_hybrid_enabled() {
-        if blake3_hybrid_opt_enabled() {
-            return hash_leaf128_hybrid::<true>(data, out);
-        }
-        return hash_leaf128_hybrid::<false>(data, out);
-    }
-    let groups = out.len() / 16;
-    if groups == 0 {
-        return 0;
-    }
-
-    unsafe {
-        let zero = vdupq_n_u32(0);
-        let iv = [
-            vdupq_n_u32(IV[0]),
-            vdupq_n_u32(IV[1]),
-            vdupq_n_u32(IV[2]),
-            vdupq_n_u32(IV[3]),
-            vdupq_n_u32(IV[4]),
-            vdupq_n_u32(IV[5]),
-            vdupq_n_u32(IV[6]),
-            vdupq_n_u32(IV[7]),
-        ];
-        let block_len = vdupq_n_u32(64);
-        let start_flags = vdupq_n_u32(1);
-        let end_flags = vdupq_n_u32(2);
-        let init0 = [
-            iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7], iv[0], iv[1], iv[2], iv[3],
-            zero, zero, block_len, start_flags,
-        ];
-        for group in 0..groups {
-            let input = data.as_ptr().add(group * 16 * 128);
-            let mut m0 = [zero; 16];
-            let mut m1 = [zero; 16];
-            let mut m2 = [zero; 16];
-            let mut m3 = [zero; 16];
-
-            // Block zero of each leaf (bytes 0..64), CHUNK_START.
-            transpose_block4_strided(input, 128, &mut m0);
-            transpose_block4_strided(input.add(4 * 128), 128, &mut m1);
-            transpose_block4_strided(input.add(8 * 128), 128, &mut m2);
-            transpose_block4_strided(input.add(12 * 128), 128, &mut m3);
-            let mut v0 = init0;
-            let mut v1 = init0;
-            let mut v2 = init0;
-            let mut v3 = init0;
-            round4::<true>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &LEAF_MSG_SCHEDULE[0]);
-            round4::<true>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &LEAF_MSG_SCHEDULE[1]);
-            round4::<true>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &LEAF_MSG_SCHEDULE[2]);
-            round4::<true>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &LEAF_MSG_SCHEDULE[3]);
-            round4::<true>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &LEAF_MSG_SCHEDULE[4]);
-            round4::<true>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &LEAF_MSG_SCHEDULE[5]);
-            round4::<true>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &LEAF_MSG_SCHEDULE[6]);
-            // Chaining value h' = v[0..8] ^ v[8..16], then block one with
-            // CHUNK_END under that chaining value.
-            let next = |v: &[uint32x4_t; 16]| -> [uint32x4_t; 16] {
-                [
-                    veorq_u32(v[0], v[8]),
-                    veorq_u32(v[1], v[9]),
-                    veorq_u32(v[2], v[10]),
-                    veorq_u32(v[3], v[11]),
-                    veorq_u32(v[4], v[12]),
-                    veorq_u32(v[5], v[13]),
-                    veorq_u32(v[6], v[14]),
-                    veorq_u32(v[7], v[15]),
-                    iv[0],
-                    iv[1],
-                    iv[2],
-                    iv[3],
-                    zero,
-                    zero,
-                    block_len,
-                    end_flags,
-                ]
-            };
-            v0 = next(&v0);
-            v1 = next(&v1);
-            v2 = next(&v2);
-            v3 = next(&v3);
-            transpose_block4_strided(input.add(64), 128, &mut m0);
-            transpose_block4_strided(input.add(4 * 128 + 64), 128, &mut m1);
-            transpose_block4_strided(input.add(8 * 128 + 64), 128, &mut m2);
-            transpose_block4_strided(input.add(12 * 128 + 64), 128, &mut m3);
-            round4::<true>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &LEAF_MSG_SCHEDULE[0]);
-            round4::<true>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &LEAF_MSG_SCHEDULE[1]);
-            round4::<true>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &LEAF_MSG_SCHEDULE[2]);
-            round4::<true>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &LEAF_MSG_SCHEDULE[3]);
-            round4::<true>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &LEAF_MSG_SCHEDULE[4]);
-            round4::<true>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &LEAF_MSG_SCHEDULE[5]);
-            round4::<true>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &LEAF_MSG_SCHEDULE[6]);
-
-            let output = out.as_mut_ptr().cast::<u8>().add(group * 16 * 32);
-            store_cv4(&mut v0, output);
-            store_cv4(&mut v1, output.add(4 * 32));
-            store_cv4(&mut v2, output.add(8 * 32));
-            store_cv4(&mut v3, output.add(12 * 32));
-        }
-    }
-    groups * 16
+    hash_leaf128_hybrid(data, out)
 }
 
-/// Shared driver: hash complete groups of sixteen contiguous 64-byte blocks
-/// with the given BLAKE3 domain `flags`. Returns the number of outputs
-/// written; the caller handles the tail through upstream `hash_many`.
+/// Shared driver: hash contiguous 64-byte blocks with the given BLAKE3 domain `flags`.
 fn hash_complete_groups_flags(data: &[u8], out: &mut [[u8; 32]], flags: u32) -> usize {
     debug_assert_eq!(data.len(), out.len() * 64);
     if out.is_empty() {
         return 0;
     }
-    if blake3_hybrid_enabled() {
-        if blake3_hybrid_opt_enabled() {
-            return hash_block64_hybrid::<true>(data, out, flags);
-        }
-        return hash_block64_hybrid::<false>(data, out, flags);
-    }
-    let groups = out.len() / 16;
-    if groups == 0 {
-        return 0;
-    }
-
-    unsafe {
-        let zero = vdupq_n_u32(0);
-        let iv = [
-            vdupq_n_u32(IV[0]),
-            vdupq_n_u32(IV[1]),
-            vdupq_n_u32(IV[2]),
-            vdupq_n_u32(IV[3]),
-            vdupq_n_u32(IV[4]),
-            vdupq_n_u32(IV[5]),
-            vdupq_n_u32(IV[6]),
-            vdupq_n_u32(IV[7]),
-        ];
-        let init = [
-            iv[0],
-            iv[1],
-            iv[2],
-            iv[3],
-            iv[4],
-            iv[5],
-            iv[6],
-            iv[7],
-            iv[0],
-            iv[1],
-            iv[2],
-            iv[3],
-            zero,
-            zero,
-            vdupq_n_u32(64),
-            vdupq_n_u32(flags),
-        ];
-        for group in 0..groups {
-            let input = data.as_ptr().add(group * 16 * 64);
-            let mut m0 = [zero; 16];
-            let mut m1 = [zero; 16];
-            let mut m2 = [zero; 16];
-            let mut m3 = [zero; 16];
-            transpose_parent4(input, &mut m0);
-            transpose_parent4(input.add(4 * 64), &mut m1);
-            transpose_parent4(input.add(8 * 64), &mut m2);
-            transpose_parent4(input.add(12 * 64), &mut m3);
-
-            let mut v0 = init;
-            let mut v1 = init;
-            let mut v2 = init;
-            let mut v3 = init;
-            round4::<false>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &MSG_SCHEDULE[0]);
-            round4::<false>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &MSG_SCHEDULE[1]);
-            round4::<false>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &MSG_SCHEDULE[2]);
-            round4::<false>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &MSG_SCHEDULE[3]);
-            round4::<false>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &MSG_SCHEDULE[4]);
-            round4::<false>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &MSG_SCHEDULE[5]);
-            round4::<false>(&mut v0, &mut v1, &mut v2, &mut v3, &m0, &m1, &m2, &m3, &MSG_SCHEDULE[6]);
-
-            let output = out.as_mut_ptr().cast::<u8>().add(group * 16 * 32);
-            store_cv4(&mut v0, output);
-            store_cv4(&mut v1, output.add(4 * 32));
-            store_cv4(&mut v2, output.add(8 * 32));
-            store_cv4(&mut v3, output.add(12 * 32));
-        }
-    }
-    groups * 16
+    hash_block64_hybrid(data, out, flags)
 }
 
 // ---------------------------------------------------------------------------
@@ -2008,106 +1515,7 @@ unsafe fn nhalf<
     }
 }
 
-#[inline(always)]
-unsafe fn step_col_1sr<
-    const N0: usize, const N1: usize, const N2: usize, const N3: usize,
-    const N4: usize, const N5: usize, const N6: usize, const N7: usize,
-    const C0: usize, const C1: usize, const C2: usize, const C3: usize,
-    const C4: usize, const C5: usize, const C6: usize, const C7: usize,
-    const C8: usize, const C9: usize, const C10: usize, const C11: usize,
-    const C12: usize, const C13: usize, const C14: usize, const C15: usize,
->(
-    v0: &mut [uint32x4_t; 16],
-    v1: &mut [uint32x4_t; 16],
-    m0: &[uint32x4_t; 16],
-    m1: &[uint32x4_t; 16],
-    s: &mut [u32; 16],
-    sm: *const u8,
-    tbl: uint8x16_t,
-) {
-    unsafe {
-        nhalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, N0,N1,N2,N3,N4,N5,N6,N7>(v0, m0, tbl);
-        shalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, C0,C1,C2,C3,C4,C5,C6,C7>(s, sm);
-        hybrid_fence(&mut v0[0], &mut s[0]);
-        nhalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, N0,N1,N2,N3,N4,N5,N6,N7>(v1, m1, tbl);
-        shalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, C8,C9,C10,C11,C12,C13,C14,C15>(s, sm);
-        hybrid_fence(&mut v1[0], &mut s[0]);
-    }
-}
 
-#[inline(always)]
-unsafe fn step_diag_1sr<
-    const N8: usize, const N9: usize, const N10: usize, const N11: usize,
-    const N12: usize, const N13: usize, const N14: usize, const N15: usize,
-    const C0: usize, const C1: usize, const C2: usize, const C3: usize,
-    const C4: usize, const C5: usize, const C6: usize, const C7: usize,
-    const C8: usize, const C9: usize, const C10: usize, const C11: usize,
-    const C12: usize, const C13: usize, const C14: usize, const C15: usize,
->(
-    v0: &mut [uint32x4_t; 16],
-    v1: &mut [uint32x4_t; 16],
-    m0: &[uint32x4_t; 16],
-    m1: &[uint32x4_t; 16],
-    s: &mut [u32; 16],
-    sm: *const u8,
-    tbl: uint8x16_t,
-) {
-    unsafe {
-        nhalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, N8,N9,N10,N11,N12,N13,N14,N15>(v0, m0, tbl);
-        shalf::<0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15, C0,C1,C2,C3,C4,C5,C6,C7>(s, sm);
-        hybrid_fence(&mut v0[0], &mut s[0]);
-        nhalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, N8,N9,N10,N11,N12,N13,N14,N15>(v1, m1, tbl);
-        shalf::<0,5,10,15, 1,6,11,12, 2,7,8,13, 3,4,9,14, C8,C9,C10,C11,C12,C13,C14,C15>(s, sm);
-        hybrid_fence(&mut v1[0], &mut s[0]);
-    }
-}
-
-#[inline(always)]
-unsafe fn compress_8n_2s_blocks(
-    v0: &mut [uint32x4_t; 16],
-    v1: &mut [uint32x4_t; 16],
-    m0: &[uint32x4_t; 16],
-    m1: &[uint32x4_t; 16],
-    cva: &mut [u32; 8],
-    pa: *const u8,
-    fla: u32,
-    cvb: &mut [u32; 8],
-    pb: *const u8,
-    flb: u32,
-    tbl: uint8x16_t,
-) {
-    unsafe {
-        let mut s = [
-            cva[0], cva[1], cva[2], cva[3], cva[4], cva[5], cva[6], cva[7],
-            IV[0], IV[1], IV[2], IV[3], 0, 0, 64, fla,
-        ];
-        step_col_1sr::<0,1,2,3,4,5,6,7, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15>(v0, v1, m0, m1, &mut s, pa, tbl);
-        step_diag_1sr::<8,9,10,11,12,13,14,15, 2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8>(v0, v1, m0, m1, &mut s, pa, tbl);
-        step_col_1sr::<2,6,3,10,7,0,4,13, 3,4,10,12,13,2,7,14,6,5,9,0,11,15,8,1>(v0, v1, m0, m1, &mut s, pa, tbl);
-        step_diag_1sr::<1,11,12,5,9,14,15,8, 10,7,12,9,14,3,13,15,4,0,11,2,5,8,1,6>(v0, v1, m0, m1, &mut s, pa, tbl);
-        step_col_1sr::<3,4,10,12,13,2,7,14, 12,13,9,11,15,10,14,8,7,2,5,3,0,1,6,4>(v0, v1, m0, m1, &mut s, pa, tbl);
-        step_diag_1sr::<6,5,9,0,11,15,8,1, 9,14,11,5,8,12,15,1,13,3,0,10,2,6,4,7>(v0, v1, m0, m1, &mut s, pa, tbl);
-        step_col_1sr::<10,7,12,9,14,3,13,15, 11,15,5,0,1,9,8,6,14,10,2,12,3,4,7,13>(v0, v1, m0, m1, &mut s, pa, tbl);
-        for i in 0..8 {
-            cva[i] = s[i] ^ s[i + 8];
-        }
-
-        s = [
-            cvb[0], cvb[1], cvb[2], cvb[3], cvb[4], cvb[5], cvb[6], cvb[7],
-            IV[0], IV[1], IV[2], IV[3], 0, 0, 64, flb,
-        ];
-        step_diag_1sr::<4,0,11,2,5,8,1,6, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15>(v0, v1, m0, m1, &mut s, pb, tbl);
-        step_col_1sr::<12,13,9,11,15,10,14,8, 2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8>(v0, v1, m0, m1, &mut s, pb, tbl);
-        step_diag_1sr::<7,2,5,3,0,1,6,4, 3,4,10,12,13,2,7,14,6,5,9,0,11,15,8,1>(v0, v1, m0, m1, &mut s, pb, tbl);
-        step_col_1sr::<9,14,11,5,8,12,15,1, 10,7,12,9,14,3,13,15,4,0,11,2,5,8,1,6>(v0, v1, m0, m1, &mut s, pb, tbl);
-        step_diag_1sr::<13,3,0,10,2,6,4,7, 12,13,9,11,15,10,14,8,7,2,5,3,0,1,6,4>(v0, v1, m0, m1, &mut s, pb, tbl);
-        step_col_1sr::<11,15,5,0,1,9,8,6, 9,14,11,5,8,12,15,1,13,3,0,10,2,6,4,7>(v0, v1, m0, m1, &mut s, pb, tbl);
-        step_diag_1sr::<14,10,2,12,3,4,7,13, 11,15,5,0,1,9,8,6,14,10,2,12,3,4,7,13>(v0, v1, m0, m1, &mut s, pb, tbl);
-        for i in 0..8 {
-            cvb[i] = s[i] ^ s[i + 8];
-        }
-    }
-}
 
 #[inline(always)]
 unsafe fn load_v4_opaque<const IDX: usize>(base: *const uint32x4_t) -> uint32x4_t {
@@ -2494,10 +1902,23 @@ unsafe fn compress_scalar_block(cv: &mut [u32; 8], ptr: *const u8, flags: u32) {
 }
 
 #[inline(never)]
-fn hash_leaf1024_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]]) -> usize {
+fn hash_leaf1024_hybrid(data: &[u8], out: &mut [[u8; 32]]) -> usize {
     let n = out.len();
     let mut done = 0usize;
     unsafe {
+        if blake3_asm_enabled() {
+            let groups = n / 10;
+            if groups > 0 {
+                flock_b3_leaf1024_8n2s(
+                    data.as_ptr(),
+                    out.as_mut_ptr().cast(),
+                    groups,
+                    ROT8_TBL_BYTES.as_ptr(),
+                    0,
+                );
+                done = groups * 10;
+            }
+        }
         let tbl = vld1q_u8(ROT8_TBL_BYTES.as_ptr());
         let zero = vdupq_n_u32(0);
         let blen = vdupq_n_u32(64);
@@ -2520,34 +1941,12 @@ fn hash_leaf1024_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]]) -> u
                 transpose_block4_strided(in0.add(b * 64), 1024, &mut m0);
                 transpose_block4_strided(in1.add(b * 64), 1024, &mut m1);
                 let fls = if b == 0 { 1u32 } else if b == 15 { 2u32 } else { 0u32 };
-                if OPT {
-                    compress_8n_2s_block_opt(
-                        &mut cv0, &mut cv1, m0.as_ptr(), m1.as_ptr(),
-                        &mut cva, pa.add(b * 64),
-                        &mut cvb, pb.add(b * 64),
-                        fls,
-                    );
-                } else {
-                    let fl = vdupq_n_u32(fls);
-                    let mut v0 = [
-                        cv0[0], cv0[1], cv0[2], cv0[3], cv0[4], cv0[5], cv0[6], cv0[7],
-                        iv[0], iv[1], iv[2], iv[3], zero, zero, blen, fl,
-                    ];
-                    let mut v1 = [
-                        cv1[0], cv1[1], cv1[2], cv1[3], cv1[4], cv1[5], cv1[6], cv1[7],
-                        iv[0], iv[1], iv[2], iv[3], zero, zero, blen, fl,
-                    ];
-                    compress_8n_2s_blocks(
-                        &mut v0, &mut v1, &m0, &m1,
-                        &mut cva, pa.add(b * 64), fls,
-                        &mut cvb, pb.add(b * 64), fls,
-                        tbl,
-                    );
-                    for i in 0..8 {
-                        cv0[i] = veorq_u32(v0[i], v0[i + 8]);
-                        cv1[i] = veorq_u32(v1[i], v1[i + 8]);
-                    }
-                }
+                compress_8n_2s_block_opt(
+                    &mut cv0, &mut cv1, m0.as_ptr(), m1.as_ptr(),
+                    &mut cva, pa.add(b * 64),
+                    &mut cvb, pb.add(b * 64),
+                    fls,
+                );
             }
             let out_ptr = out.as_mut_ptr().cast::<u8>().add(done * 32);
             store_cv4_arr(&cv0, out_ptr);
@@ -2598,10 +1997,23 @@ fn hash_leaf1024_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]]) -> u
 }
 
 #[inline(never)]
-fn hash_leaf128_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]]) -> usize {
+fn hash_leaf128_hybrid(data: &[u8], out: &mut [[u8; 32]]) -> usize {
     let n = out.len();
     let mut done = 0usize;
     unsafe {
+        if blake3_asm_enabled() {
+            let groups = n / 10;
+            if groups > 0 {
+                flock_b3_leaf128_8n2s(
+                    data.as_ptr(),
+                    out.as_mut_ptr().cast(),
+                    groups,
+                    ROT8_TBL_BYTES.as_ptr(),
+                    1,
+                );
+                done = groups * 10;
+            }
+        }
         let tbl = vld1q_u8(ROT8_TBL_BYTES.as_ptr());
         let zero = vdupq_n_u32(0);
         let blen = vdupq_n_u32(64);
@@ -2625,21 +2037,12 @@ fn hash_leaf128_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]]) -> us
             let mut v1 = init0;
             let mut cva = IV;
             let mut cvb = IV;
-            if OPT {
-                compress_8n_2s_blocks_opt(
-                    &mut v0, &mut v1, m0.as_ptr(), m1.as_ptr(),
-                    &mut cva, inp.add(8 * 128), 1,
-                    &mut cvb, inp.add(9 * 128), 1,
-                    tbl,
-                );
-            } else {
-                compress_8n_2s_blocks(
-                    &mut v0, &mut v1, &m0, &m1,
-                    &mut cva, inp.add(8 * 128), 1,
-                    &mut cvb, inp.add(9 * 128), 1,
-                    tbl,
-                );
-            }
+            compress_8n_2s_blocks_opt(
+                &mut v0, &mut v1, m0.as_ptr(), m1.as_ptr(),
+                &mut cva, inp.add(8 * 128), 1,
+                &mut cvb, inp.add(9 * 128), 1,
+                tbl,
+            );
             for i in 0..8 {
                 v0[i] = veorq_u32(v0[i], v0[i + 8]);
                 v1[i] = veorq_u32(v1[i], v1[i + 8]);
@@ -2650,21 +2053,12 @@ fn hash_leaf128_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]]) -> us
             v1[12] = zero; v1[13] = zero; v1[14] = blen; v1[15] = f2;
             transpose_block4_strided(inp.add(64), 128, &mut m0);
             transpose_block4_strided(inp.add(4 * 128 + 64), 128, &mut m1);
-            if OPT {
-                compress_8n_2s_blocks_opt(
-                    &mut v0, &mut v1, m0.as_ptr(), m1.as_ptr(),
-                    &mut cva, inp.add(8 * 128 + 64), 2,
-                    &mut cvb, inp.add(9 * 128 + 64), 2,
-                    tbl,
-                );
-            } else {
-                compress_8n_2s_blocks(
-                    &mut v0, &mut v1, &m0, &m1,
-                    &mut cva, inp.add(8 * 128 + 64), 2,
-                    &mut cvb, inp.add(9 * 128 + 64), 2,
-                    tbl,
-                );
-            }
+            compress_8n_2s_blocks_opt(
+                &mut v0, &mut v1, m0.as_ptr(), m1.as_ptr(),
+                &mut cva, inp.add(8 * 128 + 64), 2,
+                &mut cvb, inp.add(9 * 128 + 64), 2,
+                tbl,
+            );
             let out_ptr = out.as_mut_ptr().cast::<u8>().add(done * 32);
             store_cv4(&mut v0, out_ptr);
             store_cv4(&mut v1, out_ptr.add(4 * 32));
@@ -2726,10 +2120,23 @@ fn hash_leaf128_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]]) -> us
 }
 
 #[inline(never)]
-fn hash_block64_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]], flags: u32) -> usize {
+fn hash_block64_hybrid(data: &[u8], out: &mut [[u8; 32]], flags: u32) -> usize {
     let n = out.len();
     let mut done = 0usize;
     unsafe {
+        if blake3_asm_enabled() {
+            let groups = n / 10;
+            if groups > 0 {
+                flock_b3_block64_8n2s(
+                    data.as_ptr(),
+                    out.as_mut_ptr().cast(),
+                    groups,
+                    ROT8_TBL_BYTES.as_ptr(),
+                    flags,
+                );
+                done = groups * 10;
+            }
+        }
         let tbl = vld1q_u8(ROT8_TBL_BYTES.as_ptr());
         let zero = vdupq_n_u32(0);
         let blen = vdupq_n_u32(64);
@@ -2752,21 +2159,12 @@ fn hash_block64_hybrid<const OPT: bool>(data: &[u8], out: &mut [[u8; 32]], flags
             let mut v1 = init;
             let mut cva = IV;
             let mut cvb = IV;
-            if OPT {
-                compress_8n_2s_blocks_opt(
-                    &mut v0, &mut v1, m0.as_ptr(), m1.as_ptr(),
-                    &mut cva, inp.add(8 * 64), flags,
-                    &mut cvb, inp.add(9 * 64), flags,
-                    tbl,
-                );
-            } else {
-                compress_8n_2s_blocks(
-                    &mut v0, &mut v1, &m0, &m1,
-                    &mut cva, inp.add(8 * 64), flags,
-                    &mut cvb, inp.add(9 * 64), flags,
-                    tbl,
-                );
-            }
+            compress_8n_2s_blocks_opt(
+                &mut v0, &mut v1, m0.as_ptr(), m1.as_ptr(),
+                &mut cva, inp.add(8 * 64), flags,
+                &mut cvb, inp.add(9 * 64), flags,
+                tbl,
+            );
             let out_ptr = out.as_mut_ptr().cast::<u8>().add(done * 32);
             store_cv4(&mut v0, out_ptr);
             store_cv4(&mut v1, out_ptr.add(4 * 32));
