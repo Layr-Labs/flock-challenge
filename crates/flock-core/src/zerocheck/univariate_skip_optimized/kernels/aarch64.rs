@@ -30,9 +30,6 @@ pub(crate) unsafe fn accumulate_convert(
     unsafe {
         let convert_ptr = convert.as_ptr() as *const u8;
         for lane in (0..64).step_by(4) {
-            // 8 live accumulator q-registers (4 lanes × 2 banks) leave ample
-            // headroom in the 32-register file for the gathers in flight and
-            // their address temporaries, so nothing spills.
             let mut ab0 = vdupq_n_u8(0);
             let mut ab1 = vdupq_n_u8(0);
             let mut ab2 = vdupq_n_u8(0);
@@ -160,15 +157,10 @@ pub(crate) unsafe fn accumulate_convert_ab(
     debug_assert_eq!(convert.len(), 16 * 256);
 
     // SAFETY: caller guarantees fixed input sizes and aarch64 provides NEON.
-    // Every table offset below is a `u8` index scaled by the 16-byte row size,
-    // bounded by the debug-asserted table length: `b_med < 16` selects one of
-    // 16 convert blocks.
     unsafe {
         let convert_ptr = convert.as_ptr() as *const u8;
         let n_pairs = (n_b_med - first_b_med) / 2;
         for lane in (0..64).step_by(8) {
-            // 8 live accumulator q-registers (8 lanes × 1 bank); the removed
-            // C side leaves room for the gather temporaries.
             let mut ab0 = vdupq_n_u8(0);
             let mut ab1 = vdupq_n_u8(0);
             let mut ab2 = vdupq_n_u8(0);
@@ -183,9 +175,6 @@ pub(crate) unsafe fn accumulate_convert_ab(
                 let t_even = convert_ptr.add(b_even * 256 * 16);
                 let t_odd = convert_ptr.add(b_odd * 256 * 16);
 
-                // One u64 load per b_med covers the 8 adjacent lanes; each
-                // extracted byte addresses the same table row as the original
-                // byte-load form.
                 let we = (chunk_ab_bytes[b_even].as_ptr().add(lane) as *const u64).read_unaligned()
                     as usize;
                 let wo = (chunk_ab_bytes[b_odd].as_ptr().add(lane) as *const u64).read_unaligned()
@@ -232,7 +221,6 @@ pub(crate) unsafe fn accumulate_convert_ab(
                 );
             }
 
-            // Odd trailing b_med: unpaired fallback.
             if (n_b_med - first_b_med) & 1 == 1 {
                 let b_med = n_b_med - 1;
                 let table = convert_ptr.add(b_med * 256 * 16);
@@ -286,7 +274,6 @@ unsafe fn ab_ld<const U: bool, const SHIFT: u32>(
         }
         let out: uint8x16_t;
         // SAFETY: the offset is a byte value times 16 (at most 4080), inside
-        // the caller's 4 KiB table; the asm only reads that memory.
         if SHIFT == 0 {
             core::arch::asm!(
                 "ubfiz {idx}, {w}, #4, #8",
@@ -345,9 +332,6 @@ pub(crate) unsafe fn accumulate_convert_ab_nomul<const STORE: bool, const U: boo
     debug_assert_eq!(convert.len(), 16 * 256);
 
     // SAFETY: caller guarantees fixed input sizes and aarch64 provides NEON.
-    // Table offsets are `u8` indices scaled by the 16-byte row size within the
-    // debug-asserted table length, and every drain address is one 16-byte
-    // `F128` slot of the fixed-size bank.
     unsafe {
         let convert_ptr = convert.as_ptr() as *const u8;
         let n_pairs = (n_b_med - first_b_med) / 2;
@@ -412,7 +396,6 @@ pub(crate) unsafe fn accumulate_convert_ab_nomul<const STORE: bool, const U: boo
                 );
             }
 
-            // Odd trailing b_med: unpaired fallback.
             if (n_b_med - first_b_med) & 1 == 1 {
                 let b_med = n_b_med - 1;
                 let table = convert_ptr.add(b_med * 256 * 16);
@@ -500,7 +483,6 @@ pub(crate) unsafe fn accumulate_convert_ab_nomul_seeded<const U: bool>(
                 row = row.add(128);
             }
 
-            // Odd trailing b_med: unpaired fallback.
             if odd_tail {
                 let b_med = n_b_med - 1;
                 let table = convert_ptr.add(b_med * 256 * 16);
@@ -536,8 +518,6 @@ unsafe fn ab_row_pair<const B: usize>(mid: *const u8) -> (usize, usize) {
     const { assert!(B < 14) };
     let (lo, hi): (usize, usize);
     // SAFETY: `mid` is row 7 of fourteen in-bounds 64-byte rows plus a lane
-    // offset of at most 48, so the 16 bytes read lie inside row `B`; the asm
-    // only reads that memory.
     unsafe {
         core::arch::asm!(
             "ldp {lo}, {hi}, [{p}, #{off}]",
@@ -575,9 +555,6 @@ pub(crate) unsafe fn accumulate_convert_ab_nomul_seeded_pair16<const U: bool>(
     debug_assert_eq!(convert.len(), 16 * 256);
 
     // SAFETY: caller guarantees fixed input sizes and aarch64 provides NEON.
-    // Rows `first_b_med..first_b_med + 14` and their 4 KiB tables are in
-    // bounds; each pass reads 16 bytes per row at lane offset 0, 16, 32 or 48
-    // and writes sixteen 16-byte bank slots.
     unsafe {
         let t0 = (convert.as_ptr() as *const u8).add(first_b_med * 256 * 16);
         let t: [*const u8; 14] = core::array::from_fn(|b| t0.add(b * 256 * 16));
@@ -601,7 +578,6 @@ pub(crate) unsafe fn accumulate_convert_ab_nomul_seeded_pair16<const U: bool>(
             let mut a14 = vld1q_u8(slot.add(224));
             let mut a15 = vld1q_u8(slot.add(240));
 
-            // One word of an (even, odd) row pair into eight accumulators.
             macro_rules! fold8 {
                 ($te:expr, $to:expr, $we:expr, $wo:expr,
                  $x0:ident, $x1:ident, $x2:ident, $x3:ident,
@@ -616,8 +592,6 @@ pub(crate) unsafe fn accumulate_convert_ab_nomul_seeded_pair16<const U: bool>(
                     $x7 = xor3_u8($x7, ab_ld::<U, 56>($te, $we), ab_ld::<U, 56>($to, $wo));
                 };
             }
-            // Rows `$e` and `$o` of the span: low word to lanes 0..8 of the
-            // pass, high word to lanes 8..16.
             macro_rules! pair {
                 ($e:literal, $o:literal) => {{
                     let (e0, e1) = ab_row_pair::<$e>(mid);
@@ -785,15 +759,22 @@ unsafe fn load_bank_pair_u8<const OFF: usize>(
 }
 
 fn ab_k7_ldp_enabled() -> bool {
-    // FLOCK_NO_AB_K7_LDP unset under the ranked harness (env_clear): compile-time default
     true
 }
 
 /// Kill switch: `FLOCK_NO_AB_K7_X7_BRIDGE=1` restores the 3-PMULL `mul_xb`
 /// bridge instead of the 1-PMULL `x^7` shift+`pmull2` bridge (`D6-AB-K7-X7-BRIDGE`).
 fn ab_k7_x7_bridge_enabled() -> bool {
-    // FLOCK_NO_AB_K7_X7_BRIDGE unset under the ranked harness (env_clear): compile-time default
     true
+}
+
+/// Kill switch: `FLOCK_NO_AB_K7_W2=1` restores the single-`w` K7 sweep instead
+/// of the 2-way `w`-fused zig-zag sweep with next-bank `prfm pldl1keep`.
+fn ab_k7_w2_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_AB_K7_W2").as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
 }
 
 /// 1-PMULL `((v * x^7) mod (x^128 + x^7 + x^2 + x + 1)) ^ row6` (`STORE=true`):
@@ -1085,6 +1066,270 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
         }
     }
 
+    #[inline(always)]
+    unsafe fn load8_1_w2(t: *const u8, w: usize) -> [uint8x16_t; 8] {
+        unsafe {
+            [
+                ab_ld::<true, 0>(t, w),
+                ab_ld::<true, 8>(t, w),
+                ab_ld::<true, 16>(t, w),
+                ab_ld::<true, 24>(t, w),
+                ab_ld::<true, 32>(t, w),
+                ab_ld::<true, 40>(t, w),
+                ab_ld::<true, 48>(t, w),
+                ab_ld::<true, 56>(t, w),
+            ]
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn fold8_eor3_w2(te: *const u8, to: *const u8, we: usize, wo: usize, x: &mut [uint8x16_t; 8]) {
+        unsafe {
+            x[0] = xor3_u8(x[0], ab_ld::<true, 0>(te, we), ab_ld::<true, 0>(to, wo));
+            x[1] = xor3_u8(x[1], ab_ld::<true, 8>(te, we), ab_ld::<true, 8>(to, wo));
+            x[2] = xor3_u8(x[2], ab_ld::<true, 16>(te, we), ab_ld::<true, 16>(to, wo));
+            x[3] = xor3_u8(x[3], ab_ld::<true, 24>(te, we), ab_ld::<true, 24>(to, wo));
+            x[4] = xor3_u8(x[4], ab_ld::<true, 32>(te, we), ab_ld::<true, 32>(to, wo));
+            x[5] = xor3_u8(x[5], ab_ld::<true, 40>(te, we), ab_ld::<true, 40>(to, wo));
+            x[6] = xor3_u8(x[6], ab_ld::<true, 48>(te, we), ab_ld::<true, 48>(to, wo));
+            x[7] = xor3_u8(x[7], ab_ld::<true, 56>(te, we), ab_ld::<true, 56>(to, wo));
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn fold8_eor2_w2(t: *const u8, w: usize, x: &mut [uint8x16_t; 8]) {
+        unsafe {
+            x[0] = veorq_u8(x[0], ab_ld::<true, 0>(t, w));
+            x[1] = veorq_u8(x[1], ab_ld::<true, 8>(t, w));
+            x[2] = veorq_u8(x[2], ab_ld::<true, 16>(t, w));
+            x[3] = veorq_u8(x[3], ab_ld::<true, 24>(t, w));
+            x[4] = veorq_u8(x[4], ab_ld::<true, 32>(t, w));
+            x[5] = veorq_u8(x[5], ab_ld::<true, 40>(t, w));
+            x[6] = veorq_u8(x[6], ab_ld::<true, 48>(t, w));
+            x[7] = veorq_u8(x[7], ab_ld::<true, 56>(t, w));
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn pair16_w2<const E: usize, const O: usize>(
+        mid: *const u8,
+        te: *const u8,
+        to: *const u8,
+        lo: &mut [uint8x16_t; 8],
+        hi: &mut [uint8x16_t; 8],
+    ) {
+        unsafe {
+            let (e0, e1) = ab_row_pair::<E>(mid);
+            let (o0, o1) = ab_row_pair::<O>(mid);
+            fold8_eor3_w2(te, to, e0, o0, lo);
+            fold8_eor3_w2(te, to, e1, o1, hi);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn bridge16_w2<const STORE: bool>(
+        lo: &mut [uint8x16_t; 8],
+        hi: &mut [uint8x16_t; 8],
+        slot: *const u8,
+        t6: *const u8,
+        r6_0: usize,
+        r6_1: usize,
+        k87: uint64x2_t,
+    ) {
+        unsafe {
+            macro_rules! bp {
+                ($arr:ident, $i0:literal, $i1:literal, $off:literal, $w6:expr, $s0:literal, $s1:literal) => {{
+                    let r0 = ab_ld::<true, $s0>(t6, $w6);
+                    let r1 = ab_ld::<true, $s1>(t6, $w6);
+                    if STORE {
+                        $arr[$i0] = mul_x7_xor1_u8($arr[$i0], k87, r0);
+                        $arr[$i1] = mul_x7_xor1_u8($arr[$i1], k87, r1);
+                    } else {
+                        let (b0, b1) = load_bank_pair_u8::<$off>(slot);
+                        $arr[$i0] = mul_x7_xor2_u8($arr[$i0], k87, b0, r0);
+                        $arr[$i1] = mul_x7_xor2_u8($arr[$i1], k87, b1, r1);
+                    }
+                }};
+            }
+            bp!(lo, 0, 1, 0, r6_0, 0, 8);
+            bp!(lo, 2, 3, 32, r6_0, 16, 24);
+            bp!(lo, 4, 5, 64, r6_0, 32, 40);
+            bp!(lo, 6, 7, 96, r6_0, 48, 56);
+            bp!(hi, 0, 1, 128, r6_1, 0, 8);
+            bp!(hi, 2, 3, 160, r6_1, 16, 24);
+            bp!(hi, 4, 5, 192, r6_1, 32, 40);
+            bp!(hi, 6, 7, 224, r6_1, 48, 56);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn prfm_ab_keep(p: *const u8) {
+        unsafe {
+            core::arch::asm!(
+                "prfm pldl1keep, [{p}]",
+                "prfm pldl1keep, [{p}, #128]",
+                "prfm pldl1keep, [{p}, #256]",
+                "prfm pldl1keep, [{p}, #384]",
+                "prfm pldl1keep, [{p}, #512]",
+                "prfm pldl1keep, [{p}, #640]",
+                "prfm pldl1keep, [{p}, #768]",
+                p = in(reg) p,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    /// 2-way `w`-fused K7 sweep (`w0, w1`) in zig-zag order (`w0_hi -> w1_hi -> bridge -> w1_lo -> w0_lo`):
+    /// halves `mul_x7` bridges (-50% PMULLs/shift ops) and halves `banks` RMW traffic (-50% `ldp`/`stp`),
+    /// with zero inner-loop spills and `prfm pldl1keep` hiding DRAM latency on both `ab` streams.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sweep_w2_pair<const STORE: bool>(
+        ab0_base: *const u8,
+        ab1_base: *const u8,
+        tw0: *const u8,
+        tw1: *const u8,
+        banks_base: *mut u8,
+        n_banks: usize,
+        f0_bytes: usize,
+        f1_bytes: usize,
+        k87: uint64x2_t,
+    ) {
+        unsafe {
+            for u in 0..n_banks {
+                let first_off = if (u & 1) == 0 { f0_bytes } else { f1_bytes };
+                if u + 1 < n_banks {
+                    let nxt_off = if ((u + 1) & 1) == 0 { f0_bytes } else { f1_bytes };
+                    prfm_ab_keep(ab0_base.add((u + 1) * 1024 + nxt_off));
+                    prfm_ab_keep(ab1_base.add((u + 1) * 1024 + nxt_off));
+                }
+                let mut m0 = ab0_base.add(u * 1024 + first_off + 7 * 64);
+                let mut m1 = ab1_base.add(u * 1024 + first_off + 7 * 64);
+                let mut slot = banks_base.add(u * 1024);
+                for _ in 0..4 {
+                    let (mut lo, mut hi) = {
+                        let (r13_0, r13_1) = ab_row_pair::<13>(m0);
+                        let mut lo = load8_1_w2(tw0.add(6 * 4096), r13_0);
+                        let mut hi = load8_1_w2(tw0.add(6 * 4096), r13_1);
+                        pair16_w2::<7, 8>(m0, tw0, tw0.add(4096), &mut lo, &mut hi);
+                        pair16_w2::<9, 10>(m0, tw0.add(2 * 4096), tw0.add(3 * 4096), &mut lo, &mut hi);
+                        pair16_w2::<11, 12>(m0, tw0.add(4 * 4096), tw0.add(5 * 4096), &mut lo, &mut hi);
+                        (lo, hi)
+                    };
+                    {
+                        let (b13_0, b13_1) = ab_row_pair::<13>(m1);
+                        fold8_eor2_w2(tw1.add(6 * 4096), b13_0, &mut lo);
+                        fold8_eor2_w2(tw1.add(6 * 4096), b13_1, &mut hi);
+                        pair16_w2::<7, 8>(m1, tw1, tw1.add(4096), &mut lo, &mut hi);
+                        pair16_w2::<9, 10>(m1, tw1.add(2 * 4096), tw1.add(3 * 4096), &mut lo, &mut hi);
+                        pair16_w2::<11, 12>(m1, tw1.add(4 * 4096), tw1.add(5 * 4096), &mut lo, &mut hi);
+                        let (b6_0, b6_1) = ab_row_pair::<6>(m1);
+                        bridge16_w2::<STORE>(&mut lo, &mut hi, slot, tw1.add(6 * 4096), b6_0, b6_1, k87);
+                        pair16_w2::<0, 1>(m1, tw1, tw1.add(4096), &mut lo, &mut hi);
+                        pair16_w2::<2, 3>(m1, tw1.add(2 * 4096), tw1.add(3 * 4096), &mut lo, &mut hi);
+                        pair16_w2::<4, 5>(m1, tw1.add(4 * 4096), tw1.add(5 * 4096), &mut lo, &mut hi);
+                    }
+                    {
+                        let (r6_0, r6_1) = ab_row_pair::<6>(m0);
+                        fold8_eor2_w2(tw0.add(6 * 4096), r6_0, &mut lo);
+                        fold8_eor2_w2(tw0.add(6 * 4096), r6_1, &mut hi);
+                        pair16_w2::<0, 1>(m0, tw0, tw0.add(4096), &mut lo, &mut hi);
+                        pair16_w2::<2, 3>(m0, tw0.add(2 * 4096), tw0.add(3 * 4096), &mut lo, &mut hi);
+                        pair16_w2::<4, 5>(m0, tw0.add(4 * 4096), tw0.add(5 * 4096), &mut lo, &mut hi);
+                    }
+                    for i in 0..8 {
+                        vst1q_u8(slot.add(i * 16), lo[i]);
+                    }
+                    for i in 0..8 {
+                        vst1q_u8(slot.add(128 + i * 16), hi[i]);
+                    }
+                    m0 = m0.add(16);
+                    m1 = m1.add(16);
+                    slot = slot.add(256);
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sweep_w2_range<const STORE: bool>(
+        ab_chunk_base: *const u8,
+        tables_base: *const u8,
+        banks_base: *mut u8,
+        w_start: usize,
+        w_end: usize,
+        bank_bits: usize,
+        f0_bytes: usize,
+        f1_bytes: usize,
+    ) {
+        unsafe {
+            let n_banks = 1usize << bank_bits;
+            let k87 = vdupq_n_u64(0x87);
+            let ab_w_stride = n_banks * 1024;
+            let mut w = w_start;
+            if STORE && w + 1 < w_end {
+                let tw0 = tables_base.add(w * 7 * 4096);
+                let ab0 = ab_chunk_base.add((w << bank_bits) * 1024);
+                sweep_w2_pair::<true>(
+                    ab0,
+                    ab0.add(ab_w_stride),
+                    tw0,
+                    tw0.add(7 * 4096),
+                    banks_base,
+                    n_banks,
+                    f0_bytes,
+                    f1_bytes,
+                    k87,
+                );
+                w += 2;
+            }
+            while w + 1 < w_end {
+                let tw0 = tables_base.add(w * 7 * 4096);
+                let ab0 = ab_chunk_base.add((w << bank_bits) * 1024);
+                sweep_w2_pair::<false>(
+                    ab0,
+                    ab0.add(ab_w_stride),
+                    tw0,
+                    tw0.add(7 * 4096),
+                    banks_base,
+                    n_banks,
+                    f0_bytes,
+                    f1_bytes,
+                    k87,
+                );
+                w += 2;
+            }
+            if w < w_end {
+                let xb7 = vdupq_n_u64(1u64 << 7);
+                if STORE && w == w_start {
+                    sweep_one_w::<true, true, true>(
+                        ab_chunk_base.add((w << bank_bits) * 1024),
+                        tables_base.add(w * 7 * 4096),
+                        banks_base,
+                        n_banks,
+                        f0_bytes,
+                        f1_bytes,
+                        xb7,
+                        k87,
+                    );
+                } else {
+                    sweep_one_w::<false, true, true>(
+                        ab_chunk_base.add((w << bank_bits) * 1024),
+                        tables_base.add(w * 7 * 4096),
+                        banks_base,
+                        n_banks,
+                        f0_bytes,
+                        f1_bytes,
+                        xb7,
+                        k87,
+                    );
+                }
+            }
+        }
+    }
+
     #[inline(never)]
     #[target_feature(enable = "aes")]
     #[allow(clippy::too_many_arguments)]
@@ -1141,6 +1386,11 @@ pub(crate) unsafe fn sweep_ab_nomul_k7_chunk<const STORE_FIRST: bool>(
         let banks_base = banks as *mut u8;
         let tables_base = tables7 as *const u8;
         match (ab_k7_ldp_enabled(), ab_k7_x7_bridge_enabled()) {
+            (true, true) if ab_k7_w2_enabled() && w_end - w_start >= 2 => {
+                sweep_w2_range::<STORE_FIRST>(
+                    ab_chunk_base, tables_base, banks_base, w_start, w_end, bank_bits, f0_bytes, f1_bytes,
+                );
+            }
             (true, true) => sweep_w_range::<STORE_FIRST, true, true>(
                 ab_chunk_base, tables_base, banks_base, w_start, w_end, bank_bits, f0_bytes, f1_bytes,
             ),
@@ -1205,20 +1455,15 @@ pub(crate) unsafe fn accumulate_c_banks(
     debug_assert_eq!(mask_tables.len(), 512);
 
     // SAFETY: every load/store below is a fixed offset into the caller's
-    // fixed-size arrays; table indices are `u8` scaled by the 16-byte row size,
-    // bounded by the debug-asserted 256-row halves.
     unsafe {
-        // `x[b] bit s` -> `out[s] bit b`, vectorized over the 16 byte columns.
         macro_rules! transpose8 {
             ($x:expr, $m33:expr, $m55:expr) => {{
                 let x: [uint8x16_t; 8] = $x;
-                // distance 4: exchange the 4x4 off-diagonal blocks.
                 let mut a = [vdupq_n_u8(0); 8];
                 for b in 0..4 {
                     a[b] = vsliq_n_u8::<4>(x[b], x[b + 4]);
                     a[b + 4] = vsriq_n_u8::<4>(x[b + 4], x[b]);
                 }
-                // distance 2, then distance 1: same swap, masked halves.
                 let mut c = [vdupq_n_u8(0); 8];
                 for q in 0..2 {
                     for b in 0..2 {
@@ -1237,7 +1482,6 @@ pub(crate) unsafe fn accumulate_c_banks(
             }};
         }
 
-        // 8-way byte interleave: `out[8c + t] == r[t][c]` over the 128 bytes.
         macro_rules! interleave8 {
             ($r:expr) => {{
                 let r: [uint8x16_t; 8] = $r;
@@ -1265,19 +1509,10 @@ pub(crate) unsafe fn accumulate_c_banks(
         let m33 = vdupq_n_u8(0x33);
         let m55 = vdupq_n_u8(0x55);
 
-        // Bit `b` of `m_lo[s][lane]` is bit `s` of the transposed C byte for
-        // `b_med = b` (`m_hi` covers `b_med` 8..16). 1 KiB of stack, dead at
-        // return; phase 2 writes it in exactly this layout.
         let mut m_lo = [[0u8; 64]; 8];
         let mut m_hi = [[0u8; 64]; 8];
         let src = c_block.as_ptr();
 
-        // `n_b_med` is fixed for the whole call, so the padded boundary window
-        // gets its own arm rather than a runtime-zeroed row array — otherwise
-        // the full path pays sixteen dead vector stores per column chunk.
-        // Rows past `n_b_med` must read as ZERO rather than as witness bytes:
-        // the incumbent skips them outright, and matching that keeps the kernel
-        // exact even on a witness whose padding is not honestly zero.
         macro_rules! build_masks {
             ($row:expr) => {
                 for chunk in 0..4 {
@@ -1324,11 +1559,6 @@ pub(crate) unsafe fn accumulate_c_banks(
         let t_lo = mask_tables.as_ptr() as *const u8;
         let t_hi = t_lo.add(256 * 16);
         if drain4 {
-            // Four independent lanes expose eight random table loads at once,
-            // matching the latency-hiding shape of the AB convert kernel.
-            // The old scalar drain kept only the low/high pair for one lane in
-            // flight, leaving the dependent L1 gather latency on the critical
-            // chain even though the register file has ample headroom.
             for s in 0..8 {
                 let bank = partial_c[s].as_mut_ptr() as *mut u8;
                 for lane in (0..64).step_by(4) {
@@ -1398,8 +1628,6 @@ pub(crate) unsafe fn accumulate_c_fold4_banks(
     debug_assert_eq!(mask_table.len(), 16);
 
     // SAFETY: every load and store below is a fixed offset into a fixed-size
-    // caller-owned array. Rows at or above n_b_med are replaced with zero, and
-    // each table index is produced by a transpose with only four live rows.
     unsafe {
         macro_rules! transpose8 {
             ($x:expr, $m33:expr, $m55:expr) => {{
@@ -1451,8 +1679,6 @@ pub(crate) unsafe fn accumulate_c_fold4_banks(
             }};
         }
 
-        // masks[q][K][lane] is a low-nibble h mask. All bytes are overwritten
-        // by the four 16-column chunks below before the drain reads them.
         let mut masks = [[[0u8; 64]; 8]; 4];
         let src = c_block.as_ptr();
         let m33 = vdupq_n_u8(0x33);
@@ -1549,8 +1775,6 @@ pub(crate) unsafe fn accumulate_c_fold4_q_pair_banks(
     debug_assert_eq!(pair_mask_table.len(), 256);
 
     // SAFETY: every live row is bounds-checked against its block's independent
-    // padding count. Each transpose has four live rows and four zero rows, so
-    // every mask byte is a nibble and their concatenation is a valid u8 index.
     unsafe {
         macro_rules! transpose8 {
             ($x:expr, $m33:expr, $m55:expr) => {{
@@ -1602,8 +1826,6 @@ pub(crate) unsafe fn accumulate_c_fold4_q_pair_banks(
             }};
         }
 
-        // masks[side][K][lane], side 0=even and side 1=odd. All bytes are
-        // overwritten by the four 16-column chunks before the drain.
         let mut masks = [[[0u8; 64]; 8]; 2];
         let sources = [c_block_even.as_ptr(), c_block_odd.as_ptr()];
         let counts = [n_b_med_even, n_b_med_odd];
@@ -1651,8 +1873,6 @@ pub(crate) unsafe fn accumulate_c_fold4_q_pair_banks(
             for lane in (0..64).step_by(8) {
                 let even = (masks[0][k].as_ptr().add(lane) as *const u64).read_unaligned();
                 let odd = (masks[1][k].as_ptr().add(lane) as *const u64).read_unaligned();
-                // Both operands contain only low nibbles in every byte, so a
-                // whole-word shift cannot carry across byte boundaries.
                 let indices = even | (odd << 4);
                 let i0 = usize::from((indices & 0xff) as u8);
                 let i1 = usize::from(((indices >> 8) & 0xff) as u8);
@@ -1663,8 +1883,6 @@ pub(crate) unsafe fn accumulate_c_fold4_q_pair_banks(
                 let i6 = usize::from(((indices >> 48) & 0xff) as u8);
                 let i7 = usize::from((indices >> 56) as u8);
 
-                // Pipeline the independent pair-table loads ahead of the
-                // accumulator dependency chain.
                 let t0 = vld1q_u8(table.add(i0 * 16));
                 let t1 = vld1q_u8(table.add(i1 * 16));
                 let t2 = vld1q_u8(table.add(i2 * 16));
@@ -1712,8 +1930,6 @@ pub(crate) unsafe fn accumulate_c_fold4_four_banks(
     debug_assert!(n_b_med.into_iter().all(|count| count <= 16));
 
     // SAFETY: safe wrapper validates every row count. Each transpose has four
-    // live rows and four zero rows, so masks remain nibbles; concatenating two
-    // masks therefore indexes exactly one of 256 fixed table entries.
     unsafe {
         macro_rules! transpose8 {
             ($x:expr, $m33:expr, $m55:expr) => {{
@@ -1765,8 +1981,6 @@ pub(crate) unsafe fn accumulate_c_fold4_four_banks(
             }};
         }
 
-        // Build and consume one q at a time. This keeps mask scratch at 2 KiB
-        // instead of retaining all four q groups for all four witness blocks.
         let mut masks = [[[0u8; 64]; 8]; 4];
         let sources = c_blocks.map(|block| block.as_ptr());
         let m33 = vdupq_n_u8(0x33);
@@ -1915,8 +2129,6 @@ pub(crate) unsafe fn accumulate_c_fold4_four_banks(
     }
 }
 
-// The SHA3 extension includes EOR3; retain the two-EOR form for generic
-// AArch64 builds that do not enable it.
 #[cfg(target_feature = "sha3")]
 #[inline(always)]
 unsafe fn xor3_u64(
@@ -1937,8 +2149,6 @@ unsafe fn xor3_u64(
     unsafe { core::arch::aarch64::veorq_u64(a, core::arch::aarch64::veorq_u64(b, c)) }
 }
 
-// The SHA3 extension includes EOR3; retain the two-EOR form for generic
-// AArch64 builds that do not enable it.
 #[cfg(target_feature = "sha3")]
 #[inline(always)]
 unsafe fn xor3_u8(
@@ -2000,8 +2210,6 @@ pub(crate) unsafe fn bit_transpose_64bytes_neon_regs(
     unsafe {
         let table = uint8x16x4_t(v0, v1, v2, v3);
 
-        // vqtbl4q indexes that bring bytes belonging to byte-chunk b ∈ 0..8
-        // into contiguous 8-byte runs, packed two-chunks-per-Q-reg.
         const IDX0: [u8; 16] = [0, 8, 16, 24, 32, 40, 48, 56, 1, 9, 17, 25, 33, 41, 49, 57];
         const IDX1: [u8; 16] = [2, 10, 18, 26, 34, 42, 50, 58, 3, 11, 19, 27, 35, 43, 51, 59];
         const IDX2: [u8; 16] = [4, 12, 20, 28, 36, 44, 52, 60, 5, 13, 21, 29, 37, 45, 53, 61];
@@ -2016,7 +2224,6 @@ pub(crate) unsafe fn bit_transpose_64bytes_neon_regs(
         let mask2 = vdupq_n_u64(0x0000CCCC0000CCCC);
         let mask3 = vdupq_n_u64(0x00000000F0F0F0F0);
 
-        // Round 1: distance 7.
         let t0 = vandq_u64(veorq_u64(y0, vshrq_n_u64::<7>(y0)), mask1);
         let t1 = vandq_u64(veorq_u64(y1, vshrq_n_u64::<7>(y1)), mask1);
         let t2 = vandq_u64(veorq_u64(y2, vshrq_n_u64::<7>(y2)), mask1);
@@ -2026,7 +2233,6 @@ pub(crate) unsafe fn bit_transpose_64bytes_neon_regs(
         y2 = xor3_u64(y2, t2, vshlq_n_u64::<7>(t2));
         y3 = xor3_u64(y3, t3, vshlq_n_u64::<7>(t3));
 
-        // Round 2: distance 14.
         let t0 = vandq_u64(veorq_u64(y0, vshrq_n_u64::<14>(y0)), mask2);
         let t1 = vandq_u64(veorq_u64(y1, vshrq_n_u64::<14>(y1)), mask2);
         let t2 = vandq_u64(veorq_u64(y2, vshrq_n_u64::<14>(y2)), mask2);
@@ -2036,7 +2242,6 @@ pub(crate) unsafe fn bit_transpose_64bytes_neon_regs(
         y2 = xor3_u64(y2, t2, vshlq_n_u64::<14>(t2));
         y3 = xor3_u64(y3, t3, vshlq_n_u64::<14>(t3));
 
-        // Round 3: distance 28.
         let t0 = vandq_u64(veorq_u64(y0, vshrq_n_u64::<28>(y0)), mask3);
         let t1 = vandq_u64(veorq_u64(y1, vshrq_n_u64::<28>(y1)), mask3);
         let t2 = vandq_u64(veorq_u64(y2, vshrq_n_u64::<28>(y2)), mask3);
@@ -2050,10 +2255,6 @@ pub(crate) unsafe fn bit_transpose_64bytes_neon_regs(
     }
 }
 
-// Intermediate-stage NEON kernel: scalar `inv_table.apply` writing to
-// `a_col`/`b_col` Vecs, then NEON `gf8_mul_vec16` from those Vecs. Superseded
-// by `shift_reduce_inner_ab_fused_neon` which keeps everything register-
-// resident; kept under `#[allow(dead_code)]` as a cross-check oracle.
 #[cfg(target_arch = "aarch64")]
 #[allow(dead_code)]
 pub(crate) fn shift_reduce_inner_ab_neon(
@@ -2071,8 +2272,6 @@ pub(crate) fn shift_reduce_inner_ab_neon(
 
     let byte_base_b = chunk_byte_base + b_med * N_CHUNKS * 8;
 
-    // Four (lo, hi) pairs of u16x8 accumulators = 64 u16 lanes total, matching
-    // the 64 lanes of the inv-NTT output.
     unsafe {
         let mut acc0_lo = vdupq_n_u16(0);
         let mut acc0_hi = vdupq_n_u16(0);
@@ -2083,9 +2282,6 @@ pub(crate) fn shift_reduce_inner_ab_neon(
         let mut acc3_lo = vdupq_n_u16(0);
         let mut acc3_hi = vdupq_n_u16(0);
 
-        // Per-K step: scalar inv-NTT apply into a_col/b_col, then NEON load +
-        // 4× gf8_mul_vec16 + 8× vshll_n_u8::<K> + 8× veorq_u16 into the accs.
-        // K is `const` so vshll_n_u8 specializes per call site.
         macro_rules! step_k {
             ($k:literal) => {{
                 let chunk_off = byte_base_b + $k * N_CHUNKS;
@@ -2117,7 +2313,6 @@ pub(crate) fn shift_reduce_inner_ab_neon(
         step_k!(6);
         step_k!(7);
 
-        // Final F_8 reduction: each (acc_lo, acc_hi) pair → 16 reduced u8 values.
         let r0 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc0_lo), vreinterpretq_u8_u16(acc0_hi));
         let r1 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc1_lo), vreinterpretq_u8_u16(acc1_hi));
         let r2 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc2_lo), vreinterpretq_u8_u16(acc2_hi));
@@ -2131,20 +2326,6 @@ pub(crate) fn shift_reduce_inner_ab_neon(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Fused NEON inner kernel: inv_NTT apply + F_8 mul + shift_reduce, all in
-// NEON registers (no Vec<F8> round-trip).
-//
-// `xor_apply_byte_into_8_regs::<BH, ODD>` handles one byte position (b ≥ 1).
-// `BH` (= b >> 1) selects which chunk-index XOR to apply; `ODD` (= b & 1)
-// switches on the within-chunk half-swap. Both const-generic so the compiler
-// dead-code-eliminates the if-branch and folds the chunk-index XORs.
-//
-// `fused_apply_one_k::<K>` runs one full K-row: the initial b=0 plain load,
-// 7 calls to the byte helper for b=1..7 (with the specific protocol BH/ODD
-// pattern), one 16-lane F_8 mul per output chunk, and finally widen-shift-XOR
-// into the per-(K, lane) 16-bit accumulators.
-// ---------------------------------------------------------------------------
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
@@ -2153,10 +2334,6 @@ fn byte_from_word<const BYTE: u32>(word: u64) -> usize {
     if BYTE == 0 || BYTE == 7 {
         return ((word >> (BYTE * 8)) & 0xff) as usize;
     }
-    // Bytes 1..6 index 64-byte table rows. From the plain expression LLVM
-    // folds the `* 64` into the mask, `(word >> (8*BYTE - 6)) & 0x3fc0`,
-    // which loses the shifted-register add and costs a third integer op per
-    // lookup. An opaque `ubfx` keeps the row address at `ubfx` + `add lsl #6`.
     let index: usize;
     // SAFETY: register-only bit-field extract; reads and writes no memory.
     unsafe {
@@ -2321,7 +2498,6 @@ unsafe fn fused_apply_one_k<const K: i32>(
         let a_word = u64::from_le(core::ptr::read_unaligned(a_row.cast::<u64>()));
         let b_word = u64::from_le(core::ptr::read_unaligned(b_row.cast::<u64>()));
 
-        // b = 0: identity permutation — plain load of the 4 chunks.
         let ra0 = table_base.add(byte_from_word::<0>(a_word) * 64);
         let rb0 = table_base.add(byte_from_word::<0>(b_word) * 64);
         let mut da0 = vld1q_u8(ra0);
@@ -2333,7 +2509,6 @@ unsafe fn fused_apply_one_k<const K: i32>(
         let mut db2 = vld1q_u8(rb0.add(32));
         let mut db3 = vld1q_u8(rb0.add(48));
 
-        // b = 1..6: consume two table rows per EOR3, permuted per (BH, ODD).
         xor_apply_byte_pair_into_8_regs::<0, true, 1, false>(
             table_base,
             half_swapped_table_base,
@@ -2382,7 +2557,6 @@ unsafe fn fused_apply_one_k<const K: i32>(
             &mut db2,
             &mut db3,
         );
-        // b = 7: one trailing row.
         xor_apply_byte_into_8_regs::<3, true>(
             table_base,
             half_swapped_table_base,
@@ -2398,13 +2572,11 @@ unsafe fn fused_apply_one_k<const K: i32>(
             &mut db3,
         );
 
-        // F_8 multiply lane-wise (4 × 16 lanes = 64 total).
         let y0 = gf8_mul_vec16(da0, db0);
         let y1 = gf8_mul_vec16(da1, db1);
         let y2 = gf8_mul_vec16(da2, db2);
         let y3 = gf8_mul_vec16(da3, db3);
 
-        // Widen-shift by K, XOR into the 16-bit accumulators.
         *acc0_lo = veorq_u16(*acc0_lo, vshll_n_u8::<K>(vget_low_u8(y0)));
         *acc0_hi = veorq_u16(*acc0_hi, vshll_n_u8::<K>(vget_high_u8(y0)));
         *acc1_lo = veorq_u16(*acc1_lo, vshll_n_u8::<K>(vget_low_u8(y1)));
@@ -2444,8 +2616,6 @@ pub(crate) fn shift_reduce_inner_ab_fused_neon(
         let mut acc3_lo = vdupq_n_u16(0);
         let mut acc3_hi = vdupq_n_u16(0);
 
-        // 8 K-iterations — each consumes N_CHUNKS = 8 packed witness bytes
-        // for `a` and `b`. K is a const generic so `vshll_n_u8::<K>` specializes.
         macro_rules! do_k {
             ($k:literal) => {{
                 let off = byte_base_b + $k * N_CHUNKS;
@@ -2474,7 +2644,6 @@ pub(crate) fn shift_reduce_inner_ab_fused_neon(
         do_k!(6);
         do_k!(7);
 
-        // Reduce 16-bit accs → 16-byte F_8 results (4 × 16 lanes).
         let r0 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc0_lo), vreinterpretq_u8_u16(acc0_hi));
         let r1 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc1_lo), vreinterpretq_u8_u16(acc1_hi));
         let r2 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc2_lo), vreinterpretq_u8_u16(acc2_hi));
@@ -2484,37 +2653,6 @@ pub(crate) fn shift_reduce_inner_ab_fused_neon(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Horner / scaled-table shift-reduce (compute reduction over the kernel above).
-//
-// The incumbent spends, per 16-lane group and per K row, two PMULLs plus a
-// full `gf8_reduce_vec16` (uzp, uzp, and, ushr, tbl, tbl, eor3) plus a
-// widen-shift-XOR accumulate (ushll, ushll2, eor, eor) — 13 vector ops — and
-// then reduces the 16-bit accumulator a *second* time at the end. Both of
-// those reductions are redundant. `reduce` is a ring homomorphism onto
-// GF(2^8), so
-//
-//     out = reduce( Σ_K reduce(A_K·B_K)·x^K ) = reduce( Σ_K (A_K·B_K)·x^K )
-//
-// with `A_K·B_K` the raw 15-bit PMULL output. Raw products can be
-// XOR-accumulated directly provided the `x^K` weights never push them past 16
-// bits, which Horner guarantees when the carry out of bit 15 is folded back
-// with `x^16 mod p`:
-//
-//     out = reduce( ((d3·x + d2)·x + d1)·x + d0 )
-//     d_r = A_r·B_r  ⊕  x^4·A_{r+4}·B_{r+4}
-//
-// The `x^4` on the upper half costs nothing: the byte-collapse transform `T`
-// is GF(2)-linear, so `x^4·T(w)` is `T` applied out of a pre-scaled table
-// image (`InvNttTableByteSingleGf8::scaled_x4_data_ptr`).
-//
-// Per 16-lane group the four Horner rows cost `4·2 PMULL + 3·(shl, sshr,
-// bcax, eor3) + 1 eor = 8 + 12 + 1` ops per accumulator register pair, i.e.
-// 24 vector ops per 8-lane register against the incumbent's 52 — the
-// multiply/reduce/accumulate block drops from 416 to 192 vector ops per
-// 64-byte output block, with the table-lookup network and the single final
-// `gf8_reduce_vec16` unchanged.
-// ---------------------------------------------------------------------------
 
 /// `x^16 mod (x^8 + x^4 + x^3 + x + 1)` — the weight of the bit shifted out of
 /// a 16-bit lane by one Horner step. Verified against `gf8_reduce` in
@@ -2549,29 +2687,41 @@ unsafe fn pmull_lo_u16(
     a: core::arch::aarch64::uint8x16_t,
     b: core::arch::aarch64::uint8x16_t,
 ) -> core::arch::aarch64::uint16x8_t {
-    use core::arch::aarch64::*;
+    let out: core::arch::aarch64::uint16x8_t;
+    // SAFETY: register-only carry-less 8x8->16 multiply of the low halves.
     unsafe {
-        vreinterpretq_u16_p16(vmull_p8(
-            core::mem::transmute::<uint8x8_t, poly8x8_t>(vget_low_u8(a)),
-            core::mem::transmute::<uint8x8_t, poly8x8_t>(vget_low_u8(b)),
-        ))
+        core::arch::asm!(
+            "pmull {o:v}.8h, {a:v}.8b, {b:v}.8b",
+            a = in(vreg) a,
+            b = in(vreg) b,
+            o = lateout(vreg) out,
+            options(pure, nomem, nostack, preserves_flags),
+        );
     }
+    out
 }
 
-/// Carry-less 8×8→16 product of the high halves (selects `pmull2`).
+/// Carry-less 8×8→16 product of the high halves (forces `pmull2`, avoiding
+/// LLVM folding `vget_high(ext(x, x, #8))` into `vget_low(x)` and emitting an
+/// extra `ext` on `a`).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn pmull_hi_u16(
     a: core::arch::aarch64::uint8x16_t,
     b: core::arch::aarch64::uint8x16_t,
 ) -> core::arch::aarch64::uint16x8_t {
-    use core::arch::aarch64::*;
+    let out: core::arch::aarch64::uint16x8_t;
+    // SAFETY: register-only carry-less 8x8->16 multiply of the high halves.
     unsafe {
-        vreinterpretq_u16_p16(vmull_p8(
-            core::mem::transmute::<uint8x8_t, poly8x8_t>(vget_high_u8(a)),
-            core::mem::transmute::<uint8x8_t, poly8x8_t>(vget_high_u8(b)),
-        ))
+        core::arch::asm!(
+            "pmull2 {o:v}.8h, {a:v}.16b, {b:v}.16b",
+            a = in(vreg) a,
+            b = in(vreg) b,
+            o = lateout(vreg) out,
+            options(pure, nomem, nostack, preserves_flags),
+        );
     }
+    out
 }
 
 /// One Horner step: `acc = acc·x ⊕ lo ⊕ hi`, in the 16-bit unreduced domain.
@@ -2591,7 +2741,6 @@ unsafe fn horner_absorb(
             let cur = acc[i];
             let shifted = vreinterpretq_u8_u16(vshlq_n_u16::<1>(cur));
             let msb = vreinterpretq_u8_s16(vshrq_n_s16::<15>(vreinterpretq_s16_u16(cur)));
-            // shifted ^ (msb & HORNER_CARRY_X16)
             let folded = bcax_u8(shifted, msb, carry_not);
             acc[i] = vreinterpretq_u16_u8(xor3_u8(
                 folded,
@@ -2642,7 +2791,6 @@ pub(crate) const ABV_HORNER2: u32 = 2048;
 /// keeps the per-step carry fold. Read once per process. Same bytes.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_horner2_enabled() -> bool {
-    // FLOCK_NO_ZC_AB_HORNER2 unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -2726,7 +2874,6 @@ pub(crate) const ABV_FUSE: u32 = 1 << 16;
 /// process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_fuse_enabled() -> bool {
-    // FLOCK_NO_ZC_AB_FUSE unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -2735,7 +2882,6 @@ pub(crate) fn ab_fuse_enabled() -> bool {
 /// there. Read once per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_fuse_e_enabled() -> bool {
-    // FLOCK_NO_ZC_AB_FUSE_E unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -2852,6 +2998,33 @@ unsafe fn fuse_absorb_k1_one(
     }
 }
 
+/// [`ABV_FUSE`] fold of the [`ABV_HORNER2`] K1 step given pre-accumulated
+/// `p = P1 ^ P5'`: `acc = (acc << 2) ^ fold(acc >> 14) ^ (p << 1)`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn fuse_fold_k1(
+    acc: &mut [core::arch::aarch64::uint16x8_t; 8],
+    p: &[core::arch::aarch64::uint16x8_t; 8],
+) {
+    use core::arch::aarch64::*;
+    unsafe {
+        let fold = vld1q_u8(HORNER2_FOLD.as_ptr());
+        for i in 0..8 {
+            let t = acc[i];
+            let s2 = vreinterpretq_u8_u16(vshlq_n_u16::<2>(t));
+            let f = vqtbl1q_u8(fold, vreinterpretq_u8_u16(vshrq_n_u16::<14>(t)));
+            let p1 = vreinterpretq_u8_u16(vshlq_n_u16::<1>(p[i]));
+            acc[i] = vreinterpretq_u16_u8(xor3_u8(s2, f, p1));
+        }
+    }
+}
+
+/// Row-body variant bit (with [`ABV_FUSE`]): absorb each `(k, k+4)` operand
+/// pair sequentially (`o_lo -> fuse`, then `o_hi -> fuse`) instead of holding
+/// both 8-register operand tuples live simultaneously across `apply_word_*`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const ABV_SEQ_FUSE: u32 = 1 << 25;
+
 /// [`ABV_FUSE`] form of the [`ABV_HORNER2`] K1 step:
 /// `acc = (acc << 2) ^ fold(acc >> 14) ^ ((P1 ^ P5') << 1)`.
 #[cfg(target_arch = "aarch64")]
@@ -2861,17 +3034,9 @@ unsafe fn fuse_absorb_k1(
     lo: &AbKOperands,
     hi: &AbKOperands,
 ) {
-    use core::arch::aarch64::*;
     unsafe {
         let p = fuse_acc(&fuse_products(lo), hi);
-        let fold = vld1q_u8(HORNER2_FOLD.as_ptr());
-        for i in 0..8 {
-            let t = acc[i];
-            let s2 = vreinterpretq_u8_u16(vshlq_n_u16::<2>(t));
-            let f = vqtbl1q_u8(fold, vreinterpretq_u8_u16(vshrq_n_u16::<14>(t)));
-            let p1 = vreinterpretq_u8_u16(vshlq_n_u16::<1>(p[i]));
-            acc[i] = vreinterpretq_u16_u8(xor3_u8(s2, f, p1));
-        }
+        fuse_fold_k1(acc, &p);
     }
 }
 
@@ -2926,7 +3091,6 @@ pub(crate) fn shift_reduce_inner_ab_fused_neon_h4<const V: u32>(
     let plain_sw = inv_table.half_swapped_data_ptr();
     let scaled = inv_table.scaled_x4_data_ptr();
     let scaled_sw = inv_table.scaled_x4_half_swapped_data_ptr();
-    // Karatsuba images (see `ab_kara_tables`); dangling and unused otherwise.
     let kplain = if V & ABV_KARA != 0 {
         ab_kara_tables(inv_table)
     } else {
@@ -2938,9 +3102,6 @@ pub(crate) fn shift_reduce_inner_ab_fused_neon_h4<const V: u32>(
         let a_base = a_packed.as_ptr().add(byte_base_b);
         let b_base = b_packed.as_ptr().add(byte_base_b);
 
-        // Raw 15-bit products of one K row. `A` comes out of `$at`, which is
-        // the plain image for K < 4 and the `x^4`-scaled image for K ≥ 4; `B`
-        // always comes out of the plain image.
         macro_rules! products {
             ($at:expr, $at_sw:expr, $kara:expr, $k:literal) => {{
                 let aw = u64::from_le(core::ptr::read_unaligned(
@@ -2964,7 +3125,6 @@ pub(crate) fn shift_reduce_inner_ab_fused_neon_h4<const V: u32>(
             }};
         }
 
-        // d_3 seeds the Horner chain; no shift is due before the first row.
         let lo3 = products!(plain, plain_sw, kplain, 3);
         let hi3 = products!(scaled, scaled_sw, kscaled, 7);
         let mut acc = [
@@ -3050,8 +3210,6 @@ fn shift_reduce_inner_mixed_const_b_h4<
     let plain_sw = inv_table.half_swapped_data_ptr();
     let scaled = inv_table.scaled_x4_data_ptr();
     let scaled_sw = inv_table.scaled_x4_half_swapped_data_ptr();
-    // Karatsuba images (see `ab_kara_tables`), or under `ABV_HZ` the sigma
-    // tables (see `ab_hz_tables`); dangling and unused otherwise.
     let kplain = if V & ABV_KARA != 0 {
         ab_kara_tables(inv_table)
     } else if V & ABV_HZ != 0 {
@@ -3074,7 +3232,6 @@ fn shift_reduce_inner_mixed_const_b_h4<
         let a_base = a_packed.as_ptr().add(byte_base_b);
         let b_base = b_packed.as_ptr().add(byte_base_b);
 
-        // The A image of K word `$k` (each form as described inline).
         macro_rules! a_img {
             ($at:expr, $at_sw:expr, $kara:expr, $k:literal) => {{
                 if V & ABV_OMIT_MIXED_ONES != 0 && ONE_MASK & (1 << $k) != 0 {
@@ -3096,23 +3253,9 @@ fn shift_reduce_inner_mixed_const_b_h4<
                         apply_word_low5_into_4_regs($at, $at_sw, aw)
                     }
                 } else if A_LOW5_K & (1 << $k) != 0 {
-                    // Ranked (window 0, b_med 2): A K0 and K1 words are
-                    // witness-dependent only in their low five bytes — the
-                    // top three bytes are structurally zero (2048/2048
-                    // measured on the scored distribution: K1 packs the
-                    // fixed block_len/counter word 0x0000_0016_0000_0080,
-                    // K0 a u32-magnitude value with a byte-4 carry). Skipping
-                    // bytes 5-7 of each word drops twelve table loads and
-                    // six XORs on every scored block; bit-identical because
-                    // table row 0 is the zero vector. The caller's
-                    // ((a_k0 | a_k1) & 0xffff_ff00_0000_0000) == 0 guard
-                    // keeps the path witness-safe.
                     let aw = u64::from_le(core::ptr::read_unaligned(
                         a_base.add($k * N_CHUNKS).cast::<u64>(),
                     ));
-                    // Table row 0 is zero, so with bytes 5..7 zero the
-                    // whole-word Karatsuba apply (18 loads) is this row's
-                    // five-byte apply (20 loads).
                     if V & ABV_KARA != 0 {
                         apply_word_into_4_regs_v::<V, { $k >= 4 }>($at, $at_sw, $kara, aw)
                     } else {
@@ -3161,11 +3304,6 @@ fn shift_reduce_inner_mixed_const_b_h4<
         }
 
         if V & ABV_FUSE != 0 {
-            // [`ABV_FUSE`]: the window rows' fused accumulation. A
-            // const-one K word's B image is the vector of ones bytes, and
-            // the carry-less product of a byte with 1 is that byte widened,
-            // so `pmull(A, 1)` is exactly the widened A image the other arm
-            // forms; every lane then receives the XOR of the same terms.
             const { assert!(V & ABV_FUSE == 0 || (V & ABV_HORNER2 != 0 && V & ABV_HZ == 0)) };
             let ones = vdupq_n_u8(1);
             macro_rules! opnds {
@@ -3248,9 +3386,6 @@ fn shift_reduce_inner_mixed_const_b_h4<
 
         let carry_not = vreinterpretq_u8_u16(vdupq_n_u16(!HORNER_CARRY_X16));
         if V & ABV_HZ != 0 {
-            // Same terms, absorbed one image at a time: the `x^4` image's
-            // products are formed after the plain image's are already in
-            // `acc`, so only one set of eight products is live at a time.
             let zero = [vdupq_n_u16(0); 8];
             let lo2 = products!(plain, plain_sw, kplain, 2);
             horner_absorb_first(&mut acc, &lo2, &zero);
@@ -3270,7 +3405,6 @@ fn shift_reduce_inner_mixed_const_b_h4<
             horner_absorb_first(&mut acc, &lo2, &hi2);
             let lo1 = products!(plain, plain_sw, kplain, 1);
             let hi1 = products!(scaled, scaled_sw, kscaled, 5);
-            // `horner_absorb` itself unless `V` has `ABV_HORNER2`.
             horner_absorb_k1::<V>(&mut acc, &lo1, &hi1, carry_not);
             let lo0 = products!(plain, plain_sw, kplain, 0);
             let hi0 = products!(scaled, scaled_sw, kscaled, 4);
@@ -3318,20 +3452,6 @@ unsafe fn xor_into_acc(acc: &mut [core::arch::aarch64::uint16x8_t; 8], p: &[core
     }
 }
 
-// ---------------------------------------------------------------------------
-// EXPERIMENT (seam-urm): checked static-structure fast paths.
-//
-// BLAKE3 witness structure (measured on real witnesses, 4096 blocks):
-//  * b_med blocks 0 and 1 of every first 8192-bit window have B == all-ones
-//    for all 8 K rows (const-one wires of linear constraints)
-//  * first-window b_med 2 has B == all-ones for K = 0..1, and second-window
-//    b_med 13 has B == all-ones for K = 4..7
-//  * the final processed b_med block of each witness block has B == 0 for
-//    K = 1..7 (structural zero padding rows)
-// These are detected at runtime with at most 8 u64 loads + compares per
-// 64-byte block (vs 512 table loads), so the fast paths are witness-safe: any
-// witness that does not match takes the generic path.
-// ---------------------------------------------------------------------------
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
@@ -3834,17 +3954,6 @@ fn shift_reduce_inner_mixed_const_b<const ONE_MASK: u8>(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Static-b fast paths (generated dispatch in aarch64_bstatic_gen.rs).
-//
-// The round-1 b operand has byte positions the BLAKE3 circuit fixes
-// independently of the inputs (census: 31.6% of b byte positions, clustered
-// by (window, b_med, K)). Since the inv-NTT byte apply is linear and row 0 of
-// the table is zero, each position's static contribution is precomputed once
-// (`bstatic_partials`) and per block only the varying bytes are gathered.
-// Every K-row is guarded by `(b_word & MASK) == EXPECTED` with a generic
-// fallback, so output is bit-identical for arbitrary witnesses.
-// ---------------------------------------------------------------------------
 
 /// XOR one selected b-byte's table row into the four b-side registers. `J`
 /// selects the byte; placement constants derive from `J` exactly as in the
@@ -4040,31 +4149,6 @@ unsafe fn fused_apply_one_k_with_b<const K: i32>(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Low-instruction K-row epilogue for the static-B kernel.
-//
-// The incumbent epilogue above costs 13 vector ops per 16-lane group per K
-// row: two PMULLs, a full `gf8_reduce_vec16` of the product, and a
-// widen-shift-XOR into the 16-bit accumulator — after which the accumulator
-// is reduced a *second* time when the block finishes. `reduce` is a ring
-// homomorphism, so the first reduction is redundant:
-//
-//     out = reduce( Σ_K reduce(A_K·B_K)·x^K ) = reduce( Σ_K (A_K·B_K)·x^K )
-//
-// Raw 15-bit PMULL outputs can be XOR-accumulated directly as long as their
-// `x^K` weight keeps them inside 16 bits, i.e. as long as the residual shift
-// is at most 1. So `x^K` is factored as
-//
-//     x^K = x^(4·(K>>2)) · x^(2·((K>>1)&1)) · x^(K&1)
-//
-// with the `x^4` from the pre-scaled inverse-NTT table image (free — the
-// byte-collapse transform is GF(2)-linear), the `x^2` from a two-lookup
-// constant multiply on the four `a`-side registers, and only `x^(K&1)` left
-// as an in-lane shift. Per 16-lane group per K the cost becomes
-// `2 PMULL + 2 EOR` (+2 shifts for odd K, +5 for the `x^2` multiply), i.e.
-// 4/6/9/11 ops for K ≡ 0/1/2/3 (mod 4) against a flat 13 — 40 fewer vector
-// ops per group over the eight rows, 160 per 64-byte output block.
-// ---------------------------------------------------------------------------
 
 /// Multiply 16 GF(2^8) values by the constant `x^2` via nibble tables.
 /// `LO[v] = v·x^2` and `HI[v] = (v<<4)·x^2`; verified against `F8` scalar
@@ -4130,7 +4214,6 @@ unsafe fn accumulate_raw_one_k<const R: i32, const MUL_X2: bool>(
             (da0, da1, da2, da3)
         };
         if R == 0 {
-            // One fused PMULL+EOR µop per product (see fused_pmull8_acc).
             *acc0_lo = fused_pmull8_acc::<false>(*acc0_lo, da0, db0);
             *acc0_hi = fused_pmull8_acc::<true>(*acc0_hi, da0, db0);
             *acc1_lo = fused_pmull8_acc::<false>(*acc1_lo, da1, db1);
@@ -4152,96 +4235,6 @@ unsafe fn accumulate_raw_one_k<const R: i32, const MUL_X2: bool>(
     }
 }
 
-/// Low-instruction twin of [`fused_apply_one_k`]. `a_table`/`a_table_sw`
-/// select the plain or the `x^4`-scaled inverse-NTT image.
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn fused_apply_one_k_fast<const R: i32, const MUL_X2: bool>(
-    a_table: *const u8,
-    a_table_sw: *const u8,
-    b_table: *const u8,
-    b_table_sw: *const u8,
-    a_row: *const u8,
-    b_row: *const u8,
-    acc0_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc0_hi: &mut core::arch::aarch64::uint16x8_t,
-    acc1_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc1_hi: &mut core::arch::aarch64::uint16x8_t,
-    acc2_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc2_hi: &mut core::arch::aarch64::uint16x8_t,
-    acc3_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc3_hi: &mut core::arch::aarch64::uint16x8_t,
-) {
-    unsafe {
-        let a_word = u64::from_le(core::ptr::read_unaligned(a_row.cast::<u64>()));
-        let b_word = u64::from_le(core::ptr::read_unaligned(b_row.cast::<u64>()));
-        let (da0, da1, da2, da3) = apply_word_into_4_regs(a_table, a_table_sw, a_word);
-        let (db0, db1, db2, db3) = apply_word_into_4_regs(b_table, b_table_sw, b_word);
-        accumulate_raw_one_k::<R, MUL_X2>(
-            da0, da1, da2, da3, db0, db1, db2, db3, acc0_lo, acc0_hi, acc1_lo, acc1_hi, acc2_lo,
-            acc2_hi, acc3_lo, acc3_hi,
-        );
-    }
-}
-
-/// Low-instruction twin of [`fused_apply_one_k_with_b`].
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn fused_apply_one_k_with_b_fast<const R: i32, const MUL_X2: bool>(
-    a_table: *const u8,
-    a_table_sw: *const u8,
-    a_row: *const u8,
-    db0: core::arch::aarch64::uint8x16_t,
-    db1: core::arch::aarch64::uint8x16_t,
-    db2: core::arch::aarch64::uint8x16_t,
-    db3: core::arch::aarch64::uint8x16_t,
-    acc0_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc0_hi: &mut core::arch::aarch64::uint16x8_t,
-    acc1_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc1_hi: &mut core::arch::aarch64::uint16x8_t,
-    acc2_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc2_hi: &mut core::arch::aarch64::uint16x8_t,
-    acc3_lo: &mut core::arch::aarch64::uint16x8_t,
-    acc3_hi: &mut core::arch::aarch64::uint16x8_t,
-) {
-    unsafe {
-        let a_word = u64::from_le(core::ptr::read_unaligned(a_row.cast::<u64>()));
-        let (da0, da1, da2, da3) = apply_word_into_4_regs(a_table, a_table_sw, a_word);
-        accumulate_raw_one_k::<R, MUL_X2>(
-            da0, da1, da2, da3, db0, db1, db2, db3, acc0_lo, acc0_hi, acc1_lo, acc1_hi, acc2_lo,
-            acc2_hi, acc3_lo, acc3_hi,
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Karatsuba form of the collapsed inverse-NTT table apply.
-//
-// Byte `b` of a packed row contributes its 64-byte table row with the eight
-// 8-byte blocks permuted by XOR `b` (`apply_scalar`: `out[i] += row[i ^ 8b]`),
-// so applying the table to an 8-byte word is an XOR-convolution over the byte
-// index. Take byte pairs `W_p = (w_2p, w_2p+1)`, `p` in `(Z/2)^2`, and the
-// four 16-byte lanes `C_q` of a table row; output lane `q` is
-// `sum_p U(W_p; C_{q ^ p})`, where the unit product `U(x_e, x_o; C)` is
-// `C[x_e] ^ halfswap(C[x_o])`. The plain apply evaluates all 16 unit products
-// (32 sixteen-byte loads). Two Karatsuba levels over the two bits of `p` need
-// nine: with `P(W; C)` linear in both arguments over GF(2),
-//   `(Wa, Wb) * (Ca, Cb) = (Pa ^ Pb, Pa ^ Pb ^ P(Wa ^ Wb; Ca ^ Cb))`,
-// applied once over the high bit and once over the low bit of `p`. The nine
-// "constants" are the lanes `C0..C3` and their sums `C0^C1`, `C2^C3`,
-// `C0^C2`, `C1^C3`, `C0^C1^C2^C3`, stored per byte value in
-// [`ab_kara_tables`]; the summed bytes come from three integer XORs of the
-// word with itself shifted. 18 loads per word, no half-swapped image (the
-// swap of the odd bytes is one `ext` per output lane). Every output bit is
-// the same XOR of the same table bits; the unit test compares it with
-// [`apply_word_into_4_regs`] for every byte value in every position.
-//
-// Why: the round-one AB rows are bound by load throughput (507 loads per
-// static-B row at about 2.7 per cycle on a core that starts 3 per cycle),
-// while their vector arithmetic is free at the margin.
-// ---------------------------------------------------------------------------
 
 /// Row-body variant bit: apply the table in the Karatsuba form.
 #[cfg(target_arch = "aarch64")]
@@ -4406,7 +4399,6 @@ unsafe fn ab_kara_ld<const V: u32, const J: u32, const SLOT: usize>(
             return vld1q_u8(kara.add(byte_from_word::<J>(word) * 128 + SLOT * 16));
         }
         let out: uint8x16_t;
-        // Each slot base is invariant across words; the maximum offset is 255 * 128.
         if J == 0 {
             core::arch::asm!(
                 "ubfiz {idx}, {word}, #7, #8",
@@ -4495,7 +4487,6 @@ pub(crate) const ABV_KARA_SLOT: u32 = 8192;
 /// written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_kara_slot_enabled() -> bool {
-    // FLOCK_NO_ZC_AB_KARA_SLOT unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -4519,8 +4510,6 @@ unsafe fn ab_kara_slot_pair<const JA: u32, const JB: u32, const SLOT: usize>(
     const { assert!(JA < JB && JB < 8 && SLOT < 8) };
     if AB_KARA_SLOT_PLAIN_LOADS {
         // SAFETY: as below; the add is opaque and takes `word` as a dummy
-        // input so the slot base is formed once per pair, not hoisted into
-        // eight live registers. The loads are ordinary LLVM loads.
         unsafe {
             let t: *const u8 = if SLOT == 0 {
                 kara
@@ -4544,7 +4533,6 @@ unsafe fn ab_kara_slot_pair<const JA: u32, const JB: u32, const SLOT: usize>(
     }
     let (a, b): (uint8x16_t, uint8x16_t);
     // SAFETY: each offset is a byte value times 128 plus SLOT * 16, inside
-    // the caller's 32 KiB image of 128-byte entries; the asm only reads it.
     unsafe {
         match (SLOT == 0, JA == 0) {
             (true, true) => core::arch::asm!(
@@ -4648,7 +4636,6 @@ unsafe fn ab_kara_ninth_pair(
     }
     let (a, b): (uint8x16_t, uint8x16_t);
     // SAFETY: the offsets are byte values times 16 inside the 4 KiB ninth
-    // table of the image; the asm only reads that memory.
     unsafe {
         core::arch::asm!(
             "add {t}, {base}, #8, lsl #12",
@@ -4687,7 +4674,6 @@ pub(crate) const ABV_KARA_LANEZ: u32 = 1 << 19;
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_kara_lanez_enabled() -> bool {
     use std::sync::atomic::{AtomicU8, Ordering};
-    // 0: not read yet, 1: on, 2: off.
     static STATE: AtomicU8 = AtomicU8::new(0);
     match STATE.load(Ordering::Relaxed) {
         1 => true,
@@ -4735,31 +4721,24 @@ unsafe fn apply_word_kara_lanez(
         let s = word ^ (word >> 32);
         let v = s ^ (s >> 16);
         let ld = |base: *const u8, off: usize| vld1q_u8(base.add(off));
-        // An opaque entry address, so the two or four slots of one index
-        // load as `ldp` pairs.
         let at = |i: usize| -> *const u8 {
             let a: usize;
             core::arch::asm!("add {a}, {b}, {i}", a = lateout(reg) a, b = in(reg) kara, i = in(reg) i,
                 options(pure, nomem, nostack, preserves_flags));
             a as *const u8
         };
-        // T = {}: lanes 0..3 at the even and at the odd byte of `v`.
         let a = at(ab_z_idx::<0, 7>(v));
         let (l0, l1, l2, l3) = (ld(a, 0), ld(a, 16), ld(a, 32), ld(a, 48));
         let a = at(ab_z_idx::<1, 7>(v));
         let (h0, h1, h2, h3) = (ld(a, 0), ld(a, 16), ld(a, 32), ld(a, 48));
-        // T = {l1}: slots 4, 5 at bytes 2, 3 of `s`.
         let a = at(ab_z_idx::<2, 7>(s));
         let (m01, m23) = (ld(a, 64), ld(a, 80));
         let a = at(ab_z_idx::<3, 7>(s));
         let (mo01, mo23) = (ld(a, 64), ld(a, 80));
-        // T = {l2}: slots 6, 7 at bytes 4, 5 of `u`.
         let a = at(ab_z_idx::<4, 7>(u));
         let (n02, n13) = (ld(a, 96), ld(a, 112));
         let a = at(ab_z_idx::<5, 7>(u));
         let (no02, no13) = (ld(a, 96), ld(a, 112));
-        // T = {l1 l2}: the ninth table (16-byte entries) at bytes 6, 7 of
-        // `word`; one opaque base per word (no live base register).
         let ninth: *const u8 = {
             let a: usize;
             core::arch::asm!(
@@ -4774,7 +4753,6 @@ unsafe fn apply_word_kara_lanez(
         let g = ld(ninth, ab_z_idx::<6, 4>(word));
         let go = ld(ninth, ab_z_idx::<7, 4>(word));
         let gg = veorq_u8(g, vextq_u8::<8>(go, go));
-        // Even and odd sums of each lane, then out_q = E_q ^ sw(O_q) ^ gg.
         let e0 = xor3_u8(l0, m01, n02);
         let e1 = xor3_u8(l1, m01, n13);
         let e2 = xor3_u8(l2, m23, n02);
@@ -4865,14 +4843,11 @@ unsafe fn apply_word_kara<const V: u32, const SCALED: bool>(
         if SCALED && V & ABV_KARA_LANEZ != 0 {
             return apply_word_kara_lanez(kara, word);
         }
-        // Bytes 0,1 / 4,5 of `u`: W0^W1 / W2^W3. Bytes 0..4 of `s`: W0^W2,
-        // W1^W3. Bytes 0,1 of `v`: W0^W1^W2^W3.
         let u = word ^ (word >> 16);
         let s = word ^ (word >> 32);
         let v = s ^ (s >> 16);
         macro_rules! ld {
             ($src:expr, $j:literal, $slot:literal) => {
-                // Two images' slot bases spill; keep only the plain image unscaled.
                 if SCALED && V & ABV_KARA_SCALED_UNSCALED == 0 {
                     ab_kara_ld::<0, $j, $slot>(kara, $src)
                 } else {
@@ -4881,9 +4856,6 @@ unsafe fn apply_word_kara<const V: u32, const SCALED: bool>(
             };
         }
         if SCALED && V & ABV_KARA_SLOT != 0 && V & ABV_KARA_XOR16 != 0 {
-            // The same eighteen lookups and the same twelve-XOR recombination
-            // as the `ABV_KARA_XOR16` arm below; only the address formation
-            // differs (see [`ab_kara_slot_pair`]).
             let (e0a, o0a) = ab_kara_slot_pair::<0, 1, 0>(kara, word);
             let (e0b, o0b) = ab_kara_slot_pair::<2, 3, 1>(kara, word);
             let (e1a, o1a) = ab_kara_slot_pair::<4, 5, 2>(kara, word);
@@ -4903,22 +4875,11 @@ unsafe fn apply_word_kara<const V: u32, const SCALED: bool>(
             let out3 = veorq_u8(xor3_u8(out1, d2, ess), vextq_u8::<8>(oss, oss));
             return (out0, out1, out2, out3);
         }
-        // First ("even") and second ("odd") byte of every unit product.
         let (e0a, o0a) = (ld!(word, 0, 0), ld!(word, 1, 0));
         let (e0b, o0b) = (ld!(word, 2, 1), ld!(word, 3, 1));
         let (e1a, o1a) = (ld!(word, 4, 2), ld!(word, 5, 2));
         let (e1b, o1b) = (ld!(word, 6, 3), ld!(word, 7, 3));
         if V & ABV_KARA_XOR16 != 0 {
-            // The same eighteen lookups, recombined. The form below returns
-            // `out_q = e_q ^ sw(o_q)` with `sw` the 8-byte half exchange
-            // (`ext #8`), a fixed byte permutation and therefore GF(2)-linear:
-            // `sw(a ^ b) = sw(a) ^ sw(b)`. Expanding its `e_q` / `o_q` chains:
-            //   out0 = (e0a^e0b^e1a^e1b) ^ sw(o0a^o0b^o1a^o1b)
-            //   out1 = out0 ^ e0s ^ e1s ^ sw(o0s ^ o1s)
-            //   out2 = out0 ^ d2,  d2 = esa ^ esb ^ sw(osa ^ osb)
-            //   out3 = out1 ^ d2 ^ ess ^ sw(oss)
-            // Every output is the same XOR of the same table bytes: twelve
-            // XORs and four `ext` instead of fifteen XORs and four `ext`.
             let o0 = veorq_u8(xor3_u8(o0a, o0b, o1a), o1b);
             let out0 = xor3_u8(xor3_u8(e0a, e0b, e1a), e1b, vextq_u8::<8>(o0, o0));
             let (e0s, o0s) = (ld!(u, 0, 4), ld!(u, 1, 4));
@@ -4974,18 +4935,6 @@ unsafe fn apply_word_kara<const V: u32, const SCALED: bool>(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Moebius ("z-basis") form of the table apply: 14 loads + 8 indices per word.
-//
-// Output block n = 2q + h (lane q, half h) receives R_{n ^ b}(W_b) from byte
-// b: a product in GF(2)[Z_2^3]. Write the word in the basis z_i = 1 + y_i:
-// w_T = XOR of the bytes W_b with b a superset of T (seven shifted XORs), and
-// out_n = sum_T R^T_n(w_T) with R^T_n = sum_{U subset T} R_{n ^ U}. R^T is
-// constant along the bits of T, so terms without the half bit are whole lane
-// values shared by 1, 2 or 4 lanes, and terms with it are 8-byte values
-// duplicated over both halves of a lane, summed two lanes per register and
-// spread with one zip per lane.
-// ---------------------------------------------------------------------------
 
 /// The default form of the round-one AB rows when the Karatsuba apply is on
 /// (`FLOCK_NO_ZC_AB_Z=1` restores the record's `ABV_KARA | ABV_KARA_UNSCALED`
@@ -5021,7 +4970,6 @@ pub(crate) const ABV_KARA_XOR16: u32 = 512;
 /// same binary. Read once per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_kara_xor16_enabled() -> bool {
-    // FLOCK_NO_ZC_AB_KARA_XOR16 unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -5037,7 +4985,6 @@ pub(crate) const ABV_BSTATIC_Z: u32 = 4096;
 /// once per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_bstatic_z_enabled() -> bool {
-    // FLOCK_NO_ZC_AB_BSTATIC_Z unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -5076,11 +5023,9 @@ unsafe fn apply_word_z_low<const NB: u32>(
                 options(pure, nomem, nostack, preserves_flags));
             a as *const u8
         };
-        // {1,3,5,7}: bytes 1 ^ 3.
         let a = rec(ab_z_idx::<1, 7>(yl1));
         let (mut p, mut q) = (ld(a, 64), ld(a, 80));
         if NB >= 4 {
-            // {3,7}: byte 3.
             let a = rec(ab_z_idx::<3, 7>(v));
             p = veorq_u8(p, ld(a, 96));
             q = veorq_u8(q, ld(a, 112));
@@ -5092,7 +5037,6 @@ unsafe fn apply_word_z_low<const NB: u32>(
         let b2 = vreinterpretq_u8_u64(vzip1q_u64(q, q));
         let b3 = vreinterpretq_u8_u64(vzip2q_u64(q, q));
         if NB >= 3 {
-            // {2,3,6,7}: bytes 2 ^ 3.
             let a = rec(ab_z_idx::<2, 7>(ys));
             let (m0, m2) = (ld(a, 0), ld(a, 16));
             (xor3_u8(l0, m0, b0), xor3_u8(l1, m0, b1), xor3_u8(l2, m2, b2), xor3_u8(l3, m2, b3))
@@ -5239,7 +5183,6 @@ unsafe fn apply_word_z_sparse<const NB: u32, const HIGH: bool, const XOR_ONE: bo
                 options(pure, nomem, nostack, preserves_flags));
             a as *const u8
         };
-        // {1,3,5,7}: b1 ^ b3 ^ b5 (b7 == 0 for NB <= 7).
         let d_idx = if NB <= 3 {
             ab_z_idx::<1, 7>(v)
         } else if NB <= 5 {
@@ -5258,7 +5201,6 @@ unsafe fn apply_word_z_sparse<const NB: u32, const HIGH: bool, const XOR_ONE: bo
                 (d01, d23)
             }
         } else if NB <= 5 {
-            // {3,7}: b3 (b7 == 0).
             let a = rec(ab_z_idx::<3, 7>(v));
             let (e0, e2) = (ld(a, 96), ld(a, 112));
             if XOR_ONE {
@@ -5267,7 +5209,6 @@ unsafe fn apply_word_z_sparse<const NB: u32, const HIGH: bool, const XOR_ONE: bo
                 (veorq_u8(d01, e0), veorq_u8(d23, e2))
             }
         } else {
-            // NB == 6 or 7: {3,7} = b3 and {5,7} = b5 (b7 == 0).
             let a = rec(ab_z_idx::<3, 7>(v));
             let (e0, e2) = (ld(a, 96), ld(a, 112));
             let f = ld(z.add(AB_Z_SL2), ab_z_idx::<5, 4>(v));
@@ -5283,13 +5224,11 @@ unsafe fn apply_word_z_sparse<const NB: u32, const HIGH: bool, const XOR_ONE: bo
         let (o0, o1, o2, o3) = if NB == 2 {
             (veorq_u8(l0, b0), veorq_u8(l1, b1), veorq_u8(l2, b2), veorq_u8(l3, b3))
         } else if NB <= 4 {
-            // {2,3,6,7}: b2 for NB==3, b2 ^ b3 for NB==4 (b6=b7=0).
             let m_idx = if NB == 3 { ab_z_idx::<2, 7>(v) } else { ab_z_idx::<2, 7>(ys) };
             let a = rec(m_idx);
             let (m0, m2) = (ld(a, 0), ld(a, 16));
             (xor3_u8(l0, m0, b0), xor3_u8(l1, m0, b1), xor3_u8(l2, m2, b2), xor3_u8(l3, m2, b3))
         } else if NB <= 6 {
-            // NB == 5 or 6: {2,3,6,7} = b2^b3, {4,5,6,7} = b4 (NB==5) or b4^b5 (NB==6).
             let a = rec(ab_z_idx::<2, 7>(ys));
             let (m0, m2) = (ld(a, 0), ld(a, 16));
             let n_idx = if NB == 5 { ab_z_idx::<4, 7>(v) } else { ab_z_idx::<4, 7>(ys) };
@@ -5302,7 +5241,6 @@ unsafe fn apply_word_z_sparse<const NB: u32, const HIGH: bool, const XOR_ONE: bo
                 xor3_u8(veorq_u8(m2, n1), l3, b3),
             )
         } else {
-            // NB == 7 (b7 == 0): {2,3,6,7} = b2^b3^b6, {4,5,6,7} = b4^b5^b6, {6,7} = b6.
             let ysl2 = ys ^ (ys >> 32);
             let ysl1 = ys ^ (ys >> 16);
             let a = rec(ab_z_idx::<2, 7>(ysl2));
@@ -5396,7 +5334,6 @@ pub(crate) const ABV_SPARSE_SCALE: u32 = 1 << 20;
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_sparse_scale_enabled() -> bool {
     use std::sync::atomic::{AtomicU8, Ordering};
-    // 0: not read yet, 1: on, 2: off.
     static STATE: AtomicU8 = AtomicU8::new(0);
     match STATE.load(Ordering::Relaxed) {
         1 => true,
@@ -5447,10 +5384,8 @@ unsafe fn apply_word_sparse_x4<const NB: u32, const HIGH: bool>(
     const { assert!(NB >= 1 && NB <= 4) };
     unsafe {
         let w = if HIGH { nb.swap_bytes() } else { nb };
-        // Bytes 0, 1 of `v`: b0 ^ b2, b1 ^ b3 (b2 = b3 = 0 below width 3).
         let v = if NB >= 3 { w ^ (w >> 16) } else { w };
         let ld = |base: *const u8, off: usize| vld1q_u8(base.add(off));
-        // An opaque entry address, so the slots of one index load as `ldp` pairs.
         let at = |i: usize| -> *const u8 {
             let a: usize;
             core::arch::asm!("add {a}, {b}, {i}", a = lateout(reg) a, b = in(reg) kscaled, i = in(reg) i,
@@ -5465,7 +5400,6 @@ unsafe fn apply_word_sparse_x4<const NB: u32, const HIGH: bool>(
             let a = at(ab_z_idx::<1, 7>(v));
             (o0, o1, o2, o3) = (ld(a, 0), ld(a, 16), ld(a, 32), ld(a, 48));
         }
-        // x^4 · 1 in GF(2^8).
         let c = vdupq_n_u8(0x10);
         let sw = |x: uint8x16_t| vextq_u8::<8>(x, x);
         if NB == 3 && !HIGH {
@@ -5543,7 +5477,6 @@ fn ab_sparse_x4_apply_matches_scaled_apply() {
                 } else {
                     x & vary
                 };
-                // The guarded word: every static byte 0xff, varying bytes `!v`.
                 let b = !v;
                 // SAFETY: the applies read inside the table images only.
                 let (got, want) = unsafe {
@@ -5572,45 +5505,6 @@ fn ab_sparse_x4_apply_matches_scaled_apply() {
     assert_eq!(checked, 256 * 20 + 8 * 4000);
 }
 
-/// Test access: one static-B word `(blk, k)` of a plan whose varying bytes
-/// are `0..NB`, through the partial path (per-byte rows) and through the
-/// partial image plus [`apply_word_z_low`]; `w` must match the plan's
-/// static bytes.
-#[cfg(all(test, target_arch = "aarch64"))]
-pub(crate) fn ab_bstatic_z_low_forms<const NB: u32>(
-    inv_table: &InvNttTableByteSingleGf8,
-    blk: usize,
-    k: usize,
-    w: u64,
-) -> ([u8; 64], [u8; 64]) {
-    use core::arch::aarch64::*;
-    let partials = bstatic_partials(inv_table);
-    let kara = ab_kara_tables(inv_table);
-    let plain = inv_table.data_ptr();
-    let mut out = ([0u8; 64], [0u8; 64]);
-    unsafe {
-        let pp = partials[blk * 8 + k].as_ptr();
-        let mut d = [vld1q_u8(pp), vld1q_u8(pp.add(16)), vld1q_u8(pp.add(32)), vld1q_u8(pp.add(48))];
-        {
-            let [d0, d1, d2, d3] = &mut d;
-            xor_vary_ext::<0, 1>(plain, w, [d0, d1, d2, d3]);
-            if NB == 3 {
-                xor_vary_ext::<2, 8>(plain, w, [d0, d1, d2, d3]);
-            }
-            if NB == 4 {
-                xor_vary_ext::<2, 3>(plain, w, [d0, d1, d2, d3]);
-            }
-        }
-        let z = apply_word_z_low::<NB>(plain, kara, w);
-        let e = [veorq_u8(vld1q_u8(pp), z.0), veorq_u8(vld1q_u8(pp.add(16)), z.1), veorq_u8(vld1q_u8(pp.add(32)), z.2), veorq_u8(vld1q_u8(pp.add(48)), z.3)];
-        for i in 0..4 {
-            vst1q_u8(out.0.as_mut_ptr().add(16 * i), d[i]);
-            vst1q_u8(out.1.as_mut_ptr().add(16 * i), e[i]);
-        }
-    }
-    out
-}
-
 /// Row-body variant bit (with [`ABV_Z`]): the `x^4` image uses it too.
 #[cfg(target_arch = "aarch64")]
 pub(crate) const ABV_Z_SCALED: u32 = 16;
@@ -5629,10 +5523,30 @@ const AB_Z_SL1: usize = 28672; // 256 x 32: [e0|e0], [e2|e2]
 const AB_Z_SL2: usize = 36864; // 256 x 16: [f0|f1]
 #[cfg(target_arch = "aarch64")]
 const AB_Z_ALL: usize = 40960; // 256 x 16: [g|g]
-/// Bytes of one image of the z-basis tables (the `T = {}` table is the
-/// image itself and is not copied).
+/// Kill switch for the P-core scaled z-basis + Möbius-transform + sequential
+/// fuse path (`ABV_Z_SCALED | ABV_Z_MT | ABV_SEQ_FUSE`) and E-core sequential
+/// fuse (`ABV_SEQ_FUSE`): `FLOCK_NO_AB_ZSC_MT=1` falls back to the per-chunk
+/// path. Read once per process; rows written are bit-identical.
 #[cfg(target_arch = "aarch64")]
-pub(crate) const AB_Z_IMAGE_BYTES: usize = 51200 + 3 * 32768 + 16384;
+pub(crate) fn ab_zsc_mt_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var_os("FLOCK_NO_AB_ZSC_MT").as_deref() != Some(std::ffi::OsStr::new("1"));
+            STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// Bytes of one image of the z-basis tables (padded to a 4 KiB multiple
+/// `0x29000` so the scaled image's `L12`/`SL2`/`ALL` tables shift by `+4 KiB`
+/// mod 16 KiB relative to the plain image, minimizing 8-way L1D set overlap).
+#[cfg(target_arch = "aarch64")]
+pub(crate) const AB_Z_IMAGE_BYTES: usize = 51200 + 3 * 32768 + 16384 + 2048;
 #[cfg(target_arch = "aarch64")]
 const AB_Z_REC3: usize = 51200 + 2 * 32768; // 256 x 128: [M0 M2 | N0 N1 | e0e0 e2e2 | f0f0 f1f1]
 #[cfg(target_arch = "aarch64")]
@@ -5746,11 +5660,9 @@ unsafe fn apply_word_z<const PACK: bool, const REC: bool, const OUT3: bool>(
         let yl12 = yl1 ^ (yl1 >> 32);
         let yall = ysl1 ^ (ysl1 >> 32);
         let ld = |base: *const u8, idx: usize| vld1q_u8(base.add(idx));
-        // T = {}: the plain row.
         let i0 = ab_z_idx::<0, 6>(yall);
         let r0 = t0.add(i0);
         let (l0, l1, l2, l3) = (ld(r0, 0), ld(r0, 16), ld(r0, 32), ld(r0, 48));
-        // An opaque base + offset add, so the two loads become one `ldp`.
         let rec = |i: usize| -> *const u8 {
             let a: usize;
             core::arch::asm!("add {a}, {b}, {i}", a = lateout(reg) a, b = in(reg) z.add(if PACK { AB_Z_REC2 } else { AB_Z_REC }), i = in(reg) i,
@@ -5800,7 +5712,6 @@ unsafe fn apply_word_z<const PACK: bool, const REC: bool, const OUT3: bool>(
         let p = vreinterpretq_u64_u8(xor3_u8(d01, e0, fg));
         let q = vreinterpretq_u64_u8(xor3_u8(d23, e2, fg));
         if OUT3 {
-            // The five terms of each output below, as two three-way XORs.
             let b0 = vreinterpretq_u8_u64(vzip1q_u64(p, p));
             let b1 = vreinterpretq_u8_u64(vzip2q_u64(p, p));
             let b2 = vreinterpretq_u8_u64(vzip1q_u64(q, q));
@@ -5841,7 +5752,6 @@ pub(crate) const ABV_Z_OUT3: u32 = 16384;
 /// are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_z_out3_enabled() -> bool {
-    // FLOCK_NO_ZC_AB_Z_EOR3 unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -5905,7 +5815,6 @@ pub(crate) const ABV_Z_MT: u32 = 1024;
 /// process. Same bytes either way.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_z_mt_enabled() -> bool {
-    // FLOCK_ZC_AB_Z_MT unset under the ranked harness (env_clear): compile-time default
     false
 }
 
@@ -5919,8 +5828,6 @@ pub(crate) fn ab_superset_bytes(w: u64) -> u64 {
     let z: u64;
     // SAFETY: register arithmetic only.
     unsafe {
-        // `(w >> 8) & M == (w & (M << 8)) >> 8`: the masks are logical
-        // immediates, so no mask register is live.
         core::arch::asm!(
             "and {t}, {w}, #0xff00ff00ff00ff00",
             "eor {z}, {w}, {t}, lsr #8",
@@ -5943,7 +5850,7 @@ pub(crate) fn ab_superset_bytes(w: u64) -> u64 {
 /// words.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn apply_word_z_mt(
+unsafe fn apply_word_z_mt<const OUT3: bool>(
     t0: *const u8,
     z: *const u8,
     w: u64,
@@ -5955,8 +5862,9 @@ unsafe fn apply_word_z_mt(
 ) {
     use core::arch::aarch64::*;
     unsafe {
-        let y = ab_superset_bytes(w);
         let ld = |base: *const u8, idx: usize| vld1q_u8(base.add(idx));
+        let g = ld(z.add(AB_Z_ALL), ab_z_idx::<7, 4>(w));
+        let y = ab_superset_bytes(w);
         let r0 = t0.add(ab_z_idx::<0, 6>(y));
         let (l0, l1, l2, l3) = (ld(r0, 0), ld(r0, 16), ld(r0, 32), ld(r0, 48));
         let rec = |i: usize| -> *const u8 {
@@ -5973,12 +5881,23 @@ unsafe fn apply_word_z_mt(
         let (d01, d23) = (ld(a, 64), ld(a, 80));
         let a = rec(ab_z_idx::<3, 7>(y));
         let (e0, e2) = (ld(a, 96), ld(a, 112));
-        let g = ld(z.add(AB_Z_ALL), ab_z_idx::<7, 4>(y));
         let k = ld(z.add(AB_Z_L12), ab_z_idx::<6, 4>(y));
         let f = ld(z.add(AB_Z_SL2), ab_z_idx::<5, 4>(y));
         let fg = veorq_u8(f, g);
         let p = vreinterpretq_u64_u8(xor3_u8(d01, e0, fg));
         let q = vreinterpretq_u64_u8(xor3_u8(d23, e2, fg));
+        if OUT3 {
+            let b0 = vreinterpretq_u8_u64(vzip1q_u64(p, p));
+            let b1 = vreinterpretq_u8_u64(vzip2q_u64(p, p));
+            let b2 = vreinterpretq_u8_u64(vzip1q_u64(q, q));
+            let b3 = vreinterpretq_u8_u64(vzip2q_u64(q, q));
+            return (
+                xor3_u8(xor3_u8(m0, k, n0), l0, b0),
+                xor3_u8(xor3_u8(m0, k, n1), l1, b1),
+                xor3_u8(xor3_u8(m2, k, n0), l2, b2),
+                xor3_u8(xor3_u8(m2, k, n1), l3, b3),
+            );
+        }
         let mk0 = veorq_u8(m0, k);
         let mk2 = veorq_u8(m2, k);
         let b0 = vreinterpretq_u8_u64(vzip1q_u64(p, p));
@@ -6016,21 +5935,6 @@ fn ab_superset_bytes_matches_definition() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Half-pair z form ("HZ") of the table apply: 24 loads per word instead of 32,
-// no half-swapped image, for the narrow efficiency cores.
-//
-// Bytes 2c and 2c+1 of a word (u, v) reach output block n = 2q + h through
-// R_{n^2c}(u) + R_{n^2c^1}(v) = R_{n^2c}(u ^ v) + sigma_{q^c}(v), where
-// sigma_q(x) = (lane q of row x, low half) ^ (high half): the z-basis
-// identity on the half bit alone. The first term is an even-byte row (lane
-// permutation only, never a half swap); the second is one 8-byte value per
-// lane, the same in both halves. A 32-byte table per image holds
-// [sigma_0 sigma_1 | sigma_2 sigma_3]; the four pairs' sigma rows are summed
-// two lanes per register (two EXTs for the odd pairs) and spread with one zip
-// per lane. Tables: the image itself plus 8 KiB, against the plain apply's
-// image plus its 16 KiB half-swapped twin.
-// ---------------------------------------------------------------------------
 
 /// Row-body variant bit: the table apply in the half-pair z form (both
 /// images), out of [`ab_hz_tables`]. Exclusive with [`ABV_KARA`].
@@ -6079,54 +5983,6 @@ pub(crate) const ENV_NO_ZC_AB_MIXED_HZ: &str = "FLOCK_NO_ZC_AB_MIXED_HZ";
 pub(crate) fn ab_mixed_hz_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os(ENV_NO_ZC_AB_MIXED_HZ).is_none()) && ab_hz_helper_enabled()
-}
-
-/// Test access: one mixed const-one row (`window 0, b_med 2` mask `0x03`
-/// when `w0`, else `window 1, b_med 13` mask `0xf0`) through the plain apply
-/// and through the half-pair z apply.
-#[cfg(all(test, target_arch = "aarch64"))]
-pub(crate) fn ab_mixed_row_plain_and_hz(
-    a_packed: &[u8],
-    b_packed: &[u8],
-    inv_table: &InvNttTableByteSingleGf8,
-    byte_base_b: usize,
-    w0: bool,
-) -> ([u8; 64], [u8; 64]) {
-    let mut out = ([0u8; 64], [0u8; 64]);
-    if w0 {
-        shift_reduce_inner_mixed_const_b_h4::<0x03, false, 0x03, 0>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.0, false);
-        shift_reduce_inner_mixed_const_b_h4::<0x03, false, 0x03, { ABV_HZ }>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.1, false);
-    } else {
-        shift_reduce_inner_mixed_const_b_h4::<0xf0, false, 0, 0>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.0, false);
-        shift_reduce_inner_mixed_const_b_h4::<0xf0, false, 0, { ABV_HZ }>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.1, false);
-    }
-    out
-}
-
-/// Test access: one mixed const-one row (as [`ab_mixed_row_plain_and_hz`])
-/// through the incumbent production z form (`AB_Z_VARIANT | ABV_KARA_XOR16`)
-/// and through the same form with [`ABV_KARA_SLOT`] and [`ABV_Z_MT`]. (The
-/// plain form of window 0's row drops A K0/K1 bytes 5..7, which the z forms
-/// keep, so it is compared only on rows of the ranked shape.)
-#[cfg(all(test, target_arch = "aarch64"))]
-pub(crate) fn ab_mixed_row_incumbent_and_slot_mt(
-    a_packed: &[u8],
-    b_packed: &[u8],
-    inv_table: &InvNttTableByteSingleGf8,
-    byte_base_b: usize,
-    w0: bool,
-) -> ([u8; 64], [u8; 64]) {
-    const V0: u32 = AB_Z_VARIANT | ABV_KARA_XOR16;
-    const V: u32 = V0 | ABV_KARA_SLOT | ABV_Z_MT;
-    let mut out = ([0u8; 64], [0u8; 64]);
-    if w0 {
-        shift_reduce_inner_mixed_const_b_h4::<0x03, false, 0x03, V0>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.0, false);
-        shift_reduce_inner_mixed_const_b_h4::<0x03, false, 0x03, V>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.1, false);
-    } else {
-        shift_reduce_inner_mixed_const_b_h4::<0xf0, false, 0, V0>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.0, false);
-        shift_reduce_inner_mixed_const_b_h4::<0xf0, false, 0, V>(a_packed, b_packed, inv_table, byte_base_b, None, &mut out.1, false);
-    }
-    out
 }
 
 /// Bytes of one image's sigma table (256 x 32).
@@ -6240,7 +6096,6 @@ unsafe fn apply_word_hz_sparse<const NB: u32, const HIGH: bool, const XOR_ONE: b
                 (veorq_u8(p0, p1s), veorq_u8(q0, q1s))
             }
         } else {
-            // NB == 6 or 7 (b7 == 0 => s3 == 0).
             let s1 = at(sg, ab_z_idx::<3, 5>(v));
             let (p1, q1) = (ld(s1, 0), ld(s1, 16));
             let s2 = at(sg, ab_z_idx::<5, 5>(v));
@@ -6284,7 +6139,6 @@ unsafe fn apply_word_hz_sparse<const NB: u32, const HIGH: bool, const XOR_ONE: b
                 veorq_u8(xor3_u8(ld(r0, 48), ld(r1, 32), ld(r2, 16)), t3d),
             )
         } else {
-            // NB == 7 (b7 == 0): r3 uses byte 6 of `v` directly.
             let r1 = at(t0, ab_z_idx::<2, 6>(y));
             let r2 = at(t0, ab_z_idx::<4, 6>(y));
             let r3 = at(t0, ab_z_idx::<6, 6>(v));
@@ -6368,10 +6222,8 @@ unsafe fn apply_word_hz(
 ) {
     use core::arch::aarch64::*;
     unsafe {
-        // Even bytes: W_2c ^ W_2c+1.
         let y = w ^ (w >> 8);
         let ld = |base: *const u8, off: usize| vld1q_u8(base.add(off));
-        // An opaque base + offset add, so a row's loads pair into `ldp`s.
         let at = |base: *const u8, i: usize| -> *const u8 {
             let a: usize;
             core::arch::asm!("add {a}, {b}, {i}", a = lateout(reg) a, b = in(reg) base, i = in(reg) i,
@@ -6390,7 +6242,6 @@ unsafe fn apply_word_hz(
         let (p1, q1) = (ld(s1, 0), ld(s1, 16));
         let (p2, q2) = (ld(s2, 0), ld(s2, 16));
         let (p3, q3) = (ld(s3, 0), ld(s3, 16));
-        // Pair c adds [sigma_{0^c} sigma_{1^c}] to X and [sigma_{2^c} sigma_{3^c}] to Y.
         let xb = veorq_u8(p1, q3);
         let yb = veorq_u8(q1, p3);
         let x = vreinterpretq_u64_u8(xor3_u8(p0, q2, vextq_u8::<8>(xb, xb)));
@@ -6399,7 +6250,6 @@ unsafe fn apply_word_hz(
         let t1d = vreinterpretq_u8_u64(vzip2q_u64(x, x));
         let t2d = vreinterpretq_u8_u64(vzip1q_u64(yv, yv));
         let t3d = vreinterpretq_u8_u64(vzip2q_u64(yv, yv));
-        // Lane q of pair c's row is row lane q ^ c.
         (
             xor3_u8(xor3_u8(ld(r0, 0), ld(r1, 16), ld(r2, 32)), ld(r3, 48), t0d),
             xor3_u8(xor3_u8(ld(r0, 16), ld(r1, 0), ld(r2, 48)), ld(r3, 32), t1d),
@@ -6433,7 +6283,11 @@ unsafe fn apply_word_into_4_regs_v<const V: u32, const SCALED: bool>(
             if V & ABV_Z_REC != 0 && V & ABV_Z_PACK != 0 {
                 apply_word_z::<true, true, false>(table_base, z, word)
             } else if V & ABV_Z_REC != 0 && V & ABV_Z_MT != 0 {
-                apply_word_z_mt(table_base, z, word)
+                if V & ABV_Z_OUT3 != 0 {
+                    apply_word_z_mt::<true>(table_base, z, word)
+                } else {
+                    apply_word_z_mt::<false>(table_base, z, word)
+                }
             } else if V & ABV_Z_REC != 0 && V & ABV_Z_OUT3 != 0 {
                 apply_word_z::<false, true, true>(table_base, z, word)
             } else if V & ABV_Z_REC != 0 {
@@ -6446,8 +6300,6 @@ unsafe fn apply_word_into_4_regs_v<const V: u32, const SCALED: bool>(
         } else if V & ABV_KARA != 0 {
             apply_word_kara::<V, SCALED>(kara, word)
         } else if V & ABV_HZ != 0 {
-            // `kara` is [`ab_hz_tables`] in this form.
-            // Scaled callers pass the Karatsuba convention's `base + AB_KARA_IMAGE_BYTES`.
             let sg = if SCALED {
                 kara.wrapping_sub(AB_KARA_IMAGE_BYTES).wrapping_add(AB_HZ_IMAGE_BYTES)
             } else {
@@ -6458,62 +6310,6 @@ unsafe fn apply_word_into_4_regs_v<const V: u32, const SCALED: bool>(
             apply_word_into_4_regs(table_base, half_swapped_table_base, word)
         }
     }
-}
-
-/// Test access: one word through the plain apply and through the Karatsuba
-/// apply of the plain (`scaled = false`) or `x^4`-scaled image.
-#[cfg(all(test, target_arch = "aarch64"))]
-pub(crate) fn ab_apply_word_forms<const V: u32>(
-    inv_table: &InvNttTableByteSingleGf8,
-    scaled: bool,
-    word: u64,
-) -> ([u8; 64], [u8; 64]) {
-    use core::arch::aarch64::*;
-    let kara = ab_kara_tables(inv_table);
-    let (t, s, k) = if scaled {
-        (
-            inv_table.scaled_x4_data_ptr(),
-            inv_table.scaled_x4_half_swapped_data_ptr(),
-            kara.wrapping_add(AB_KARA_IMAGE_BYTES),
-        )
-    } else {
-        (inv_table.data_ptr(), inv_table.half_swapped_data_ptr(), kara)
-    };
-    let mut out = ([0u8; 64], [0u8; 64]);
-    // SAFETY: both applies read inside their table images only.
-    unsafe {
-        let p = apply_word_into_4_regs(t, s, word);
-        let q = if scaled { apply_word_kara::<V, true>(k, word) } else { apply_word_kara::<V, false>(k, word) };
-        for (dst, v) in [(&mut out.0, p), (&mut out.1, q)] {
-            vst1q_u8(dst.as_mut_ptr(), v.0);
-            vst1q_u8(dst.as_mut_ptr().add(16), v.1);
-            vst1q_u8(dst.as_mut_ptr().add(32), v.2);
-            vst1q_u8(dst.as_mut_ptr().add(48), v.3);
-        }
-    }
-    out
-}
-
-/// Test access: one word through the half-pair z apply of the plain
-/// (`scaled = false`) or `x^4`-scaled image.
-#[cfg(all(test, target_arch = "aarch64"))]
-pub(crate) fn ab_apply_word_hz_form(inv_table: &InvNttTableByteSingleGf8, scaled: bool, word: u64) -> [u8; 64] {
-    use core::arch::aarch64::*;
-    let hz = ab_hz_tables(inv_table);
-    let mut out = [0u8; 64];
-    // SAFETY: the apply reads inside the table image and its sigma table only.
-    unsafe {
-        let v = if scaled {
-            apply_word_hz(inv_table.scaled_x4_data_ptr(), hz.add(AB_HZ_IMAGE_BYTES), word)
-        } else {
-            apply_word_hz(inv_table.data_ptr(), hz, word)
-        };
-        vst1q_u8(out.as_mut_ptr(), v.0);
-        vst1q_u8(out.as_mut_ptr().add(16), v.1);
-        vst1q_u8(out.as_mut_ptr().add(32), v.2);
-        vst1q_u8(out.as_mut_ptr().add(48), v.3);
-    }
-    out
 }
 
 /// Pre-resolved state shared by every static-B kernel call in one AB
@@ -6614,45 +6410,6 @@ pub(crate) fn bstatic_horner_window_run<const FAST_POLICY: u8>(
     Some((lo, hi, partials))
 }
 
-/// Checked static-structure dispatcher. Sniffs the 8 b-words (8 scalar loads
-/// vs 512 table loads) and routes to a fast path when the block matches the
-/// BLAKE3 static structure; generic otherwise. Output is bit-identical for
-/// any witness.
-///
-/// `bstatic_w` is the BLAKE3 outer-window index (0 or 1) for the byte-level
-/// static-B path, or `usize::MAX` to disable it. Block-level sniffs run first.
-#[cfg(all(test, target_arch = "aarch64"))]
-#[inline(always)]
-pub(crate) fn shift_reduce_inner_ab_fused_neon_checked(
-    a_packed: &[u8],
-    b_packed: &[u8],
-    inv_table: &InvNttTableByteSingleGf8,
-    chunk_byte_base: usize,
-    b_med: usize,
-    out: &mut [u8; 64],
-    check_all_ones: bool,
-    check_single_k0: bool,
-    const_one_mask: u8,
-    bstatic_w: usize,
-    static_b_context: Option<StaticBContext>,
-    nt_store: bool,
-) {
-    shift_reduce_inner_ab_fused_neon_checked_with_fast_policy::<{ super::AB_FAST_POLICY_PROCESS }>(
-        a_packed,
-        b_packed,
-        inv_table,
-        chunk_byte_base,
-        b_med,
-        out,
-        check_all_ones,
-        check_single_k0,
-        const_one_mask,
-        bstatic_w,
-        static_b_context,
-        nt_store,
-    );
-}
-
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 fn fast_shift_reduce_with_policy<const FAST_POLICY: u8>() -> bool {
@@ -6695,10 +6452,6 @@ pub(crate) fn shift_reduce_inner_ab_fused_neon_checked_with_fast_policy<const FA
     if check_single_k0 {
         let or_tail = bw(1) | bw(2) | bw(3) | bw(4) | bw(5) | bw(6) | bw(7);
         if or_tail == 0 {
-            // Ranked blk 30: the surviving K0 word is the static constant, so
-            // its transform comes from the precomputed partial instead of
-            // eight table-row gathers. Exact-match guard keeps the dispatch
-            // bit-identical for any witness.
             if bstatic_w == 1
                 && b_med == 14
                 && bw(0) == 0x0001_ffff_ffff_ffff
@@ -6738,14 +6491,6 @@ pub(crate) fn shift_reduce_inner_ab_fused_neon_checked_with_fast_policy<const FA
         0 => {}
         0x03 if bw(0) & bw(1) == u64::MAX => {
             if fast_shift_reduce_with_policy::<FAST_POLICY>() {
-                // Ranked (window 0, b_med 2): B K0..1 are static ones and the
-                // A K0/K1 words' top three bytes are structurally zero
-                // (2048/2048 measured on the scored distribution), so the h4
-                // kernel's K0 and K1 a-side transforms can drop bytes 5-7's
-                // twelve table loads and six XORs. This fires on every scored
-                // block. The guard is witness-safe: any block whose K0/K1 top
-                // bytes are nonzero takes the legacy whole-word static-A arm
-                // (retained as a documented fallback) or the generic h4 arm.
                 let a_k0 = u64::from_le(unsafe {
                     core::ptr::read_unaligned(a_packed.as_ptr().add(byte_base_b).cast::<u64>())
                 });
@@ -6966,15 +6711,6 @@ pub(crate) fn shift_reduce_inner_ab_fused_neon_checked_with_fast_policy<const FA
     {
         let enabled =
             !matches!(context, StaticBContext::LegacyPerCall) || !bstatic_legacy_enabled();
-        // `FAST` is a const generic so the per-K table choice, the `x^2`
-        // constant multiply and the residual shift all fold away at
-        // monomorphization; the kill switch picks a whole kernel, never a
-        // branch inside one.
-        // FAST rows take the Horner-layout static-B kernel: the same plans
-        // and partials as `shift_reduce_inner_ab_bstatic`, but one guard per
-        // row and a straight-line body, so the skipped table loads are
-        // actually saved (measured ~-10 P-cycles/row against the per-K
-        // guarded kernel). Arms without a plan return `false` and take h4.
         let handled = enabled
             && if fast_shift_reduce_with_policy::<FAST_POLICY>() {
                 let partials = match context {
@@ -6993,8 +6729,6 @@ pub(crate) fn shift_reduce_inner_ab_fused_neon_checked_with_fast_policy<const FA
                     nt_store,
                 )
             } else {
-                // `FLOCK_NO_FAST_SHIFT_REDUCE`: every row takes h4 (the same
-                // bytes).
                 false
             };
         if handled {
@@ -7042,7 +6776,6 @@ pub(crate) fn shift_reduce_inner_ab_fused_neon_checked_with_fast_policy<const FA
 /// again. Read once per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_mixed_row_direct_enabled() -> bool {
-    // FLOCK_NO_ZC_AB_MIXED_ROW_DIRECT unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -7184,7 +6917,7 @@ fn ab_mixed_rows_residual_unit_certified(
 ) {
     use crate::field::gf2_8::neon::gf8_reduce_vec16;
     use core::arch::aarch64::*;
-    const MAIN: u32 = AB_MIXED_H2_VARIANT | ABV_FUSE | ABV_KARA_LANEZ | ABV_OMIT_MIXED_ONES;
+    const MAIN: u32 = AB_MIXED_H2_VARIANT | ABV_FUSE | ABV_Z_SCALED | ABV_Z_MT | ABV_OMIT_MIXED_ONES;
     const ROW_BYTES: usize = N_CHUNKS * 8;
     const OUTER_BYTES: usize = 16 * ROW_BYTES;
     let plain = inv_table.data_ptr();
@@ -7196,10 +6929,10 @@ fn ab_mixed_rows_residual_unit_certified(
     let a_ptr = a_packed.as_ptr();
     let b_ptr = b_packed.as_ptr();
     let out_ptr = out_unit.as_mut_ptr();
+    let one = unsafe { vdupq_n_u8(1) };
     let mut local = 0usize;
     unsafe {
         while local < unit_chunks {
-            // ---- Even chunk, BLK 2 (b_med = 2): K0, K1 omitted; K5 B has vary=[7] ----
             let even_off = local * OUTER_BYTES + 2 * ROW_BYTES;
             let a_base = a_ptr.add(chunk_byte_base + even_off);
             let b_base = b_ptr.add(chunk_byte_base + even_off);
@@ -7232,20 +6965,32 @@ fn ab_mixed_rows_residual_unit_certified(
                 }};
             }
             let o3 = op_plain!(3);
+            let mut acc = fuse_products(&o3);
             let o7 = op_scaled!(7);
-            let mut acc = fuse_seed(&o3, &o7);
+            acc = fuse_acc(&acc, &o7);
             let o2 = op_plain!(2);
+            fuse_absorb_first_one(&mut acc, &o2);
             let o6 = op_scaled!(6);
-            fuse_absorb_first(&mut acc, &o2, &o6);
-            // BLK 2 K5: B5 has static 0xFF in bytes 0..=6 (vary=[7]). Move x^4 onto B5
-            // via 4-load `apply_word_sparse_x4::<1, true>` and apply plain z-basis to A5!
+            acc = fuse_acc(&acc, &o6);
             let bw5 = bw!(5);
             debug_assert_eq!(!bw5 & 0x00ff_ffff_ffff_ffff, 0);
             let o5 = {
                 let (da0, da1, da2, da3) =
-                    apply_word_into_4_regs_v::<MAIN, false>(plain, plain_sw, kplain, aw!(5));
-                let (db0, db1, db2, db3) = apply_word_sparse_x4::<1, true>(kscaled, !bw5);
-                ([da0, da1, da2, da3], [db0, db1, db2, db3])
+                    apply_word_into_4_regs_v::<MAIN, true>(scaled, scaled_sw, kscaled, aw!(5));
+                let r = plain.add(ab_z_idx::<7, 6>(!bw5));
+                let (l0, l1, l2, l3) = (
+                    vld1q_u8(r),
+                    vld1q_u8(r.add(16)),
+                    vld1q_u8(r.add(32)),
+                    vld1q_u8(r.add(48)),
+                );
+                let db = [
+                    veorq_u8(one, vextq_u8::<8>(l3, l3)),
+                    veorq_u8(one, vextq_u8::<8>(l2, l2)),
+                    veorq_u8(one, vextq_u8::<8>(l1, l1)),
+                    veorq_u8(one, vextq_u8::<8>(l0, l0)),
+                ];
+                ([da0, da1, da2, da3], db)
             };
             fuse_absorb_k1_one(&mut acc, &o5);
             let o4 = op_scaled!(4);
@@ -7256,7 +7001,6 @@ fn ab_mixed_rows_residual_unit_certified(
             let r3 = gf8_reduce_vec16(vreinterpretq_u8_u16(acc[6]), vreinterpretq_u8_u16(acc[7]));
             store_row_64(out_ptr.add(even_off), true, r0, r1, r2, r3);
 
-            // ---- Odd chunk, BLK 29 (b_med = 13): K4..K7 omitted; K0 vary=[6,7], K3 vary=[0..7] ----
             let odd_off = (local + 1) * OUTER_BYTES + 13 * ROW_BYTES;
             let a_base = a_ptr.add(chunk_byte_base + odd_off);
             let b_base = b_ptr.add(chunk_byte_base + odd_off);
@@ -7370,12 +7114,13 @@ fn ab_mixed_rows_residual_unit_hz_certified(
                 }};
             }
             let o3 = op_p!(3);
+            let mut acc = fuse_products(&o3);
             let o7 = op_s!(7);
-            let mut acc = fuse_seed(&o3, &o7);
+            acc = fuse_acc(&acc, &o7);
             let o2 = op_p!(2);
+            fuse_absorb_first_one(&mut acc, &o2);
             let o6 = op_s!(6);
-            fuse_absorb_first(&mut acc, &o2, &o6);
-            // BLK 2 K5: B5 has vary=[7] (4 loads vs 24 loads).
+            acc = fuse_acc(&acc, &o6);
             let bw5 = bw!(5);
             debug_assert_eq!(!bw5 & 0x00ff_ffff_ffff_ffff, 0);
             let o5 = {
@@ -7473,7 +7218,7 @@ pub(crate) fn ab_mixed_rows_residual_unit(
         .checked_add((unit_chunks - 1) * OUTER_BYTES + 14 * ROW_BYTES)
         .expect("residual unit byte offset overflow");
     assert!(last_end <= a_packed.len().min(b_packed.len()));
-    if certified && nt_store && ab_certified_enabled() && ab_mixed_unit_opt_enabled() {
+    if certified && nt_store && ab_certified_enabled() && ab_mixed_unit_opt_enabled() && ab_zsc_mt_enabled() {
         if ab_kara_enabled() {
             ab_mixed_rows_residual_unit_certified(
                 a_packed, b_packed, inv_table, chunk_byte_base, unit_chunks, out_unit,
@@ -7532,12 +7277,6 @@ pub(crate) fn ab_mixed_row_guarded(
     nt_store: bool,
 ) -> bool {
     const V0: u32 = AB_Z_VARIANT | ABV_KARA_XOR16;
-    // The production mixed rows: the H2 form with the fused products and
-    // the `x^4` words in the lane z form ([`ABV_KARA_LANEZ`]). Any of the
-    // kill switches (`FLOCK_NO_ZC_AB_MIXED_H2`, `FLOCK_NO_ZC_AB_MIXED_FUSE`,
-    // `FLOCK_NO_ZC_AB_LANEZ=1`) takes the incumbent form `V0`; the unfused
-    // H2 instance and the fused one without lane z are kept for the tests
-    // only, so the binary carries no extra mixed-row instance.
     const VL: u32 = AB_MIXED_H2_VARIANT | ABV_FUSE | ABV_KARA_LANEZ;
     let fuse = ab_mixed_h2_enabled() && ab_mixed_fuse_enabled();
     let lanez = ab_kara_lanez_enabled();
@@ -7545,7 +7284,6 @@ pub(crate) fn ab_mixed_row_guarded(
     debug_assert!(byte_base_b + N_CHUNKS * 8 <= a_packed.len().min(b_packed.len()));
     let word = |packed: &[u8], k: usize| -> u64 {
         // SAFETY: the caller keeps the row in bounds (the dispatcher reads
-        // the same words).
         u64::from_le(unsafe { core::ptr::read_unaligned(packed.as_ptr().add(byte_base_b + k * 8).cast::<u64>()) })
     };
     if w0 {
@@ -7648,7 +7386,6 @@ pub(crate) fn ab_mixed_row_planned<const VL_FORM: bool>(
     debug_assert!(byte_base_b + N_CHUNKS * 8 <= a_packed.len().min(b_packed.len()));
     let word = |packed: &[u8], k: usize| -> u64 {
         // SAFETY: the caller keeps the row in bounds (the dispatcher reads
-        // the same words).
         u64::from_le(unsafe { core::ptr::read_unaligned(packed.as_ptr().add(byte_base_b + k * 8).cast::<u64>()) })
     };
     if w0 {
@@ -7698,7 +7435,6 @@ pub(crate) const AB_MIXED_H2_VARIANT: u32 =
 /// per process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_mixed_h2_enabled() -> bool {
-    // FLOCK_NO_ZC_AB_MIXED_H2 unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -7709,7 +7445,6 @@ pub(crate) fn ab_mixed_h2_enabled() -> bool {
 /// process. The rows written are byte-identical.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn ab_mixed_fuse_enabled() -> bool {
-    // FLOCK_NO_ZC_AB_MIXED_FUSE unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -7955,7 +7690,6 @@ unsafe fn fused_pmull8_acc<const HI: bool>(
 ) -> core::arch::aarch64::uint16x8_t {
     let out: core::arch::aarch64::uint16x8_t;
     // SAFETY: register-only polynomial multiply and XOR; `o` is an early
-    // clobber so the PMULL never overwrites an input before its last read.
     unsafe {
         if HI {
             core::arch::asm!(
@@ -8107,6 +7841,57 @@ pub(crate) unsafe fn fold_bank_major_64x64_neon(
             vst1q_u64(op.add(2 * (lane + 2)), reduce_kara(ll2, mm2, hh2, k87));
             vst1q_u64(op.add(2 * (lane + 3)), reduce_kara(ll3, mm3, hh3, k87));
             lane += 4;
+        }
+    }
+}
+
+#[cfg(test)]
+mod ab_k7_w2_tests {
+    use super::*;
+
+    #[test]
+    fn sweep_ab_nomul_k7_w2_matches_w1_across_shapes() {
+        let mut s = 0x5EED_AB72_1111_2222u64;
+        let mut nxt = || -> u64 {
+            s = s.wrapping_add(0x9e3779b97f4a7c15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            z ^ (z >> 31)
+        };
+        let mut ab = vec![0u8; 4096 * 1024];
+        for c in ab.chunks_exact_mut(8) {
+            c.copy_from_slice(&nxt().to_le_bytes());
+        }
+        let tables: Vec<F128> = (0..64 * 7 * 256).map(|_| F128::new(nxt(), nxt())).collect();
+        for &(bank_bits, w_start, w_end, f0, f1) in &[
+            (6usize, 0usize, 64usize, 2usize, 0usize),
+            (6, 32, 64, 2, 0),
+            (6, 0, 32, 2, 0),
+            (6, 1, 6, 1, 2),
+            (5, 0, 7, 2, 1),
+            (2, 0, 5, 0, 2),
+            (1, 0, 3, 2, 0),
+            (1, 0, 1, 2, 0),
+        ] {
+            let n_banks = 1usize << bank_bits;
+            let init: Vec<F128> = (0..n_banks * 64).map(|_| F128::new(nxt(), nxt())).collect();
+            let (mut b_w2_t, mut b_w1_t) = (init.clone(), init.clone());
+            let (mut b_w2_f, mut b_w1_f) = (init.clone(), init.clone());
+            unsafe {
+                sweep_ab_nomul_k7_chunk::<true>(ab.as_ptr(), tables.as_ptr(), b_w2_t.as_mut_ptr(), w_start, w_end, bank_bits, f0, f1);
+                sweep_ab_nomul_k7_chunk::<false>(ab.as_ptr(), tables.as_ptr(), b_w2_f.as_mut_ptr(), w_start, w_end, bank_bits, f0, f1);
+                for w in w_start..w_end {
+                    if w == w_start {
+                        sweep_ab_nomul_k7_chunk::<true>(ab.as_ptr(), tables.as_ptr(), b_w1_t.as_mut_ptr(), w, w + 1, bank_bits, f0, f1);
+                    } else {
+                        sweep_ab_nomul_k7_chunk::<false>(ab.as_ptr(), tables.as_ptr(), b_w1_t.as_mut_ptr(), w, w + 1, bank_bits, f0, f1);
+                    }
+                    sweep_ab_nomul_k7_chunk::<false>(ab.as_ptr(), tables.as_ptr(), b_w1_f.as_mut_ptr(), w, w + 1, bank_bits, f0, f1);
+                }
+            }
+            assert_eq!(b_w2_t, b_w1_t, "STORE_FIRST=true mismatch ({bank_bits}, {w_start}..{w_end})");
+            assert_eq!(b_w2_f, b_w1_f, "STORE_FIRST=false mismatch ({bank_bits}, {w_start}..{w_end})");
         }
     }
 }

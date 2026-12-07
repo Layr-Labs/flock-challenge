@@ -44,6 +44,23 @@ pub(crate) fn round0(witness: &[F128], basis: &[F128]) -> (F128, F128) {
     unsafe { aarch64::round0(witness, basis) }
 }
 
+/// [`round0`] fused with copying `witness_src` into `witness_dst`.
+/// Bit-identical to `witness_dst.copy_from_slice(witness_src); round0(witness_dst, basis)`.
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+#[inline]
+pub(crate) fn round0_copy(
+    witness_src: &[F128],
+    witness_dst: &mut [F128],
+    basis: &[F128],
+) -> (F128, F128) {
+    assert_eq!(witness_src.len(), witness_dst.len());
+    assert_eq!(witness_src.len(), basis.len());
+    assert!(witness_src.len().is_multiple_of(2));
+    // SAFETY: the cfg gate supplies PMULL through `aes`; the checks above are
+    // the complete slice-shape contract of the architecture kernel.
+    unsafe { aarch64::round0_copy(witness_src, witness_dst, basis) }
+}
+
 /// [`round0`] over `(witness, basis + delta)`: stores `basis[i] += delta(i)`
 /// (called once per slot, in slot order) and returns the round-zero message
 /// of the updated basis from the same deferred-reduction streams, without a
@@ -1507,6 +1524,13 @@ mod tests {
                 want_u2 += (f[k] + f[k + 1]) * (b[k] + b[k + 1]);
             }
             assert_eq!(round0(&f, &b), (want_u0, want_u2), "n={n} trial={trial}");
+            let mut dst = vec![F128::ZERO; n];
+            assert_eq!(
+                round0_copy(&f, &mut dst, &b),
+                (want_u0, want_u2),
+                "round0_copy n={n} trial={trial}"
+            );
+            assert_eq!(dst, f, "round0_copy dst n={n} trial={trial}");
         }
     }
 }
