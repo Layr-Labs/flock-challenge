@@ -5424,33 +5424,63 @@ fn round1_identity_prefix_ab_recovery(
     assert_eq!(k_log, 14, "identity-prefix recovery fixes 16,384-bit blocks");
     assert!(c_inner.len() >= 1_024);
     assert!(r.len() >= k_log);
-    let eq_inner = build_eq(&r[K_SKIP..k_log]);
-    let mut recovered_s = [F128::ZERO; ELL];
     let mixed_rows: &[usize] = if mixed_ones { &ROUND1_MIXED_ONE_ROWS } else { &[] };
-    let c_s_inv = c_s_inv_f128();
-    if crate::zerocheck::multilinear::zc_serial_opt_enabled() {
-        for (idx, t) in (0..16).chain(mixed_rows.iter().copied()).enumerate() {
-            let weight = eq_inner[t];
-            let src = &c_inner[ELL * t..ELL * (t + 1)];
-            if idx == 0 {
-                crate::zerocheck::multilinear::xor_mul_f128_slice::<true>(&mut recovered_s, src, weight);
-            } else {
-                crate::zerocheck::multilinear::xor_mul_f128_slice::<false>(&mut recovered_s, src, weight);
-            }
+    let recovered_s = recover_identity_rows(c_inner, &r[K_SKIP..k_log], mixed_rows, c_s_inv_f128());
+    ntt_extend_f128_vec_ghash(&recovered_s, inv_table)
+}
+
+/// The eight-bit row index splits into two independent equality factors.
+/// Seeding one factor with the normalization scales the entire sum.
+fn recover_identity_rows(c_inner: &[F128], point: &[F128], mixed_rows: &[usize], scale: F128) -> [F128; ELL] {
+    fn factor(coords: &[F128], root: F128) -> [F128; 16] {
+        let mut weights = [F128::ZERO; 16];
+        weights[0] = root;
+        for (level, &coord) in coords.iter().enumerate() {
+            let width = 1 << level;
+            let (left, right) = weights[..2 * width].split_at_mut(width);
+            crate::field::f128_slice::expand_eq_table_level(left, right, coord);
         }
-        crate::zerocheck::multilinear::scale_f128_slice_inplace(&mut recovered_s, c_s_inv);
-    } else {
-        for t in (0..16).chain(mixed_rows.iter().copied()) {
-            let weight = eq_inner[t];
-            for lane in 0..ELL {
-                recovered_s[lane] += weight * c_inner[ELL * t + lane];
+        weights
+    }
+
+    assert_eq!(point.len(), 8);
+    let low = factor(&point[..4], F128::ONE);
+    let high = factor(&point[4..], scale);
+    let mut result = [F128::ZERO; ELL];
+    use crate::zerocheck::multilinear::xor_mul_f128_slice;
+    xor_mul_f128_slice::<true>(&mut result, &c_inner[..ELL], low[0] * high[0]);
+    for t in (1..16).chain(mixed_rows.iter().copied()) {
+        let weight = low[t & 15] * high[t >> 4];
+        xor_mul_f128_slice::<false>(&mut result, &c_inner[t * ELL..(t + 1) * ELL], weight);
+    }
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn selected_identity_rows_match_dense_sum() {
+    let mut seed = 376u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let input: Vec<_> = (0..256 * ELL).map(|_| F128::new(next(), next())).collect();
+    let random = std::array::from_fn(|_| F128::new(next(), next()));
+    for point in [random, [F128::ZERO; 8], [F128::ONE; 8]] {
+        let weights = build_eq(&point);
+        for tail in [&[][..], &ROUND1_MIXED_ONE_ROWS[..], &[255][..]] {
+            for scale in [F128::ZERO, F128::ONE, c_s_inv_f128()] {
+                let want: [F128; ELL] = std::array::from_fn(|i| {
+                    (0..16).chain(tail.iter().copied()).fold(F128::ZERO, |sum, t| {
+                        sum + weights[t] * input[t * ELL + i]
+                    }) * scale
+                });
+                assert_eq!(recover_identity_rows(&input, &point, tail, scale), want);
             }
-        }
-        for value in &mut recovered_s {
-            *value *= c_s_inv;
         }
     }
-    ntt_extend_f128_vec_ghash(&recovered_s, inv_table)
 }
 
 /// Window 30 has only row 240 live, with a fixed 49-bit B mask. Fixed B
