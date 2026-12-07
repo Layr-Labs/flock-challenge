@@ -3331,6 +3331,18 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
                     (base.produce)(unit, a, b, primed);
                     emitter.emit(unit, a, b);
                 };
+                let produce10_wrap = |q0: usize,
+                                      a_slots: [*mut u8; 3],
+                                      b_slots: [*mut u8; 3],
+                                      primed_mask: u8,
+                                      fold_one: &mut dyn FnMut(usize, *const u8, *const u8)| {
+                    if let Some(p10) = base.produce_10units {
+                        p10(q0, a_slots, b_slots, primed_mask, &mut |k, ap, bp| {
+                            emitter.emit(q0 + k, ap as *mut u8, bp as *mut u8);
+                            fold_one(k, ap, bp);
+                        });
+                    }
+                };
                 let finish = || {
                     let t = std::time::Instant::now();
                     let missing = emitter.finish(&z_packed, &stripe_job_fn);
@@ -3361,6 +3373,8 @@ fn prove_fast_core_with_commit_codeword<Ch: Challenger>(
                     Some(zerocheck::univariate_skip_optimized::Round1AbProducer {
                         unit_bytes: base.unit_bytes,
                         produce: &produce,
+                        produce_5units: None,
+                        produce_10units: base.produce_10units.is_some().then_some(&produce10_wrap),
                     }),
                     Some(&finish),
                 )

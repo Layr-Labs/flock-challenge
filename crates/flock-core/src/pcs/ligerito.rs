@@ -1,9 +1,3 @@
-// Copyright (c) 2026 Bain Capital Crypto, LP and Ron Rothblum
-// Modifications copyright 2026 Succinct Labs, Benedikt Bunz, William Wang
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-//
-// Ported from bolt-rs (https://github.com/bcc-research/bolt-rs,
-// `ligerito_recursive.rs`).
 
 //! Ligerito: recursive multilinear PCS.
 //!
@@ -29,7 +23,6 @@
 //!    b. Last step: send remaining poly + open f^i.
 //!    c. Else: commit f^{i+2}, open f^{i+1}, induce next basis, glue.
 
-// r498 archive identity: preserve optimized dispatch while awaiting validator turnover.
 use crate::challenger::Challenger;
 use crate::field::F128;
 use crate::lincheck::build_eq_table;
@@ -40,9 +33,6 @@ use serde::{Deserialize, Serialize};
 #[path = "ligerito/c2.rs"]
 mod c2;
 
-// ===================================================================
-// Config
-// ===================================================================
 
 /// Per-level Reed-Solomon inverse rate (log₂). The CORE Ligerito idea is to
 /// **decrease the rate at deeper levels**: at level i, lower rate ⟹ Johnson
@@ -220,7 +210,6 @@ pub fn default_config(
     let mut n_running = log_n - initial_k;
     let mut rate_running = log_inv_rate;
 
-    // L0 feasibility check.
     {
         let block_len_log = n_running + rate_running;
         let qs = udr_queries(rate_running);
@@ -232,7 +221,6 @@ pub fn default_config(
     while n_running > 5 {
         let k = 3.min(n_running);
         let log_msg_cols_next = n_running - k;
-        // Pick the smallest rate ≥ rate_running+1 such that block_len ≥ queries.
         let mut next_rate = rate_running + 1;
         loop {
             let bl = 1usize << (log_msg_cols_next + next_rate);
@@ -385,8 +373,6 @@ pub fn prover_config_for(
     log_batch_size: usize,
     profile: LigeritoProfile,
 ) -> Result<ProverConfig, String> {
-    // Reclaim coin-flip: memoize the pure (log_n, log_batch_size, profile) config derivation
-    // (TOML parse + soundness derivation). Circuit-determined, so caching is bit-exact.
     use std::sync::{Mutex, OnceLock};
     static MEMO: OnceLock<Mutex<Vec<((usize, usize, &'static str), ProverConfig)>>> =
         OnceLock::new();
@@ -483,14 +469,6 @@ pub fn default_verifier_config(
     })
 }
 
-// ===================================================================
-// Security configuration schema
-// ===================================================================
-//
-// Auditable, per-level spec for a Ligerito instance: query count, grinding
-// bits, slack-from-Johnson, and the proximity-gap analysis the parameters
-// were derived under. Designed to be (de)serializable so it can live in a
-// TOML/JSON file alongside the prover/verifier code.
 
 /// Which proximity-gap analysis a level's parameters were derived under.
 /// Determines which formulas the implementation should verify against the
@@ -699,7 +677,6 @@ fn paper_thm_ca_johnson_log_a(log_inv_rate: usize, eta: f64, log_msg_cols: usize
     let rho = (-(log_inv_rate as f64)).exp2();
     let sqrt_rho = rho.sqrt();
     let gamma = 1.0 - sqrt_rho - eta;
-    // m = ⌈√ρ/(2η)⌉ where η = 1−√ρ−γ, floored at 3.
     let m_param = ((sqrt_rho / (2.0 * eta)).ceil() as usize).max(3) as f64;
     let half = m_param + 0.5;
     let half5 = half.powi(5);
@@ -730,8 +707,6 @@ fn paper_johnson_log_a(
     log_num_interleaved: usize,
 ) -> f64 {
     let base = paper_thm_ca_johnson_log_a(log_inv_rate, eta, log_msg_cols);
-    // Row-union factor 2^{ℓ-1} (worst round i=1 of the ℓ-round lane fold),
-    // ℓ = log_num_interleaved. In bits: (ℓ-1), clamped ≥ 0.
     let row_union_penalty = (log_num_interleaved as f64 - 1.0).max(0.0);
     base + row_union_penalty
 }
@@ -869,10 +844,6 @@ impl LigeritoLevelConfig {
         match self.regime {
             SoundnessRegime::JohnsonOod => {
                 let eta = self.eta.expect("JohnsonOod must have eta");
-                // App. C.3 Lemma `mca-commutes`: the ℓ-round lane fold of a
-                // 2^ℓ-interleaved word (ℓ = log_num_interleaved) pays a
-                // row-union factor 2^{ℓ-i} at round i; the worst round (i=1)
-                // gives 2^{ℓ-1}, on top of the base ca-johnson MCA error.
                 let log_a = paper_johnson_log_a(
                     self.log_inv_rate,
                     eta,
@@ -880,23 +851,14 @@ impl LigeritoLevelConfig {
                     self.log_num_interleaved,
                 );
                 let eps_pg = ANALYSIS_LOG_Q - log_a;
-                // Per-query soundness WITHOUT a list union bound — the OOD
-                // binding (see `paper_ood_bits`) pins the prover to a single
-                // codeword of the interleaved list before queries are drawn.
                 let per_q = paper_per_query_bits(self.log_inv_rate, eta);
                 let eps_query = self.queries as f64 * per_q;
                 (eps_pg, eps_query)
             }
             SoundnessRegime::Udr => {
-                // App. C.3 Thm `ca-udr` (BCHKS25 Cor. 1.4): a = γ·n + 1 for
-                // radius γ = δ/2 (ε* = 0, no backoff).
                 let proximity_loss = self
                     .proximity_loss
                     .expect("Udr regime must carry proximity_loss");
-                // No row-union penalty in the unique-decoding regime: the list
-                // has size 1, so (per Diamond and Gruen) the MCA-commutes step
-                // holds with error ε directly — the Johnson regime's 2^{ℓ-1}
-                // row union is unnecessary. So eps_pg = 128 − log₂ a.
                 let log_a =
                     paper_thm_1_4_log_a(self.log_inv_rate, self.log_msg_cols, proximity_loss);
                 let eps_pg = ANALYSIS_LOG_Q - log_a;
@@ -934,11 +896,8 @@ impl LigeritoSecurityConfig {
             ));
         }
 
-        // Reject a `hash` we do not implement here, so a bad spelling is caught
-        // at config-load time rather than silently committing under SHA-256.
         self.merkle_hash()?;
 
-        // Recursion shape: initial_k + Σ k_recursive (L1+) + yr_log_n = log_n.
         let levels_recursive_sum: usize = self.levels.iter().skip(1).map(|lv| lv.k_recursive).sum();
         let yr_log_n = self.final_block.yr_log_n;
         if self.initial_k + levels_recursive_sum + yr_log_n != self.log_n {
@@ -952,7 +911,6 @@ impl LigeritoSecurityConfig {
             ));
         }
 
-        // L0 must have k_recursive = initial_k and log_num_interleaved = initial_k.
         let l0 = self
             .levels
             .first()
@@ -970,10 +928,8 @@ impl LigeritoSecurityConfig {
             ));
         }
 
-        // Per-level checks.
         let mut dim_in = self.log_n;
         for (i, lv) in self.levels.iter().enumerate() {
-            // Shape: log_msg_cols + log_num_interleaved = dim_in.
             if lv.log_msg_cols + lv.log_num_interleaved != dim_in {
                 return Err(format!(
                     "L{i}: log_msg_cols ({}) + log_num_interleaved ({}) ≠ input dim ({dim_in})",
@@ -981,7 +937,6 @@ impl LigeritoSecurityConfig {
                 ));
             }
 
-            // eta presence matches regime.
             match (lv.regime, lv.eta) {
                 (SoundnessRegime::Udr, Some(_)) => {
                     return Err(format!("L{i}: regime=udr but eta is set"));
@@ -992,7 +947,6 @@ impl LigeritoSecurityConfig {
                 _ => {}
             }
 
-            // proximity_loss presence matches regime (UDR-only).
             match (lv.regime, lv.proximity_loss) {
                 (SoundnessRegime::Udr, None) => {
                     return Err(format!("L{i}: regime=udr but proximity_loss is missing"));
@@ -1006,9 +960,6 @@ impl LigeritoSecurityConfig {
                 _ => {}
             }
 
-            // OOD samples match regime: UDR has no list, so no OOD; under
-            // JohnsonOod every level past L0 needs explicit samples, while
-            // L0 is bound by the opening's own post-commit evaluation claim.
             match lv.regime {
                 SoundnessRegime::Udr if lv.ood_samples != 0 => {
                     return Err(format!(
@@ -1034,7 +985,6 @@ impl LigeritoSecurityConfig {
                 _ => {}
             }
 
-            // OOD diagnostic matches regime + formula.
             match (lv.regime, lv.expected_eps_ood_bits) {
                 (SoundnessRegime::Udr, Some(_)) => {
                     return Err(format!("L{i}: regime=udr but expected_eps_ood_bits is set"));
@@ -1059,10 +1009,6 @@ impl LigeritoSecurityConfig {
                 _ => {}
             }
 
-            // Paper-compatibility: the declared expected_*_bits must agree
-            // with what the regime's formula predicts (within tolerance).
-            // Asserts the config was actually derived from the paper, not
-            // hand-waved into compliance.
             let (pg_pred, q_pred) = lv.paper_predicted_bits();
             if (lv.expected_eps_pg_bits - pg_pred).abs() > PAPER_COMPAT_TOL_BITS {
                 return Err(format!(
@@ -1087,7 +1033,6 @@ impl LigeritoSecurityConfig {
                 ));
             }
 
-            // Security: queries cover the gap left by grinding.
             if lv.target_security_bits > lv.grinding_bits
                 && lv.expected_eps_query_bits + 1e-3
                     < (lv.target_security_bits - lv.grinding_bits) as f64
@@ -1101,10 +1046,6 @@ impl LigeritoSecurityConfig {
                 ));
             }
 
-            // Per-application proximity gap + fold-challenge grinding must
-            // reach target. (The pg bad event lives on the fold challenges,
-            // so only the fold grind — done before each fold challenge —
-            // boosts it; the query-phase grind does not.)
             if lv.expected_eps_pg_bits + lv.fold_grinding_bits as f64 + 1e-3
                 < lv.target_security_bits as f64
             {
@@ -1114,8 +1055,6 @@ impl LigeritoSecurityConfig {
                 ));
             }
 
-            // OOD binding must reach target on its own (no grind covers it;
-            // escalate ood_samples instead).
             if let Some(ood) = lv.expected_eps_ood_bits
                 && ood + 1e-3 < lv.target_security_bits as f64
             {
@@ -1133,7 +1072,6 @@ impl LigeritoSecurityConfig {
                 ));
             }
 
-            // Advance dim_in for next level: subtract k_recursive (the folds at this level).
             dim_in -= lv.k_recursive;
         }
 
@@ -1143,11 +1081,6 @@ impl LigeritoSecurityConfig {
             ));
         }
 
-        // Round-by-round soundness: each error term at each round is checked
-        // against `target_security_bits` in the per-level loop above. Total
-        // security is the minimum over rounds (the Fiat-Shamir-relevant notion;
-        // cf. Ethereum's `soundcalc`), so there is intentionally no
-        // whole-protocol union bound summed across terms.
         Ok(())
     }
 
@@ -1179,11 +1112,9 @@ impl LigeritoSecurityConfig {
         let prover = default_config(log_n, initial_k, log_inv_rate).map_err(|e| e.to_string())?;
         let r = prover.recursive_steps;
         let mut levels = Vec::with_capacity(r + 1);
-        // Build per-level (log_msg_cols, log_num_interleaved, k_recursive).
         let mut log_msg_cols_per_level = Vec::with_capacity(r + 1);
         let mut log_num_interleaved_per_level = Vec::with_capacity(r + 1);
         let mut k_recursive_per_level = Vec::with_capacity(r + 1);
-        // L0
         log_msg_cols_per_level.push(log_n - initial_k);
         log_num_interleaved_per_level.push(initial_k);
         k_recursive_per_level.push(initial_k);
@@ -1194,20 +1125,11 @@ impl LigeritoSecurityConfig {
         }
         for i in 0..=r {
             let rate = prover.log_inv_rates[i];
-            // UDR: γ = δ/2 = (1−ρ)/2 (ε* = UDR_PROXIMITY_LOSS = 0, no backoff).
-            // Thm `ca-udr`'s exceptional set a = γ·n + 1 grows with the
-            // codeword length, so eps_pg falls ~1 bit per witness doubling and
-            // is recovered by fold_grinding_bits below.
             let proximity_loss = UDR_PROXIMITY_LOSS;
             let per_q = udr_per_query_bits(rate, log_msg_cols_per_level[i], proximity_loss);
             let queries = ((target_security_bits as f64) / per_q).ceil() as usize;
-            // No row-union penalty in the unique-decoding regime (list size 1):
-            // per Diamond and Gruen, MCA-commutes holds with error ε directly,
-            // unlike the Johnson regime's 2^{ℓ-1} row union.
             let log_a = paper_thm_1_4_log_a(rate, log_msg_cols_per_level[i], proximity_loss);
             let eps_pg = ANALYSIS_LOG_Q - log_a;
-            // Any pg shortfall is ground on the fold challenges (where the
-            // pg bad event lives); 0 at the 100-bit target.
             let fold_grinding_bits =
                 ((target_security_bits as f64) - eps_pg).ceil().max(0.0) as usize;
             let eps_query = queries as f64 * per_q;
@@ -1229,7 +1151,6 @@ impl LigeritoSecurityConfig {
                 expected_eps_ood_bits: None,
             });
         }
-        // Final residual: yr_log_n = log_n − initial_k − Σ k_recursive
         let total_recursive: usize = prover.recursive_ks.iter().sum();
         let yr_log_n = log_n - initial_k - total_recursive;
         let cfg = Self {
@@ -1274,10 +1195,6 @@ impl LigeritoSecurityConfig {
             .ok_or_else(|| format!("m ({m}) < LOG_PACKING (7)"))?;
         let initial_k = 6usize;
 
-        // Length-agnostic per-query estimate for ladder-shape feasibility
-        // (the per-level codeword length `n` is not known until the shape is
-        // fixed). UDR uses the asymptotic γ = δ/2; the actual per-level config
-        // below uses the n-aware `udr_per_query_bits`.
         let per_query_bits_feas = |rate: usize| -> f64 {
             match profile {
                 LigeritoProfile::Secure => udr_per_query_bits_asymptotic(rate),
@@ -1287,10 +1204,6 @@ impl LigeritoSecurityConfig {
             }
         };
 
-        // Shape derivation needs per-level query counts for block-length
-        // feasibility before the level count (and hence the exact per-term
-        // target) is known. Use a conservative target of target_bits + 5
-        // (≥ log₂(3 terms · 10 levels)); the final counts are ≤ this.
         let t_feas = target_bits as f64 + 5.0;
         let queries_feas = |rate: usize| -> usize {
             ((t_feas - query_grind as f64).max(1.0) / per_query_bits_feas(rate)).ceil() as usize
@@ -1298,16 +1211,6 @@ impl LigeritoSecurityConfig {
         let shape = derive_ladder_shape(log_n, initial_k, log_inv_rate, &queries_feas)?;
         let n_levels = shape.log_inv_rates.len();
 
-        // Round-by-round target: every error term (pg, query, ood) at every
-        // round must individually clear `target_bits`. Round-by-round soundness
-        // — the notion that governs the Fiat-Shamir security of the IOP — is the
-        // *minimum* security level over rounds, not the sum, so there is
-        // deliberately NO `log₂(#terms)` union-bound headroom. This matches the
-        // convention Ethereum's `soundcalc` uses for hash-based zkEVM IOPs
-        // (total security = min over rounds). It also keeps the proximity-gap
-        // fold grinding (especially L0's, the dominant prover cost) at the
-        // round-by-round minimum rather than paying ~4 bits of union slack that
-        // buys nothing.
         let t = target_bits as f64;
 
         let mut levels = Vec::with_capacity(n_levels);
@@ -1315,8 +1218,6 @@ impl LigeritoSecurityConfig {
             let rate = shape.log_inv_rates[i];
             let cols = shape.log_msg_cols[i];
             let ilv = shape.log_num_interleaved[i];
-            // Actual per-level per-query bits: n-aware (maximal radius) for
-            // UDR, length-agnostic Johnson otherwise.
             let per_q = match profile {
                 LigeritoProfile::Secure => udr_per_query_bits(rate, cols, UDR_PROXIMITY_LOSS),
                 LigeritoProfile::Fast | LigeritoProfile::Slim => {
@@ -1334,9 +1235,6 @@ impl LigeritoSecurityConfig {
 
             let (regime, eta, proximity_loss, eps_pg, ood_samples, eps_ood) = match profile {
                 LigeritoProfile::Secure => {
-                    // No row-union penalty in the unique-decoding regime (list
-                    // size 1): per Diamond and Gruen, MCA-commutes holds with
-                    // error ε directly (vs the Johnson regime's 2^{ℓ-1} factor).
                     let eps_pg =
                         ANALYSIS_LOG_Q - paper_thm_1_4_log_a(rate, cols, UDR_PROXIMITY_LOSS);
                     (
@@ -1499,9 +1397,6 @@ impl LigeritoSecurityConfig {
     }
 }
 
-// ===================================================================
-// Proof
-// ===================================================================
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecursiveProof {
@@ -1660,9 +1555,6 @@ impl LigeritoProof {
     }
 }
 
-// ===================================================================
-// Multilinear helpers
-// ===================================================================
 
 /// Multilinear extension of `evals` at the boolean cube of dimension `n`,
 /// LSB-first indexing: `eval(b_0, …, b_{n-1}) = evals[b_0 + 2·b_1 + …]`.
@@ -1678,8 +1570,6 @@ pub(crate) fn partial_eval_lsb(evals: &[F128], rs: &[F128]) -> Vec<F128> {
     for &r in rs {
         let one_plus_r = F128::ONE + r;
         let half = cur.len() / 2;
-        // Pair (cur[2i], cur[2i+1]) collapses to cur[2i]·(1+r) + cur[2i+1]·r.
-        // LSB-first ⇒ adjacent pairs are bit_0 = 0 vs 1.
         let mut next = Vec::with_capacity(half);
         for i in 0..half {
             next.push(cur[2 * i] * one_plus_r + cur[2 * i + 1] * r);
@@ -1699,14 +1589,6 @@ pub(crate) fn eval_mle_lsb(evals: &[F128], point: &[F128]) -> F128 {
     folded[0]
 }
 
-// ===================================================================
-// LCH novel-basis evaluations (ported from bolt-rs `fft.rs`)
-// ===================================================================
-//
-// Same subspace-polynomial recurrence `s_{i+1}(x) = s_i(x)² + s_i(v_i)·s_i(x)`
-// as Flock's `AdditiveNttF128`, but we expose the evaluation at an arbitrary
-// point — which the NTT doesn't currently surface publicly. Standard basis only
-// (v_i = 2^i, embedded as `F128::new(1 << i, 0)`).
 
 #[inline]
 fn next_s(s: F128, s_at_root: F128) -> F128 {
@@ -1718,8 +1600,6 @@ fn next_s(s: F128, s_at_root: F128) -> F128 {
 /// the previous element-wise `if v.is_zero() { ZERO } else { v.inv() }`
 /// contract; every nonzero output occupies the same index as its input.
 fn batch_inverse_or_zero(values: &[F128]) -> Vec<F128> {
-    // The batch pass adds multiplications around the same single inversion for
-    // a singleton, so retain the scalar path for the zero/one-element cases.
     if values.len() < 2 {
         return values
             .iter()
@@ -1728,8 +1608,6 @@ fn batch_inverse_or_zero(values: &[F128]) -> Vec<F128> {
     }
 
     let mut inverses = vec![F128::ZERO; values.len()];
-    // Production `s_k(v_k)` inputs are all nonzero, but preserving zero inputs
-    // makes this helper exactly match the scalar expression it replaces.
     let Some(first_nonzero) = values.iter().position(|v| !v.is_zero()) else {
         return inverses;
     };
@@ -1751,7 +1629,6 @@ fn batch_inverse_or_zero(values: &[F128]) -> Vec<F128> {
         inverses[index] *= suffix_inverse;
         suffix_inverse *= value;
     }
-    // No multiply-by-one and no dead suffix update for the first nonzero.
     inverses[first_nonzero] = suffix_inverse;
     inverses
 }
@@ -1837,7 +1714,6 @@ fn evaluate_scaled_basis_inplace(
         for i in 1..log_n {
             sks_at_x[i] = next_s(sks_at_x[i - 1], sks_vks[i - 1]);
         }
-        // Normalize: Ŵ_i(x) = s_i(x) / s_i(v_i)
         for i in 0..log_n {
             sks_at_x[i] *= inv_sks_vks[i];
         }
@@ -2037,8 +1913,6 @@ fn evaluate_scaled_basis_add_low_domain_truncated(
         alpha,
     );
 
-    // The upper half starts at the dynamic `lower_len`, not at the full
-    // accumulator's `n / 2`. Everything at `active_len..n` stays untouched.
     let (active_accum, _) = accum_basis.split_at_mut(active_len);
     let (accum_low, accum_high) = active_accum.split_at_mut(lower_len);
     for ((accum_low, accum_high), &value) in accum_low
@@ -2634,17 +2508,6 @@ fn with_l2_factored_final5_override<T>(enabled: bool, f: impl FnOnce() -> T) -> 
     })
 }
 
-// ===================================================================
-// induce_sumcheck_poly — the per-level basis-poly builder.
-// ===================================================================
-//
-// Given Q opened rows of the previous commitment at query positions and the
-// post-partial-eval challenges `v_challenges`, builds:
-//   basis_poly[j] = Σ_i  α^i · Ŵ_j(q_i_field)
-//   enforced_sum  = Σ_i  α^i · ⟨row_i, eq(v_challenges, ·)⟩
-//
-// The verifier reconstructs both independently from public inputs and checks
-// the sumcheck claim Σ_j f(j) · basis_poly[j] = enforced_sum at the residual.
 
 /// Compute just the `enforced_sum` half of [`induce_sumcheck_poly`]:
 ///   `enforced_sum = Σ_i eq(α, i_bin) · ⟨opened_rows[i], eq(v_challenges, ·)⟩`
@@ -2717,11 +2580,6 @@ pub(crate) fn induce_sumcheck_evaluate_at_residual(
     let n_queries = queries.len();
     let yr_len = 1usize << yr_log_n;
 
-    // Per-query weights are the eq-tensor coefficients `eq(α, i_bin)` for
-    // `i ∈ {0,1}^{⌈log₂ n_queries⌉}` (LSB-first), padded with zeros for
-    // indices ≥ n_queries. Replaces the legacy α^i Vandermonde scheme;
-    // soundness bound goes from `Q/q` (univariate S-Z) to `⌈log₂ Q⌉/q`
-    // (multilinear S-Z), matching the rest of the multilinear protocol.
     let alpha_pows: Vec<F128> = if n_queries == 0 {
         Vec::new()
     } else {
@@ -2737,15 +2595,12 @@ pub(crate) fn induce_sumcheck_evaluate_at_residual(
 
     let prefix_len = ris_for_basis.len();
 
-    // Per-query precomputation: Ŵ_k(q) for all k, then split into prefix
-    // product (fixed scalar) and suffix Ŵ values (varied per y).
     struct PerQuery {
         prefix_prod: F128,
         suffix_w: Vec<F128>, // length = yr_log_n
     }
     let compute_query = |&q: &usize| -> PerQuery {
         let q_field = F128::new(q as u64, 0);
-        // Compute s_k(q_field) recursively, then normalize by 1/s_k(v_k).
         let mut sks_at_x = Vec::with_capacity(log_msg_cols.max(1));
         if log_msg_cols > 0 {
             sks_at_x.push(q_field);
@@ -2756,7 +2611,6 @@ pub(crate) fn induce_sumcheck_evaluate_at_residual(
                 sks_at_x[k] *= inv_sks_vks[k];
             }
         }
-        // Prefix product: Π_{k<prefix_len} (1 + ris[k] · (1 + Ŵ_k(q)))
         let mut prefix_prod = F128::ONE;
         for k in 0..prefix_len {
             prefix_prod *= F128::ONE + ris_for_basis[k] * (F128::ONE + sks_at_x[k]);
@@ -2771,11 +2625,6 @@ pub(crate) fn induce_sumcheck_evaluate_at_residual(
             suffix_w,
         }
     };
-    // This runs once per recursion level over tiny verify-sized inputs
-    // (`queries` ≈ tens; `yr_len` ≤ 2^5 since the residual folds to ≤5 bits), so
-    // a rayon dispatch per level costs more than the field work itself (measured
-    // ~0.47 ms serial vs ~0.75 ms parallel for the whole residual eval at m=30).
-    // Stay serial below the crossover — mirror of merkle.rs's `SERIAL_LEVEL_NODES`.
     const PAR_FLOOR: usize = 1024;
     let per_query: Vec<PerQuery> = if n_queries > PAR_FLOOR {
         queries.par_iter().map(compute_query).collect()
@@ -2783,7 +2632,6 @@ pub(crate) fn induce_sumcheck_evaluate_at_residual(
         queries.iter().map(compute_query).collect()
     };
 
-    // For each residual position y, accumulate the suffix product per query.
     let compute_y = |y: usize| -> F128 {
         let mut sum = F128::ZERO;
         for i in 0..n_queries {
@@ -2835,10 +2683,6 @@ pub(crate) fn induce_sumcheck_poly(
 
     let eq = build_eq_table(v_challenges); // length 2^v_challenges.len() = num_interleaved
 
-    // Per-query weights are the eq-tensor coefficients `eq(α, i_bin)` for
-    // `i ∈ {0,1}^{⌈log₂ n_queries⌉}` (LSB-first), truncated to the first
-    // `n_queries` indices. Replaces the legacy α^i Vandermonde scheme;
-    // matches the multilinear S-Z structure used by the lane fold.
     let alpha_pows: Vec<F128> = if n_queries == 0 {
         Vec::new()
     } else {
@@ -2847,30 +2691,16 @@ pub(crate) fn induce_sumcheck_poly(
         table.into_iter().take(n_queries).collect()
     };
 
-    // Precompute inv_sks_vks once across all queries and threads.
     let inv_sks_vks = batch_inverse_or_zero(sks_vks);
     let use_dense_final_direct =
         ranked_dense_final_direct_enabled(log_msg_cols, v_challenges.len(), n_queries, alpha.len());
     let use_dense_low_domain_trunc = ranked_dense_low_domain_trunc_enabled(use_dense_final_direct);
 
-    // Per-worker chunked accumulation: each worker accumulates a partial
-    // basis_poly (length n) and a partial enforced_sum, then we reduce.
-    // With a live E-core helper pool the same query chunks drain through the
-    // shared P+E queue instead — one chunk per potential worker, so the four
-    // UTILITY-QoS helpers claim query chunks the main pool would otherwise
-    // serialize behind its own. Grouping queries differently across
-    // accumulators cannot change bytes: every query contributes the same
-    // scaled basis vector and dot product, and the cross-chunk merge is a
-    // GF(2^128) XOR sum. `FLOCK_NO_LIG_INDUCE_HETERO=1` (exactly `"1"`)
-    // restores the incumbent main-pool split as the same-binary A/B control.
     let helper_threads = if lig_induce_hetero_enabled() {
         crate::epool::epool().map_or(0, rayon::ThreadPool::current_num_threads)
     } else {
         0
     };
-    // Keep 16 induction chunks independently of the generic epool engagement
-    // floor: enough claims for four helpers without inflating the serial
-    // partial reduce below by more than two extra length-n passes.
     let n_threads = if helper_threads > 0 {
         (rayon::current_num_threads().max(1) + helper_threads).max(16)
     } else {
@@ -2883,20 +2713,8 @@ pub(crate) fn induce_sumcheck_poly(
             let start = t * chunk_size;
             let end = (start + chunk_size).min(n_queries);
             if start >= end {
-                // Empty marker: contributes nothing, skipped in the reduce
-                // (previously a length-n zeroed vec that was allocated,
-                // filled, and XOR-added for no effect).
                 return (Vec::new(), F128::ZERO);
             }
-            // Both per-thread buffers are uninit-sound. The control writes all
-            // `n` local slots; final-direct writes its allocated lower `n/2`
-            // slots before reading them; low-domain truncation writes and reads
-            // only its exact local prefix. `accum_basis` is fully initialized
-            // by the chunk's FIRST query: the control writes every doubling,
-            // while low-domain truncation writes its active prefix then zeroes
-            // the dead tail. Later queries only update initialized accumulator
-            // slots. Seeding this way is algebraically identical to zero-init +
-            // XOR-add and deletes one full-buffer RMW pass per worker.
             let mut accum_basis = crate::alloc_uninit_f128_vec(n);
             let mut local_basis =
                 crate::alloc_uninit_f128_vec(if use_dense_final_direct { n / 2 } else { n });
@@ -2987,12 +2805,9 @@ pub(crate) fn induce_sumcheck_poly(
     };
     let partials: Vec<(Vec<F128>, F128)> = if helper_threads > 0 {
         let mut slots: Vec<Option<(Vec<F128>, F128)>> = (0..n_threads).map(|_| None).collect();
-        // Raw address rather than `SyncPtr` because the slot type is not
-        // `Copy` (same aliasing contract as the stripe fill's `as usize`).
         let slots_addr = slots.as_mut_ptr() as usize;
         crate::epool::run_hetero_chunks(n_threads, |t| {
             // SAFETY: the queue claims each `t` exactly once; each slot is
-            // written by its unique claimant and published by the join.
             unsafe {
                 (slots_addr as *mut Option<(Vec<F128>, F128)>)
                     .add(t)
@@ -3007,10 +2822,6 @@ pub(crate) fn induce_sumcheck_poly(
         (0..n_threads).into_par_iter().map(chunk_partial).collect()
     };
 
-    // Reduce across threads: seed with the first non-empty partial (a move —
-    // deletes the zero-seeded output buffer and its redundant first XOR-add
-    // pass), then fold the rest in. Zero-query calls keep the zeroed-output
-    // behavior of the original.
     let mut iter = partials.into_iter().filter(|(lb, _)| !lb.is_empty());
     let (mut basis_poly, mut enforced_sum) = match iter.next() {
         Some(first) => first,
@@ -3049,9 +2860,7 @@ fn fused3_twiddle_row(ntt: &AdditiveNttF128, layer: usize, block: usize) -> [Fus
     {
         use core::arch::aarch64::uint64x2_t;
         use crate::field::gf2_128::aarch64::const_prep;
-        // Prepare each shared multiplier once per block, outside the rows.
         // SAFETY: AES is enabled. F128 is two u64 limbs; little-endian
-        // layout maps lo/hi to vector lanes 0/1 without padding.
         unsafe { tw.map(|t| const_prep(core::mem::transmute::<F128, uint64x2_t>(t))) }
     }
     #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
@@ -3102,7 +2911,6 @@ fn fused3_twiddles_cached(ntt: &AdditiveNttF128, layer: usize) -> Option<&'stati
 /// incumbent scalar/multi-pass paths). Read once per process.
 #[inline]
 pub(super) fn pcs_c2_neon_enabled() -> bool {
-    // FLOCK_NO_PCS_C2_NEON unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -3113,7 +2921,6 @@ pub(super) fn pcs_c2_neon_enabled() -> bool {
 /// Slice 2 behavior. Read once per process.
 #[inline]
 pub(super) fn pcs_slice3_enabled() -> bool {
-    // FLOCK_NO_PCS_SLICE3 unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -3123,7 +2930,6 @@ pub(super) fn pcs_slice3_enabled() -> bool {
 /// `FLOCK_NO_PCS_SLICE4=1` restores Slice 3A behavior. Read once per process.
 #[inline]
 pub(super) fn pcs_slice4_enabled() -> bool {
-    // FLOCK_NO_PCS_SLICE4 unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -3132,7 +2938,6 @@ pub(super) fn pcs_slice4_enabled() -> bool {
 /// Read once per process.
 #[inline]
 fn pcs_l1l2_ntt_enabled() -> bool {
-    // FLOCK_NO_PCS_L1L2_NTT unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -3140,7 +2945,6 @@ fn pcs_l1l2_ntt_enabled() -> bool {
 /// (`FLOCK_NO_PCS_L345_NTT=1` restores `replicate_message_fill` + generic NTT).
 #[inline]
 fn pcs_l345_ntt_enabled() -> bool {
-    // FLOCK_NO_PCS_L345_NTT unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -3149,7 +2953,6 @@ fn pcs_l345_ntt_enabled() -> bool {
 /// C2 merge (`materialize_add_into`), and flat 6-task `rs::prove_batched` tail overlapping `build_eq_split`.
 #[inline]
 pub(super) fn pcs_slice7_enabled() -> bool {
-    // FLOCK_NO_PCS_SLICE7 unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -3158,7 +2961,6 @@ pub(super) fn pcs_slice7_enabled() -> bool {
 /// L1 `n_split=8` MT tail split, and finer L2 (`sub_log=8`) / L3 (`sub_log=7`) hetero Merkle subtrees.
 #[inline]
 pub(super) fn pcs_slice8_enabled() -> bool {
-    // FLOCK_NO_PCS_SLICE8 unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -3170,8 +2972,6 @@ fn transpose_forward_ntt_fused_3layer(
 ) {
     use rayon::prelude::*;
 
-    // Read once per group, not per product; an in-process diagnostic can ablate
-    // this fold without changing the transpose schedule or prepared twiddles.
     #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
     let pmull_fold = /* FLOCK_NO_TRANSPOSE_PAIR_PMULL unset under the ranked harness */ true;
     #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
@@ -3223,7 +3023,6 @@ fn transpose_forward_ntt_fused_3layer(
         let bottom = [values[b[0]], values[b[1]]];
         let sums = [values[a[0]] + bottom[0], values[a[1]] + bottom[1]];
         // SAFETY: AES is enabled. F128 is two u64 limbs; little-endian
-        // layout maps lo/hi to vector lanes 0/1 without padding.
         let products = unsafe {
             let x0 = core::mem::transmute::<F128, uint64x2_t>(sums[0]);
             let x1 = core::mem::transmute::<F128, uint64x2_t>(sums[1]);
@@ -3245,8 +3044,6 @@ fn transpose_forward_ntt_fused_3layer(
     let eighth = block_size >> 3;
     let eighth_log = log_d - layer - 3;
     let row_mask = eighth - 1;
-    // `FLOCK_NO_RECOMPUTE_CACHE`: the rows of a standard NTT are kept per
-    // `(dim, layer)`; any other NTT builds them here as before.
     let built: Vec<[Twiddle; 7]>;
     let twiddles: &[[Twiddle; 7]] = match fused3_twiddles_cached(ntt, layer) {
         Some(kept) => kept,
@@ -3257,16 +3054,12 @@ fn transpose_forward_ntt_fused_3layer(
     };
     debug_assert_eq!(twiddles.len(), num_blocks);
 
-    // Flatten `(block, row)` into one Rayon range. This keeps all cores busy
-    // even for the final few large blocks without opening nested parallel
-    // regions, which caused long-tail scheduler stalls in this phase.
     let data_ptr = data.as_mut_ptr() as usize;
     #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
     if fuse_xor && pcs_slice7_enabled() {
         use core::arch::aarch64::{uint64x2_t, veorq_u64, vld1q_u64, vst1q_u64};
         use crate::field::gf2_128::aarch64::{ConstPrep, mul_const_prep_xor};
 
-        // Zero-spill 1-row hoisted-twiddle kernel: holds 8 data Q-regs + 14 twiddle Q-regs = 22 Q-regs.
         #[inline(never)]
         #[target_feature(enable = "aes")]
         unsafe fn run_fused3_tile_1row(
@@ -3340,7 +3133,6 @@ fn transpose_forward_ntt_fused_3layer(
 
         let total_rows = num_blocks * eighth;
         if total_rows <= 512 {
-            // Serial fast path for <= 4096 F128 (<= 64 KiB): zero Rayon launch overhead.
             unsafe {
                 let ptr = data_ptr as *mut F128;
                 for block in 0..num_blocks {
@@ -3381,14 +3173,11 @@ fn transpose_forward_ntt_fused_3layer(
         .into_par_iter()
         .with_min_len(small_ntt_min_jobs(8))
         .for_each(|job| {
-        // `eighth` is always a power of two. Spell out the quotient/remainder
-        // so rustc does not emit UDIV+MSUB in every eight-value row job.
         let block = job >> eighth_log;
         let row = job & row_mask;
         let base = block * block_size + row;
         let mut values = [F128::ZERO; 8];
         // SAFETY: each `(block,row)` owns the eight distinct positions
-        // `base + i*eighth`, and different jobs never overlap.
         unsafe {
             let ptr = data_ptr as *mut F128;
             for (i, value) in values.iter_mut().enumerate() {
@@ -3489,8 +3278,6 @@ fn transpose_forward_ntt_fused_final_3layer_low_half(
         .for_each(|row| {
         let mut values = [F128::ZERO; 8];
         // SAFETY: each row owns the eight positions `row + i*eighth`.
-        // Different rows never overlap. Only positions i=0..4 are written;
-        // together those positions are exactly the retained low half.
         unsafe {
             let ptr = data_ptr as *mut F128;
             for (i, value) in values.iter_mut().enumerate() {
@@ -3595,7 +3382,6 @@ fn transpose_forward_ntt_fused_final_3layer_low_half_with_round_msg(
             let mut local_u_0 = F128::ZERO;
             let mut local_u_2 = F128::ZERO;
             // SAFETY: every job owns the 16 distinct inputs for its paired
-            // rows and the eight retained outputs at those same row offsets.
             unsafe {
                 let ptr = data_ptr as *mut F128;
                 let even =
@@ -3708,7 +3494,6 @@ fn transpose_forward_ntt_factored_final_3layer_low_half_with_round_msg(
             let mut local_u_0 = F128::ZERO;
             let mut local_u_2 = F128::ZERO;
             // SAFETY: every job owns the 16 distinct inputs for its paired
-            // rows and the eight retained outputs at those same row offsets.
             unsafe {
                 let ptr = data_ptr as *mut F128;
                 let even = l0_factored_final3_retained_row(
@@ -3887,9 +3672,6 @@ fn use_ranked_induce_fused_msg(
 ) -> bool {
     #[cfg(test)]
     if let Some(enabled) = TEST_INDUCE_FUSED_MSG_OVERRIDE.with(|slot| slot.get()) {
-        // Small-domain full-proof oracle policy. It may relax only the ranked
-        // shape; the truncated parent and exact witness length remain hard
-        // requirements, so the test child cannot create a new route.
         return enabled
             && f_len == (1usize << log_msg_cols)
             && use_ranked_induce_truncated_final_ntt(
@@ -3967,11 +3749,8 @@ fn use_ranked_l0_factored_final3(
 ) -> bool {
     #[cfg(test)]
     if let Some(enabled) = TEST_L0_FACTORED_FINAL3_OVERRIDE.with(|slot| slot.get()) {
-        // As above, the test-only policy can relax the production fingerprint
-        // but cannot broaden either incumbent parent.
         return enabled && truncated_parent && fused_msg_parent;
     }
-    // FLOCK_NO_LIG_L0_FACTORED_FINAL3 unset under the ranked harness (env_clear): compile-time default
     let enabled = l0_factored_final3_value_enabled(None);
 
     select_ranked_l0_factored_final3(
@@ -4117,13 +3896,6 @@ fn induce_sumcheck_poly_via_ntt_impl(
         table.into_iter().take(n_queries).collect()
     };
 
-    // Parallel per-query dot products, mirroring the dense variant's
-    // per-thread accumulation. Every term is independent and F128 addition
-    // is XOR (associative, commutative), so the parallel reduction is
-    // bit-identical to the serial fold regardless of association. This loop
-    // is the NTT variant's only serial stretch — n_queries · row_len
-    // multiplies on one worker while the rest of the pool idles between the
-    // per-level opens and the transpose.
     const PAR_QUERY_THRESHOLD: usize = 32;
     let query_term = |i: usize| -> F128 {
         let dot: F128 = opened_rows[i]
@@ -4404,11 +4176,6 @@ fn scatter_active_windows(
     let mut arena = vec![F128::ZERO; groups.len() * window_len];
     for (arena_index, group) in groups.iter().enumerate() {
         if group.input_end - group.input_start == 1 {
-            // Singleton window: stays zero here; `transform_active_windows`
-            // expands its one input directly (see `expand_singleton_window`).
-            // Group mates share the window index but carry distinct positions
-            // (sorted distinct queries), so a length-1 group holds exactly one
-            // nonzero.
             continue;
         }
         let window = &mut arena[arena_index * window_len..(arena_index + 1) * window_len];
@@ -4484,8 +4251,6 @@ fn transform_active_window(
             }
         };
         if let Some(positions) = sorted_positions {
-            // Earlier layers only mix entries inside this block. A block
-            // without a scattered input still consists entirely of zeros.
             let mut previous = None;
             for &position in positions {
                 let block = (position & (window_len - 1)) >> (s + 1);
@@ -4522,8 +4287,6 @@ fn expand_singleton_window(
         let layer = log_d - 1 - s;
         let half = 1usize << s;
         let block_size = half << 1;
-        // Aligned power-of-two blocks nest, so the one block of this size
-        // holding the seed covers every nonzero the previous layer wrote.
         let block = local_pos / block_size;
         let twiddle = ntt.twiddle(layer, (window_index << (prefix_k - s - 1)) + block);
         let base = block * block_size;
@@ -4618,9 +4381,6 @@ fn densify_active_windows(
                 destination.copy_from_slice(source);
             }
         });
-    // Every chunk covers one disjoint dense window and takes exactly one of
-    // the fill/copy branches above, so all uninitialized elements are written
-    // before the dense transpose can read them.
     data
 }
 
@@ -4645,7 +4405,6 @@ fn densify_active_windows_fused_first_3layer(
     if /* FLOCK_NO_DENSIFY_PREP unset under the ranked harness */ true {
         return densify_c2_windows_prepared_first_3layer(ntt, arena, groups, log_d, prefix_k);
     }
-    // Off AES aarch64 the kept prepared rows are these plain rows.
     #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
     let kept = log_d
         .checked_sub(prefix_k + 3)
@@ -4703,7 +4462,6 @@ fn densify_active_windows_fused_first_3layer_with<C: Copy + Send + Sync>(
     debug_assert_eq!(arena.len(), groups.len() * window_len);
 
     let window_to_arena = active_window_to_arena(groups, n_windows);
-    // `kept`: the same prepared rows, already made (`FLOCK_NO_RECOMPUTE_CACHE`).
     let built: Vec<C>;
     let twiddles: &[C] = match kept {
         Some(kept) => kept,
@@ -4726,9 +4484,6 @@ fn densify_active_windows_fused_first_3layer_with<C: Copy + Send + Sync>(
     };
     assert_eq!(twiddles.len(), num_blocks);
 
-    // Keep the vector length at zero until every Rayon job has initialized its
-    // disjoint block. This avoids ever constructing a safe reference to an
-    // uninitialized `F128`; a panic before `set_len` merely drops capacity.
     let mut data = crate::scratch::take_sparse_ntt_data(n);
     unsafe { data.set_len(0); }
     let data_ptr = data.as_mut_ptr() as usize;
@@ -4739,10 +4494,6 @@ fn densify_active_windows_fused_first_3layer_with<C: Copy + Send + Sync>(
         let output_ptr = data_ptr as *mut F128;
 
         // SAFETY: every job owns the disjoint initialized range
-        // `[output_start, output_start + block_size)`. `data` has capacity `n`
-        // but length zero throughout the parallel region, and no read of its
-        // storage occurs. F128 is exactly two `u64` limbs, so all-zero bytes are
-        // its valid `ZERO` representation.
         unsafe {
             if arena_indices
                 .iter()
@@ -4811,8 +4562,6 @@ fn densify_active_windows_fused_first_3layer_with<C: Copy + Send + Sync>(
     }
 
     // SAFETY: the block partition covers `[0, n)` exactly, and every block
-    // takes either the full zero-write branch or writes all eight values for
-    // every row before the parallel iterator joins above.
     unsafe {
         data.set_len(n);
     }
@@ -4836,8 +4585,6 @@ thread_local! {
     static TEST_C2_PREPARED_PRODUCER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-// This seam is used only from the existing C2 lean/fuse_first branch.
-// Other sparse and L2 callers keep the scalar producer above.
 fn densify_c2_windows_fused_first_3layer(
     ntt: &AdditiveNttF128,
     arena: &[F128],
@@ -4895,7 +4642,6 @@ fn densify_c2_windows_prepared_first_3layer(
         tw: [ConstPrep; 2],
     ) {
         // SAFETY: AES is enabled; F128 matches uint64x2_t in little-endian layout.
-        // PMULL-based `fold_lm` + fused XOR is ~39% faster than shift-XOR on Apple Silicon.
         unsafe {
             let a0 = core::mem::transmute::<F128, uint64x2_t>(values[a[0]]);
             let a1 = core::mem::transmute::<F128, uint64x2_t>(values[a[1]]);
@@ -4922,8 +4668,6 @@ fn densify_c2_windows_prepared_first_3layer(
     ) {
         if fuse_xor {
             // SAFETY: AES is enabled; F128 matches uint64x2_t in little-endian layout.
-            // Same 8-PMULL paired shift-XOR reduction as `mul_const_pair_prep`, with
-            // `bottom` absorbed into `l0`/`l1` at zero extra issue slots.
             unsafe {
                 let a0 = core::mem::transmute::<F128, uint64x2_t>(values[a[0]]);
                 let a1 = core::mem::transmute::<F128, uint64x2_t>(values[a[1]]);
@@ -4959,7 +4703,6 @@ fn densify_c2_windows_prepared_first_3layer(
         let bottom = [values[b[0]], values[b[1]]];
         let sums = [values[a[0]] + bottom[0], values[a[1]] + bottom[1]];
         // SAFETY: AES is enabled. F128 is two u64 limbs; little-endian
-        // layout maps lo/hi to vector lanes 0/1 without padding.
         let products = unsafe {
             let products = mul_const_pair_prep(
                 tw[0],
@@ -4975,8 +4718,6 @@ fn densify_c2_windows_prepared_first_3layer(
         values[b[1]] = products[1] + bottom[1];
     }
 
-    // The kept rows are the `const_prep` rows built below
-    // (`FLOCK_NO_RECOMPUTE_CACHE`).
     let kept = log_d
         .checked_sub(prefix_k + 3)
         .and_then(|first_layer| fused3_twiddles_cached(ntt, first_layer));
@@ -5083,9 +4824,6 @@ fn transpose_forward_ntt_dense_suffix_impl(
         "factored L0 final3 requires both truncated and fused-message parents"
     );
     if truncate_final_group {
-        // The optimized ranked schedule ends in the fused layers 2,1,0.
-        // Keep the gate explicit so another sparse geometry cannot silently
-        // skip outputs from a differently shaped suffix schedule.
         assert!(remaining >= 3 && remaining.is_multiple_of(3));
     }
     while remaining >= 3 {
@@ -5200,7 +4938,6 @@ fn transpose_forward_ntt_single_layer_flat(
             let bot_base = top_base + half;
             let tw = twiddles[block];
             // SAFETY: disjoint `[top_base..+chunk_rows]` and `[bot_base..+chunk_rows]`,
-            // `chunk_rows` is a power of two >= 4.
             unsafe {
                 let p = const_prep(core::mem::transmute::<F128, uint64x2_t>(tw));
                 let tp = (data_ptr as *mut F128).add(top_base);
@@ -5254,7 +4991,6 @@ fn transpose_forward_ntt_single_layer_flat(
         let bottom_index = top_index + half;
         let twiddle = twiddles[block];
         // SAFETY: each flattened job owns one disjoint butterfly pair, and
-        // the Rayon join completes all writes before the next layer begins.
         unsafe {
             let ptr = data_ptr as *mut F128;
             let top = *ptr.add(top_index);
@@ -5288,9 +5024,6 @@ fn transpose_forward_ntt_final_3layer_low_eighth_xor(data: &[F128]) -> Vec<F128>
         .with_min_len(small_ntt_min_jobs(8))
         .for_each(|row| {
         // SAFETY: the input is immutable for the whole parallel region;
-        // every job reads eight in-bounds coset positions and initializes
-        // its own unique output slot. `retained` keeps length zero until the
-        // Rayon join proves that every slot has been written.
         unsafe {
             let ptr = data_ptr as *const F128;
             let mut sum = *ptr.add(row);
@@ -5301,7 +5034,6 @@ fn transpose_forward_ntt_final_3layer_low_eighth_xor(data: &[F128]) -> Vec<F128>
         }
     });
     // SAFETY: all `eighth` slots were initialized exactly once above, and the
-    // parallel iterator joined before this length becomes observable.
     unsafe { retained.set_len(eighth) };
     retained
 }
@@ -5347,10 +5079,6 @@ fn transpose_forward_ntt_final_5layer_low_eighth_direct(
         .into_par_iter()
         .for_each(|tile| {
             let row_start = tile * ROW_TILE;
-            // Keep one 4 KiB tile-local accumulator. `coset` is deliberately
-            // outside `row`: each arithmetic pass then has four sequential
-            // input streams plus this accumulator, instead of interleaving 32
-            // power-of-two-strided streams that alias the same L1D sets.
             let mut outputs =
                 [core::mem::MaybeUninit::<[F128; QUARTERS]>::uninit(); ROW_TILE];
             for coset in 0..COSETS {
@@ -5358,8 +5086,6 @@ fn transpose_forward_ntt_final_5layer_low_eighth_direct(
                     let row = row_start + local_row;
                     let base = coset * eighth + row;
                     // SAFETY: `coset < 8`, `quarter = N/32`, and `row < quarter`,
-                    // so all four quarter loads lie in the immutable `N`-field
-                    // input. No output aliases this separately allocated vector.
                     let (x0, x1, x2, x3) = unsafe {
                         let ptr = data_ptr as *const F128;
                         (
@@ -5386,8 +5112,6 @@ fn transpose_forward_ntt_final_5layer_low_eighth_direct(
                         outputs[local_row].write(values);
                     } else {
                         // SAFETY: the complete `coset == 0` row pass finishes
-                        // before any later coset begins, initializing every
-                        // tile-local accumulator exactly once.
                         let row_outputs = unsafe { outputs[local_row].assume_init_mut() };
                         for output in 0..QUARTERS {
                             row_outputs[output] += values[output];
@@ -5399,11 +5123,8 @@ fn transpose_forward_ntt_final_5layer_low_eighth_direct(
             for (local_row, row_outputs) in outputs.iter().enumerate() {
                 let row = row_start + local_row;
                 // SAFETY: all eight coset passes joined in this thread and the
-                // first pass initialized every row before this readback loop.
                 let row_outputs = unsafe { row_outputs.assume_init_ref() };
                 // SAFETY: each tile owns the same disjoint `ROW_TILE` rows in
-                // all four output quarters. The parallel join completes every
-                // write before the vector length becomes observable below.
                 unsafe {
                     let ptr = retained_ptr as *mut F128;
                     for output in 0..QUARTERS {
@@ -5526,14 +5247,11 @@ fn transpose_forward_ntt_final_5layer_factored_tile(
         L2_FACTORED_FINAL5_ROW_TILE];
         L2_FACTORED_FINAL5_COSETS];
 
-    // Coset-major gathering retains the direct parent's four sequential input
-    // streams. The four staged channels are P_c, R_c, D_c, and B_{c,1}.
     for coset in 0..L2_FACTORED_FINAL5_COSETS {
         for local_row in 0..L2_FACTORED_FINAL5_ROW_TILE {
             let row = row_start + local_row;
             let base = coset * eighth + row;
             // SAFETY: `coset < 8`, `row < quarter`, and the four quarter
-            // offsets cover one disjoint in-bounds layer-3 block row.
             let (x0, x1, x2, x3) = unsafe {
                 let ptr = data_ptr as *const F128;
                 (
@@ -5556,7 +5274,6 @@ fn transpose_forward_ntt_final_5layer_factored_tile(
         let load_channel = |channel: usize| {
             core::array::from_fn(|coset| {
                 // SAFETY: the complete coset-major gather above initialized
-                // every channel/coset/row slot before this loop begins.
                 unsafe { *staged[coset][local_row][channel].assume_init_ref() }
             })
         };
@@ -5594,7 +5311,6 @@ fn transpose_forward_ntt_final_5layer_factored_tile(
         ];
         let row = row_start + local_row;
         // SAFETY: the caller assigns one disjoint 8-row tile. Each tile
-        // writes those rows exactly once in all four retained quarters.
         unsafe {
             let ptr = retained_ptr as *mut F128;
             for output in 0..4 {
@@ -5822,7 +5538,6 @@ fn transpose_forward_ntt_final_5layer_low_eighth_factored(
         });
 
     // SAFETY: 256 disjoint leaf tiles initialize every retained output slot,
-    // and the Rayon join completes before the initialized length is published.
     unsafe { retained.set_len(eighth) };
     retained
 }
@@ -6151,9 +5866,6 @@ fn transpose_forward_ntt_sparse_rate8_low_eighth(
     let n = 1usize << log_d;
     assert!(positions.iter().all(|&position| position < n));
 
-    // Leave exactly the root-most three layers for the XOR collapse. The
-    // compact test oracle uses smaller domains; production log_d=16 takes the
-    // full k=8 sparse prefix and leaves five ordinary dense suffix layers.
     let prefix_k = 8usize.min(log_d - 3);
     let groups = group_sorted_positions(positions, prefix_k);
     let mut arena = scatter_active_windows(&groups, positions, values, prefix_k);
@@ -6198,9 +5910,6 @@ fn transpose_forward_ntt_sparse_rate8_low_eighth(
         return out;
     }
 
-    // The still-live reverse layers are `(remaining-1)..=3`. Reuse the
-    // incumbent fused-three kernel where possible, then finish at most two
-    // intervening layers with the flattened single-layer kernel above.
     while remaining >= 6 {
         let layer = remaining - 3;
         transpose_forward_ntt_fused_3layer(ntt, &mut data, log_d, layer);
@@ -6246,7 +5955,6 @@ fn transpose_forward_ntt_sparse_impl(
     use_l0_factored_final3: bool,
 ) -> (Vec<F128>, Option<SumcheckMessage>) {
     let n = 1usize << log_d;
-    // No prefix for small domains — just scatter + full dense transpose.
     let k = if log_d >= 12 { 8usize.min(log_d) } else { 0 };
 
     if k == 0 {
@@ -6312,7 +6020,6 @@ fn transpose_forward_ntt_sparse_impl(
 }
 
 pub(super) fn c2_retained_transpose_enabled() -> bool {
-    // FLOCK_OFF_C2_RETAINED_TRANSPOSE unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -6321,7 +6028,6 @@ pub(super) fn c2_retained_transpose_enabled() -> bool {
 /// arena, read-modify-write singleton expansion and separate densify pass.
 /// Read once per process.
 fn c2_lean_windows_enabled() -> bool {
-    // FLOCK_NO_C2_LEAN_WINDOWS unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -6338,7 +6044,6 @@ fn take_c2_window_arena(len: usize) -> Vec<F128> {
     {
         if arena.capacity() >= len {
             // SAFETY: capacity checked; F128 is Copy (no Drop) and every
-            // element is written before it is read (see the caller).
             unsafe { arena.set_len(len) };
             return arena;
         }
@@ -6388,7 +6093,6 @@ fn expand_singleton_window_lean(
             } else {
                 use core::arch::aarch64::{uint64x2_t, vld1q_u64, vst1q_u64};
                 use crate::field::gf2_128::aarch64::{const_prep, mul_const_prep};
-                // `twiddle * v + v == (twiddle + 1) * v` in GF(2^128).
                 let tw1 = twiddle + F128::ONE;
                 // SAFETY: `top` and `bottom` are disjoint slices of length `half` (multiple of 4).
                 unsafe {
@@ -6689,7 +6393,6 @@ fn transpose_forward_ntt_sparse_retained_add_into(
     for layer in (drop_log..remaining).rev() {
         transpose_forward_ntt_single_layer_flat(ntt, &mut data, log_d, layer);
     }
-    // XOR-collapse all cosets directly into `dst` (avoids allocating `retained`).
     let keep = dst.len();
     let cosets = data.len() / keep;
     for coset in 0..cosets {
@@ -6716,7 +6419,6 @@ fn l0_factored_final3_prepared_row(
     use crate::field::gf2_128::aarch64::mul_const_prep_xor;
 
     // SAFETY: AES is enabled; F128 is repr(C, align(16)) two u64 limbs with
-    // little-endian lane order matching uint64x2_t.
     unsafe {
         let to_q = |x: F128| core::mem::transmute::<F128, uint64x2_t>(x);
         let from_q = |x: uint64x2_t| core::mem::transmute::<uint64x2_t, F128>(x);
@@ -6872,10 +6574,6 @@ fn xor_collapse_cosets(data: &[F128], keep_log: usize) -> Vec<F128> {
     let keep = 1usize << keep_log;
     assert!(data.len().is_power_of_two() && data.len() >= keep);
     let cosets = data.len() >> keep_log;
-    // Pooled output with the coset-0 copy folded into the accumulate pass
-    // (each chunk copies its own span, then adds the other cosets: the same
-    // XOR sums in the same order), instead of a fresh serial `to_vec`.
-    // `FLOCK_NO_SPARSE_NTT_SMALL_POOL` (any value) restores the `to_vec`.
     let pooled = if keep >= 8192 && crate::scratch::sparse_ntt_small_pool_enabled() {
         crate::scratch::take_sparse_ntt_small(keep)
     } else {
@@ -6983,9 +6681,6 @@ fn transpose_forward_ntt_sparse_hashmap_impl(
     (data, intro_msg)
 }
 
-// ===================================================================
-// ligero_commit
-// ===================================================================
 
 /// Codeword + Merkle tree for one Ligerito commitment level.
 ///
@@ -7006,9 +6701,6 @@ pub(crate) struct LigeroWitness {
     pub num_interleaved: usize,
 }
 
-// Recycle the codeword matrix (128 MB for L1 at m=29) and the flat Merkle
-// tree (16 MiB at L1) through their scratch pools when a level's witness is
-// replaced/dropped.
 impl Drop for LigeroWitness {
     fn drop(&mut self) {
         crate::scratch::give_f128(std::mem::take(&mut self.mat));
@@ -7016,9 +6708,6 @@ impl Drop for LigeroWitness {
     }
 }
 
-// SumcheckProver owns the two witness-sized polynomials of the open (the
-// packed witness `f` and the γ-combined basis) plus the fold ping-pong
-// spares — recycle all four on drop.
 impl Drop for SumcheckProver {
     fn drop(&mut self) {
         crate::scratch::give_f128(std::mem::take(&mut self.f));
@@ -7046,8 +6735,6 @@ impl LigeroWitness {
     pub(crate) fn nodes(&self) -> &[Hash] {
         match self.tree_view {
             // SAFETY: see the `tree_view` field contract — the address spans
-            // `len` initialized hashes of a drained, process-persistent Metal
-            // shared buffer that nothing writes while this witness lives.
             Some((addr, len)) => unsafe { core::slice::from_raw_parts(addr as *const Hash, len) },
             None => &self.tree,
         }
@@ -7220,24 +6907,11 @@ fn ligero_commit_impl_view(
     let timing = commit_trace_env();
     let total_start = timing.then(std::time::Instant::now);
 
-    // LSB-lane layout: input matches `data[pos * num_interleaved + lane]`.
-    // The first `log_inv_rate` layers on zero-padded coefficients are pure
-    // copies. The ordinary path materializes those replicas; the exact ranked
-    // recursive shapes fuse that logical state into their first radix-8 pass.
     let codeword_len = block_len * num_interleaved;
     let alloc_start = timing.then(std::time::Instant::now);
     let mut mat = crate::scratch::take_f128(codeword_len);
     let alloc_elapsed = alloc_start.map_or(std::time::Duration::ZERO, |t| t.elapsed());
     let mut fill_elapsed = std::time::Duration::ZERO;
-    // L1 NTT/Merkle-leaf overlap: the transform fires a per-finalized-chunk
-    // callback with a never-touched-again guarantee, so each chunk's disjoint
-    // leaf range is hashed on the otherwise idle GPU while the CPU is still
-    // producing the remaining chunks. Transcript-legal (no observe/sample
-    // between NTT start and the root observe); `begin` pays every init/wrap
-    // cost before the race clocks below and returns `None` whenever the
-    // incumbent must run instead (kill switch `FLOCK_NO_L1_MERKLE_OVERLAP=1`,
-    // `FLOCK_NO_GPU_RECURSIVE_MERKLE=1`, latch Off, non-L1 shape, any Metal
-    // failure).
     let leaf_size_bytes = num_interleaved * core::mem::size_of::<F128>();
     let overlap = if fuse_from_message && kind == HashKind::Blake3 && leaf_size_bytes == 128 {
         crate::gpu_commit::gpu_l1_merkle_overlap_begin(
@@ -7254,10 +6928,6 @@ fn ligero_commit_impl_view(
     let mut overlap_session: Option<crate::gpu_commit::L1MerkleOverlap> = None;
     let mut fused_merkle_tree: Option<Vec<Hash>> = None;
     match overlap {
-        // First eligible L1 commit of the process (the warmup prove):
-        // dual-run overlapped-then-incumbent and latch the faster arm. The
-        // race's tree (the incumbent arm's) lands in `raced_tree`; `None`
-        // there means the CPU builder below, exactly the incumbent fallback.
         Some(session) if session.measuring() => {
             raced_tree = l1_overlap_warmup_race(
                 session,
@@ -7290,13 +6960,6 @@ fn ligero_commit_impl_view(
             overlap_session = Some(session);
         }
         None if fuse_from_message => {
-            // Write the first nontrivial radix-8 result straight from the
-            // compact message into stale codeword storage. This deletes the
-            // full replica fill and the first pass's destination reads/RFOs.
-            // For ranked L2 (`block_len == 65536`, 128B BLAKE3 leaves), also
-            // hash each 32 KiB quarter straight into the pooled Merkle tree
-            // while 100% L1D-hot (eliminates the second dispatch and 8 MiB SLC
-            // round-trip).
             if kind == HashKind::Blake3 && leaf_size_bytes == 128 && block_len == 65536 {
                 fused_merkle_tree = recursive_l2_ntt_fused_merkle(
                     ntt,
@@ -7349,7 +7012,6 @@ fn ligero_commit_impl_view(
                 let fill_start = timing.then(std::time::Instant::now);
                 super::commit::replicate_message_fill(&mut mat, poly);
                 fill_elapsed = fill_start.map_or(std::time::Duration::ZERO, |t| t.elapsed());
-                // RS-encode every lane in one call (each lane is one independent NTT).
                 ntt.forward_transform_interleaved_from_layer(&mut mat, num_interleaved, log_inv_rate);
             }
         }
@@ -7358,7 +7020,6 @@ fn ligero_commit_impl_view(
         .map_or(std::time::Duration::ZERO, |t| t.elapsed())
         .saturating_sub(fill_elapsed);
 
-    // Merkle over rows. One leaf = `num_interleaved` consecutive F128 = 16·num_interleaved bytes.
     let merkle_start = timing.then(std::time::Instant::now);
     let data_bytes: &[u8] = unsafe {
         core::slice::from_raw_parts(
@@ -7367,21 +7028,12 @@ fn ligero_commit_impl_view(
         )
     };
     debug_assert_eq!(data_bytes.len(), block_len * leaf_size_bytes);
-    // The 128-byte-leaf recursive shapes are the only serial CPU BLAKE3
-    // blocks in the opening spine while the GPU sits idle; the offload
-    // returns the bit-identical flat tree or `None` for the exact CPU path
-    // (kill switch `FLOCK_NO_GPU_RECURSIVE_MERKLE=1`, non-Blake3 hashes,
-    // other shapes, and every GPU failure).
     let mut tree_view: Option<(usize, usize)> = None;
     let gpu_tree = if let Some(tree) = fused_merkle_tree {
         Some(tree)
     } else if race_ran {
         raced_tree
     } else if let Some(session) = overlap_session {
-        // Drain the overlapped leaf pass; any failure falls back to the
-        // incumbent whole-tree offload (then the CPU builder) — exact same
-        // bytes either way. A view caller skips the copy-out and reads the
-        // drained tree buffer in place.
         if allow_tree_view {
             match session.finish_view() {
                 Some(view) => {
@@ -7402,15 +7054,7 @@ fn ligero_commit_impl_view(
     };
     let tree = match gpu_tree {
         Some(tree) => tree,
-        // Pooled tree storage for the CPU builder (the GPU offload's
-        // copy-out is pooled inside `gpu_recursive_merkle_blake3`): same
-        // fault/munmap argument, byte-identical output.
         None => {
-            // Recursive 128-byte-leaf trees (2^10..2^16 leaves, L2..L5 on the
-            // ranked shape) are built as 64 aligned subtrees (32 at 2^10) in
-            // one P+E chunk queue instead of a leaf pass plus one parallel
-            // region per wide level and a serial tail: same kernels per node,
-            // byte-identical tree. A/B-CONTROL: FLOCK_NO_PCS_SUBTREE=1.
             let lb = block_len.trailing_zeros() as usize;
             let slice8 = pcs_slice8_enabled();
             let sub_log = if recursive_subtree_merkle_enabled()
@@ -7418,10 +7062,8 @@ fn ligero_commit_impl_view(
                 && leaf_size_bytes == 128
             {
                 if slice8 && lb == 16 {
-                    // L2 (8 MiB, 65536 leaves): 256 x 256-leaf (32 KiB) Hetero subtrees cut E-core tail 4x.
                     8
                 } else if slice8 && lb == 14 {
-                    // L3 (2 MiB, 16384 leaves): 128 x 128-leaf (16 KiB) Hetero subtrees halve E-core tail.
                     7
                 } else {
                     (lb - 6).clamp(5, 10)
@@ -7768,6 +7410,19 @@ mod l1_l2_ntt {
     }
 
     #[inline(always)]
+    unsafe fn store_pair_q(ptr: *mut F128, a: uint64x2_t, b: uint64x2_t) {
+        unsafe {
+            core::arch::asm!(
+                "stp {a:q}, {b:q}, [{ptr}]",
+                ptr = in(reg) ptr,
+                a = in(vreg) a,
+                b = in(vreg) b,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    #[inline(always)]
     unsafe fn store_pair_q_adv(ptr: &mut *mut F128, a: uint64x2_t, b: uint64x2_t) {
         unsafe {
             core::arch::asm!(
@@ -7780,8 +7435,6 @@ mod l1_l2_ntt {
         }
     }
 
-    // Both ranges hold one disjoint eight-lane row. Encode the offsets in
-    // the pairs themselves. Only the write into the codeword is non-temporal.
     #[inline(always)]
     unsafe fn copy_staged_row<const NT: bool>(src: *const F128, dst: *mut F128) {
         macro_rules! copy_with {
@@ -7836,12 +7489,153 @@ mod l1_l2_ntt {
         }
     }
 
-    /// Evaluate one destination block for 8 staged input rows (`in_buf`: 8 KiB contiguous),
-    /// draining each 128 B cache line with non-temporal `stnp` pairs (zero RFOs, zero L1D/L2
-    /// eviction of `in_buf`, zero Q-register spills).
+    #[inline]
+    fn l1l2_2lane_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("FLOCK_NO_L1L2_2LANE").as_deref() != Some(std::ffi::OsStr::new("1"))
+        })
+    }
+
+    /// Zero-spill 2-lane general 3-layer butterfly (`in_r` -> `out_r`, safe in-place).
+    /// Reloads `x4, x5` from L1D `in_r` for the bottom half to keep peak Q-reg pressure <= 26
+    /// (`0` Q-spills), using `ldp`/`stp` pairs and 2-lane interleaved PMULL ILP.
+    #[inline(always)]
+    unsafe fn fused3_2lane_zs(in_r: *const F128, out_r: *mut F128, t: &[Prep; 7]) {
+        unsafe {
+            let tp = t.as_ptr().cast::<F128>();
+            let t0 = load_pair_q(tp);
+            let (x0a, x0b) = load_pair_q(in_r);
+            let (x4a, x4b) = load_pair_q(in_r.add(32));
+            let u0a = fused_pmull_hi_acc(fused_pmull_lo_acc(x0a, x4a, t0.0), x4a, t0.0);
+            let p0a = cross_sum_q(x4a, t0.1);
+            let u0b = fused_pmull_hi_acc(fused_pmull_lo_acc(x0b, x4b, t0.0), x4b, t0.0);
+            let p0b = cross_sum_q(x4b, t0.1);
+            let (x1a, x1b) = load_pair_q(in_r.add(8));
+            let (x5a, x5b) = load_pair_q(in_r.add(40));
+            let u1a = fused_pmull_hi_acc(fused_pmull_lo_acc(x1a, x5a, t0.0), x5a, t0.0);
+            let p1a = cross_sum_q(x5a, t0.1);
+            let u1b = fused_pmull_hi_acc(fused_pmull_lo_acc(x1b, x5b, t0.0), x5b, t0.0);
+            let p1b = cross_sum_q(x5b, t0.1);
+            let (x2a, x2b) = load_pair_q(in_r.add(16));
+            let (x6a, x6b) = load_pair_q(in_r.add(48));
+            let (u2a, r6a) = three_fold_zero(x2a, x6a, t0);
+            let (u2b, r6b) = three_fold_zero(x2b, x6b, t0);
+            let (x3a, x3b) = load_pair_q(in_r.add(24));
+            let (x7a, x7b) = load_pair_q(in_r.add(56));
+            let (u3a, r7a) = three_fold_zero(x3a, x7a, t0);
+            let (u3b, r7b) = three_fold_zero(x3b, x7b, t0);
+
+            let t1 = load_pair_q(tp.add(2));
+            let u0_2a = fused_pmull_hi_acc(fused_pmull_lo_acc(u0a, u2a, t1.0), u2a, t1.0);
+            let q0a = fused_pmull_hi_acc(fused_pmull_lo_acc(p0a, u2a, t1.1), u2a, t1.1);
+            let u0_2b = fused_pmull_hi_acc(fused_pmull_lo_acc(u0b, u2b, t1.0), u2b, t1.0);
+            let q0b = fused_pmull_hi_acc(fused_pmull_lo_acc(p0b, u2b, t1.1), u2b, t1.1);
+            let (u1_2a, r3a) = three_fold(u1a, u3a, t1, p1a);
+            let (u1_2b, r3b) = three_fold(u1b, u3b, t1, p1b);
+
+            let t3 = load_pair_q(tp.add(6));
+            let (o0a, o1a) = three_fold(u0_2a, u1_2a, t3, q0a);
+            let (o0b, o1b) = three_fold(u0_2b, u1_2b, t3, q0b);
+            store_pair_q(out_r, o0a, o0b);
+            store_pair_q(out_r.add(8), o1a, o1b);
+
+            let t4 = load_pair_q(tp.add(8));
+            let l2a = fused_pmull_hi_acc(fused_pmull_lo_acc(u0_2a, r3a, t4.0), r3a, t4.0);
+            let m2a = fused_pmull_hi_acc(fused_pmull_lo_acc(q0a, r3a, t4.1), r3a, t4.1);
+            let o2a = fold_x64_plus_into(l2a, m2a, u2a);
+            let l2b = fused_pmull_hi_acc(fused_pmull_lo_acc(u0_2b, r3b, t4.0), r3b, t4.0);
+            let m2b = fused_pmull_hi_acc(fused_pmull_lo_acc(q0b, r3b, t4.1), r3b, t4.1);
+            let o2b = fold_x64_plus_into(l2b, m2b, u2b);
+            store_pair_q(out_r.add(16), o2a, o2b);
+            store_pair_q(out_r.add(24), veorq_u64(r3a, o2a), veorq_u64(r3b, o2b));
+
+            let (x4a, x4b) = load_pair_q(in_r.add(32));
+            let (x5a, x5b) = load_pair_q(in_r.add(40));
+            let t2 = load_pair_q(tp.add(4));
+            let u4pa = fused_pmull_hi_acc(fused_pmull_lo_acc(u0a, r6a, t2.0), r6a, t2.0);
+            let q4a = fused_pmull_hi_acc(fused_pmull_lo_acc(p0a, r6a, t2.1), r6a, t2.1);
+            let u4pb = fused_pmull_hi_acc(fused_pmull_lo_acc(u0b, r6b, t2.0), r6b, t2.0);
+            let q4b = fused_pmull_hi_acc(fused_pmull_lo_acc(p0b, r6b, t2.1), r6b, t2.1);
+            let r6_2a = xor3(r6a, u4pa, x4a);
+            let r6_2b = xor3(r6b, u4pb, x4b);
+            let l5a = fused_pmull_hi_acc(fused_pmull_lo_acc(u1a, r7a, t2.0), r7a, t2.0);
+            let m5a = fused_pmull_hi_acc(fused_pmull_lo_acc(p1a, r7a, t2.1), r7a, t2.1);
+            let u5ba = fold_x64_plus_into(l5a, m5a, x5a);
+            let l5b = fused_pmull_hi_acc(fused_pmull_lo_acc(u1b, r7b, t2.0), r7b, t2.0);
+            let m5b = fused_pmull_hi_acc(fused_pmull_lo_acc(p1b, r7b, t2.1), r7b, t2.1);
+            let u5bb = fold_x64_plus_into(l5b, m5b, x5b);
+            let r7_2a = veorq_u64(r7a, u5ba);
+            let r7_2b = veorq_u64(r7b, u5bb);
+
+            let t5 = load_pair_q(tp.add(10));
+            let l4a = fused_pmull_hi_acc(fused_pmull_lo_acc(u4pa, u5ba, t5.0), u5ba, t5.0);
+            let m4a = fused_pmull_hi_acc(fused_pmull_lo_acc(q4a, u5ba, t5.1), u5ba, t5.1);
+            let o4a = fold_x64_plus_into(l4a, m4a, x4a);
+            let l4b = fused_pmull_hi_acc(fused_pmull_lo_acc(u4pb, u5bb, t5.0), u5bb, t5.0);
+            let m4b = fused_pmull_hi_acc(fused_pmull_lo_acc(q4b, u5bb, t5.1), u5bb, t5.1);
+            let o4b = fold_x64_plus_into(l4b, m4b, x4b);
+            store_pair_q(out_r.add(32), o4a, o4b);
+            store_pair_q(out_r.add(40), veorq_u64(u5ba, o4a), veorq_u64(u5bb, o4b));
+
+            let t6 = load_pair_q(tp.add(12));
+            let (o6a, o7a) = three_fold(r6_2a, r7_2a, t6, q4a);
+            let (o6b, o7b) = three_fold(r6_2b, r7_2b, t6, q4b);
+            store_pair_q(out_r.add(48), o6a, o6b);
+            store_pair_q(out_r.add(56), o7a, o7b);
+        }
+    }
+
+    /// Zero-spill 2-lane zero-root 3-layer butterfly (`in_r` -> `out_r`, safe in-place).
+    #[inline(always)]
+    unsafe fn fused3_zr_2lane(
+        in_r: *const F128,
+        out_r: *mut F128,
+        t2: Prep,
+        t4: Prep,
+        t5: Prep,
+        t6: Prep,
+    ) {
+        unsafe {
+            let (x0a, x0b) = load_pair_q(in_r);
+            let (x1a, x1b) = load_pair_q(in_r.add(8));
+            let (x2a, x2b) = load_pair_q(in_r.add(16));
+            let (x3a, x3b) = load_pair_q(in_r.add(24));
+            store_pair_q(out_r, x0a, x0b);
+            store_pair_q(out_r.add(8), veorq_u64(x0a, x1a), veorq_u64(x0b, x1b));
+            let (o2a, o3a) = three_fold_zero(veorq_u64(x0a, x2a), veorq_u64(x1a, x3a), t4);
+            let (o2b, o3b) = three_fold_zero(veorq_u64(x0b, x2b), veorq_u64(x1b, x3b), t4);
+            store_pair_q(out_r.add(16), o2a, o2b);
+            store_pair_q(out_r.add(24), o3a, o3b);
+            let (x4a, x4b) = load_pair_q(in_r.add(32));
+            let (x5a, x5b) = load_pair_q(in_r.add(40));
+            let (x6a, x6b) = load_pair_q(in_r.add(48));
+            let (x7a, x7b) = load_pair_q(in_r.add(56));
+            let (v4a, v4b) = (veorq_u64(x0a, x4a), veorq_u64(x0b, x4b));
+            let (v5a, v5b) = (veorq_u64(x1a, x5a), veorq_u64(x1b, x5b));
+            let (v6a, v6b) = (veorq_u64(x2a, x6a), veorq_u64(x2b, x6b));
+            let (v7a, v7b) = (veorq_u64(x3a, x7a), veorq_u64(x3b, x7b));
+            let u4a = fused_pmull_hi_acc(fused_pmull_lo_acc(v4a, v6a, t2.0), v6a, t2.0);
+            let p4a = cross_sum_q(v6a, t2.1);
+            let u4b = fused_pmull_hi_acc(fused_pmull_lo_acc(v4b, v6b, t2.0), v6b, t2.0);
+            let p4b = cross_sum_q(v6b, t2.1);
+            let (r6a, r6b) = (veorq_u64(v6a, u4a), veorq_u64(v6b, u4b));
+            let (u5a, r7a) = three_fold_zero(v5a, v7a, t2);
+            let (u5b, r7b) = three_fold_zero(v5b, v7b, t2);
+            let (o4a, o5a) = three_fold(u4a, u5a, t5, p4a);
+            let (o4b, o5b) = three_fold(u4b, u5b, t5, p4b);
+            store_pair_q(out_r.add(32), o4a, o4b);
+            store_pair_q(out_r.add(40), o5a, o5b);
+            let (o6a, o7a) = three_fold(r6a, r7a, t6, p4a);
+            let (o6b, o7b) = three_fold(r6b, r7b, t6, p4b);
+            store_pair_q(out_r.add(48), o6a, o6b);
+            store_pair_q(out_r.add(56), o7a, o7b);
+        }
+    }
+
     #[inline(never)]
     #[target_feature(enable = "aes")]
-    unsafe fn eval_staged_block<const ZERO_ROOT: bool>(
+    unsafe fn eval_staged_block_1lane<const ZERO_ROOT: bool>(
         in_buf: *const F128,
         dst_b: *mut F128,
         step: usize,
@@ -7869,6 +7663,43 @@ mod l1_l2_ntt {
                 for i in 0..8usize {
                     let sr = out_buf.as_ptr().add(i * 8).cast::<F128>();
                     let dr = dst_b.add(off + i * step);
+                    copy_staged_row::<false>(sr, dr);
+                }
+            }
+        }
+    }
+
+    /// Evaluate one destination block for 8 staged input rows (`in_buf`: 8 KiB contiguous),
+    /// draining each 128 B cache line with non-temporal `stnp` pairs (zero RFOs, zero L1D/L2
+    /// eviction of `in_buf`, zero Q-register spills).
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    unsafe fn eval_staged_block_2lane<const ZERO_ROOT: bool>(
+        in_buf: *const F128,
+        dst_b: *mut F128,
+        step: usize,
+        r0: usize,
+        p: &[Prep; 7],
+    ) {
+        unsafe {
+            let mut out_buf = [core::mem::MaybeUninit::<F128>::uninit(); 64];
+            let out_p = out_buf.as_mut_ptr().cast::<F128>();
+            let (t2, t4, t5, t6) = (p[2], p[4], p[5], p[6]);
+            // Keep `rr` un-unrolled (exact 32 `stnp` per instantiation, zero `bl` inside loop).
+            for rr in 0..core::hint::black_box(8usize) {
+                let off = (r0 + rr) * 8;
+                let in_r = in_buf.add(rr * 64);
+                for pair in 0..4usize {
+                    let l = pair * 2;
+                    if ZERO_ROOT {
+                        fused3_zr_2lane(in_r.add(l), out_p.add(l), t2, t4, t5, t6);
+                    } else {
+                        fused3_2lane_zs(in_r.add(l), out_p.add(l), p);
+                    }
+                }
+                for i in 0..8usize {
+                    let sr = out_buf.as_ptr().add(i * 8).cast::<F128>();
+                    let dr = dst_b.add(off + i * step);
                     copy_staged_row::<true>(sr, dr);
                 }
             }
@@ -7889,10 +7720,10 @@ mod l1_l2_ntt {
     ) {
         unsafe {
             let mut in_buf = [core::mem::MaybeUninit::<F128>::uninit(); 8 * 64];
+            let use_2lane = l1l2_2lane_enabled();
             let step = eighth * 8;
             let mut r0 = row_start;
             while r0 < row_end {
-                // Gather 8 rows across all 8 eighths ONCE into 8 KiB contiguous stack `in_buf`.
                 for rr in 0..8usize {
                     let off = (r0 + rr) * 8;
                     for i in 0..8usize {
@@ -7901,32 +7732,57 @@ mod l1_l2_ntt {
                         copy_staged_row::<false>(s, d);
                     }
                 }
-                eval_staged_block::<true>(in_buf.as_ptr().cast(), dst_base, step, r0, &preps[0]);
-                for b in 1..num_blocks {
-                    eval_staged_block::<false>(
+                if use_2lane {
+                    eval_staged_block_2lane::<true>(
                         in_buf.as_ptr().cast(),
-                        dst_base.add(b * block_elems),
+                        dst_base,
                         step,
                         r0,
-                        &preps[b],
+                        &preps[0],
                     );
+                    for b in 1..num_blocks {
+                        eval_staged_block_2lane::<false>(
+                            in_buf.as_ptr().cast(),
+                            dst_base.add(b * block_elems),
+                            step,
+                            r0,
+                            &preps[b],
+                        );
+                    }
+                } else {
+                    eval_staged_block_1lane::<true>(
+                        in_buf.as_ptr().cast(),
+                        dst_base,
+                        step,
+                        r0,
+                        &preps[0],
+                    );
+                    for b in 1..num_blocks {
+                        eval_staged_block_1lane::<false>(
+                            in_buf.as_ptr().cast(),
+                            dst_base.add(b * block_elems),
+                            step,
+                            r0,
+                            &preps[b],
+                        );
+                    }
                 }
                 r0 += 8;
             }
         }
     }
 
-    /// Alias-free 1 KiB stack-staged radix-8 for the 1 MiB L1 lead sweep (`eighth = 1024`,
-    /// stride = 128 KiB): reads each 128 B cache line completely before touching the next
-    /// eighth, eliminating 8-way L1D set thrashing and 16 KiB false store-to-load aliasing.
     #[inline(never)]
     #[target_feature(enable = "aes")]
-    unsafe fn radix8_staged_zero_root(ptr: *mut F128, eighth: usize, tw: &[F128; 7]) {
+    unsafe fn radix8_staged_zero_root_1lane(
+        ptr: *mut F128,
+        eighth: usize,
+        t2: Prep,
+        t4: Prep,
+        t5: Prep,
+        t6: Prep,
+    ) {
         unsafe {
-            let t2 = three_coeffs(transmute(tw[2]));
-            let t4 = three_coeffs(transmute(tw[4]));
-            let t5 = three_coeffs(transmute(tw[5]));
-            let t6 = three_coeffs(transmute(tw[6]));
             let mut buf = [core::mem::MaybeUninit::<F128>::uninit(); 64];
             let step = eighth * 8;
             for r in 0..eighth {
@@ -7973,9 +7829,8 @@ mod l1_l2_ntt {
 
     #[inline(never)]
     #[target_feature(enable = "aes")]
-    unsafe fn radix8_staged_gen(ptr: *mut F128, eighth: usize, tw: &[F128; 7]) {
+    unsafe fn radix8_staged_gen_1lane(ptr: *mut F128, eighth: usize, p: &[Prep; 7]) {
         unsafe {
-            let p: [Prep; 7] = core::array::from_fn(|i| three_coeffs(transmute(tw[i])));
             let mut buf = [core::mem::MaybeUninit::<F128>::uninit(); 64];
             let step = eighth * 8;
             for r in 0..eighth {
@@ -8000,7 +7855,7 @@ mod l1_l2_ntt {
                         vld1q_u64(lp.add(48).cast()),
                         vld1q_u64(lp.add(56).cast()),
                     ];
-                    fused3_prepared_absorb_q::<false>(&mut v, &p);
+                    fused3_prepared_absorb_q::<false>(&mut v, p);
                     vst1q_u64(lp.cast(), v[0]);
                     vst1q_u64(lp.add(8).cast(), v[1]);
                     vst1q_u64(lp.add(16).cast(), v[2]);
@@ -8016,6 +7871,68 @@ mod l1_l2_ntt {
                     for l in 0..8usize {
                         vst1q_u64(d.add(l).cast(), vld1q_u64(s.add(l).cast()));
                     }
+                }
+            }
+        }
+    }
+
+    /// Alias-free 1 KiB stack-staged radix-8 for the 1 MiB L1 lead sweep (`eighth = 1024`,
+    /// stride = 128 KiB): reads each 128 B cache line completely before touching the next
+    /// eighth, eliminating 8-way L1D set thrashing and 16 KiB false store-to-load aliasing.
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    unsafe fn radix8_staged_zero_root(ptr: *mut F128, eighth: usize, tw: &[F128; 7]) {
+        unsafe {
+            let t2 = three_coeffs(transmute(tw[2]));
+            let t4 = three_coeffs(transmute(tw[4]));
+            let t5 = three_coeffs(transmute(tw[5]));
+            let t6 = three_coeffs(transmute(tw[6]));
+            if !l1l2_2lane_enabled() {
+                radix8_staged_zero_root_1lane(ptr, eighth, t2, t4, t5, t6);
+                return;
+            }
+            let mut buf = [core::mem::MaybeUninit::<F128>::uninit(); 64];
+            let bp = buf.as_mut_ptr().cast::<F128>();
+            let step = eighth * 8;
+            for r in 0..eighth {
+                let base = ptr.add(r * 8);
+                for i in 0..8usize {
+                    copy_staged_row::<false>(base.add(i * step), bp.add(i * 8));
+                }
+                for pair in 0..4usize {
+                    let l = pair * 2;
+                    fused3_zr_2lane(bp.add(l), bp.add(l), t2, t4, t5, t6);
+                }
+                for i in 1..8usize {
+                    copy_staged_row::<false>(bp.add(i * 8), base.add(i * step));
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "aes")]
+    unsafe fn radix8_staged_gen(ptr: *mut F128, eighth: usize, tw: &[F128; 7]) {
+        unsafe {
+            let p: [Prep; 7] = core::array::from_fn(|i| three_coeffs(transmute(tw[i])));
+            if !l1l2_2lane_enabled() {
+                radix8_staged_gen_1lane(ptr, eighth, &p);
+                return;
+            }
+            let mut buf = [core::mem::MaybeUninit::<F128>::uninit(); 64];
+            let bp = buf.as_mut_ptr().cast::<F128>();
+            let step = eighth * 8;
+            for r in 0..eighth {
+                let base = ptr.add(r * 8);
+                for i in 0..8usize {
+                    copy_staged_row::<false>(base.add(i * step), bp.add(i * 8));
+                }
+                for pair in 0..4usize {
+                    let l = pair * 2;
+                    fused3_2lane_zs(bp.add(l), bp.add(l), &p);
+                }
+                for i in 0..8usize {
+                    copy_staged_row::<false>(bp.add(i * 8), base.add(i * step));
                 }
             }
         }
@@ -8511,7 +8428,6 @@ mod l1_l2_ntt {
             return false;
         }
 
-        // 1. Top pass (start_layer..start_layer+3): read each 32-row msg tile ONCE across all blocks.
         static TRACE_EPOOL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let trace = *TRACE_EPOOL.get_or_init(|| {
             std::env::var_os("FLOCK_TRACE_RECURSIVE_NTT_EPOOL").is_some()
@@ -8524,8 +8440,6 @@ mod l1_l2_ntt {
                 core::array::from_fn(|i| three_coeffs(transmute(tw[i])))
             })
             .collect();
-        // 128 rows x 128 B = 16 KiB (exact Apple Silicon VM page!) on L1 (`64` tiles);
-        // 32 rows on L2 (`32` tiles) to keep P+E load balance fine-grained.
         let rows_per_tile: usize = if num_blocks == 4 { 128 } else { 32 };
         let n_tiles = eighth / rows_per_tile;
         debug_assert_eq!(n_tiles * rows_per_tile, eighth);
@@ -8557,12 +8471,10 @@ mod l1_l2_ntt {
             (0..n_tiles).into_par_iter().for_each(top_tile);
         }
 
-        // 2. Deep pass (`start_layer + 3 .. log_d`).
         let top_ms = t_top.map(|t| t.elapsed().as_secs_f64() * 1e3);
         let t_deep = trace.then(std::time::Instant::now);
         let base = crate::epool::SyncPtr(data.as_mut_ptr());
         if log_d == 18 {
-            // L1: 32 subtrees of 1 MiB (8192 rows x 8 lanes). Mirror tail split when epool active.
             const NUM_SUBS: usize = 32;
             const SUB_ELEMS: usize = 8192 * 8;
             const HALF_ELEMS: usize = SUB_ELEMS / 2;
@@ -8639,7 +8551,6 @@ mod l1_l2_ntt {
                 (0..NUM_SUBS).into_par_iter().for_each(run_sub);
             }
         } else {
-            // L2 (`log_d == 16, start_layer == 3`): 64 independent 128 KiB blocks (`1024` rows x 8 lanes).
             const NUM_BLOCKS_6: usize = 64;
             const BLOCK_ELEMS_6: usize = 1024 * 8;
             let run_b6 = |gb6: usize| unsafe {
@@ -8709,8 +8620,6 @@ mod l1_l2_ntt {
         let dst_addr = data.as_mut_ptr() as usize;
         match log_d {
             14 => {
-                // L3: 16 independent 128 KiB blocks (1024 rows x 8 lanes, layers 4..14).
-                // Each task reads the 128 KiB msg ONCE and completes all 10 layers L1D-hot.
                 let run_b = |b: usize| unsafe {
                     let src = src_addr as *const F128;
                     let dst = (dst_addr as *mut F128).add(b * block_elems);
@@ -8739,9 +8648,6 @@ mod l1_l2_ntt {
                 }
             }
             12 => {
-                // L4: 32 independent 16 KiB blocks (128 rows x 8 lanes, layers 5..12, 512 KiB).
-                // Two-way join (2 x 16 blocks = 256 KiB, ~27 us each): avoids 10-thread Rayon
-                // barrier overhead on a 55 us single-thread workload while staying L2-hot.
                 let run_half = |start_b: usize| unsafe {
                     let src = src_addr as *const F128;
                     for b in start_b..start_b + 16 {
@@ -8754,8 +8660,6 @@ mod l1_l2_ntt {
                 rayon::join(|| run_half(0), || run_half(16));
             }
             10 => {
-                // L5: 64 independent 2 KiB blocks (16 rows x 8 lanes, layers 6..10, ALL hi==0).
-                // Serial in L1D (~12 us, zero Rayon wakeup overhead).
                 let src = src_addr as *const F128;
                 let dst_base = dst_addr as *mut F128;
                 let l8_base = (1usize << 8) - 1;
@@ -8819,7 +8723,6 @@ mod l1_l2_ntt {
             return None;
         }
 
-        // 1. Top pass (layers 3..6): read each 32-row msg tile ONCE across all 8 blocks via `stnp`.
         let eighth = BLOCK_POS >> 3;
         let preps: Vec<[Prep; 7]> = (0..NUM_BLOCKS)
             .map(|b| unsafe {
@@ -8857,9 +8760,6 @@ mod l1_l2_ntt {
             (0..n_tiles).into_par_iter().for_each(top_tile);
         }
 
-        // 2. Deep pass (layers 6..16) fused with per-128 KiB (1024-leaf) zero-copy BLAKE3 subtree Merkle:
-        // hashing after the full 128 KiB block completes avoids evicting c=1..3 from L1D mid-NTT
-        // and runs 85 full 12-way leaf128 groups with only one 4-leaf tail per 128 KiB block.
         let mut tree = crate::scratch::take_hash_tree(2 * 65536 - 1);
         let tree_base = crate::epool::SyncPtr(tree.as_mut_ptr());
         let base = crate::epool::SyncPtr(data.as_mut_ptr());
@@ -8939,7 +8839,6 @@ mod l1_l2_ntt {
         let dst_addr = data.as_mut_ptr() as usize;
         match log_d {
             14 => {
-                // L3: 16 x 128 KiB blocks; hash full 1024-leaf (128 KiB) block immediately after NTT completes.
                 let run_b = |b: usize| unsafe {
                     let src = src_addr as *const F128;
                     let dst = (dst_addr as *mut F128).add(b * block_elems);
@@ -8980,8 +8879,6 @@ mod l1_l2_ntt {
                 ))
             }
             12 => {
-                // L4: 32 x 16 KiB blocks grouped into 16 x 32 KiB CallerFirst tasks;
-                // each 16 KiB (128-leaf) block hashes L1D-hot straight into `tree`.
                 let run_pair = |pair: usize| unsafe {
                     let src = src_addr as *const F128;
                     for b in (2 * pair)..(2 * pair + 2) {
@@ -9014,9 +8911,6 @@ mod l1_l2_ntt {
                 ))
             }
             10 => {
-                // L5: 64 x 2 KiB blocks grouped into 8 x 16 KiB (128-leaf) CallerFirst tasks
-                // so NTT + BLAKE3 run in parallel across P-cores (matching/beating the
-                // incumbent CallerFirst Merkle drain without a second dispatch).
                 let l8_base = (1usize << 8) - 1;
                 let l9_base = (1usize << 9) - 1;
                 let run_g = |g: usize| unsafe {
@@ -9068,6 +8962,7 @@ mod l1_l2_ntt {
             _ => unreachable!(),
         }
     }
+
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
@@ -9217,32 +9112,19 @@ fn l1_overlap_warmup_race(
         (tree, t.elapsed().as_secs_f64() * 1e3)
     };
 
-    // Primer (untimed).
     let (primer_tree, _) = run_incumbent(mat);
     let Some(mut incumbent_tree) = primer_tree else {
-        // No incumbent GPU tree — nothing to overlap with; latch Off.
         crate::gpu_commit::l1_overlap_report(f64::INFINITY, 0.0, None);
         return None;
     };
 
-    // In the timed prove the L1 commit follows 10+ ms of CPU-only sumcheck
-    // folds, so its GPU dispatches run on idle-decayed clocks — the exact
-    // regime the overlap hides under the NTT. Racing the arms back-to-back
-    // instead lets the second arm reap the first arm's clock ramp (measured:
-    // the incumbent's whole-tree pass drops from its steady ~1.4 ms timed
-    // wall to ~0.6 ms in-race, flip-flopping the latch). Re-create the timed
-    // approach with a short GPU-idle settle before each timed arm.
     let settle = || std::thread::sleep(std::time::Duration::from_millis(12));
 
     let mut next_session = Some(session);
     let mut wall_a = f64::INFINITY;
     let mut wall_b = f64::INFINITY;
     let mut equal = true;
-    // Three samples per arm, racing the minima: single warmup-prove samples
-    // of either arm swing by >1.5 ms with pcs-open context noise (measured),
-    // and the latch must not go Off on one unlucky overlapped sample.
     for _round in 0..3 {
-        // Overlapped arm.
         let Some(s) = next_session.take().or_else(|| {
             crate::gpu_commit::gpu_l1_merkle_overlap_begin(
                 mat.as_ptr().cast::<u8>(),
@@ -9278,12 +9160,9 @@ fn l1_overlap_warmup_race(
             return Some(incumbent_tree);
         };
         // SAFETY: `finish_view` drained every L1 Merkle command buffer on the
-        // persistent shared tree storage; the view remains valid until the next
-        // L1 recursive Merkle dispatch in the incumbent arm below.
         let tree_a = unsafe { core::slice::from_raw_parts(ptr as *const Hash, len) };
         equal &= tree_a == incumbent_tree.as_slice();
 
-        // Incumbent arm.
         settle();
         let (tree_b, round_wall_b) = run_incumbent(mat);
         let Some(tree_b) = tree_b else {
@@ -9297,25 +9176,6 @@ fn l1_overlap_warmup_race(
     Some(incumbent_tree)
 }
 
-// ===================================================================
-// Stateful sumcheck — Flock (u_0, u_2) convention
-// ===================================================================
-//
-// Per-round quadratic q(X) = u_0 + u_1·X + u_2·X² with the sumcheck constraint
-//   q(0) + q(1) = T_r          (T_r = running sum-claim entering this round)
-// Verifier derives u_1 = T_r + u_2 (char 2). Round eval at challenge r:
-//   q(r) = u_0 + r·(T_r + u_2) + r²·u_2 = u_0 + r·T_r + (r + r²)·u_2
-//
-// Ligerito extends plain sumcheck with two ops at recursive-level boundaries:
-//
-//   introduce_new(b_new, h):
-//     Prover commits to a new basis poly b_new with its own claimed sum h
-//     (verifier-computable from the open-rows induce step). Sends (u_0, u_2)
-//     for the inner product f·b_new at the current (already-folded) dim.
-//
-//   glue(α):
-//     Combine the running round-quadratic with the introduced one as
-//     running := running + α·to_glue. New sum-claim becomes T_r + α·h.
 
 /// (u_0, u_2) per round — what the prover sends.
 #[repr(C)]
@@ -9610,7 +9470,6 @@ fn round_msg_and_eval_lsb(f: &[F128], b: &[F128]) -> (SumcheckMessage, F128) {
         let b0 = b[2 * j];
         let b1 = b[2 * j + 1];
         let e0 = f0 * b0;
-        // (u_0 term, u_2 term, y term = f0·b0 + f1·b1).
         (e0, (f0 + f1) * (b0 + b1), e0 + f1 * b1)
     };
     if half < PAR_THRESHOLD {
@@ -9663,7 +9522,6 @@ fn round_msg_and_eval_lsb_eq(f: &[F128], b: &[F128], z_0: F128) -> (SumcheckMess
 }
 
 fn ood_eq_pair_sum_enabled() -> bool {
-    // FLOCK_NO_OOD_EQ_PAIR_SUM unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -9985,8 +9843,6 @@ fn round_msg_and_eval_lsb_factorized_eq_split_arm(
         #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
         unreachable!()
     } else if caller_first {
-        // The `par_chunks(2 * eq_lo.len())` grid below: one chunk per
-        // `eq_hi` entry (`f.len() == 2 * eq_lo.len() * eq_hi.len()`).
         let chunk_len = 2 * eq_lo.len();
         let n_chunks = eq_hi.len();
         let mut partials = vec![(F128::ZERO, F128::ZERO); n_chunks];
@@ -9997,7 +9853,6 @@ fn round_msg_and_eval_lsb_factorized_eq_split_arm(
                 crate::field::f128_slice::round0_factorized_eq(&f[start..start + chunk_len], eq_lo);
             let hi_weight = eq_hi[hi];
             // SAFETY: the drain runs each `hi` exactly once, so each partial
-            // slot has one writer, published before the merge reads it.
             unsafe {
                 partials_base.ptr().add(hi).write((a_chunk * hi_weight, s_chunk * hi_weight));
             }
@@ -10048,9 +9903,6 @@ fn partial_eval_lsb_one(evals: &mut Vec<F128>, r: F128) {
         return;
     }
 
-    // Parallel: produce a fresh halved Vec then swap in. Doing it in-place with
-    // par_iter on overlapping indices is dicey; allocate the halved output and
-    // swap (cheap vs the fold itself).
     let folded: Vec<F128> = (0..half)
         .into_par_iter()
         .with_min_len(PAR_THRESHOLD / 4)
@@ -10085,7 +9937,6 @@ fn lig_fold_hetero_enabled() -> bool {
 /// partial slot, and the partials are XOR-merged (order-free in GF(2^128)),
 /// so bytes are identical. Read once per process.
 fn lig_fold_caller_first_enabled() -> bool {
-    // FLOCK_NO_LIG_FOLD_CF unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -10107,7 +9958,6 @@ fn lig_induce_hetero_enabled() -> bool {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 fn small_fold_neon_enabled() -> bool {
-    // FLOCK_OFF_SMALL_FOLD_NEON unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -10155,8 +10005,6 @@ fn fold_and_msg_lsb_into_arm(
     let half = n / 2;
     debug_assert!(nf.capacity() >= half && nb.capacity() >= half);
     // SAFETY: capacities were checked above; F128: Copy (no Drop), so
-    // exposing uninit/stale elements is sound to *hold* — every slot is
-    // written below before anything reads it.
     unsafe {
         nf.set_len(half);
         nb.set_len(half);
@@ -10196,9 +10044,6 @@ fn fold_and_msg_lsb_into_arm(
         return SumcheckMessage { u_0, u_2 };
     }
 
-    // Parallel path: `half` is a power of two ≥ PAR_THRESHOLD and CHUNK is a
-    // power of two, so every chunk has even length and starts at an even
-    // global index — message pairs (2k, 2k+1) never straddle a chunk boundary.
     const CHUNK: usize = 2048;
     let chunk_body = |ci: usize, fc: &mut [F128], bc: &mut [F128]| -> (F128, F128) {
         let base = ci * CHUNK;
@@ -10212,7 +10057,6 @@ fn fold_and_msg_lsb_into_arm(
             let len = fc.len();
             let mut u0 = F128::ZERO;
             let mut u2 = F128::ZERO;
-            // Fold this slice, then pair up the just-folded values for the msg.
             crate::field::f128_slice::fold_pairs(f, base, fc, r);
             crate::field::f128_slice::fold_pairs(b, base, bc, r);
             let mut k = 0;
@@ -10228,11 +10072,6 @@ fn fold_and_msg_lsb_into_arm(
             (u0, u2)
         }
     };
-    // Hetero queue when the round is wide enough that every chunk claim is
-    // useful work: `half` is a power of two, so `half / CHUNK` chunks divide
-    // the outputs exactly; each chunk owns `[ci*CHUNK, (ci+1)*CHUNK)` of both
-    // outputs and one partial slot. Same chunk grid as the rayon path below,
-    // so bytes are identical either way.
     let slice8 = pcs_slice8_enabled();
     if half >= 16 * CHUNK && lig_fold_hetero_enabled() && crate::epool::epool().is_some() {
         let n_chunks = half / CHUNK;
@@ -10249,8 +10088,6 @@ fn fold_and_msg_lsb_into_arm(
         let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
         crate::epool::run_hetero_chunks(n_chunks, |ci| {
             // SAFETY: the queue claims each `ci` exactly once; the ranges and
-            // the partial slot are disjoint per chunk and the two-pool join
-            // publishes every write before the reduce below reads them.
             unsafe {
                 let fc = core::slice::from_raw_parts_mut(f_base.ptr().add(ci * CHUNK), CHUNK);
                 let bc = core::slice::from_raw_parts_mut(b_base.ptr().add(ci * CHUNK), CHUNK);
@@ -10261,7 +10098,6 @@ fn fold_and_msg_lsb_into_arm(
         return SumcheckMessage { u_0, u_2 };
     }
     if caller_first {
-        // The `par_chunks_mut(CHUNK)` grid below: `half / CHUNK` chunks.
         let n_chunks = half / CHUNK;
         let mut stack_partials = [(F128::ZERO, F128::ZERO); 128];
         let mut heap_partials;
@@ -10276,8 +10112,6 @@ fn fold_and_msg_lsb_into_arm(
         let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
         crate::epool::run_caller_first_chunks(n_chunks, &|ci| {
             // SAFETY: the drain runs each `ci` exactly once; the output
-            // ranges and the partial slot are disjoint per chunk, and the
-            // drain publishes every write before the merge below reads them.
             unsafe {
                 let fc = core::slice::from_raw_parts_mut(f_base.ptr().add(ci * CHUNK), CHUNK);
                 let bc = core::slice::from_raw_parts_mut(b_base.ptr().add(ci * CHUNK), CHUNK);
@@ -10378,7 +10212,6 @@ fn fold_and_msg_lsb_into_with_lazy_ood_eq_arm(
         "split OOD spare capacity is insufficient"
     );
     // SAFETY: capacities are hard-checked above and every slot is overwritten
-    // by exactly one disjoint chunk before either output is read.
     unsafe {
         nf.set_len(expected_half);
         nb.set_len(expected_half);
@@ -10436,11 +10269,6 @@ fn fold_and_msg_lsb_into_with_lazy_ood_eq_arm(
         return SumcheckMessage { u_0, u_2 };
     }
 
-    // Hetero queue over the same per-`high_index` chunk grid (chunk width =
-    // `eq_lo.len()`, one chunk per `eq_hi` entry — 128 × 2,048 at L1,
-    // 16 × 2,048 at L2, and 4 × 1,024 at L3). Identical kernels and chunk
-    // bases, so bytes are unchanged. The exact two-chunk L4 shape returned
-    // through the serial arm above.
     if eq_hi.len() >= 16 && lig_fold_hetero_enabled() && crate::epool::epool().is_some() {
         let n_chunks = eq_hi.len();
         let mut stack_partials = [(F128::ZERO, F128::ZERO); 128];
@@ -10456,7 +10284,6 @@ fn fold_and_msg_lsb_into_with_lazy_ood_eq_arm(
         let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
         crate::epool::run_hetero_chunks(n_chunks, |hi| {
             // SAFETY: each `hi` is claimed exactly once; output ranges and the
-            // partial slot are disjoint per chunk and published by the join.
             unsafe {
                 let fc = core::slice::from_raw_parts_mut(f_base.ptr().add(hi * chunk_w), chunk_w);
                 let bc = core::slice::from_raw_parts_mut(b_base.ptr().add(hi * chunk_w), chunk_w);
@@ -10467,8 +10294,6 @@ fn fold_and_msg_lsb_into_with_lazy_ood_eq_arm(
         return SumcheckMessage { u_0, u_2 };
     }
     if caller_first {
-        // The `par_chunks_mut(chunk_w)` grid below: one chunk per `eq_hi`
-        // entry (`nf.len() == chunk_w * eq_hi.len()`, checked above).
         let n_chunks = eq_hi.len();
         debug_assert_eq!(nf.len(), chunk_w * n_chunks);
         let mut stack_partials = [(F128::ZERO, F128::ZERO); 128];
@@ -10484,8 +10309,6 @@ fn fold_and_msg_lsb_into_with_lazy_ood_eq_arm(
         let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
         crate::epool::run_caller_first_chunks(n_chunks, &|hi| {
             // SAFETY: the drain runs each `hi` exactly once; the output
-            // ranges and the partial slot are disjoint per chunk, and the
-            // drain publishes every write before the merge below reads them.
             unsafe {
                 let fc = core::slice::from_raw_parts_mut(f_base.ptr().add(hi * chunk_w), chunk_w);
                 let bc = core::slice::from_raw_parts_mut(b_base.ptr().add(hi * chunk_w), chunk_w);
@@ -10535,24 +10358,7 @@ fn fold2_and_msgs_lsb(
     #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
     let ob = F128::ONE + r_b;
 
-    // Per 8 input values (per poly) -> 2 outputs w[2t], w[2t+1]:
-    //   v[j]    = f[2j]*oa + f[2j+1]*r_a          (first bind, in registers)
-    //   w[t]    = v[2t]*ob + v[2t+1]*r_b          (second bind, written)
-    // Direct message over w-pairs; lookahead over x[u] = w[2u]*oc + w[2u+1]*r_c:
-    //   u0_D = sum_u x_f[2u]*x_b[2u]
-    //        = sum_u (wf0*oc + wf1*rc)(wb0*oc + wb1*rc)
-    //   with oc = 1 + rc:  expand in {1, rc, rc^2}:
-    //     coeff of 1   : wf0*wb0
-    //     coeff of rc  : wf0*(wb0+wb1) + wb0*(wf0+wf1)
-    //     coeff of rc^2: (wf0+wf1)*(wb0+wb1)
-    //   u2_D likewise over sums-of-adjacent-x, which reduce to the same three
-    //   bilinear forms on (wf0+wf2.., wf1+wf3..) groupings handled below.
     const CHUNK: usize = 1024;
-    // Fold pairs whose w outputs are past LLC size write ping-pong state not
-    // read until the next fold pair's barrier; `stnp` elides the
-    // write-allocate RFO reads there (same driver-decided policy as the
-    // zerocheck tail's NT rounds). 2^21 F128 = 32 MiB per polynomial (both
-    // polynomials together exceed LLC).
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     let nt_stores = {
         use std::sync::OnceLock;
@@ -10576,10 +10382,8 @@ fn fold2_and_msgs_lsb(
                 let mut m_u0 = F128::ZERO;
                 let mut m_u2 = F128::ZERO;
                 let mut c = [F128::ZERO; 6];
-                // process outputs in groups of 4 (one lookahead x-pair needs w[4u..4u+4])
                 let mut t = 0;
                 while t < len {
-                    // build w[t..t+4] from f/b[8*(base+t) .. ]
                     let mut wq_f = [F128::ZERO; 4];
                     let mut wq_b = [F128::ZERO; 4];
                     for q in 0..4 {
@@ -10593,9 +10397,6 @@ fn fold2_and_msgs_lsb(
                         wfc[t + q] = wq_f[q];
                         wbc[t + q] = wq_b[q];
                     }
-                    // Direct message over w-pairs (2 pairs in this group).
-                    // Keep the four endpoint products live: the first pair's
-                    // products are also lookahead c0/c2.
                     let s0f = wq_f[0] + wq_f[1];
                     let s0b = wq_b[0] + wq_b[1];
                     let s1f = wq_f[2] + wq_f[3];
@@ -10606,14 +10407,9 @@ fn fold2_and_msgs_lsb(
                     let ps1 = s1f * s1b;
                     m_u0 += p0 + p1;
                     m_u2 += ps0 + ps1;
-                    // lookahead: x0 = w0*oc + w1*rc, x1 = w2*oc + w3*rc (one x-pair)
-                    // u0_D += x0_f * x0_b  -> bilinear in (w0,w1)
                     c[0] += p0;
-                    // Karatsuba cross: w0*s0b + w0b*s0f =
-                    // w1*w1b + p0 + ps0. Reuses both endpoint products.
                     c[1] += wq_f[1] * wq_b[1] + p0 + ps0;
                     c[2] += ps0;
-                    // u2_D += (x0+x1)_f * (x0+x1)_b ; x0+x1 = (w0+w2)*oc + (w1+w3)*rc
                     let e_f = wq_f[0] + wq_f[2];
                     let o_f = wq_f[1] + wq_f[3];
                     let e_b = wq_b[0] + wq_b[2];
@@ -10622,7 +10418,6 @@ fn fold2_and_msgs_lsb(
                     let se_b = e_b + o_b;
                     let pe = e_f * e_b;
                     let pse = se_f * se_b;
-                    // Here the complementary endpoint is the odd aggregate.
                     let po = o_f * o_b;
                     c[3] += pe;
                     c[4] += po + pe + pse;
@@ -10640,8 +10435,6 @@ fn fold2_and_msgs_lsb(
         }
         (a0 + b0, a2 + b2, c)
     };
-    // Hetero queue over the identical chunk grid: same bases, same kernel,
-    // XOR-merged partials — bytes unchanged, only chunk ownership differs.
     let acc =
         if quarter >= 32 * CHUNK && lig_fold_hetero_enabled() && crate::epool::epool().is_some() {
             let n_chunks = quarter / CHUNK;
@@ -10651,7 +10444,6 @@ fn fold2_and_msgs_lsb(
             let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
             crate::epool::run_hetero_chunks(n_chunks, |ci| {
                 // SAFETY: each `ci` claimed exactly once; disjoint output ranges
-                // and partial slot per chunk, published by the two-pool join.
                 unsafe {
                     let wfc = core::slice::from_raw_parts_mut(f_base.ptr().add(ci * CHUNK), CHUNK);
                     let wbc = core::slice::from_raw_parts_mut(b_base.ptr().add(ci * CHUNK), CHUNK);
@@ -10690,9 +10482,6 @@ fn fold2_and_msg_lsb(
 ) -> SumcheckMessage {
     #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
     {
-        // The ranked production path is AArch64. Keep other targets simple
-        // and byte-identical by using the portable full oracle and discarding
-        // only its unobserved lookahead.
         return fold2_and_msgs_lsb(f, b, r_a, r_b, wf, wb).0;
     }
 
@@ -10706,7 +10495,6 @@ fn fold2_and_msg_lsb(
         let quarter = n / 4;
         debug_assert!(wf.capacity() >= quarter && wb.capacity() >= quarter);
         // SAFETY: capacity checked; every slot is initialized by its unique
-        // parallel chunk before the reduction returns.
         unsafe {
             wf.set_len(quarter);
             wb.set_len(quarter);
@@ -10731,7 +10519,6 @@ fn fold2_and_msg_lsb(
                 nt_stores,
             )
         };
-        // Hetero queue over the identical chunk grid — bytes unchanged.
         if quarter >= 16 * CHUNK && lig_fold_hetero_enabled() && crate::epool::epool().is_some() {
             let n_chunks = quarter / CHUNK;
             let mut partials = vec![(F128::ZERO, F128::ZERO); n_chunks];
@@ -10740,7 +10527,6 @@ fn fold2_and_msg_lsb(
             let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
             crate::epool::run_hetero_chunks(n_chunks, |ci| {
                 // SAFETY: each `ci` claimed exactly once; disjoint output
-                // ranges and partial slot, published by the two-pool join.
                 unsafe {
                     let fc = core::slice::from_raw_parts_mut(f_base.ptr().add(ci * CHUNK), CHUNK);
                     let bc = core::slice::from_raw_parts_mut(b_base.ptr().add(ci * CHUNK), CHUNK);
@@ -11128,10 +10914,6 @@ fn materialize_direct_ab_fold2_with_helper(
             };
 
             if fuse_init {
-                // First direct claim initializes; remaining claims add.
-                // Fuse claim-0 with ordinary-basis fold4 so each b_out
-                // slot is written once when there is a single claim
-                // (the ranked AB-only shape).
                 let (first_claim, rest_claims) = claims.split_first().expect("nonempty claims");
                 let (first_table, rest_tables) =
                     direct_tables.split_first().expect("nonempty tables");
@@ -11165,8 +10947,6 @@ fn materialize_direct_ab_fold2_with_helper(
                     }
                 }
             } else {
-                // Frontier control: zero-fill, sum all direct claims, then
-                // add ordinary-basis fold4.
                 b_out.fill(F128::ZERO);
                 for (claim, direct_table) in claims.iter().zip(direct_tables.iter()) {
                     super::ring_switch::compose_fold_byte_table_into(
@@ -11202,8 +10982,6 @@ fn materialize_direct_ab_fold2_with_helper(
             &|| vec![F128::ZERO; super::ring_switch::FOLD_TABLE_LEN],
             &|scratch, block| {
                 // SAFETY: the queue claims each block exactly once. That
-                // block owns disjoint folded-f/folded-b output ranges and
-                // exactly one partial slot until the synchronous join.
                 unsafe {
                     let b_out = core::slice::from_raw_parts_mut(
                         b_base.ptr().add(block * block_len),
@@ -11223,8 +11001,6 @@ fn materialize_direct_ab_fold2_with_helper(
         );
         partials.into_iter().fold(empty_stats(), merge_stats)
     } else {
-        // Preserve the frontier scheduler when the exact ranked P/E gate is
-        // closed or its explicit kill switch is set.
         folded_b
             .par_chunks_mut(block_len)
             .zip(folded_f.par_chunks_mut(block_len))
@@ -11450,6 +11226,18 @@ fn zfold_launch_main_only() -> bool {
     *ON.get_or_init(|| std::env::var_os(ENV_NO_ZF_LAUNCH_MAIN).is_none())
 }
 
+/// Kill switch for the opening direct-basis head start on GPU-owned blocks:
+/// `FLOCK_NO_OPEN_BASIS_HEADSTART=1` restores the incumbent fused `fold8_b_only`
+/// path for every GPU-consumed block. Read once per process.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const ENV_NO_OPEN_BASIS_HEADSTART: &str = "FLOCK_NO_OPEN_BASIS_HEADSTART";
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn open_basis_headstart_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(ENV_NO_OPEN_BASIS_HEADSTART).is_none())
+}
+
 /// Diagnostic tuning knobs (unset in ranked runs).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn zfold_env_usize(name: &str, default: usize) -> usize {
@@ -11460,7 +11248,6 @@ fn zfold_env_usize(name: &str, default: usize) -> usize {
 /// materializer (default on). `FLOCK_NO_DIRECT_FOLD8_WHOLE_LOAD=1` restores
 /// the incumbent kernel. Read once per process.
 fn direct_fold8_whole_load_enabled() -> bool {
-    // FLOCK_NO_DIRECT_FOLD8_WHOLE_LOAD unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -11469,7 +11256,6 @@ fn direct_fold8_whole_load_enabled() -> bool {
 /// with the whole-load kernel). `FLOCK_NO_DIRECT_FOLD8_ZERO_TAIL=1` restores
 /// the full bank scan. Read once per process.
 fn direct_fold8_zero_tail_enabled() -> bool {
-    // FLOCK_NO_DIRECT_FOLD8_ZERO_TAIL unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -11509,7 +11295,6 @@ pub(crate) fn with_witness_padding<T>(
 /// `FLOCK_NO_DIRECT_FOLD8_LO_TAIL=1` (any value) runs the full pair. Read
 /// once per process.
 fn direct_fold8_lo_tail_enabled() -> bool {
-    // FLOCK_NO_DIRECT_FOLD8_LO_TAIL unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -11548,7 +11333,6 @@ fn direct_fold8_odd_slot_live_banks(padding: Option<(usize, usize)>) -> usize {
     allow(dead_code)
 )]
 fn round0_basis_fusion_enabled() -> bool {
-    // FLOCK_NO_ROUND0_BASIS_FUSION unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -11560,7 +11344,6 @@ fn round0_basis_fusion_enabled() -> bool {
 /// [`super::round0_deferred`]. Both write the same `b_out` and partial.
 #[inline]
 fn pcs_zfold_tail_split_enabled() -> bool {
-    // FLOCK_NO_PCS_ZFOLD_TAIL unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -11598,7 +11381,6 @@ fn direct_fold8_rest_claims_round0_range(
         let tables: &[F128] = scratch;
         let eq_lo: &[F128] = &last_claim.eq_lo[slot_start..slot_end];
         // SAFETY: `eq_lo.len() == b_out.len()` is checked above and
-        // `round0_add_basis` invokes the closure only for `slot < b_out.len()`.
         #[cfg(target_feature = "sha3")]
         if super::ring_switch::rs_dual_eor3_enabled() {
             let banks = super::ring_switch::table_bank_ptrs(tables);
@@ -11664,10 +11446,6 @@ fn materialize_direct_fold8(
     assert!(packed_witness.len().is_multiple_of(64));
 
     let zf_t0 = std::time::Instant::now();
-    // GPU share of the witness fold (ranked hetero shape only, no ordinary
-    // basis). It is launched by the first drain worker to claim a block, so
-    // the Metal encode/commit overlaps the other workers' CPU steals instead
-    // of delaying the drain.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let zf_want = zfold_gpu_enabled()
         && super::use_open_mat_hetero(
@@ -11704,16 +11482,10 @@ fn materialize_direct_fold8(
         claim.eq_lo.len() == block_len && claim.eq_hi.len() * block_len == out_len
     }));
     let deferred_reduce = super::use_fold_deferred_reduce();
-    // On Apple AArch64, adjacent slots share the same 64 fold weights. Keep
-    // their product sums independent while loading each weight only once.
-    // The rollback retains the incumbent two single-slot calls for A/B.
     let pair_fold64 = deferred_reduce
         && cfg!(all(target_arch = "aarch64", target_feature = "aes"))
         && direct_fold8_pair_env_clear();
     let quad_fold64 = pair_fold64 && direct_fold8_quad_env_clear();
-    // Whole-element loads in the four-slot fold (same products, same sums;
-    // see `f128_slice::fold_banked_slots4_whole_into`). The rollback runs
-    // the incumbent block body.
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     let prep_weight = {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -11721,33 +11493,15 @@ fn materialize_direct_fold8(
         enabled.then(|| crate::field::f128_slice::prepare_fold_weight_64(&fold_weight))
     };
     let whole_fold64 = quad_fold64 && direct_fold8_whole_load_enabled();
-    // Odd slots are the second halves of the padding descriptor's blocks:
-    // every block starts on a 128-word boundary (`64 * block * block_len`
-    // with an even `block_len`) and the four-slot loop starts on even slots.
-    // Only the ranked padding (57 live banks) has a compiled block form;
-    // any other value runs the full bank scan.
     let odd_slot_live = if whole_fold64 && direct_fold8_zero_tail_enabled() && block_len.is_multiple_of(4) {
         direct_fold8_odd_slot_live_banks(WITNESS_PADDING.with(|cell| cell.get()))
     } else {
         64
     };
-    // The odd slots' last live bank (56 at 57 live banks) has a zero high
-    // limb when the useful prefix ends in a word's low limb.
     let odd_slot_lo_tail = odd_slot_live == 57
         && direct_fold8_lo_tail_enabled()
         && direct_fold8_last_word_lo_only(WITNESS_PADDING.with(|cell| cell.get()));
 
-    // One shared per-block body for both drains below, so the scheduling
-    // choice cannot drift from the value computation. For block `i` it fully
-    // rewrites `f_out`/`b_out` (each slot written before any read) from the
-    // disjoint witness stripe `[64·i·B, 64·(i+1)·B)` and returns the block's
-    // round-0 partial. Which worker (or pool) runs a block cannot change a
-    // single bit of it.
-    //
-    // The body is instantiated once per four-slot kernel form (`$whole` and
-    // `$odd_live` are literals), so the rollback form is the incumbent
-    // closure, token for token, and each form is compiled without the
-    // others' code and with its bank split as a constant.
     macro_rules! fold8_block_body {
         ($whole:literal, $odd_live:literal) => {
     |scratch: &mut Vec<F128>,
@@ -11781,9 +11535,6 @@ fn materialize_direct_fold8(
         let (first_table, rest_tables) = direct_tables.split_first().unwrap();
         let mut slot = 0usize;
         if quad_fold64 && !has_ordinary {
-            // Decouple witness folding (`f_in` streaming) from the 64 KiB
-            // composed byte-table lookups (`b_out`) so streaming `f_in` never
-            // evicts `scratch` from L1D (especially on 64 KiB E-cores).
             #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
             if $whole && pcs_slice3_enabled() {
                 if let Some(ref pw) = prep_weight {
@@ -11991,13 +11742,6 @@ fn materialize_direct_fold8(
             fold8_block_incumbent(scratch, block, b_out, f_out)
         }
     };
-    // Opening z rebuild (`super::ENV_NO_OPEN_Z_REBUILD`): with a producer
-    // registered for this buffer, a CPU-folded block gets its z rows quad by
-    // quad from the producer into the worker's 512-element scratch and
-    // folds them from there. Only the whole-load four-slot form without an
-    // ordinary basis has a rebuild body; it is that form's block body with
-    // `f_in` read from the scratch: the same kernel calls on the same words
-    // in the same order (one 128-word row = two slots, one quad = eight).
     let z_rebuild = if super::open_z_rebuild_enabled()
         && whole_fold64
         && !has_ordinary
@@ -12012,8 +11756,103 @@ fn materialize_direct_fold8(
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     #[inline]
     fn w6_soa_il_enabled() -> bool {
-        // FLOCK_NO_W6_SOA_IL unset under the ranked harness (env_clear): compile-time default
         true
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    let open_z_4n1s = super::open_z_4n1s_enabled();
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    #[inline(always)]
+    fn fold_rebuilt_soa_range(
+        zr: &super::OpenZRebuild,
+        pw_soa: &crate::field::f128_slice::PreparedFoldWeight64Soa,
+        zs: &mut [F128],
+        q0: usize,
+        f_out: &mut [F128],
+        soa_il: bool,
+        odd_slot_lo_tail: bool,
+        use_4n1s: bool,
+    ) {
+        let len = f_out.len();
+        let mut s = 0usize;
+        if soa_il {
+            if use_4n1s && zr.has_soa_5quads() && zs.len() >= 1024 {
+                let zn = zs.as_mut_ptr();
+                // SAFETY: `zs.len() >= 1024`, so `[0..512)` and `[512..1024)` are disjoint.
+                let zs2 = unsafe { zn.add(512) };
+                if odd_slot_lo_tail {
+                    while s + 40 <= len {
+                        let base = s;
+                        unsafe {
+                            zr.produce_5quads_soa(q0 + base / 8, zn, zs2, &mut |k, ptr| {
+                                let slice = core::slice::from_raw_parts(ptr, 512);
+                                crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, true>(
+                                    pw_soa,
+                                    slice,
+                                    &mut f_out[base + 8 * k..base + 8 * k + 8],
+                                );
+                            });
+                        }
+                        s += 40;
+                    }
+                } else {
+                    while s + 40 <= len {
+                        let base = s;
+                        unsafe {
+                            zr.produce_5quads_soa(q0 + base / 8, zn, zs2, &mut |k, ptr| {
+                                let slice = core::slice::from_raw_parts(ptr, 512);
+                                crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, false>(
+                                    pw_soa,
+                                    slice,
+                                    &mut f_out[base + 8 * k..base + 8 * k + 8],
+                                );
+                            });
+                        }
+                        s += 40;
+                    }
+                }
+            }
+            if odd_slot_lo_tail {
+                while s < len {
+                    unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
+                    crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, true>(
+                        pw_soa,
+                        &zs[..512],
+                        &mut f_out[s..s + 8],
+                    );
+                    s += 8;
+                }
+            } else {
+                while s < len {
+                    unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
+                    crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, false>(
+                        pw_soa,
+                        &zs[..512],
+                        &mut f_out[s..s + 8],
+                    );
+                    s += 8;
+                }
+            }
+        } else if odd_slot_lo_tail {
+            while s < len {
+                unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
+                crate::field::f128_slice::fold_banked_slots8_soa_prep64_into::<57, true>(
+                    pw_soa,
+                    &zs[..512],
+                    &mut f_out[s..s + 8],
+                );
+                s += 8;
+            }
+        } else {
+            while s < len {
+                unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
+                crate::field::f128_slice::fold_banked_slots8_soa_prep64_into::<57, false>(
+                    pw_soa,
+                    &zs[..512],
+                    &mut f_out[s..s + 8],
+                );
+                s += 8;
+            }
+        }
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     let prep_weight_soa = if z_rebuild.as_ref().is_some_and(|r| r.has_soa())
@@ -12041,48 +11880,16 @@ fn materialize_direct_fold8(
         let mut slot = 0usize;
         #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
         if let Some(ref pw_soa) = prep_weight_soa {
-            let soa_il = w6_soa_il_enabled();
-            if soa_il && odd_slot_lo_tail {
-                while slot < block_len {
-                    unsafe { zr.produce_quad_soa(q0 + slot / 8, zs.as_mut_ptr()) };
-                    crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, true>(
-                        pw_soa,
-                        &zs[..512],
-                        &mut f_out[slot..slot + 8],
-                    );
-                    slot += 8;
-                }
-            } else if soa_il {
-                while slot < block_len {
-                    unsafe { zr.produce_quad_soa(q0 + slot / 8, zs.as_mut_ptr()) };
-                    crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, false>(
-                        pw_soa,
-                        &zs[..512],
-                        &mut f_out[slot..slot + 8],
-                    );
-                    slot += 8;
-                }
-            } else if odd_slot_lo_tail {
-                while slot < block_len {
-                    unsafe { zr.produce_quad_soa(q0 + slot / 8, zs.as_mut_ptr()) };
-                    crate::field::f128_slice::fold_banked_slots8_soa_prep64_into::<57, true>(
-                        pw_soa,
-                        &zs[..512],
-                        &mut f_out[slot..slot + 8],
-                    );
-                    slot += 8;
-                }
-            } else {
-                while slot < block_len {
-                    unsafe { zr.produce_quad_soa(q0 + slot / 8, zs.as_mut_ptr()) };
-                    crate::field::f128_slice::fold_banked_slots8_soa_prep64_into::<57, false>(
-                        pw_soa,
-                        &zs[..512],
-                        &mut f_out[slot..slot + 8],
-                    );
-                    slot += 8;
-                }
-            }
+            fold_rebuilt_soa_range(
+                zr,
+                pw_soa,
+                zs,
+                q0,
+                &mut f_out[..block_len],
+                w6_soa_il_enabled(),
+                odd_slot_lo_tail,
+                open_z_4n1s,
+            );
             first_table.compose_into(first_claim.eq_hi[block], scratch);
             super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
             return direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out);
@@ -12116,7 +11923,6 @@ fn materialize_direct_fold8(
         }
         while slot < block_len {
             // SAFETY: `zs` holds 512 elements; the registration outlives
-            // this materialize (it belongs to the prove that called it).
             unsafe { zr.produce_quad(q0 + slot / 8, zs.as_mut_ptr()) };
             for half in 0..2 {
                 let base = 256 * half;
@@ -12165,8 +11971,6 @@ fn materialize_direct_fold8(
         super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
         direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out)
     };
-    // A CPU-folded block: rebuilt rows when registered (and, under the
-    // P-only knob, on a main-pool worker), else read from the buffer.
     let fold8_cpu = |st: &mut (Vec<F128>, Vec<F128>),
                      block: usize,
                      b_out: &mut [F128],
@@ -12175,8 +11979,8 @@ fn materialize_direct_fold8(
         if let Some(zr) = z_rebuild.as_ref() {
             let helper = crate::epool::epool().is_some_and(|p| p.current_thread_index().is_some());
             if !(z_rebuild_p_only && helper) {
-                if st.1.len() < 512 {
-                    st.1 = crate::alloc_uninit_f128_vec(512);
+                if st.1.len() < 1024 {
+                    st.1 = crate::alloc_uninit_f128_vec(1024);
                 }
                 zr_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if helper {
@@ -12201,8 +12005,8 @@ fn materialize_direct_fold8(
         debug_assert_eq!(f_out.len(), len);
         debug_assert!(slot_start.is_multiple_of(8) && len.is_multiple_of(8));
         let zr = z_rebuild.as_ref().expect("tail quarter-split requires z_rebuild");
-        if st.1.len() < 512 {
-            st.1 = crate::alloc_uninit_f128_vec(512);
+        if st.1.len() < 1024 {
+            st.1 = crate::alloc_uninit_f128_vec(1024);
         }
         let (scratch, zs) = (&mut st.0, &mut st.1);
         let (first_claim, rest_claims) = claims.split_first().unwrap();
@@ -12211,48 +12015,16 @@ fn materialize_direct_fold8(
         let mut s = 0usize;
         #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
         if let Some(ref pw_soa) = prep_weight_soa {
-            let soa_il = w6_soa_il_enabled();
-            if soa_il && odd_slot_lo_tail {
-                while s < len {
-                    unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
-                    crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, true>(
-                        pw_soa,
-                        &zs[..512],
-                        &mut f_out[s..s + 8],
-                    );
-                    s += 8;
-                }
-            } else if soa_il {
-                while s < len {
-                    unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
-                    crate::field::f128_slice::fold_banked_slots8_soa_il_prep64_into::<57, false>(
-                        pw_soa,
-                        &zs[..512],
-                        &mut f_out[s..s + 8],
-                    );
-                    s += 8;
-                }
-            } else if odd_slot_lo_tail {
-                while s < len {
-                    unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
-                    crate::field::f128_slice::fold_banked_slots8_soa_prep64_into::<57, true>(
-                        pw_soa,
-                        &zs[..512],
-                        &mut f_out[s..s + 8],
-                    );
-                    s += 8;
-                }
-            } else {
-                while s < len {
-                    unsafe { zr.produce_quad_soa(q0 + s / 8, zs.as_mut_ptr()) };
-                    crate::field::f128_slice::fold_banked_slots8_soa_prep64_into::<57, false>(
-                        pw_soa,
-                        &zs[..512],
-                        &mut f_out[s..s + 8],
-                    );
-                    s += 8;
-                }
-            }
+            fold_rebuilt_soa_range(
+                zr,
+                pw_soa,
+                zs,
+                q0,
+                &mut f_out[..len],
+                w6_soa_il_enabled(),
+                odd_slot_lo_tail,
+                open_z_4n1s,
+            );
         } else {
             while s < len {
                 unsafe { zr.produce_quad(q0 + s / 8, zs.as_mut_ptr()) };
@@ -12308,10 +12080,6 @@ fn materialize_direct_fold8(
             f_out,
         )
     };
-    // The same block body when `f_out` already holds the GPU's witness fold
-    // (an exact field sum, bit-identical to the banked CPU fold): only the
-    // direct basis part and the round-0 partial remain. Ranked shape only
-    // (no ordinary basis), where `fold8_block` writes b = direct parts.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let fold8_b_only = |scratch: &mut Vec<F128>,
                         block: usize,
@@ -12325,6 +12093,137 @@ fn materialize_direct_fold8(
         super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
         direct_fold8_rest_claims_round0(rest_claims, rest_tables, block, scratch, b_out, f_out)
     };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let fold8_basis_only = |scratch: &mut Vec<F128>, block: usize, b_out: &mut [F128]| {
+        debug_assert!(!has_ordinary);
+        let (first_claim, rest_claims) = claims.split_first().unwrap();
+        let (first_table, rest_tables) = direct_tables.split_first().unwrap();
+        first_table.compose_into(first_claim.eq_hi[block], scratch);
+        super::ring_switch::fold_slots_assign(&first_claim.eq_lo, scratch, b_out);
+        for (claim, table) in rest_claims.iter().zip(rest_tables.iter()) {
+            table.compose_into(claim.eq_hi[block], scratch);
+            super::ring_switch::fold_slots_add_assign(&claim.eq_lo, scratch, b_out);
+        }
+    };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let fold8_cpu_f_only_range = |st: &mut (Vec<F128>, Vec<F128>),
+                                  block: usize,
+                                  slot_start: usize,
+                                  slot_end: usize,
+                                  f_out: &mut [F128]| {
+        let len = slot_end - slot_start;
+        debug_assert_eq!(f_out.len(), len);
+        if let Some(zr) = z_rebuild.as_ref() {
+            let helper = crate::epool::epool().is_some_and(|p| p.current_thread_index().is_some());
+            if !(z_rebuild_p_only && helper) {
+                if st.1.len() < 1024 {
+                    st.1 = crate::alloc_uninit_f128_vec(1024);
+                }
+                if slot_start == 0 {
+                    zr_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if helper {
+                        zr_helper_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                let zs = &mut st.1;
+                let q0 = (block * block_len + slot_start) / 8;
+                let mut s = 0usize;
+                if let Some(ref pw_soa) = prep_weight_soa {
+                    fold_rebuilt_soa_range(
+                        zr,
+                        pw_soa,
+                        zs,
+                        q0,
+                        &mut f_out[..len],
+                        w6_soa_il_enabled(),
+                        odd_slot_lo_tail,
+                        open_z_4n1s,
+                    );
+                    return;
+                }
+                while s < len {
+                    unsafe { zr.produce_quad(q0 + s / 8, zs.as_mut_ptr()) };
+                    if let Some(ref pw) = prep_weight {
+                        if odd_slot_live == 57 && odd_slot_lo_tail {
+                            crate::field::f128_slice::fold_banked_slots4_prep64_into::<57, true>(
+                                pw,
+                                &zs[..512],
+                                &mut f_out[s..s + 8],
+                            );
+                        } else if odd_slot_live == 57 {
+                            crate::field::f128_slice::fold_banked_slots4_prep64_into::<57, false>(
+                                pw,
+                                &zs[..512],
+                                &mut f_out[s..s + 8],
+                            );
+                        } else {
+                            crate::field::f128_slice::fold_banked_slots4_prep64_into::<64, false>(
+                                pw,
+                                &zs[..512],
+                                &mut f_out[s..s + 8],
+                            );
+                        }
+                    } else {
+                        for half in 0..2 {
+                            let base = 256 * half;
+                            crate::field::f128_slice::fold_banked_slots4_whole_into::<64>(
+                                &fold_weight,
+                                &zs[base..base + 256],
+                                &mut f_out[s + 4 * half..s + 4 * half + 4],
+                                odd_slot_live,
+                                odd_slot_lo_tail,
+                            );
+                        }
+                    }
+                    s += 8;
+                }
+                return;
+            }
+        }
+        let start = 64 * (block * block_len + slot_start);
+        let f_in = &packed_witness[start..start + 64 * len];
+        let mut slot = 0usize;
+        if whole_fold64 && pcs_slice3_enabled() {
+            if let Some(ref pw) = prep_weight {
+                let aligned = len & !3;
+                if aligned >= 4 {
+                    if odd_slot_live == 57 && odd_slot_lo_tail {
+                        crate::field::f128_slice::fold_banked_slots4_prep64_into::<57, true>(
+                            pw,
+                            &f_in[..64 * aligned],
+                            &mut f_out[..aligned],
+                        );
+                    } else if odd_slot_live == 57 {
+                        crate::field::f128_slice::fold_banked_slots4_prep64_into::<57, false>(
+                            pw,
+                            &f_in[..64 * aligned],
+                            &mut f_out[..aligned],
+                        );
+                    } else {
+                        crate::field::f128_slice::fold_banked_slots4_prep64_into::<64, false>(
+                            pw,
+                            &f_in[..64 * aligned],
+                            &mut f_out[..aligned],
+                        );
+                    }
+                    slot = aligned;
+                }
+            }
+        }
+        while slot < len {
+            let base = 64 * slot;
+            f_out[slot] = if deferred_reduce {
+                crate::field::f128_slice::fold_banked_slot::<64>(&fold_weight, &f_in[base..base + 64])
+            } else {
+                let mut v = F128::ZERO;
+                for bank in 0..64 {
+                    v += fold_weight[bank] * f_in[base + bank];
+                }
+                v
+            };
+            slot += 1;
+        }
+    };
 
     let mut folded_f = crate::scratch::take_f128(out_len);
     let mut folded_b = crate::scratch::take_f128(out_len);
@@ -12334,14 +12233,6 @@ fn materialize_direct_fold8(
         claims.len(),
         has_ordinary,
     ) {
-        // Heterogeneous drain: the 256 blocks go through the shared P/E
-        // atomic queue (same worker-private-scratch shape as
-        // `pcs::run_hetero_open_combine_blocks`, same 33.5M-product census
-        // rationale — see `pcs::use_open_mat_hetero`). Each queue index owns
-        // its disjoint `f_out`/`b_out` stripes and one partial slot until
-        // the synchronous two-pool join publishes them. The partials are
-        // reduced by block index after the join; in char 2 the sum is an
-        // XOR multiset, so the message equals the rayon `reduce` bitwise.
         let n_blocks = out_len / block_len;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let tail_split_p = zfold_env_usize("FLOCK_ZF_TAIL_P", 24);
@@ -12363,10 +12254,24 @@ fn materialize_direct_fold8(
         let f_base = crate::epool::SyncPtr(folded_f.as_mut_ptr());
         let b_base = crate::epool::SyncPtr(folded_b.as_mut_ptr());
         let partials_base = crate::epool::SyncPtr(partials.as_mut_ptr());
-        // GPU arm claim state. Blocks `[lo, hi)` are unclaimed; a claim takes
-        // `lo` when its GPU chunk has completed, else takes a remaining quarter
-        // of the active tail-split block (`split_next_q < 4`), else steals
-        // `hi - 1` (splitting into 4 quarters once `hi - lo <= thresh`).
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        const BASIS_UNCLAIMED: u8 = 0;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        const BASIS_IN_FLIGHT: u8 = 1;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        const BASIS_DONE: u8 = 2;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        const BASIS_FUSED: u8 = 3;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let basis_prefix = if zf_want && !has_ordinary && open_basis_headstart_enabled() {
+            zfold_env_usize("FLOCK_OPEN_BASIS_PREFIX", 64).min(n_blocks)
+        } else {
+            0
+        };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let basis_states: Vec<std::sync::atomic::AtomicU8> = (0..basis_prefix)
+            .map(|_| std::sync::atomic::AtomicU8::new(BASIS_UNCLAIMED))
+            .collect();
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         struct ZfQueue {
             lo: usize,
@@ -12375,6 +12280,8 @@ fn materialize_direct_fold8(
             split_blk: usize,
             split_next_q: usize,
             split_blocks: usize,
+            split_basis_pre: bool,
+            basis_next: usize,
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let zf_claims = std::sync::Mutex::new(ZfQueue {
@@ -12384,6 +12291,8 @@ fn materialize_direct_fold8(
             split_blk: 0,
             split_next_q: 4,
             split_blocks: 0,
+            split_basis_pre: false,
+            basis_next: 0,
         });
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let zf_done = std::sync::atomic::AtomicBool::new(false);
@@ -12392,19 +12301,35 @@ fn materialize_direct_fold8(
             std::sync::OnceLock::new();
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let zf_launch_claimed = std::sync::atomic::AtomicBool::new(!zf_want);
-        // Only a main-pool worker submits (see `ENV_NO_ZF_LAUNCH_MAIN`).
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let zf_launch_main_only = zfold_launch_main_only();
         let zf_ns_full = std::sync::atomic::AtomicU64::new(0);
         let zf_ns_bonly = std::sync::atomic::AtomicU64::new(0);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let zf_ns_gpu_fast = std::sync::atomic::AtomicU64::new(0);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let zf_cnt_gpu_fast = std::sync::atomic::AtomicUsize::new(0);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let zf_ns_basis = std::sync::atomic::AtomicU64::new(0);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let zf_cnt_basis = std::sync::atomic::AtomicUsize::new(0);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let zf_cnt_cpu_reused = std::sync::atomic::AtomicUsize::new(0);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let zf_last_cpu_ns = std::sync::atomic::AtomicU64::new(0);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let zf_last_gpu_ns = std::sync::atomic::AtomicU64::new(0);
         let zf_launch_ns = std::sync::atomic::AtomicU64::new(0);
         let zf_t_drain = std::time::Instant::now();
         let zf_setup_ms = zf_t0.elapsed().as_secs_f64() * 1e3;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let n_queue_tasks = if tail_split_on {
-            n_blocks + 3 * tail_split_p.max(tail_split_e).min(n_blocks)
-        } else {
-            n_blocks
+        let n_queue_tasks = {
+            let base = if tail_split_on {
+                n_blocks + 3 * tail_split_p.max(tail_split_e).min(n_blocks)
+            } else {
+                n_blocks
+            };
+            base + basis_prefix
         };
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let n_queue_tasks = n_blocks;
@@ -12415,7 +12340,9 @@ fn materialize_direct_fold8(
             |st: &mut (Vec<F128>, Vec<F128>), block| {
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 if zf_want {
-                    if tail_split_on && zf_done.load(std::sync::atomic::Ordering::Acquire) {
+                    if (tail_split_on || basis_prefix > 0)
+                        && zf_done.load(std::sync::atomic::Ordering::Acquire)
+                    {
                         return;
                     }
                     let is_helper =
@@ -12442,28 +12369,49 @@ fn materialize_direct_fold8(
                     #[derive(Clone, Copy)]
                     enum ZfWork {
                         WholeGpu(usize),
+                        BasisPre(usize),
                         WholeCpu(usize),
-                        QuarterCpu(usize, usize),
+                        QuarterCpu(usize, usize, bool),
                         Done,
                     }
                     let work = {
                         let mut g = crate::lock_spin(&zf_claims).unwrap_or_else(|e| e.into_inner());
+                        let check_done = |g: &ZfQueue| {
+                            if g.lo == g.hi && g.split_next_q >= 4 {
+                                zf_done.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                        };
                         if g.lo < g.hi && job.is_some_and(|job| job.block_ready(g.lo)) {
                             let b = g.lo;
                             g.lo += 1;
                             g.from_gpu += 1;
-                            if g.lo == g.hi && g.split_next_q >= 4 {
-                                zf_done.store(true, std::sync::atomic::Ordering::Release);
-                            }
+                            check_done(&g);
                             ZfWork::WholeGpu(b)
                         } else if g.split_next_q < 4 {
                             let b = g.split_blk;
                             let q = g.split_next_q;
+                            let pre = g.split_basis_pre;
                             g.split_next_q += 1;
-                            if g.lo == g.hi && g.split_next_q >= 4 {
-                                zf_done.store(true, std::sync::atomic::Ordering::Release);
+                            check_done(&g);
+                            ZfWork::QuarterCpu(b, q, pre)
+                        } else if basis_prefix > 0 && !is_helper && job.is_some() && {
+                            if g.basis_next < g.lo {
+                                g.basis_next = g.lo;
                             }
-                            ZfWork::QuarterCpu(b, q)
+                            g.basis_next < basis_prefix.min(g.hi)
+                        } {
+                            let b = g.basis_next;
+                            g.basis_next += 1;
+                            let won = basis_states[b]
+                                .compare_exchange(
+                                    BASIS_UNCLAIMED,
+                                    BASIS_IN_FLIGHT,
+                                    std::sync::atomic::Ordering::AcqRel,
+                                    std::sync::atomic::Ordering::Acquire,
+                                )
+                                .is_ok();
+                            debug_assert!(won);
+                            ZfWork::BasisPre(b)
                         } else if g.lo < g.hi {
                             let rem = g.hi - g.lo;
                             g.hi -= 1;
@@ -12473,14 +12421,22 @@ fn materialize_direct_fold8(
                             }
                             let thresh = if is_helper { tail_split_e } else { tail_split_p };
                             if tail_split_on && rem <= thresh {
+                                let pre = b < basis_states.len()
+                                    && basis_states[b]
+                                        .compare_exchange(
+                                            BASIS_UNCLAIMED,
+                                            BASIS_FUSED,
+                                            std::sync::atomic::Ordering::AcqRel,
+                                            std::sync::atomic::Ordering::Acquire,
+                                        )
+                                        .is_err();
                                 g.split_blk = b;
                                 g.split_next_q = 1;
                                 g.split_blocks += 1;
-                                ZfWork::QuarterCpu(b, 0)
+                                g.split_basis_pre = pre;
+                                ZfWork::QuarterCpu(b, 0, pre)
                             } else {
-                                if g.lo == g.hi && g.split_next_q >= 4 {
-                                    zf_done.store(true, std::sync::atomic::Ordering::Release);
-                                }
+                                check_done(&g);
                                 ZfWork::WholeCpu(b)
                             }
                         } else {
@@ -12489,25 +12445,87 @@ fn materialize_direct_fold8(
                         }
                     };
                     // SAFETY: each claimed whole block or `(block, quarter)` owns
-                    // its disjoint output stripes and partial slot.
                     unsafe {
                         let tb = zfold_debug_any().then(std::time::Instant::now);
                         match work {
+                            ZfWork::BasisPre(blk) => {
+                                let b_out = core::slice::from_raw_parts_mut(
+                                    b_base.ptr().add(blk * block_len),
+                                    block_len,
+                                );
+                                fold8_basis_only(&mut st.0, blk, b_out);
+                                basis_states[blk]
+                                    .store(BASIS_DONE, std::sync::atomic::Ordering::Release);
+                                if let Some(tb) = tb {
+                                    zf_ns_basis.fetch_add(
+                                        tb.elapsed().as_nanos() as u64,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                    zf_cnt_basis.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
                             ZfWork::WholeGpu(blk) => {
                                 let f_out = core::slice::from_raw_parts_mut(
                                     f_base.ptr().add(blk * block_len),
                                     block_len,
                                 );
-                                let b_out = core::slice::from_raw_parts_mut(
-                                    b_base.ptr().add(blk * block_len),
-                                    block_len,
-                                );
                                 let job = job.expect("WholeGpu requires active job");
-                                f_out.copy_from_slice(job.block_out(blk));
-                                let partial = fold8_b_only(&mut st.0, blk, b_out, f_out);
+                                let gpu_out = job.block_out(blk);
+                                let mut used_pre = false;
+                                let partial = if blk < basis_states.len() {
+                                    match basis_states[blk].compare_exchange(
+                                        BASIS_UNCLAIMED,
+                                        BASIS_FUSED,
+                                        std::sync::atomic::Ordering::AcqRel,
+                                        std::sync::atomic::Ordering::Acquire,
+                                    ) {
+                                        Ok(_) => {
+                                            f_out.copy_from_slice(gpu_out);
+                                            let b_out = core::slice::from_raw_parts_mut(
+                                                b_base.ptr().add(blk * block_len),
+                                                block_len,
+                                            );
+                                            fold8_b_only(&mut st.0, blk, b_out, f_out)
+                                        }
+                                        Err(mut state) => {
+                                            used_pre = true;
+                                            let b_ro = core::slice::from_raw_parts(
+                                                b_base.ptr().add(blk * block_len),
+                                                block_len,
+                                            );
+                                            if state == BASIS_DONE {
+                                                super::round0_copy_deferred(gpu_out, f_out, b_ro)
+                                            } else {
+                                                f_out.copy_from_slice(gpu_out);
+                                                while state == BASIS_IN_FLIGHT {
+                                                    std::hint::spin_loop();
+                                                    state = basis_states[blk]
+                                                        .load(std::sync::atomic::Ordering::Acquire);
+                                                }
+                                                debug_assert_eq!(state, BASIS_DONE);
+                                                super::round0_deferred(f_out, b_ro)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    f_out.copy_from_slice(gpu_out);
+                                    let b_out = core::slice::from_raw_parts_mut(
+                                        b_base.ptr().add(blk * block_len),
+                                        block_len,
+                                    );
+                                    fold8_b_only(&mut st.0, blk, b_out, f_out)
+                                };
                                 if let Some(tb) = tb {
-                                    zf_ns_bonly.fetch_add(
-                                        tb.elapsed().as_nanos() as u64,
+                                    let ns = tb.elapsed().as_nanos() as u64;
+                                    zf_ns_bonly.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                                    if used_pre {
+                                        zf_ns_gpu_fast
+                                            .fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                                        zf_cnt_gpu_fast
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    zf_last_gpu_ns.fetch_max(
+                                        zf_t_drain.elapsed().as_nanos() as u64,
                                         std::sync::atomic::Ordering::Relaxed,
                                     );
                                 }
@@ -12518,41 +12536,96 @@ fn materialize_direct_fold8(
                                     f_base.ptr().add(blk * block_len),
                                     block_len,
                                 );
-                                let b_out = core::slice::from_raw_parts_mut(
-                                    b_base.ptr().add(blk * block_len),
-                                    block_len,
-                                );
-                                let partial = fold8_cpu(st, blk, b_out, f_out);
+                                let has_pre = blk < basis_states.len()
+                                    && basis_states[blk]
+                                        .compare_exchange(
+                                            BASIS_UNCLAIMED,
+                                            BASIS_FUSED,
+                                            std::sync::atomic::Ordering::AcqRel,
+                                            std::sync::atomic::Ordering::Acquire,
+                                        )
+                                        .is_err();
+                                let partial = if has_pre {
+                                    fold8_cpu_f_only_range(st, blk, 0, block_len, f_out);
+                                    while basis_states[blk]
+                                        .load(std::sync::atomic::Ordering::Acquire)
+                                        == BASIS_IN_FLIGHT
+                                    {
+                                        std::hint::spin_loop();
+                                    }
+                                    let b_ro = core::slice::from_raw_parts(
+                                        b_base.ptr().add(blk * block_len),
+                                        block_len,
+                                    );
+                                    if zfold_debug_any() {
+                                        zf_cnt_cpu_reused
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    super::round0_deferred(f_out, b_ro)
+                                } else {
+                                    let b_out = core::slice::from_raw_parts_mut(
+                                        b_base.ptr().add(blk * block_len),
+                                        block_len,
+                                    );
+                                    fold8_cpu(st, blk, b_out, f_out)
+                                };
                                 if let Some(tb) = tb {
                                     zf_ns_full.fetch_add(
                                         tb.elapsed().as_nanos() as u64,
                                         std::sync::atomic::Ordering::Relaxed,
                                     );
+                                    zf_last_cpu_ns.fetch_max(
+                                        zf_t_drain.elapsed().as_nanos() as u64,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
                                 }
                                 partials_base.ptr().add(blk * partials_stride).write(partial);
                             }
-                            ZfWork::QuarterCpu(blk, q) => {
+                            ZfWork::QuarterCpu(blk, q, has_pre) => {
                                 let s0 = q * qlen;
                                 let s1 = s0 + qlen;
                                 let f_out = core::slice::from_raw_parts_mut(
                                     f_base.ptr().add(blk * block_len + s0),
                                     qlen,
                                 );
-                                let b_out = core::slice::from_raw_parts_mut(
-                                    b_base.ptr().add(blk * block_len + s0),
-                                    qlen,
-                                );
-                                if q == 0 {
-                                    zr_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    if is_helper {
-                                        zr_helper_blocks
+                                let partial = if has_pre {
+                                    fold8_cpu_f_only_range(st, blk, s0, s1, f_out);
+                                    while basis_states[blk]
+                                        .load(std::sync::atomic::Ordering::Acquire)
+                                        == BASIS_IN_FLIGHT
+                                    {
+                                        std::hint::spin_loop();
+                                    }
+                                    let b_ro = core::slice::from_raw_parts(
+                                        b_base.ptr().add(blk * block_len + s0),
+                                        qlen,
+                                    );
+                                    if zfold_debug_any() && q == 0 {
+                                        zf_cnt_cpu_reused
                                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     }
-                                }
-                                let partial = fold8_cpu_range(st, blk, s0, s1, b_out, f_out);
+                                    super::round0_deferred(f_out, b_ro)
+                                } else {
+                                    let b_out = core::slice::from_raw_parts_mut(
+                                        b_base.ptr().add(blk * block_len + s0),
+                                        qlen,
+                                    );
+                                    if q == 0 {
+                                        zr_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        if is_helper {
+                                            zr_helper_blocks
+                                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        }
+                                    }
+                                    fold8_cpu_range(st, blk, s0, s1, b_out, f_out)
+                                };
                                 if let Some(tb) = tb {
                                     zf_ns_full.fetch_add(
                                         tb.elapsed().as_nanos() as u64,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                    zf_last_cpu_ns.fetch_max(
+                                        zf_t_drain.elapsed().as_nanos() as u64,
                                         std::sync::atomic::Ordering::Relaxed,
                                     );
                                 }
@@ -12564,9 +12637,6 @@ fn materialize_direct_fold8(
                     return;
                 }
                 // SAFETY: the queue hands out each `block` exactly once; it
-                // owns output range `[block·B, (block+1)·B)` in both arrays
-                // and one partial slot; the two-pool join publishes all
-                // writes before the reduce reads them.
                 unsafe {
                     let f_out = core::slice::from_raw_parts_mut(
                         f_base.ptr().add(block * block_len),
@@ -12600,15 +12670,13 @@ fn materialize_direct_fold8(
                 "z-fold claim queue incomplete: lo={} hi={} split_q={}",
                 g.lo,
                 g.hi,
-                g.split_next_q
+                g.split_next_q,
             );
             zf_used = g.from_gpu;
             let split_blks = g.split_blocks;
             drop(g);
             if let Some(job) = zf_cell.into_inner().flatten() {
                 let gpu_blocks = job.gpu_blocks();
-                // Ranked runs park the buffer (its stolen tail skips at the
-                // boundary; the next launch retires it) instead of waiting.
                 let timing = job.finish(zfold_debug());
                 if zfold_debug() {
                     eprintln!(
@@ -12642,6 +12710,27 @@ fn materialize_direct_fold8(
                 nf as f64 / 1e6,
                 nb as f64 / 1e6,
             );
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if zf_want {
+                let b_cnt = zf_cnt_basis.load(std::sync::atomic::Ordering::Relaxed);
+                let b_ns = zf_ns_basis.load(std::sync::atomic::Ordering::Relaxed);
+                let gf_cnt = zf_cnt_gpu_fast.load(std::sync::atomic::Ordering::Relaxed);
+                let gf_ns = zf_ns_gpu_fast.load(std::sync::atomic::Ordering::Relaxed);
+                let fused_cnt = zf_used.saturating_sub(gf_cnt);
+                let fused_ns = nb.saturating_sub(gf_ns);
+                let reused = zf_cnt_cpu_reused.load(std::sync::atomic::Ordering::Relaxed);
+                let last_cpu = zf_last_cpu_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+                let last_gpu = zf_last_gpu_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+                eprintln!(
+                    "    [zfold-basis] prefix={basis_prefix} basis={b_cnt} ({:.1} us/blk, {:.2} ms) \
+                     gpuFast={gf_cnt} ({:.1} us/blk) gpuFused={fused_cnt} ({:.1} us/blk) \
+                     cpuReused={reused} lastCpu={last_cpu:.3}ms lastGpu={last_gpu:.3}ms",
+                    b_ns as f64 / 1e3 / b_cnt.max(1) as f64,
+                    b_ns as f64 / 1e6,
+                    gf_ns as f64 / 1e3 / gf_cnt.max(1) as f64,
+                    fused_ns as f64 / 1e3 / fused_cnt.max(1) as f64,
+                );
+            }
         }
         partials
             .into_iter()
@@ -13283,12 +13372,6 @@ impl SumcheckProver {
     }
 
     pub fn fold(&mut self, r: F128) -> SumcheckMessage {
-        // Fused: fold f and combined_basis at r AND build the next-round
-        // message in one parallel pass (was three passes), writing the halved
-        // outputs into the persistent ping-pong spares and swapping them in.
-        // A ranked L1/L2/L3 OOD equality may be retained in factorized form until
-        // this exact point; its correction is incorporated into both folded
-        // basis state and the returned next-round message before the swap.
         assert!(
             self.pending_glue.is_none(),
             "fold before ordinary glue challenge"
@@ -13627,9 +13710,6 @@ impl SumcheckProver {
     }
 }
 
-// ===================================================================
-// Prover / Verifier — stubs
-// ===================================================================
 
 /// Sample `count` distinct positions in `[0, block_len)` via the challenger.
 /// Asserts `count <= block_len` — otherwise no number of samples could satisfy
@@ -13638,7 +13718,6 @@ impl SumcheckProver {
 /// `FLOCK_NO_QUERY_SET_PRESIZE` (any value) starts the set empty and lets it
 /// grow, as before. Same queries. Read once per process.
 fn query_set_presized_enabled() -> bool {
-    // FLOCK_NO_QUERY_SET_PRESIZE unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -13719,8 +13798,6 @@ fn sample_distinct_queries_probe<Ch: Challenger>(
         count <= block_len,
         "sample_distinct_queries: count ({count}) > block_len ({block_len}) — config is too thin for this query count"
     );
-    // For uniform draws, the first batch expects at most one colliding pair
-    // at these densities. Reuse the required output sort for membership.
     if count * count.saturating_sub(1) / 2 <= block_len {
         return sample_sort_then_repair(count, || {
             (challenger.sample_f128().lo as usize) % block_len
@@ -13741,8 +13818,6 @@ fn sample_distinct_queries_probe<Ch: Challenger>(
 }
 
 fn sample_sort_then_repair(count: usize, mut draw: impl FnMut() -> usize) -> Vec<usize> {
-    // Neither sampler can finish before draw `count`. From there, both
-    // accept exactly the first unseen position and stop at the same draw.
     let mut positions: Vec<_> = (0..count).map(|_| draw()).collect();
     positions.sort_unstable();
     positions.dedup();
@@ -13765,8 +13840,6 @@ fn sample_distinct_queries_with<Ch: Challenger>(
         count <= block_len,
         "sample_distinct_queries: count ({count}) > block_len ({block_len}) — config is too thin for this query count"
     );
-    // Sized once for `count` entries; the set only answers membership, so
-    // its capacity cannot change which positions are kept or their order.
     let mut seen = if presized {
         std::collections::HashSet::with_capacity(count)
     } else {
@@ -13793,9 +13866,6 @@ fn op_serial_opens_enabled() -> bool {
 }
 
 fn merkle_multi_proof_for(tree: &[Hash], block_len: usize, queries: &[usize]) -> Vec<Hash> {
-    // Every caller passes `sample_distinct_queries` output, which is sorted
-    // and unique, so the sorted entry skips a sort and dedup that would
-    // leave the list unchanged.
     if multiproof_sorted_entry_enabled() {
         merkle::merkle_multi_proof_sorted(tree, block_len, queries)
     } else {
@@ -13807,7 +13877,6 @@ fn merkle_multi_proof_for(tree: &[Hash], block_len: usize, queries: &[usize]) ->
 /// `FLOCK_NO_MP_SORTED_ENTRY` (any value) restores the general
 /// entry's sort and dedup. Same hashes. Read once per process.
 fn multiproof_sorted_entry_enabled() -> bool {
-    // FLOCK_NO_MP_SORTED_ENTRY unset under the ranked harness (env_clear): compile-time default
     true
 }
 
@@ -13857,7 +13926,6 @@ pub fn recursive_prover<Ch: Challenger>(
     challenger.observe_f128(claimed_value);
     challenger.observe_f128_slice(eval_point);
 
-    // ---- Initial commit (wtns_0) ----
     let log_inv_rate_0 = config.log_inv_rates[0];
     let log_msg_cols_0 = log_n - initial_k;
     let ntt_0 = AdditiveNttF128::standard(log_msg_cols_0 + log_inv_rate_0);
@@ -14398,8 +14466,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         direct_fold4.is_none() || direct_fold8.is_none(),
         "direct-fold4 and direct-fold8 modes are mutually exclusive"
     );
-    // Direct mode may carry every claim in its factor bundle, in which case
-    // there is no materialized basis at all.
     assert!(
         b_initial.len() == 1usize << log_n
             || ((direct_fold2.is_some() || direct_fold4.is_some() || direct_fold8.is_some())
@@ -14436,8 +14502,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     challenger.observe_label(b"flock-ligerito-basis-v0");
     challenger.observe_f128(target);
 
-    // L0 codeword + tree are borrowed (reused from upstream `pcs::commit`).
-    // wtns_0 access reduces to: root (last tree node), row(q), block_len.
     let initial_root: Hash = l0_tree[l0_tree.len() - 1];
     let l0_block_len = block_len_0;
     let l0_num_interleaved = num_interleaved_0;
@@ -14447,10 +14511,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     };
     challenger.observe_bytes(&initial_root);
 
-    // L0 takes no explicit OOD samples: it is bound by the opening's own
-    // evaluation claim (`target` at the post-commit random point behind
-    // `b_initial`), which plays the OOD role with a union over the list
-    // instead of over pairs. See `paper_ood_bits`.
     assert_eq!(
         config.ood_samples.first().copied().unwrap_or(0),
         0,
@@ -14500,9 +14560,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     let mut t_grind0 = std::time::Duration::ZERO;
     let use_fold2 = direct_mode
         || (ranked_fold2_enabled(1usize << log_n, initial_k) && round1_lookahead.is_some());
-    // A lookahead message is evaluated at the first challenge, allowing that
-    // challenge's state bind to wait for the next one. Odd rounds then bind
-    // both challenges together and refresh the next lookahead coefficients.
     let mut fold2_lookahead = if use_fold2 && !direct_fold4_mode && !direct_fold8_mode {
         round1_lookahead
     } else {
@@ -14516,15 +14573,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     let mut deferred_challenge = None;
     let mut deferred_msg = None;
     for j in 0..initial_k {
-        // Fold-challenge grinding: the L0 proximity-gap bad event lives on
-        // each of these lane-fold challenges, so each one is individually
-        // PoW-guarded (a cheating prover re-rolls a fold challenge by
-        // varying the preceding sumcheck message; the grind prices every
-        // such attempt). Tapered per round: round j folds a 2^{ℓ-j}-row word
-        // whose MCA error carries the factor 2^{ℓ-1-j} (App. C.3 Lemma
-        // `mca-commutes`), so it needs (fold_bits − j) bits — one fewer per
-        // round than the worst (j=0) round `fold_grinding_bits` is sized for.
-        // Derived from fold_grinding_bits + round index; not stored.
         let bits = fold_bits(0).saturating_sub(j as u32);
         crate::gpu_commit::open_gpu_ping(j as u32);
         if bits > 0 {
@@ -14544,15 +14592,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                     msg
                 }
                 5 => {
-                    // E-core engagement probe for the fold8 materialize: the
-                    // hetero drain (`pcs::use_open_mat_hetero`) is the only
-                    // helper-pool consumer inside this call, so the delta in
-                    // the process-global `helper_chunks_claimed` counter across
-                    // the materialize is exactly the number of the 256 fold8
-                    // blocks the efficiency cores claimed. Diagnostic only
-                    // (relaxed counter), fully trace-gated — the untimed hot
-                    // path does zero extra work — and mirrors the counter's
-                    // documented "prove E-core engagement for that window" use.
                     let helper_before = trace.then(crate::epool::helper_chunks_claimed);
                     let (f8, b8, msg) = materialize_direct_fold8(
                         packed_witness.take().unwrap(),
@@ -14728,7 +14767,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         );
     }
 
-    // Commit f^1 = folded packed witness as wtns_1.
     let n1 = log_n - initial_k;
     let log_num_interleaved_1 = config.recursive_ks[0];
     assert!(n1 >= log_num_interleaved_1);
@@ -14736,11 +14774,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     let log_inv_rate_1 = config.log_inv_rates[1];
     let _t = std::time::Instant::now();
     let ntt_1 = AdditiveNttF128::standard(log_msg_cols_1 + log_inv_rate_1);
-    // Borrow the folded evaluations directly: `ligero_commit` copies its
-    // input into its own scratch codeword (`replicate_message_fill`), so the
-    // previous `sc_prover.f().to_vec()` materialized a second 2^(n1) copy
-    // (8 MiB at the ranked shape) on the timed path only to drop it after
-    // the commit.
     let wtns_1 = ligero_commit_with_tree_view(
         sc_prover.f(),
         log_msg_cols_1,
@@ -14754,11 +14787,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     }
     challenger.observe_bytes(&wtns_1.root());
 
-    // OOD binding for the L1 commit: each sample evaluates f1's multilinear
-    // extension at a random transcript point z ∈ F^{n1}, sends the claimed
-    // value, and folds the claim `Σ_x f1(x)·eq(z,x) = y` into the running
-    // sumcheck (introduce + glue). Binds the prover to a single codeword of
-    // the interleaved list before any of L0's queries are drawn.
     let use_lazy_l1_ood = ranked_l1_lazy_ood_eq_enabled(
         config,
         log_n,
@@ -14771,10 +14799,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         let _t = std::time::Instant::now();
         for _ in 0..ood_count(1) {
             let z = challenger.sample_f128_vec(n1);
-            // Ranked L1 retains the equality as an LSB factor plus an exact
-            // 11+7 tail split through the ordinary induced-basis introduce/glue
-            // below. The exact selector chooses the incumbent full table for
-            // every unsupported production geometry before transcript mutation.
             let (intro, y, factorized) = if use_lazy_l1_ood {
                 let (intro, y) = sc_prover
                     .introduce_new_ood_factorized(&z)
@@ -14801,15 +14825,9 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         }
     }
 
-    // Query-phase PoW grinding for L0: each ground bit substitutes for
-    // ~1/log₂(1/(1−γ)) queries at this level (the Slim profile grinds 16
-    // bits here). Verifier mirror checks the nonce; both then proceed to
-    // sample query positions. (The proximity-gap shortfall is covered
-    // separately by the fold-challenge grinds above.)
     let pow_nonce_0 = challenger.grind_pow(config.grinding_bits[0] as u32);
     let mut grinding_nonces: Vec<u64> = vec![pow_nonce_0];
 
-    // Open L0; lane-fold weights = r_lane_fold.
     let num_queries_0 = config.queries[0];
     let queries_0 = sample_distinct_queries(challenger, l0_block_len, num_queries_0);
     let alpha_0 = challenger.sample_f128_vec(ceil_log2(num_queries_0));
@@ -14991,7 +15009,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         t_induce += _t.elapsed();
     }
 
-    // Introduce + glue basis_0.
     let _t = std::time::Instant::now();
     let (mut pending_c2, intro_msg_0) = if let Some((dual, enforced)) = sparse_l0 {
         let (pending, msg) = c2::Pending::introduce(dual, enforced, &mut sc_prover);
@@ -15019,22 +15036,13 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         t_intro_glue += _t.elapsed();
     }
 
-    // Recursive levels — same as recursive_prover_inner from here.
     let mut wtns_prev = wtns_1;
     let mut recursive_roots: Vec<Hash> = vec![wtns_prev.root()];
     let mut recursive_proofs: Vec<ReadyOrPendingProof<'static>> = Vec::with_capacity(r);
-    // The L0 induction consumed the lane-fold challenges. Recursive levels
-    // borrow their own challenges only until the end of the same iteration.
     let mut level_rs = r_lane_fold;
 
     for i in 0..r {
         if i + 3 == r || (r < 3 && i == 0) {
-            // Publish-path warm-up (x86 fd1b67de item 20): fire the
-            // publisher's hook three levels before the end. From the last
-            // two levels (about 0.1 ms here) its two renames were still
-            // running when the publication renamed in the same directory,
-            // and that rename then waited for them.
-            // Proof-neutral; no-op unless the ranked publisher installed it.
             crate::spawn_publish_warm_hook();
         }
         let k_i = config.recursive_ks[i];
@@ -15042,18 +15050,12 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         level_rs.reserve(k_i);
         let _t = std::time::Instant::now();
         for j in 0..k_i {
-            // These folds fold level i+1's commitment — fold-challenge
-            // grinding guards its proximity-gap term. Tapered per round:
-            // round j needs (fold_bits − j) bits (see L0 loop).
             let bits = fold_bits(i + 1).saturating_sub(j as u32);
             if bits > 0 {
                 fold_grinding_nonces.push(challenger.grind_pow(bits));
             }
             let ri = challenger.sample_f128();
             let msg = if let Some(pending) = pending_c2.as_mut() {
-                // The last fold of the open: past it the prover reads only
-                // `f` (the final `yr`) and the transcript, so the dual's
-                // basis is never merged (see `c2::Pending::fold_terminal`).
                 if i + 1 == r && j + 1 == k_i && c2::terminal_skip_enabled() {
                     let msg = pending.fold_terminal(ri, &mut sc_prover);
                     pending_c2 = None;
@@ -15088,7 +15090,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             for v in &yr {
                 challenger.observe_f128(*v);
             }
-            // PoW grinding for the last level before sampling its queries.
             let nonce_last = challenger.grind_pow(config.grinding_bits[i + 1] as u32);
             grinding_nonces.push(nonce_last);
             let num_queries_last = config.queries[i + 1];
@@ -15115,8 +15116,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             if trace {
                 t_opens += _t.elapsed();
             }
-            // Final open complete — recycle last recursive codeword/tree before
-            // proof-object assembly (transcript copy etc.).
             crate::scratch::give_f128(std::mem::take(&mut wtns_prev.mat));
             crate::scratch::give_hash_tree(std::mem::take(&mut wtns_prev.tree));
             if trace {
@@ -15183,7 +15182,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         let log_inv_rate_next = config.log_inv_rates[i + 2];
         let _t = std::time::Instant::now();
         let ntt_next = AdditiveNttF128::standard(log_msg_cols_next + log_inv_rate_next);
-        // Same borrow-instead-of-copy as the wtns_1 commit above.
         let wtns_next = ligero_commit(
             sc_prover.f(),
             log_msg_cols_next,
@@ -15199,12 +15197,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         challenger.observe_bytes(&root_next);
         recursive_roots.push(root_next);
 
-        // OOD binding for the L_{i+2} commit (same as the L1 block above).
-        // Ranked L2/L3/L4 keep this equality factorized across the prior-level
-        // opening and let the next recursive fold consume it. L2 retains the
-        // original 11+4 split, L3 uses 10+2, and exact L4 uses 8+1 plus a
-        // two-chunk serial consumer. Later, unsupported, and rollback shapes
-        // stay on the materialized incumbent.
         let use_lazy_l2_ood = ranked_l2_lazy_ood_eq_enabled(
             config,
             log_n,
@@ -15259,10 +15251,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                         .expect("ranked L4 lazy OOD preconditions changed after exact gate");
                     (intro, y, true)
                 } else {
-                    // Micro-stack: the PMULL two-lane kernel builder is an
-                    // exact drop-in for the generic one (byte-equality proven
-                    // by `optimized_eq_table_matches_generic_bytes`).
-                    // FLOCK_NO_MICRO_STACK=1 restores the generic builder.
                     let eq_z = if crate::micro_stack_enabled() {
                         crate::lincheck::build_eq_table_optimized(&z)
                     } else {
@@ -15291,7 +15279,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             }
         }
 
-        // PoW grinding for this iteration's query phase.
         let nonce_i = challenger.grind_pow(config.grinding_bits[i + 1] as u32);
         grinding_nonces.push(nonce_i);
         let num_queries_i = config.queries[i + 1];
@@ -15366,10 +15353,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                         |q| wtns_prev.row(q),
                     )
                 };
-                // Small levels (`FLOCK_NO_SMALL_SERIAL=1` kills): the dual and the
-                // opening are a few microseconds each from the 2^15-state level
-                // down, so they run one after the other on this thread instead
-                // of as a Rayon join. Same two computations, same results.
                 let (dual, opened) = if n_next <= SMALL_SERIAL_MAX_LOG_STATE && crate::small_serial_enabled() {
                     (dual_i(), open_i())
                 } else {
@@ -15382,19 +15365,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             if trace {
                 t_opens += _t.elapsed();
             }
-            // Rows + multi-proof are owned copies now. Prior-level codeword mat and
-            // Merkle tree are dead through induce/intro-glue; recycle before induce
-            // so they do not stack under wtns_next (already committed) + induce temps.
-            // Bit-identical: no further reads of wtns_prev.mat/tree this iteration.
             crate::scratch::give_f128(std::mem::take(&mut wtns_prev.mat));
-            // Recycle the intermediate level's flat tree through the same pool the
-            // final level uses (see the `give_hash_tree` above the trace block):
-            // dropping it here returned multi-MiB of resident pages to the OS that
-            // the next prove's `take_hash_tree` then re-faulted in. Allocation-only
-            // and transcript-invariant by construction — the tree is dead per the
-            // note above, so no read of it can observe the pool.
-            // A/B-CONTROL: FLOCK_NO_TREE_POOL_FULL=1 (exact '1') restores the
-            // incumbent drop.
             if crate::scratch::tree_pool_full_enabled() {
                 crate::scratch::give_hash_tree(std::mem::take(&mut wtns_prev.tree));
             } else {
@@ -15488,8 +15459,6 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             )
         };
 
-        // Pushed after the induce so the opened rows move instead of being
-        // cloned; they are dead to the prover past the induce call.
         recursive_proofs.push(proof_slot_i);
 
         let _t = std::time::Instant::now();
@@ -15540,10 +15509,6 @@ pub fn recursive_verifier_with_basis_succinct<Ch, F>(
 ) -> bool
 where
     Ch: Challenger,
-    // Called ONCE at the residual check with the full ris and yr_log_n.
-    // Returns 2^yr_log_n values: eval_b(ris ++ y_bits) for y ∈ [0, 2^yr_log_n).
-    // This API allows callers to amortize prefix work across yr positions
-    // (e.g. ring_switch::eval_rs_eq_prefix + finish_from_prefix).
     F: Fn(&[F128], usize) -> Vec<F128>,
 {
     let trace = crate::env_once_sweep!(std::env::var("LIG_VERIFY_TRACE").is_ok());
@@ -15591,8 +15556,6 @@ where
     }
     let mut fold_nonce_idx = 0usize;
     let mut ood_idx = 0usize;
-    // OOD claims glued into the running sumcheck: each contributes
-    // `beta · Π_b eq(z_b, r_b) · eq(z_tail, ·)` at the residual.
     struct OodCtx {
         z: Vec<F128>,
         ris_start: usize,
@@ -15602,8 +15565,6 @@ where
 
     let mut r_lane_fold = Vec::with_capacity(initial_k);
     for j in 0..initial_k {
-        // Fold-challenge PoW mirror (L0's lane folds), tapered per round to
-        // (fold_bits − j) — see the prover's L0 loop.
         let bits = fold_bits(0).saturating_sub(j as u32);
         if bits > 0 {
             if fold_nonce_idx >= proof.fold_grinding_nonces.len() {
@@ -15633,9 +15594,6 @@ where
     let root_1 = proof.recursive_roots[0];
     challenger.observe_bytes(&root_1);
 
-    // OOD binding mirror for the L1 commit: sample z, read the claimed
-    // evaluation from the proof, and glue the claim into the running
-    // sumcheck exactly like the prover.
     for _ in 0..ood_count(1) {
         let z = challenger.sample_f128_vec(log_n - initial_k);
         if ood_idx >= proof.ood_values.len() {
@@ -15662,9 +15620,6 @@ where
         });
     }
 
-    // PoW grinding check for L0's query phase. With grinding_bits[0]=0 this
-    // is a no-op (still absorbs the 0 nonce so the FS state matches the
-    // prover side).
     let mut nonce_idx = 0usize;
     if nonce_idx >= proof.grinding_nonces.len() {
         return false;
@@ -15700,9 +15655,6 @@ where
         t_merkle += _t.elapsed();
     }
 
-    // Compute enforced_sum cheaply at intro time. The induced basis poly's
-    // residual evaluations are deferred to the final check (succinct path —
-    // see `induce_sumcheck_evaluate_at_residual`).
     let n1 = log_n - initial_k;
     let _t = std::time::Instant::now();
     let enforced_sum_0 = induce_sumcheck_enforced_sum(
@@ -15727,7 +15679,6 @@ where
     running_quad = RoundQuad::fold(&running_quad, &intro_quad_0, beta_0);
     t_r += beta_0 * enforced_sum_0;
 
-    // Per-level induced-basis evaluation context — small (no dense vec).
     struct LevelCtx {
         log_msg_cols: usize,
         queries: Vec<usize>,
@@ -15759,8 +15710,6 @@ where
         }
         let mut level_rs = Vec::with_capacity(k_i);
         for j in 0..k_i {
-            // Fold-challenge PoW mirror (level i+1's folds), tapered per round
-            // to (fold_bits − j) — see the prover's L0 loop.
             let bits = fold_bits(i + 1).saturating_sub(j as u32);
             if bits > 0 {
                 if fold_nonce_idx >= proof.fold_grinding_nonces.len() {
@@ -15802,7 +15751,6 @@ where
             for v in yr {
                 challenger.observe_f128(*v);
             }
-            // PoW grinding check for last level's query phase.
             if nonce_idx >= proof.grinding_nonces.len() {
                 return false;
             }
@@ -15812,7 +15760,6 @@ where
             ) {
                 return false;
             }
-            // (last nonce — nonce_idx is not advanced past it)
 
             let prev_block_len = 1usize << (prev_log_msg_cols + prev_log_inv_rate);
             let prev_num_interleaved = 1usize << prev_log_num_interleaved;
@@ -15820,10 +15767,6 @@ where
             let _t = std::time::Instant::now();
             let queries_last =
                 sample_distinct_queries(challenger, prev_block_len, num_queries_last);
-            // Basis-induction challenge for the LAST commitment. Sampled here —
-            // after `yr` was observed (top of this branch) and the queries are
-            // fixed — so a forged `yr` cannot be adapted to it. Mirrors `alpha_i`
-            // at every non-final level (see ~line 3377).
             let alpha_last = challenger.sample_f128_vec(ceil_log2(num_queries_last));
             if trace {
                 t_sample_q += _t.elapsed();
@@ -15844,19 +15787,6 @@ where
                 t_merkle += _t.elapsed();
             }
 
-            // Bind the LAST commitment to `yr`. Every non-final level folds its
-            // opened rows into the running sumcheck via induce_sumcheck; the
-            // final level used to only Merkle-check its opened rows, leaving `yr`
-            // (the claimed final message) constrained by a single scalar equation
-            // — so a malicious prover could solve for a `yr` that opens the
-            // commitment to an arbitrary value. We add the same proximity tie as
-            // the other levels: `enforced_sum_last` is the α-weighted lane-fold
-            // of the (Merkle-bound) opened rows, batched into `t_r` with a fresh
-            // `beta_last`; its induced basis is already at the residual dimension
-            // (zero further folds), so it joins `combined` below via this
-            // LevelCtx. With `alpha_last` drawn after `yr`, the batched check now
-            // forces `yr` to agree with the committed codeword at every queried
-            // column (multilinear Schwartz–Zippel), restoring binding.
             let enforced_sum_last = induce_sumcheck_enforced_sum(
                 &proof.final_proof.opened_rows,
                 &level_rs,
@@ -15873,8 +15803,6 @@ where
                 beta: beta_last,
             });
 
-            // Succinct residual check: per-level induced basis evaluations
-            // via closed-form (no dense materialization).
             let yr_len = yr.len();
             let yr_log_n = n_current;
 
@@ -15904,10 +15832,6 @@ where
                 }
             }
 
-            // OOD bases: closed-form residual. An eq(z, ·) basis introduced
-            // at dim |z| and folded by the subsequent challenges contributes
-            // `beta · Π_b eq(z_b, r_b)` times the eq table on z's unfolded
-            // tail (char-2 eq factor: 1 + a + b).
             let mut ood_residuals: Vec<Vec<F128>> = Vec::with_capacity(ood_ctxs.len());
             for ctx in &ood_ctxs {
                 if ctx.z.len() < yr_log_n || ctx.ris_start + (ctx.z.len() - yr_log_n) > ris.len() {
@@ -15925,8 +15849,6 @@ where
                 ood_residuals.push(tail);
             }
 
-            // Batch-evaluate b at all yr positions in one call so the
-            // caller can amortize prefix work (e.g. ring_switch tensor prefix).
             let _te = std::time::Instant::now();
             let evb_vec = eval_b_residual(&ris, yr_log_n);
             if trace {
@@ -15984,7 +15906,6 @@ where
         next_root_idx += 1;
         challenger.observe_bytes(&root_next);
 
-        // OOD binding mirror for the L_{i+2} commit.
         for _ in 0..ood_count(i + 2) {
             let z = challenger.sample_f128_vec(n_current);
             if ood_idx >= proof.ood_values.len() {
@@ -16011,7 +15932,6 @@ where
             });
         }
 
-        // PoW grinding check for this iteration's query phase.
         if nonce_idx >= proof.grinding_nonces.len() {
             return false;
         }
@@ -16127,7 +16047,6 @@ pub fn recursive_verifier_with_basis<Ch: Challenger>(
     let block_len_0 = 1usize << (log_msg_cols_0 + log_inv_rate_0);
     let num_interleaved_0 = 1usize << initial_k;
 
-    // Replay sumcheck: start msg → initial_k folds.
     let mut t_r = target;
     let mut tx_idx = 0usize;
     if tx_idx >= proof.sumcheck_transcript.len() {
@@ -16147,14 +16066,10 @@ pub fn recursive_verifier_with_basis<Ch: Challenger>(
     }
     let mut fold_nonce_idx = 0usize;
     let mut ood_idx = 0usize;
-    // OOD eq bases glued into the running sumcheck, accumulated as
-    // (dense eq table, ris_start, beta) and added at the residual check.
     let mut ood_bases: Vec<(Vec<F128>, usize, F128)> = Vec::new();
 
     let mut r_lane_fold = Vec::with_capacity(initial_k);
     for j in 0..initial_k {
-        // Fold-challenge PoW mirror (L0's lane folds), tapered per round to
-        // (fold_bits − j) — see the prover's L0 loop.
         let bits = fold_bits(0).saturating_sub(j as u32);
         if bits > 0 {
             if fold_nonce_idx >= proof.fold_grinding_nonces.len() {
@@ -16178,14 +16093,12 @@ pub fn recursive_verifier_with_basis<Ch: Challenger>(
         running_quad = RoundQuad::from_msg(msg, t_r);
     }
 
-    // Observe wtns_1 root + open wtns_0.
     if proof.recursive_roots.is_empty() {
         return false;
     }
     let root_1 = proof.recursive_roots[0];
     challenger.observe_bytes(&root_1);
 
-    // OOD binding mirror for the L1 commit.
     for _ in 0..ood_count(1) {
         let z = challenger.sample_f128_vec(log_n - initial_k);
         if ood_idx >= proof.ood_values.len() {
@@ -16208,8 +16121,6 @@ pub fn recursive_verifier_with_basis<Ch: Challenger>(
         ood_bases.push((build_eq_table(&z), initial_k, beta));
     }
 
-    // PoW grinding check (dense verifier mirror) — keeps the FS state in
-    // lockstep with the prover even at grinding_bits = 0.
     let mut nonce_idx = 0usize;
     if nonce_idx >= proof.grinding_nonces.len() {
         return false;
@@ -16249,7 +16160,6 @@ pub fn recursive_verifier_with_basis<Ch: Challenger>(
         &alpha_0,
     );
 
-    // Intro + glue.
     if tx_idx >= proof.sumcheck_transcript.len() {
         return false;
     }
@@ -16262,9 +16172,6 @@ pub fn recursive_verifier_with_basis<Ch: Challenger>(
     running_quad = RoundQuad::fold(&running_quad, &intro_quad_0, beta_0);
     t_r += beta_0 * enforced_sum_0;
 
-    // Basis poly tracking for residual check.
-    // b_initial is the "level-0 basis" — it gets partial-eval'd at all ris.
-    // basis_0_induced is introduced at start (before any ris from level 0+) — partial-eval at the level-0+ ris.
     let mut basis_polys: Vec<Vec<F128>> = vec![b_initial.to_vec(), basis_0_induced];
     let mut basis_ris_starts: Vec<usize> = vec![0, initial_k];
     let mut basis_separations: Vec<F128> = vec![beta_0];
@@ -16285,8 +16192,6 @@ pub fn recursive_verifier_with_basis<Ch: Challenger>(
         }
         let mut level_rs = Vec::with_capacity(k_i);
         for j in 0..k_i {
-            // Fold-challenge PoW mirror (level i+1's folds), tapered per round
-            // to (fold_bits − j) — see the prover's L0 loop.
             let bits = fold_bits(i + 1).saturating_sub(j as u32);
             if bits > 0 {
                 if fold_nonce_idx >= proof.fold_grinding_nonces.len() {
@@ -16328,7 +16233,6 @@ pub fn recursive_verifier_with_basis<Ch: Challenger>(
             for v in yr {
                 challenger.observe_f128(*v);
             }
-            // PoW grinding check for last level (dense verifier).
             if nonce_idx >= proof.grinding_nonces.len() {
                 return false;
             }
@@ -16338,17 +16242,12 @@ pub fn recursive_verifier_with_basis<Ch: Challenger>(
             ) {
                 return false;
             }
-            // (last nonce — nonce_idx is not advanced past it)
 
             let prev_block_len = 1usize << (prev_log_msg_cols + prev_log_inv_rate);
             let prev_num_interleaved = 1usize << prev_log_num_interleaved;
             let num_queries_last = config.queries[i + 1];
             let queries_last =
                 sample_distinct_queries(challenger, prev_block_len, num_queries_last);
-            // Final-level basis-induction challenge — sampled after `yr` and the
-            // queries are fixed. Same position as the succinct verifier
-            // (recursive_verifier_with_basis_succinct), which verifies the same
-            // proof, so both stay in lockstep.
             let alpha_last = challenger.sample_f128_vec(ceil_log2(num_queries_last));
             if !verify_level_opens(
                 &prev_root,
@@ -16362,11 +16261,6 @@ pub fn recursive_verifier_with_basis<Ch: Challenger>(
                 return false;
             }
 
-            // Bind the LAST commitment to `yr`: induce its opened rows into the
-            // sumcheck exactly like every non-final level, batched with a fresh
-            // `beta_last`. Without this the last commitment is only Merkle-checked
-            // and `yr` is left unconstrained — a forged `yr` could open to any
-            // value. (Dense mirror of the succinct verifier fix.)
             let sks_vks_last = eval_sk_at_vks(n_current);
             let (basis_last_induced, enforced_sum_last) = induce_sumcheck_poly(
                 n_current,
@@ -16382,7 +16276,6 @@ pub fn recursive_verifier_with_basis<Ch: Challenger>(
             basis_ris_starts.push(ris.len());
             basis_separations.push(beta_last);
 
-            // Residual check.
             let yr_len = yr.len();
             let mut combined = vec![F128::ZERO; yr_len];
             for (k, basis) in basis_polys.iter().enumerate() {
@@ -16400,7 +16293,6 @@ pub fn recursive_verifier_with_basis<Ch: Challenger>(
                     *c += sep * rr;
                 }
             }
-            // OOD eq bases contribute the same way (dense tables).
             for (basis, start, beta) in &ood_bases {
                 let residual = partial_eval_lsb(basis, &ris[*start..]);
                 if residual.len() != yr_len {
@@ -16425,7 +16317,6 @@ pub fn recursive_verifier_with_basis<Ch: Challenger>(
         next_root_idx += 1;
         challenger.observe_bytes(&root_next);
 
-        // OOD binding mirror for the L_{i+2} commit.
         for _ in 0..ood_count(i + 2) {
             let z = challenger.sample_f128_vec(n_current);
             if ood_idx >= proof.ood_values.len() {
@@ -16448,7 +16339,6 @@ pub fn recursive_verifier_with_basis<Ch: Challenger>(
             ood_bases.push((build_eq_table(&z), ris.len(), beta));
         }
 
-        // PoW grinding check for this iteration (dense verifier mirror).
         if nonce_idx >= proof.grinding_nonces.len() {
             return false;
         }
@@ -16540,8 +16430,6 @@ fn recursive_prover_inner<Ch: Challenger>(
     macro_rules! tlog {
         ($($arg:tt)*) => { if trace { eprintln!($($arg)*); } }
     }
-    // The legacy (non-basis) path predates OOD binding and fold grinding;
-    // configs that use them must go through `recursive_prover_with_basis`.
     assert!(
         config.ood_samples.iter().all(|&s| s == 0)
             && config.fold_grinding_bits.iter().all(|&b| b == 0),
@@ -16555,7 +16443,6 @@ fn recursive_prover_inner<Ch: Challenger>(
     let initial_root = wtns_0.root();
     challenger.observe_bytes(&initial_root);
 
-    // ---- Partial-eval at z[0..initial_k] and commit f¹ (wtns_1) ----
     let v_challenges_0 = eval_point[..initial_k].to_vec();
     let f1 = partial_eval_lsb(poly, &v_challenges_0);
     let n1 = log_n - initial_k;
@@ -16578,14 +16465,12 @@ fn recursive_prover_inner<Ch: Challenger>(
     tlog!("  [ligerito]   L1 commit: {:.2?}", t_l1);
     challenger.observe_bytes(&wtns_1.root());
 
-    // ---- Queries + open wtns_0 ----
     let num_queries_0 = udr_queries(log_inv_rate_0);
     let queries_0 = sample_distinct_queries(challenger, wtns_0.block_len, num_queries_0);
     let alpha_0 = challenger.sample_f128_vec(ceil_log2(num_queries_0));
     let t = std::time::Instant::now();
     let opened_rows_0: Vec<Vec<F128>> = {
         use rayon::prelude::*;
-        // Order-preserving parallel collect — bit-identical (see above).
         queries_0
             .par_iter()
             .map(|&q| wtns_0.row(q).to_vec())
@@ -16593,14 +16478,12 @@ fn recursive_prover_inner<Ch: Challenger>(
     };
     let merkle_proof_0 = merkle_multi_proof_for(&wtns_0.tree, wtns_0.block_len, &queries_0);
     t_opens += t.elapsed();
-    // L0 mat/tree dead after open copies; recycle before induce.
     {
         let mut wtns_0 = wtns_0;
         crate::scratch::give_f128(std::mem::take(&mut wtns_0.mat));
         wtns_0.tree = Vec::new();
     }
 
-    // ---- Induce basis from wtns_0 opens ----
     let sks_vks_n1 = eval_sk_at_vks(n1);
     let t = std::time::Instant::now();
     let (basis_0_induced, enforced_sum_0) = induce_sumcheck_poly_auto(
@@ -16612,14 +16495,12 @@ fn recursive_prover_inner<Ch: Challenger>(
         &queries_0,
         &alpha_0,
     );
-    // Move rows into the proof after induce (mirrors the timed basis path).
     let initial_proof = RecursiveProof {
         opened_rows: opened_rows_0,
         merkle_proof: merkle_proof_0,
     };
     t_induce += t.elapsed();
 
-    // ---- Start sumcheck: f¹ · eq(z[initial_k..], ·) = claimed_value ----
     let eq_z_residual = build_eq_table(&eval_point[initial_k..]);
     let t = std::time::Instant::now();
     let (mut sc_prover, start_msg) = SumcheckProver::new(f1, eq_z_residual, claimed_value);
@@ -16627,14 +16508,12 @@ fn recursive_prover_inner<Ch: Challenger>(
     challenger.observe_f128(start_msg.u_0);
     challenger.observe_f128(start_msg.u_2);
 
-    // ---- Introduce induced basis + glue ----
     let intro_msg_0 = sc_prover.introduce_new(basis_0_induced, enforced_sum_0);
     challenger.observe_f128(intro_msg_0.u_0);
     challenger.observe_f128(intro_msg_0.u_2);
     let beta_0 = challenger.sample_f128();
     sc_prover.glue(beta_0);
 
-    // ---- Recursive levels ----
     let mut wtns_prev = wtns_1;
     let mut recursive_roots: Vec<Hash> = vec![wtns_prev.root()];
     let mut recursive_proofs: Vec<RecursiveProof> = Vec::new();
@@ -16661,18 +16540,15 @@ fn recursive_prover_inner<Ch: Challenger>(
                 t_opens,
                 t_total.elapsed()
             );
-            // Last iter: send residual yr + open wtns_prev.
             let yr = sc_prover.f().to_vec();
             for v in &yr {
                 challenger.observe_f128(*v);
             }
-            // wtns_prev's rate (= log_inv_rates[i+1] for wtns_{i+1}).
             let num_queries_last = udr_queries(config.log_inv_rates[i + 1]);
             let queries_last =
                 sample_distinct_queries(challenger, wtns_prev.block_len, num_queries_last);
             let opened_rows_last: Vec<Vec<F128>> = {
                 use rayon::prelude::*;
-                // Order-preserving parallel collect — bit-identical.
                 queries_last
                     .par_iter()
                     .map(|&q| wtns_prev.row(q).to_vec())
@@ -16699,8 +16575,6 @@ fn recursive_prover_inner<Ch: Challenger>(
             };
         }
 
-        // Non-last: commit the folded poly → wtns_next.
-        // wtns_next = wtns_{i+2}, uses log_inv_rates[i+2].
         let n_next = sc_prover.f().len().trailing_zeros() as usize;
         let log_num_interleaved_next = config.recursive_ks[i + 1];
         assert!(
@@ -16728,14 +16602,12 @@ fn recursive_prover_inner<Ch: Challenger>(
         challenger.observe_bytes(&root_next);
         recursive_roots.push(root_next);
 
-        // Open wtns_prev. wtns_prev = wtns_{i+1} uses log_inv_rates[i+1].
         let num_queries_i = udr_queries(config.log_inv_rates[i + 1]);
         let queries_i = sample_distinct_queries(challenger, wtns_prev.block_len, num_queries_i);
         let alpha_i = challenger.sample_f128_vec(ceil_log2(num_queries_i));
         let t = std::time::Instant::now();
         let opened_rows_i: Vec<Vec<F128>> = {
             use rayon::prelude::*;
-            // Order-preserving parallel collect — bit-identical.
             queries_i
                 .par_iter()
                 .map(|&q| wtns_prev.row(q).to_vec())
@@ -16744,11 +16616,9 @@ fn recursive_prover_inner<Ch: Challenger>(
         let merkle_proof_i =
             merkle_multi_proof_for(&wtns_prev.tree, wtns_prev.block_len, &queries_i);
         t_opens += t.elapsed();
-        // Prior-level mat/tree dead after the open; recycle before induce.
         crate::scratch::give_f128(std::mem::take(&mut wtns_prev.mat));
         wtns_prev.tree = Vec::new();
 
-        // Induce fresh basis from these opens.
         let sks_vks_i = eval_sk_at_vks(n_next);
         let (basis_i_induced, enforced_sum_i) = induce_sumcheck_poly(
             n_next,
@@ -16759,13 +16629,11 @@ fn recursive_prover_inner<Ch: Challenger>(
             &alpha_i,
         );
 
-        // Move rows into the proof after induce (no pre-induce clone).
         recursive_proofs.push(RecursiveProof {
             opened_rows: opened_rows_i,
             merkle_proof: merkle_proof_i,
         });
 
-        // Introduce + glue.
         let intro_msg_i = sc_prover.introduce_new(basis_i_induced, enforced_sum_i);
         challenger.observe_f128(intro_msg_i.u_0);
         challenger.observe_f128(intro_msg_i.u_2);
@@ -16823,7 +16691,6 @@ pub fn recursive_verifier<Ch: Challenger>(
     if r < 1 || config.recursive_ks.len() != r || config.log_inv_rates.len() != r + 1 {
         return false;
     }
-    // The legacy (non-basis) path predates OOD binding and fold grinding.
     if config.ood_samples.iter().any(|&s| s != 0)
         || config.fold_grinding_bits.iter().any(|&b| b != 0)
     {
@@ -16834,7 +16701,6 @@ pub fn recursive_verifier<Ch: Challenger>(
     challenger.observe_f128(claimed_value);
     challenger.observe_f128_slice(eval_point);
 
-    // ---- Roots ----
     challenger.observe_bytes(&proof.initial_root);
     if proof.recursive_roots.len() != r {
         return false;
@@ -16842,7 +16708,6 @@ pub fn recursive_verifier<Ch: Challenger>(
     let root_1 = proof.recursive_roots[0];
     challenger.observe_bytes(&root_1);
 
-    // ---- Open wtns_0 + α₀ ----
     let log_inv_rate_0 = config.log_inv_rates[0];
     let log_msg_cols_0 = log_n - initial_k;
     let block_len_0 = 1usize << (log_msg_cols_0 + log_inv_rate_0);
@@ -16863,7 +16728,6 @@ pub fn recursive_verifier<Ch: Challenger>(
         return false;
     }
 
-    // ---- Induce basis_0 from wtns_0 opens ----
     let n1 = log_n - initial_k;
     let sks_vks_n1 = eval_sk_at_vks(n1);
     let (basis_0_induced, enforced_sum_0) = induce_sumcheck_poly_auto(
@@ -16876,10 +16740,7 @@ pub fn recursive_verifier<Ch: Challenger>(
         &alpha_0,
     );
 
-    // ---- Set up running sumcheck state ----
     let eq_z_residual = build_eq_table(&eval_point[initial_k..]);
-    // basis_polys[k] are stored at the dim they were introduced. ris_starts[k] is
-    // the index in `ris` at the time basis_polys[k] was introduced.
     let mut basis_polys: Vec<Vec<F128>> = vec![eq_z_residual];
     let mut basis_ris_starts: Vec<usize> = vec![0];
     let mut basis_separations: Vec<F128> = Vec::new(); // separation for basis_polys[k+1]
@@ -16887,7 +16748,6 @@ pub fn recursive_verifier<Ch: Challenger>(
     let mut t_r = claimed_value;
     let mut tx_idx = 0usize;
 
-    // ---- Start message ----
     if tx_idx >= proof.sumcheck_transcript.len() {
         return false;
     }
@@ -16897,7 +16757,6 @@ pub fn recursive_verifier<Ch: Challenger>(
     challenger.observe_f128(start_msg.u_2);
     let mut running_quad = RoundQuad::from_msg(start_msg, t_r);
 
-    // ---- Intro basis_0 + glue β₀ ----
     if tx_idx >= proof.sumcheck_transcript.len() {
         return false;
     }
@@ -16913,7 +16772,6 @@ pub fn recursive_verifier<Ch: Challenger>(
     basis_ris_starts.push(0);
     basis_separations.push(beta_0);
 
-    // ---- Recursive iterations ----
     let mut prev_root = root_1;
     let mut prev_log_num_interleaved = config.recursive_ks[0];
     let mut prev_log_msg_cols = n1 - prev_log_num_interleaved;
@@ -16945,7 +16803,6 @@ pub fn recursive_verifier<Ch: Challenger>(
         n_current -= k_i;
 
         if i == r - 1 {
-            // Last iter: read yr + open prev_root.
             if tx_idx != proof.sumcheck_transcript.len() {
                 return false;
             }
@@ -16961,7 +16818,6 @@ pub fn recursive_verifier<Ch: Challenger>(
             let num_queries_last = udr_queries(prev_log_inv_rate);
             let queries_last =
                 sample_distinct_queries(challenger, prev_block_len, num_queries_last);
-            // Final-level basis-induction challenge (after yr + queries fixed).
             let alpha_last = challenger.sample_f128_vec(ceil_log2(num_queries_last));
             if !verify_level_opens(
                 &prev_root,
@@ -16975,9 +16831,6 @@ pub fn recursive_verifier<Ch: Challenger>(
                 return false;
             }
 
-            // Bind the LAST commitment to `yr`: induce its opened rows into the
-            // sumcheck like every non-final level (without this `yr` is
-            // unconstrained and a forged `yr` opens to any value).
             let sks_vks_last = eval_sk_at_vks(n_current);
             let (basis_last_induced, enforced_sum_last) = induce_sumcheck_poly(
                 n_current,
@@ -16993,9 +16846,6 @@ pub fn recursive_verifier<Ch: Challenger>(
             basis_ris_starts.push(ris.len());
             basis_separations.push(beta_last);
 
-            // ---- Final residual check ----
-            // Each basis_polys[k] is partially-evaluated at ris[ris_starts[k]..].
-            // basis_polys[0] has separation 1, basis_polys[k+1] has separation basis_separations[k].
             let yr_len = yr.len();
             let mut combined = vec![F128::ZERO; yr_len];
             for (k, basis) in basis_polys.iter().enumerate() {
@@ -17021,7 +16871,6 @@ pub fn recursive_verifier<Ch: Challenger>(
             return inner == t_r;
         }
 
-        // Non-last: read next root, sample queries on prev_root, induce basis, intro + glue.
         if next_root_idx >= proof.recursive_roots.len() {
             return false;
         }
@@ -17062,7 +16911,6 @@ pub fn recursive_verifier<Ch: Challenger>(
             &alpha_i,
         );
 
-        // Intro + glue
         if tx_idx >= proof.sumcheck_transcript.len() {
             return false;
         }
@@ -17078,7 +16926,6 @@ pub fn recursive_verifier<Ch: Challenger>(
         basis_ris_starts.push(ris.len());
         basis_separations.push(beta_i);
 
-        // Update prev for next iteration: prev_root = root_next, dims = next commit's dims.
         prev_root = root_next;
         let k_next = config.recursive_ks[i + 1];
         if n_current < k_next {
@@ -17090,4 +16937,75 @@ pub fn recursive_verifier<Ch: Challenger>(
     }
 
     unreachable!("loop should return at i = r - 1")
+}
+
+#[cfg(test)]
+mod open_basis_headstart_tests {
+    use super::*;
+
+    #[test]
+    fn basis_headstart_and_round0_copy_match_fused_b_only() {
+        let mut state = 0x51e7_a09c_3d12_8841_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut next_f = || F128::new(next(), next());
+
+        let block_len = 32usize;
+        let n_blocks = 4usize;
+        let make_claim = |next_f: &mut dyn FnMut() -> F128| super::super::ring_switch::DirectFold8Factors {
+            eq_lo: (0..block_len).map(|_| next_f()).collect(),
+            eq_hi: (0..n_blocks).map(|_| next_f()).collect(),
+            a_state: vec![F128::ZERO; 256],
+            w_state: (0..256).map(|_| next_f()).collect(),
+            round0: (F128::ZERO, F128::ZERO),
+        };
+        let claims = vec![make_claim(&mut next_f), make_claim(&mut next_f)];
+        let ch5 = next_f();
+        let tables: Vec<_> = claims
+            .iter()
+            .map(|c| {
+                let gens = direct_fold8_final_generators(c, ch5);
+                super::super::ring_switch::DirectFold8Table::from_generators(&gens)
+            })
+            .collect();
+        let (first_claim, rest_claims) = claims.split_first().unwrap();
+        let (first_table, rest_tables) = tables.split_first().unwrap();
+        let mut scratch = vec![F128::ZERO; super::super::ring_switch::FOLD_TABLE_LEN];
+
+        for blk in 0..n_blocks {
+            let gpu_out: Vec<F128> = (0..block_len).map(|_| next_f()).collect();
+
+            let mut f_fused = vec![F128::ZERO; block_len];
+            let mut b_fused = vec![F128::ZERO; block_len];
+            f_fused.copy_from_slice(&gpu_out);
+            first_table.compose_into(first_claim.eq_hi[blk], &mut scratch);
+            super::super::ring_switch::fold_slots_assign(&first_claim.eq_lo, &scratch, &mut b_fused);
+            let p_fused = direct_fold8_rest_claims_round0(
+                rest_claims,
+                rest_tables,
+                blk,
+                &mut scratch,
+                &mut b_fused,
+                &f_fused,
+            );
+
+            let mut f_split = vec![F128::ZERO; block_len];
+            let mut b_split = vec![F128::ZERO; block_len];
+            first_table.compose_into(first_claim.eq_hi[blk], &mut scratch);
+            super::super::ring_switch::fold_slots_assign(&first_claim.eq_lo, &scratch, &mut b_split);
+            for (claim, table) in rest_claims.iter().zip(rest_tables.iter()) {
+                table.compose_into(claim.eq_hi[blk], &mut scratch);
+                super::super::ring_switch::fold_slots_add_assign(&claim.eq_lo, &scratch, &mut b_split);
+            }
+            let p_split = super::super::round0_copy_deferred(&gpu_out, &mut f_split, &b_split);
+
+            assert_eq!(f_split, f_fused, "blk={blk} f mismatch");
+            assert_eq!(b_split, b_fused, "blk={blk} b mismatch");
+            assert_eq!(p_split, p_fused, "blk={blk} partial mismatch");
+        }
+    }
 }

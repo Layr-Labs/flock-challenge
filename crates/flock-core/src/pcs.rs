@@ -378,6 +378,26 @@ pub(crate) fn round0_deferred(witness: &[F128], basis: &[F128]) -> (F128, F128) 
     round0_scalar(witness, basis)
 }
 
+/// Fused copy `witness_src -> witness_dst` + [`round0_deferred`] for GPU-owned
+/// opening blocks whose direct basis `basis` was precomputed ahead of arrival.
+#[inline]
+pub(crate) fn round0_copy_deferred(
+    witness_src: &[F128],
+    witness_dst: &mut [F128],
+    basis: &[F128],
+) -> (F128, F128) {
+    assert_eq!(witness_src.len(), witness_dst.len());
+    assert_eq!(witness_src.len(), basis.len());
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    if use_fold_deferred_reduce() && witness_src.len().is_multiple_of(2) {
+        return crate::field::f128_slice::round0_copy(witness_src, witness_dst, basis);
+    }
+
+    witness_dst.copy_from_slice(witness_src);
+    round0_scalar(witness_dst, basis)
+}
+
 /// Round-0 message `(u_0, u_2)` over paired slots, without the round-1
 /// lookahead coefficients. Sums the same pair products as
 /// [`round0_and_round1_lookahead_scalar`], so the values agree with it
@@ -881,6 +901,11 @@ pub const ENV_NO_OPEN_Z_REBUILD: &str = "FLOCK_NO_OPEN_Z_REBUILD";
 /// per process. Bit-identical outputs either way.
 pub const ENV_NO_OPEN_Z_SOA: &str = "FLOCK_NO_OPEN_Z_SOA";
 
+/// Kill switch for the hybrid 4-NEON + 1-scalar opening z-rebuild path:
+/// `FLOCK_NO_OPEN_Z_4N1S=1` (any value) falls back to the 1-quad NEON SOA
+/// producer. Read once per process. Bit-identical outputs either way.
+pub const ENV_NO_OPEN_Z_4N1S: &str = "FLOCK_NO_OPEN_Z_4N1S";
+
 pub fn open_z_rebuild_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os(ENV_NO_OPEN_Z_REBUILD).is_none())
@@ -889,6 +914,11 @@ pub fn open_z_rebuild_enabled() -> bool {
 pub fn open_z_soa_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os(ENV_NO_OPEN_Z_SOA).is_none())
+}
+
+pub fn open_z_4n1s_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(ENV_NO_OPEN_Z_4N1S).is_none())
 }
 
 /// Diagnostic knob of the z rebuild (not a production path): with
@@ -903,6 +933,8 @@ pub(crate) fn open_z_rebuild_p_only() -> bool {
 }
 
 type ZProduceFn = dyn Fn(usize, *mut u32) + Sync;
+type ZProduce5QuadsFn =
+    dyn Fn(usize, *mut u32, *mut u32, &mut dyn FnMut(usize, *const u32)) + Sync;
 
 /// A z producer registered for one packed z buffer (see
 /// [`open_z_rebuild_scope`]).
@@ -916,6 +948,9 @@ pub(crate) struct OpenZRebuild {
     /// Optional zero-transpose SOA producer: writes 484 `uint32x4_t` vectors
     /// (`word[w][j]` = u32 word `w` of compression `4q + j`, `w = 0..484`).
     produce_soa: Option<&'static ZProduceFn>,
+    /// Optional 5-quad hybrid 4-NEON + 1-scalar SOA-IL producer: invokes
+    /// `fold_one(k, ptr)` for `k in 0..5` as each quad finishes into `zs_n`/`zs_s`.
+    produce_soa_5quads: Option<&'static ZProduce5QuadsFn>,
     id: u64,
 }
 
@@ -929,6 +964,12 @@ impl OpenZRebuild {
     #[inline(always)]
     pub(crate) fn has_soa(&self) -> bool {
         self.produce_soa.is_some()
+    }
+
+    /// Whether a 5-quad hybrid 4N+1S SOA-IL producer is available.
+    #[inline(always)]
+    pub(crate) fn has_soa_5quads(&self) -> bool {
+        self.produce_soa_5quads.is_some()
     }
 
     /// Write quad `q`'s four z rows into `zs` (words `0..122` of each
@@ -957,6 +998,34 @@ impl OpenZRebuild {
             p(q, zs.cast::<u32>());
         } else {
             (self.produce)(q, zs.cast::<u32>());
+        }
+    }
+
+    /// Produce five consecutive SOA-IL quads `q0..q0 + 5` using the 4N+1S
+    /// hybrid kernel, invoking `fold_one(k, ptr)` for `k in 0..5` while each
+    /// quad's 512-`F128` scratch is L1D-hot.
+    ///
+    /// # Safety
+    /// `q0 + 5 <= self.n_quads`, `zs_n` and `zs_s` are non-overlapping and each
+    /// valid for 512 `F128` writes, and the registering scope is alive.
+    #[inline(always)]
+    pub(crate) unsafe fn produce_5quads_soa(
+        &self,
+        q0: usize,
+        zs_n: *mut F128,
+        zs_s: *mut F128,
+        fold_one: &mut dyn FnMut(usize, *const F128),
+    ) {
+        debug_assert!(q0 + 5 <= self.n_quads);
+        if let Some(p) = self.produce_soa_5quads {
+            p(q0, zs_n.cast::<u32>(), zs_s.cast::<u32>(), &mut |k, ptr| {
+                fold_one(k, ptr.cast::<F128>());
+            });
+        } else {
+            for k in 0..5usize {
+                unsafe { self.produce_quad_soa(q0 + k, zs_n) };
+                fold_one(k, zs_n.cast_const());
+            }
         }
     }
 }
@@ -1005,7 +1074,15 @@ pub unsafe fn open_z_rebuild_scope<'a>(
         core::mem::transmute::<&'a (dyn Fn(usize, *mut u32) + Sync + 'a), &'static ZProduceFn>(producer)
     };
     let mut list = OPEN_Z_REBUILDS.lock().unwrap_or_else(|e| e.into_inner());
-    list.push(OpenZRebuild { z: z as usize, len, n_quads, produce, produce_soa: None, id });
+    list.push(OpenZRebuild {
+        z: z as usize,
+        len,
+        n_quads,
+        produce,
+        produce_soa: None,
+        produce_soa_5quads: None,
+        id,
+    });
     OpenZRebuildScope { id, _producer: core::marker::PhantomData }
 }
 
@@ -1038,6 +1115,50 @@ pub unsafe fn open_z_rebuild_scope_with_soa<'a>(
         n_quads,
         produce,
         produce_soa: Some(produce_soa),
+        produce_soa_5quads: None,
+        id,
+    });
+    OpenZRebuildScope { id, _producer: core::marker::PhantomData }
+}
+
+/// Register row-major, 1-quad SOA-IL, and 5-quad hybrid 4N+1S SOA-IL producers
+/// for the packed z buffer at `z`.
+///
+/// # Safety
+/// Same lifetime and buffer-immutability contract as
+/// [`open_z_rebuild_scope_with_soa`], plus `producer_soa_5quads` reproduces
+/// five consecutive SOA-IL quads `q0..q0 + 5` bit-identically with
+/// `producer_soa`.
+pub unsafe fn open_z_rebuild_scope_with_soa_5quads<'a>(
+    z: *const F128,
+    len: usize,
+    n_quads: usize,
+    producer: &'a (dyn Fn(usize, *mut u32) + Sync + 'a),
+    producer_soa: &'a (dyn Fn(usize, *mut u32) + Sync + 'a),
+    producer_soa_5quads: &'a (dyn Fn(usize, *mut u32, *mut u32, &mut dyn FnMut(usize, *const u32)) + Sync + 'a),
+) -> OpenZRebuildScope<'a> {
+    assert_eq!(len, 128 * 4 * n_quads);
+    let id = OPEN_Z_REBUILD_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let produce: &'static ZProduceFn = unsafe {
+        core::mem::transmute::<&'a (dyn Fn(usize, *mut u32) + Sync + 'a), &'static ZProduceFn>(producer)
+    };
+    let produce_soa: &'static ZProduceFn = unsafe {
+        core::mem::transmute::<&'a (dyn Fn(usize, *mut u32) + Sync + 'a), &'static ZProduceFn>(producer_soa)
+    };
+    let produce_soa_5quads: &'static ZProduce5QuadsFn = unsafe {
+        core::mem::transmute::<
+            &'a (dyn Fn(usize, *mut u32, *mut u32, &mut dyn FnMut(usize, *const u32)) + Sync + 'a),
+            &'static ZProduce5QuadsFn,
+        >(producer_soa_5quads)
+    };
+    let mut list = OPEN_Z_REBUILDS.lock().unwrap_or_else(|e| e.into_inner());
+    list.push(OpenZRebuild {
+        z: z as usize,
+        len,
+        n_quads,
+        produce,
+        produce_soa: Some(produce_soa),
+        produce_soa_5quads: Some(produce_soa_5quads),
         id,
     });
     OpenZRebuildScope { id, _producer: core::marker::PhantomData }
