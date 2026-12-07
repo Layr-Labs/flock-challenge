@@ -1225,10 +1225,8 @@ mod neon_c2 {
             let mut u2 = Kara::zero();
             let wp = eq_weights.as_ptr();
             if HALF == 2 {
-                let (w0, w1) = load_pair(wp);
-                let w_lo0 = vuzp1q_u64(w0, w1);
-                let w_hi0 = vuzp2q_u64(w0, w1);
-                let w_mid0 = veorq_u64(w_lo0, w_hi0);
+                // A one-challenge equality row is [1 + r_prev, r_prev].
+                // Both interpolants can reuse the prepared weight-update multiplier.
                 for (((stage, qscales), w0_p), w2_p) in stages
                     .iter()
                     .zip(scales)
@@ -1237,10 +1235,9 @@ mod neon_c2 {
                 {
                     let sp = stage.as_ptr().add(off);
                     let (x0, x1) = load_pair(sp);
-                    let a0 = kara_init_two(x0, x1, w_lo0, w_hi0, w_mid0);
                     let (y0, y1) = load_pair(sp.add(2));
-                    let a1 = kara_init_two(y0, y1, w_lo0, w_hi0, w_mid0);
-                    let [f0, f1] = reduce_kara_pair(a0, a1);
+                    let f0 = mul_const_prep_xor(p_r, veorq_u64(x0, x1), x0);
+                    let f1 = mul_const_prep_xor(p_r, veorq_u64(y0, y1), y0);
                     let c0 = mul_const_prep_xor(
                         p_r,
                         transmute::<F128, uint64x2_t>(*w2_p),
