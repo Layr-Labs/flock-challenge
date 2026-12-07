@@ -112,6 +112,8 @@ pub type ProveOut = (R1csProofLigerito, Commitment, R1csClaim);
 pub const BENCH_DOMAIN: &[u8] = b"flock-bench-v0";
 
 const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
+const MIX_C1: u64 = 0xBF58_476D_1CE4_E5B9;
+const MIX_C2: u64 = 0x94D0_49BB_1331_11EB;
 /// `cv[8] + message[16] + counter[1]` draws per generated compression.
 const DRAWS_PER_BLOCK: usize = 25;
 const ZERO_COMPRESSION: Compression = ([0u32; 8], [0u32; 16], 0u64, 0u32, 0u32);
@@ -287,7 +289,7 @@ pub(crate) fn gen_block_ilp(init: u64, block: usize) -> Compression {
 /// ranked NEON witness builder consumes. Every field is initialized normally;
 /// this small value carries generated inputs rather than the lazy backing
 /// vector's valid sentinel values.
-#[repr(align(16))]
+#[repr(C, align(16))]
 pub(crate) struct CompressionQuadSoa {
     pub(crate) cv: [[u32; 4]; 8],
     pub(crate) message: [[u32; 4]; 16],
@@ -311,19 +313,109 @@ pub(crate) struct CompactQuadSoa {
     pub(crate) counter_lo: [u32; 4],
 }
 
-/// Write the 25 variable word-major rows for blocks `first_block..first_block + 4`
-/// directly into `dst` (400 bytes). Exact same RNG states and draw order as
-/// [`gen_quad_soa_into`], omitting the three constant rows.
-///
-/// # Safety
-/// `dst` must be valid for writing one `CompactQuadSoa` (16-byte aligned,
-/// 400 bytes) with exclusive write access for the duration of the call.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn seed_hybrid_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_NO_SEED_HYBRID").as_deref() != Some(OsStr::new("1"))
+    })
+}
+
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
-pub(crate) unsafe fn gen_compact_quad_soa_ptr(
-    init: u64,
-    first_block: usize,
-    dst: *mut CompactQuadSoa,
-) -> *const CompactQuadSoa {
+unsafe fn mul4_split(
+    lo: core::arch::aarch64::uint32x4_t,
+    hi: core::arch::aarch64::uint32x4_t,
+    c_lo4: core::arch::aarch64::uint32x4_t,
+    c_hi4: core::arch::aarch64::uint32x4_t,
+) -> (core::arch::aarch64::uint32x4_t, core::arch::aarch64::uint32x4_t) {
+    use core::arch::aarch64::*;
+    unsafe {
+        let p0 = vreinterpretq_u32_u64(vmull_u32(vget_low_u32(lo), vget_low_u32(c_lo4)));
+        let p1 = vreinterpretq_u32_u64(vmull_high_u32(lo, c_lo4));
+        let out_lo = vuzp1q_u32(p0, p1);
+        let p_hi = vuzp2q_u32(p0, p1);
+        let out_hi = vmlaq_u32(vmlaq_u32(p_hi, lo, c_hi4), hi, c_lo4);
+        (out_lo, out_hi)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn mix4_split(
+    z01: core::arch::aarch64::uint64x2_t,
+    z23: core::arch::aarch64::uint64x2_t,
+    c1_lo4: core::arch::aarch64::uint32x4_t,
+    c1_hi4: core::arch::aarch64::uint32x4_t,
+    c2_lo4: core::arch::aarch64::uint32x4_t,
+    c2_hi4: core::arch::aarch64::uint32x4_t,
+) -> core::arch::aarch64::uint32x4_t {
+    use core::arch::aarch64::*;
+    unsafe {
+        let a01 = vreinterpretq_u32_u64(veorq_u64(z01, vshrq_n_u64::<30>(z01)));
+        let a23 = vreinterpretq_u32_u64(veorq_u64(z23, vshrq_n_u64::<30>(z23)));
+        let lo = vuzp1q_u32(a01, a23);
+        let hi = vuzp2q_u32(a01, a23);
+        let (lo, hi) = mul4_split(lo, hi, c1_lo4, c1_hi4);
+        let lo27 = vsliq_n_u32::<5>(vshrq_n_u32::<27>(lo), hi);
+        let lo = veorq_u32(lo, lo27);
+        let hi = veorq_u32(hi, vshrq_n_u32::<27>(hi));
+        let (lo, hi) = mul4_split(lo, hi, c2_lo4, c2_hi4);
+        let lo31 = vsliq_n_u32::<1>(vshrq_n_u32::<31>(lo), hi);
+        veorq_u32(lo, lo31)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn gen_25_rows_hybrid(init: u64, first_block: usize, rows: *mut [u32; 4]) {
+    use core::arch::aarch64::*;
+    let first_state =
+        init.wrapping_add(((DRAWS_PER_BLOCK * first_block) as u64).wrapping_mul(GOLDEN));
+    let block_stride = (DRAWS_PER_BLOCK as u64).wrapping_mul(GOLDEN);
+    let g2 = GOLDEN.wrapping_mul(2);
+    let mut s0 = first_state;
+    let mut s1 = first_state.wrapping_add(block_stride);
+    let mut s2 = first_state.wrapping_add(block_stride.wrapping_mul(2));
+    let mut s3 = first_state.wrapping_add(block_stride.wrapping_mul(3));
+    let n_pairs = std::hint::black_box(12usize);
+    debug_assert_eq!(n_pairs, 12);
+    unsafe {
+        let mut n01 = vcombine_u64(vcreate_u64(s0), vcreate_u64(s1));
+        let mut n23 = vcombine_u64(vcreate_u64(s2), vcreate_u64(s3));
+        let g2_vec = vdupq_n_u64(g2);
+        let c1_lo4 = vdupq_n_u32(MIX_C1 as u32);
+        let c1_hi4 = vdupq_n_u32((MIX_C1 >> 32) as u32);
+        let c2_lo4 = vdupq_n_u32(MIX_C2 as u32);
+        let c2_hi4 = vdupq_n_u32((MIX_C2 >> 32) as u32);
+        for w in 0..n_pairs {
+            let a0 = s0.wrapping_add(GOLDEN);
+            let a1 = s1.wrapping_add(GOLDEN);
+            let a2 = s2.wrapping_add(GOLDEN);
+            let a3 = s3.wrapping_add(GOLDEN);
+            s0 = s0.wrapping_add(g2);
+            s1 = s1.wrapping_add(g2);
+            s2 = s2.wrapping_add(g2);
+            s3 = s3.wrapping_add(g2);
+            n01 = vaddq_u64(n01, g2_vec);
+            n23 = vaddq_u64(n23, g2_vec);
+            let r1 = mix4_split(n01, n23, c1_lo4, c1_hi4, c2_lo4, c2_hi4);
+            rows.add(2 * w).write([mix(a0), mix(a1), mix(a2), mix(a3)]);
+            vst1q_u32(rows.add(2 * w + 1).cast::<u32>(), r1);
+        }
+        rows.add(24).write([
+            mix(s0.wrapping_add(GOLDEN)),
+            mix(s1.wrapping_add(GOLDEN)),
+            mix(s2.wrapping_add(GOLDEN)),
+            mix(s3.wrapping_add(GOLDEN)),
+        ]);
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn gen_25_rows_scalar(init: u64, first_block: usize, rows: *mut [u32; 4]) {
     let first_state =
         init.wrapping_add(((DRAWS_PER_BLOCK * first_block) as u64).wrapping_mul(GOLDEN));
     let block_stride = (DRAWS_PER_BLOCK as u64).wrapping_mul(GOLDEN);
@@ -338,20 +430,41 @@ pub(crate) unsafe fn gen_compact_quad_soa_ptr(
         s3 = s3.wrapping_add(GOLDEN);
         [mix(s0), mix(s1), mix(s2), mix(s3)]
     };
-    let cv_rows = std::hint::black_box(8usize);
-    debug_assert_eq!(cv_rows, 8);
-    // SAFETY: `black_box` returns 8, so the first loop writes all 8 rows of
-    // `cv`, the second writes all 16 rows of `message`, and the final write
-    // initializes `counter_lo` (all 400 bytes).
+    let n_rows = std::hint::black_box(25usize);
+    debug_assert_eq!(n_rows, 25);
     unsafe {
-        let cv = std::ptr::addr_of_mut!((*dst).cv).cast::<[u32; 4]>();
-        for w in 0..cv_rows {
-            cv.add(w).write(draw_row());
+        for w in 0..n_rows {
+            rows.add(w).write(draw_row());
         }
-        for w in 0..16 {
-            std::ptr::addr_of_mut!((*dst).message[w]).write(draw_row());
+    }
+}
+
+/// Write the 25 variable word-major rows for blocks `first_block..first_block + 4`
+/// directly into `dst` (400 bytes). Exact same RNG states and draw order as
+/// [`gen_quad_soa_into`], omitting the three constant rows.
+///
+/// # Safety
+/// `dst` must be valid for writing one `CompactQuadSoa` (16-byte aligned,
+/// 400 bytes) with exclusive write access for the duration of the call.
+#[inline(always)]
+pub(crate) unsafe fn gen_compact_quad_soa_ptr(
+    init: u64,
+    first_block: usize,
+    dst: *mut CompactQuadSoa,
+) -> *const CompactQuadSoa {
+    const {
+        assert!(core::mem::offset_of!(CompactQuadSoa, cv) == 0);
+        assert!(core::mem::offset_of!(CompactQuadSoa, message) == 8 * 16);
+        assert!(core::mem::offset_of!(CompactQuadSoa, counter_lo) == 24 * 16);
+    }
+    let rows = dst.cast::<[u32; 4]>();
+    unsafe {
+        #[cfg(target_arch = "aarch64")]
+        if seed_hybrid_enabled() {
+            gen_25_rows_hybrid(init, first_block, rows);
+            return dst.cast_const();
         }
-        std::ptr::addr_of_mut!((*dst).counter_lo).write(draw_row());
+        gen_25_rows_scalar(init, first_block, rows);
     }
     dst.cast_const()
 }
@@ -571,38 +684,22 @@ pub(crate) fn gen_quad_soa_into(
     first_block: usize,
     out: &mut std::mem::MaybeUninit<CompressionQuadSoa>,
 ) -> &CompressionQuadSoa {
-    let first_state =
-        init.wrapping_add(((DRAWS_PER_BLOCK * first_block) as u64).wrapping_mul(GOLDEN));
-    let block_stride = (DRAWS_PER_BLOCK as u64).wrapping_mul(GOLDEN);
-    let mut s0 = first_state;
-    let mut s1 = first_state.wrapping_add(block_stride);
-    let mut s2 = first_state.wrapping_add(block_stride.wrapping_mul(2));
-    let mut s3 = first_state.wrapping_add(block_stride.wrapping_mul(3));
-    let mut draw_row = || {
-        s0 = s0.wrapping_add(GOLDEN);
-        s1 = s1.wrapping_add(GOLDEN);
-        s2 = s2.wrapping_add(GOLDEN);
-        s3 = s3.wrapping_add(GOLDEN);
-        [mix(s0), mix(s1), mix(s2), mix(s3)]
-    };
+    const {
+        assert!(core::mem::offset_of!(CompressionQuadSoa, cv) == 0);
+        assert!(core::mem::offset_of!(CompressionQuadSoa, message) == 8 * 16);
+        assert!(core::mem::offset_of!(CompressionQuadSoa, counter_lo) == 24 * 16);
+    }
     let p = out.as_mut_ptr();
-    // The count is 8; read through `black_box` so the loop stays rolled like
-    // the message loop (fully unrolled, its state steps turn into one 64-bit
-    // constant per draw).
-    let cv_rows = std::hint::black_box(8usize);
-    debug_assert_eq!(cv_rows, 8);
-    // SAFETY: `black_box` returns its argument, so the first loop writes the
-    // 8 rows of `cv`; the other fields are written by name, so all 448 bytes
-    // are written before the shared reference is formed.
+    let rows = p.cast::<[u32; 4]>();
     unsafe {
-        let cv = std::ptr::addr_of_mut!((*p).cv).cast::<[u32; 4]>();
-        for w in 0..cv_rows {
-            cv.add(w).write(draw_row());
+        #[cfg(target_arch = "aarch64")]
+        if seed_hybrid_enabled() {
+            gen_25_rows_hybrid(init, first_block, rows);
+        } else {
+            gen_25_rows_scalar(init, first_block, rows);
         }
-        for w in 0..16 {
-            std::ptr::addr_of_mut!((*p).message[w]).write(draw_row());
-        }
-        std::ptr::addr_of_mut!((*p).counter_lo).write(draw_row());
+        #[cfg(not(target_arch = "aarch64"))]
+        gen_25_rows_scalar(init, first_block, rows);
         std::ptr::addr_of_mut!((*p).counter_hi).write([0, 0, 0, 0]);
         std::ptr::addr_of_mut!((*p).block_len).write([64, 64, 64, 64]);
         std::ptr::addr_of_mut!((*p).flags).write([11, 11, 11, 11]);
@@ -2741,5 +2838,29 @@ mod tests {
         assert!(reads.iter().all(|bytes| *bytes == expected), "a read saw other bytes");
         assert!(!speculative_temporary_path(&proof_path).exists());
         std::fs::remove_dir_all(&dir).expect("remove publication test directory");
+    }
+
+    #[test]
+    fn gen_compact_and_full_quad_soa_hybrid_match_scalar() {
+        for init in [0u64, 1, 42, u64::MAX, 0x0123_4567_89ab_cdef] {
+            for first_block in [0usize, 4, 1024, 262_140] {
+                let mut full = std::mem::MaybeUninit::<CompressionQuadSoa>::uninit();
+                let full_ref = gen_quad_soa_into(init, first_block, &mut full);
+                let mut compact = std::mem::MaybeUninit::<CompactQuadSoa>::uninit();
+                let compact_ref =
+                    unsafe { &*gen_compact_quad_soa_ptr(init, first_block, compact.as_mut_ptr()) };
+                let mut scalar_rows = [[0u32; 4]; 25];
+                unsafe { gen_25_rows_scalar(init, first_block, scalar_rows.as_mut_ptr()) };
+                assert_eq!(full_ref.cv, scalar_rows[0..8]);
+                assert_eq!(full_ref.message, scalar_rows[8..24]);
+                assert_eq!(full_ref.counter_lo, scalar_rows[24]);
+                assert_eq!(full_ref.counter_hi, [0; 4]);
+                assert_eq!(full_ref.block_len, [64; 4]);
+                assert_eq!(full_ref.flags, [11; 4]);
+                assert_eq!(compact_ref.cv, scalar_rows[0..8]);
+                assert_eq!(compact_ref.message, scalar_rows[8..24]);
+                assert_eq!(compact_ref.counter_lo, scalar_rows[24]);
+            }
+        }
     }
 }
