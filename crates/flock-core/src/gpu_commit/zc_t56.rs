@@ -127,6 +127,30 @@ const FIRST_LANE: [usize; SLOTS] = {
     first
 };
 
+/// Reduce the joined raw limbs before returning a GPU message slot.
+#[inline]
+fn reduce_slot_bank(sum: F256Unreduced) -> F128 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    {
+        use core::arch::aarch64::*;
+        // x^128 = 0x87. Fold the highest limb into the middle two,
+        // then fold the updated third limb into the two result limbs.
+        // SAFETY: PMULL is enabled by cfg. All operands are register values.
+        unsafe {
+            let lo = vcombine_u64(vcreate_u64(sum.r0), vcreate_u64(sum.r1));
+            let hi = vcombine_u64(vcreate_u64(sum.r2), vcreate_u64(sum.r3));
+            let modulus = vreinterpretq_p64_u64(vdupq_n_u64(0x87));
+            let top = vreinterpretq_u64_p128(vmull_high_p64(vreinterpretq_p64_u64(hi), modulus));
+            let middle = veorq_u64(vextq_u64::<1>(lo, hi), top);
+            let fold = vreinterpretq_u64_p128(vmull_high_p64(vreinterpretq_p64_u64(middle), modulus));
+            let result = veorq_u64(vzip1q_u64(lo, middle), fold);
+            F128::new(vgetq_lane_u64::<0>(result), vgetq_lane_u64::<1>(result))
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
+    sum.reduce()
+}
+
 pub(crate) fn finish_bank_groups<const GROUPS: usize>(banks: &[[u64; 4]]) -> [F128; SLOTS] {
     let (groups, tail) = banks.as_chunks::<32>();
     assert!(tail.is_empty());
@@ -144,11 +168,12 @@ pub(crate) fn finish_bank_groups<const GROUPS: usize>(banks: &[[u64; 4]]) -> [F1
     core::array::from_fn(|slot| {
         let lane = FIRST_LANE[slot];
         let first = lane_sum(lane);
-        if lane < 24 {
-            first.reduce()
+        let sum = if lane < 24 {
+            first
         } else {
-            ((first ^ lane_sum(lane + 1)) ^ (lane_sum(lane + 2) ^ lane_sum(lane + 3))).reduce()
-        }
+            (first ^ lane_sum(lane + 1)) ^ (lane_sum(lane + 2) ^ lane_sum(lane + 3))
+        };
+        reduce_slot_bank(sum)
     })
 }
 
