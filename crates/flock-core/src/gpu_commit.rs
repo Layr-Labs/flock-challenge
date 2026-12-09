@@ -3388,6 +3388,17 @@ pub(crate) fn l0_lazy_open_enabled() -> bool {
     })
 }
 
+/// Use the threadgroup-local L0 final pass and lazy opening by default.
+/// `FLOCK_L0_TG_OPEN=0` or `FLOCK_NO_L0_LAZY_OPEN` selects the incumbent.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn l0_tg_open_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FLOCK_L0_TG_OPEN").as_deref() != Some(std::ffi::OsStr::new("0"))
+            && std::env::var_os("FLOCK_NO_L0_LAZY_OPEN").is_none()
+    })
+}
+
 #[cfg(test)]
 mod leaf_vec4_gate_tests {
     use std::ffi::OsStr;
@@ -10452,6 +10463,89 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
         base
     }
 
+    pub(crate) const L0_TG_OPEN_SCRATCH_BYTES: u64 = 32 * 1024;
+    const L0_TG_OPEN_KERNEL: &str = "ntt_final_t3_leaf_tg_open";
+
+    /// Give two contiguous 16-row tiles one workgroup-local 32 KiB scratch.
+    /// The second tile's footprint first holds the tables. The leaf hashes
+    /// finish reading both tiles before their chaining values reuse that space.
+    pub(crate) fn final_leaf_tg_open_msl_source() -> Option<String> {
+        let full = final_leaf_pipeline_msl_source();
+        let final_pass_start = full.find("kernel void ntt_final_t3(")?;
+        let leaf_start = full.find("constant uint B3_IV[8] = {")?;
+        if final_pass_start >= leaf_start {
+            return None;
+        }
+        let source = format!("{}{}", &full[..final_pass_start], &full[leaf_start..]);
+        splice_exact(
+            &source,
+            &[
+                (
+                    "#define LEAF_TILES 4u",
+                    "#define LEAF_TILES 2u",
+                ),
+                (
+                    "[[max_total_threads_per_threadgroup(64)]]\nkernel void ntt_final_t3_leaf(device uint4* data",
+                    r#"// Swizzle 32-bit words for the opposite NTT-store and leaf-hash access orders.
+static inline uint l0_tg_word(uint tile, uint row, uint col, uint word) {
+    const uint perm_col = (((col & 15u) << 2) | (col >> 4)) ^ tile;
+    return tile * 4096u + (word * 64u + perm_col) * 16u + (row ^ (col & 15u));
+}
+
+[[max_total_threads_per_threadgroup(64)]]
+kernel void ntt_final_t3_leaf_tg_open(device const uint4* data"#,
+                ),
+                (
+                    "    threadgroup uint4 tabB[512u];\n    threadgroup uint  nibB[8u * NNIB];",
+                    r#"    threadgroup uint4 tile_storage[2048u];
+    threadgroup uint* tile_words = (threadgroup uint*)tile_storage;
+    threadgroup uint4* tabB = tile_storage + 1024u;
+    threadgroup uint* nibB = tile_words + 6144u;"#,
+                ),
+                (
+                    "        for (uint e = 0; e < NF; e++) {\n            data[((pos_base + (e << P.s)) << 6) + lane] = elems[e];\n        }\n    }\n    // Every lane of the group's 16 * LEAF_TILES positions is written; make\n    // those device writes visible to the whole group (and retire tabB).\n    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);",
+                    r#"        // Tile 0 has disjoint storage. Tile 1 overwrites the tables only
+        // after every thread has finished its last butterfly/table read.
+        if (tt == 1u) { threadgroup_barrier(mem_flags::mem_threadgroup); }
+        for (uint e = 0; e < NF; e++) {
+            const uint4 value = elems[e];
+            for (uint w = 0; w < 4u; w++) {
+                tile_words[l0_tg_word(tt, e, lane, w)] = value[w];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);"#,
+                ),
+                (
+                    "    for (uint n = lid; n < NL; n += 64u) {\n        const uint id = tgid * NL + n;\n        device const uint4* leaf4 = data + id * 64u;\n        uint cv[8];",
+                    r#"    // One SIMD group owns the 32 leaves. The other still joins the barriers.
+    uint cv[8];
+    if (lid < NL) {
+        const uint id = tgid * NL + lid;
+        const uint tile = lid >> 4;
+        const uint row = lid & 15u;"#,
+                ),
+                (
+                    "                const uint4 w = leaf4[b * 4u + q];\n                block[q * 4u + 0u] = w.x;\n                block[q * 4u + 1u] = w.y;\n                block[q * 4u + 2u] = w.z;\n                block[q * 4u + 3u] = w.w;",
+                    r#"                for (uint w = 0; w < 4u; w++) {
+                    block[q * 4u + w] = tile_words[l0_tg_word(tile, row, b * 4u + q, w)];
+                }"#,
+                ),
+                (
+                    "            leaves[id * 8u + i] = cv[i];\n            level0[n * 8u + i] = cv[i];\n        }\n    }",
+                    r#"            leaves[id * 8u + i] = cv[i];
+        }
+    }
+    // level0 aliases the tile scratch, including other SIMD lanes' data.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid < NL) {
+        for (uint i = 0u; i < 8u; i++) { level0[lid * 8u + i] = cv[i]; }
+    }"#,
+                ),
+            ],
+        )
+    }
+
     const FINAL_LEAF_SLOT_WORDS: usize = 8;
     const FINAL_LEAF_SLOTS: usize = FINAL_LEAF_SLOT_WORDS * 32; // 256 slots (> 4 TGs/core * 40 cores)
     const FINAL_LEAF_SLOT_BYTES: usize = 64 * 1024; // 64 KiB (4 tiles * 16 rows * 64 lanes * 16 B)
@@ -10526,7 +10620,10 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
         unsafe {
             if final_leaf_selected(gpu, log_d, n_leaves) {
                 encode_ntt_passes_prefix_frac(gpu, enc, staging, tw_buf, log_d, 4, 4, log_d - 4, 1, 1);
-                if nostore && gpu.final_leaf_nostore_ready() {
+                if nostore && gpu.final_leaf_tg_open_ready(log_d, n_leaves) {
+                    encode_final_leaf_and_upper(gpu, enc, gpu.pso_final_leaf_tg_open, staging, tw_buf, tree_buf, log_d, 2, true);
+                    n_leaves
+                } else if nostore && gpu.final_leaf_nostore_ready() {
                     encode_final_leaf_and_upper_nostore(gpu, enc, staging, tw_buf, tree_buf, log_d, true);
                     n_leaves
                 } else {
@@ -10614,10 +10711,29 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
         prefix_leaves: usize,
     ) {
         unsafe {
+            encode_final_leaf_prefix_with(
+                gpu, enc, data_buf, tw_buf, tree_buf, log_d, prefix_leaves, gpu.pso_final_leaf, 64,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn encode_final_leaf_prefix_with(
+        gpu: &Gpu,
+        enc: Id,
+        data_buf: Id,
+        tw_buf: Id,
+        tree_buf: Id,
+        log_d: usize,
+        prefix_leaves: usize,
+        pipeline: Id,
+        leaves_per_group: usize,
+    ) {
+        unsafe {
             let n_leaves = 1usize << log_d;
-            debug_assert!(prefix_leaves <= n_leaves && prefix_leaves.is_multiple_of(64));
+            debug_assert!(prefix_leaves <= n_leaves && prefix_leaves.is_multiple_of(leaves_per_group));
             let l = log_d - 4;
-            gpu.set_pipeline(enc, gpu.pso_final_leaf);
+            gpu.set_pipeline(enc, pipeline);
             gpu.set_buffer(enc, data_buf, 0, 0);
             gpu.set_buffer(enc, tw_buf, 0, 1);
             let p = NttParams { log_d: log_d as u32, l: l as u32, f: 4, s: 0 };
@@ -10630,7 +10746,7 @@ static inline uint4 l17_mul(uint4 v, threadgroup const uint4* tab) {
             gpu.set_buffer(enc, tree_buf, w1 * 32, 4);
             gpu.set_buffer(enc, tree_buf, w2 * 32, 5);
             gpu.set_buffer(enc, tree_buf, w3 * 32, 6);
-            gpu.dispatch(enc, (prefix_leaves / 64) as u64, 64);
+            gpu.dispatch(enc, (prefix_leaves / leaves_per_group) as u64, 64);
         }
     }
 
@@ -11106,7 +11222,12 @@ kernel void parent_top(device uint* tree             [[buffer(0)]],
             let use_nostore = fused && nostore && gpu.final_leaf_nostore_ready();
             let lazy_leaves = if fused {
                 encode_ntt_passes_prefix_frac(gpu, enc, staging, tw_buf, log_d, 4, l_from, log_d - 4, num, den);
-                if use_nostore {
+                if nostore && gpu.final_leaf_tg_open_ready(log_d, prefix_leaves) {
+                    encode_final_leaf_prefix_with(
+                        gpu, enc, staging, tw_buf, tree_buf, log_d, prefix_leaves, gpu.pso_final_leaf_tg_open, 32,
+                    );
+                    prefix_leaves
+                } else if use_nostore {
                     encode_final_leaf_prefix_nostore(gpu, enc, staging, tw_buf, tree_buf, log_d, prefix_leaves);
                     prefix_leaves
                 } else {
@@ -11704,6 +11825,8 @@ kernel void blake3_pow_seg_tail(
         /// `pso_ntt5mix`, which writes the same bytes.
         pub(crate) pso_ntt5t3: Id,
         pub(crate) pso_final_leaf: Id,
+        /// No-store final pass with a threadgroup-local tile buffer.
+        pub(crate) pso_final_leaf_tg_open: Id,
         /// No-store fused final NTT + leaf/parent3 pipeline and its SLC-resident
         /// private slot pool (`256 × 64 KiB = 16 MiB`) + atomic slot mask (`32 B`).
         /// `NIL` when `FLOCK_NO_L0_LAZY_OPEN` is set or build fails.
@@ -12774,6 +12897,39 @@ kernel void blake3_pow_seg_tail(
                 } else {
                     NIL
                 });
+                let final_leaf_tg_open_job = (super::gpu_final_leaf_enabled() && super::l0_tg_open_enabled())
+                    .then(|| BuildJob::start(&api, fan, move || {
+                        (|| -> Result<Id, String> {
+                            let source = final_leaf_tg_open_msl_source()
+                                .ok_or_else(|| "final-leaf-tg-open splice anchor drifted".to_string())?;
+                            let library = compile_library(&api, device, &source, "final-leaf-tg-open")?;
+                            let pipeline = build_pso(&api, device, library, L0_TG_OPEN_KERNEL);
+                            send!(api, unsafe extern "C" fn(Id, Sel) -> Id, library, c"release");
+                            let pipeline = pipeline?;
+                            let static_tg: u64 = send!(api, unsafe extern "C" fn(Id, Sel) -> u64,
+                                pipeline, c"staticThreadgroupMemoryLength");
+                            let simd_width: u64 = send!(api, unsafe extern "C" fn(Id, Sel) -> u64,
+                                pipeline, c"threadExecutionWidth");
+                            let max_threads: u64 = send!(api, unsafe extern "C" fn(Id, Sel) -> u64,
+                                pipeline, c"maxTotalThreadsPerThreadgroup");
+                            if static_tg != L0_TG_OPEN_SCRATCH_BYTES || simd_width != 32 || max_threads < 64 {
+                                send!(api, unsafe extern "C" fn(Id, Sel) -> Id, pipeline, c"release");
+                                return Err(format!(
+                                    "final-leaf-tg-open resources: {static_tg} bytes, SIMD {simd_width}, {max_threads} threads"
+                                ));
+                            }
+                            if debug_enabled() {
+                                eprintln!("[gpu-commit] threadgroup-local final leaf ready: {static_tg} bytes, SIMD {simd_width}");
+                            }
+                            Ok(pipeline)
+                        })()
+                        .unwrap_or_else(|e| {
+                            if debug_enabled() {
+                                eprintln!("[gpu-commit] {e}; keeping incumbent final-leaf selection");
+                            }
+                            NIL
+                        })
+                    }));
                 let final_leaf_nostore_job = BuildJob::start(&api, fan, move || {
                     if super::gpu_final_leaf_enabled() && super::l0_lazy_open_enabled() {
                         (|| -> Result<(Id, Id), String> {
@@ -12924,6 +13080,7 @@ kernel void blake3_pow_seg_tail(
                 };
                 let mut pso_ntt5t3 = final_t3_job.get();
                 let pso_final_leaf = final_leaf_job.get();
+                let pso_final_leaf_tg_open = final_leaf_tg_open_job.map_or(NIL, BuildJob::get);
                 let (pso_final_leaf_nostore, pso_reset_slot_mask) = final_leaf_nostore_job.get();
                 let (pso_ntt_g6_p1_zl, pso_ntt_g6_p1_dense, pso_ntt_g6_p2) = g66_b16_job.get();
                 let (final_leaf_slot_pool, final_leaf_slot_mask) = if !pso_final_leaf_nostore.is_null()
@@ -13009,6 +13166,7 @@ kernel void blake3_pow_seg_tail(
                     pso_ntt_g6_p2,
                     pso_ntt5t3,
                     pso_final_leaf,
+                    pso_final_leaf_tg_open,
                     pso_final_leaf_nostore,
                     pso_reset_slot_mask,
                     final_leaf_slot_pool,
@@ -13030,6 +13188,15 @@ kernel void blake3_pow_seg_tail(
     // -----------------------------------------------------------------------
 
     impl Gpu {
+        #[inline]
+        pub(crate) fn final_leaf_tg_open_ready(&self, log_d: usize, prefix_leaves: usize) -> bool {
+            log_d == 20
+                && prefix_leaves != 0
+                && prefix_leaves <= 1 << log_d
+                && prefix_leaves.is_multiple_of(32)
+                && !self.pso_final_leaf_tg_open.is_null()
+        }
+
         #[inline]
         pub(crate) fn final_leaf_nostore_ready(&self) -> bool {
             super::l0_lazy_open_enabled()
@@ -18978,6 +19145,12 @@ kernel void blake3_pow_seg_tail(
         let key = if super::gpu_final_leaf_enabled() && super::l0_lazy_open_enabled() {
             key ^ fnv1a64(final_leaf_nostore_msl_source().as_deref().unwrap_or("")).rotate_left(11)
                 ^ 0x4C30_4C41_5A59_4F50 // "L0LAZYOP"
+        } else {
+            key
+        };
+        let key = if super::gpu_final_leaf_enabled() && super::l0_tg_open_enabled() {
+            key ^ fnv1a64(final_leaf_tg_open_msl_source().as_deref().unwrap_or("")).rotate_left(19)
+                ^ 0x4C30_5447_4F50_454E // "L0TGOPEN"
         } else {
             key
         };
@@ -35838,6 +36011,83 @@ mod tests {
             }
             gpu.release(tw_buf);
             gpu.pool_pop(pool);
+        }
+    }
+
+    /// Direct exact comparison of the two workgroup layouts. The prefix
+    /// intentionally leaves a poisoned suffix in both tree allocations.
+    #[test]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn final_leaf_tg_open_matches_storing_and_cpu_tile_open() {
+        use super::imp;
+        if !super::l0_tg_open_enabled() {
+            eprintln!("threadgroup-local final pass disabled by environment");
+            return;
+        }
+        let Some(gpu) = gpu_or_skip(imp::gpu().map(|g| g as *const imp::Gpu)) else {
+            return;
+        };
+        let gpu = unsafe { &*gpu };
+        assert!(!gpu.pso_final_leaf.is_null());
+        assert!(!gpu.pso_final_leaf_tg_open.is_null());
+        assert!(gpu.final_leaf_tg_open_ready(20, (1 << 20) * 11 / 16));
+        assert!(gpu.final_leaf_tg_open_ready(20, 1 << 20));
+        assert!(!gpu.final_leaf_tg_open_ready(20, 1));
+        assert!(!gpu.final_leaf_tg_open_ready(20, 0));
+        assert!(!gpu.final_leaf_tg_open_ready(20, (1 << 20) + 32));
+        assert!(!gpu.final_leaf_tg_open_ready(19, 1 << 19));
+        let (bytes, simd, threads) = unsafe { gpu.pipeline_resources(gpu.pso_final_leaf_tg_open) };
+        assert_eq!((bytes, simd), (imp::L0_TG_OPEN_SCRATCH_BYTES, 32));
+        assert!(threads >= 64);
+
+        for (log_d, frac) in [(10usize, 16usize), (12, 11), (14, 5)] {
+            let n = 1usize << log_d;
+            let prefix = n / 16 * frac;
+            let ntt = AdditiveNttF128::standard(log_d);
+            let twiddles = flat_twiddle_table(&ntt, log_d);
+            let input = Rng::new(0x4c30_5447_4f50_454e ^ log_d as u64).vec(n * 64);
+            let data_bytes = input.len() * 16;
+            let tree_bytes = (2 * n - 1) * 32;
+            unsafe {
+                let pool = gpu.pool_push();
+                let tw_bytes = core::mem::size_of_val(twiddles.as_slice());
+                let tw = gpu.new_buffer(tw_bytes).unwrap();
+                std::ptr::copy_nonoverlapping(twiddles.as_ptr().cast::<u8>(), gpu.buffer_contents(tw), tw_bytes);
+                let run = |pso, leaves_per_group| {
+                    let data = gpu.new_buffer(data_bytes).unwrap();
+                    let tree = gpu.new_buffer(tree_bytes).unwrap();
+                    std::ptr::copy_nonoverlapping(input.as_ptr().cast::<u8>(), gpu.buffer_contents(data), data_bytes);
+                    std::ptr::write_bytes(gpu.buffer_contents(tree), 0xA7, tree_bytes);
+                    let cb = gpu.command_buffer().unwrap();
+                    let enc = gpu.compute_encoder(cb).unwrap();
+                    imp::encode_final_leaf_prefix_with(gpu, enc, data, tw, tree, log_d, prefix, pso, leaves_per_group);
+                    gpu.end_encoding(enc);
+                    gpu.commit_and_wait(cb).unwrap();
+                    (data, tree)
+                };
+                let (store, tree_store) = run(gpu.pso_final_leaf, 64);
+                let (lazy, tree_lazy) = run(gpu.pso_final_leaf_tg_open, 32);
+                let d0 = core::slice::from_raw_parts(gpu.buffer_contents(store).cast::<F128>(), n * 64);
+                let d1 = core::slice::from_raw_parts(gpu.buffer_contents(lazy).cast::<F128>(), n * 64);
+                assert_eq!(d1, input.as_slice(), "lazy pipeline wrote input at {log_d}/{frac}");
+                assert_eq!(d0[prefix * 64..], input[prefix * 64..]);
+                let t0 = core::slice::from_raw_parts(gpu.buffer_contents(tree_store), tree_bytes);
+                let t1 = core::slice::from_raw_parts(gpu.buffer_contents(tree_lazy), tree_bytes);
+                assert_eq!(t0, t1, "tree differs at {log_d}/{frac}");
+
+                let mut block = [F128::ZERO; 16 * 64];
+                for row in (0..prefix).step_by(16) {
+                    let start = row * 64;
+                    let end = start + block.len();
+                    block.copy_from_slice(&d1[start..end]);
+                    ntt.forward_transform_interleaved_last4_tile(&mut block, log_d, 64, row);
+                    assert_eq!(block[..], d0[start..end], "opening differs at {log_d}/{frac}/{row}");
+                }
+                for buf in [tree_lazy, tree_store, lazy, store, tw] {
+                    gpu.release(buf);
+                }
+                gpu.pool_pop(pool);
+            }
         }
     }
 
