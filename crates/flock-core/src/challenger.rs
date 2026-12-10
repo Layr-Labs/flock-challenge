@@ -42,6 +42,12 @@ pub trait Challenger: Send {
     /// Absorb a single F128 prover message.
     fn observe_f128(&mut self, value: F128);
 
+    /// Absorb two consecutive scalar frames in their original order.
+    fn observe_f128_pair(&mut self, first: F128, second: F128) {
+        self.observe_f128(first);
+        self.observe_f128(second);
+    }
+
     /// Absorb a slice of F128 prover messages (e.g. the round-1 vector).
     fn observe_f128_slice(&mut self, values: &[F128]) {
         for v in values {
@@ -451,6 +457,29 @@ impl Challenger for FsChallenger {
         buf[2..10].copy_from_slice(&value.lo.to_le_bytes());
         buf[10..].copy_from_slice(&value.hi.to_le_bytes());
         self.absorb(&buf);
+    }
+
+    fn observe_f128_pair(&mut self, first: F128, second: F128) {
+        // The optional prefix is a squeeze result already counted when sampled.
+        let mut frame = [0u8; 52];
+        for (dst, value) in frame[16..].chunks_exact_mut(18).zip([first, second]) {
+            dst[..2].copy_from_slice(&[OP_OBSERVE, KIND_SCALAR]);
+            dst[2..10].copy_from_slice(&value.lo.to_le_bytes());
+            dst[10..18].copy_from_slice(&value.hi.to_le_bytes());
+        }
+        match &mut self.state {
+            FsState::Blake3(h) => {
+                let start = if let Some(last) = h.pending_scalar.take() {
+                    frame[..16].copy_from_slice(&last);
+                    0
+                } else {
+                    16
+                };
+                h.inner.update(&frame[start..]);
+            }
+            FsState::Sha256(h) => h.update(&frame[16..]),
+        }
+        self.n_absorbed = self.n_absorbed.wrapping_add(36);
     }
 
     fn observe_f128_slice(&mut self, values: &[F128]) {
@@ -2598,6 +2627,30 @@ mod tests {
 
     /// X1: the coalesced absorbs feed the hash exactly the byte stream of the
     /// previous piecewise absorbs (one `update` per tag / length / limb).
+    #[test]
+    fn scalar_pair_matches_separate_observations() {
+        for kind in [HashKind::Sha256, HashKind::Blake3] {
+            for prefix_len in [0, 27, 63, 64, 995, 1023, 1024] {
+                for pending in [false, true] {
+                    let mut expected = FsChallenger::with_hash(b"pair", kind);
+                    expected.observe_bytes(&vec![0x95; prefix_len]);
+                    if pending {
+                        expected.sample_f128();
+                    }
+                    let mut paired = expected.clone();
+                    for (first, second) in [(F128::ZERO, F128::ONE),
+                                            (F128::new(7, 13), F128::new(19, 23))] {
+                        expected.observe_f128(first);
+                        expected.observe_f128(second);
+                        paired.observe_f128_pair(first, second);
+                        assert_eq!(expected.n_absorbed, paired.n_absorbed);
+                        assert_eq!(expected.sample_f128(), paired.sample_f128());
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn x1_coalesced_absorbs_match_piecewise_stream() {
         fn old_new(domain: &[u8], kind: HashKind) -> FsChallenger {

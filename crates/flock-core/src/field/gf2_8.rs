@@ -111,7 +111,7 @@ unsafe fn clmul8_neon(a: u8, b: u8) -> u16 {
 /// cross-check oracle inside the `software_matches_neon` unit test.
 #[allow(dead_code)]
 #[inline]
-const fn clmul8_software(a: u8, b: u8) -> u16 {
+pub(crate) const fn clmul8_software(a: u8, b: u8) -> u16 {
     let b16 = b as u16;
     let mut acc: u16 = 0;
     let mut i = 0;

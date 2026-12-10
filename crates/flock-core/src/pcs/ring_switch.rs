@@ -1710,11 +1710,14 @@ pub fn inner_product(a: &[F128], b: &[F128]) -> F128 {
     if let Ok(weights) = <&[F128; 1 << LOG_PACKING]>::try_from(b) {
         return crate::field::f128_slice::fold_banked_slot(weights, a);
     }
-    let mut acc = F128::ZERO;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        acc += x * y;
+    if let Ok(weights) = <&[F128; 64]>::try_from(b) {
+        return crate::field::f128_slice::fold_banked_slot(weights, a);
     }
-    acc
+    let mut acc = crate::field::F256Unreduced::ZERO;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        acc ^= x.mul_unreduced(y);
+    }
+    acc.reduce()
 }
 
 #[test]

@@ -5355,12 +5355,34 @@ pub(crate) fn round1_c_fold8_from_lincheck_stripe(
     let inner_tail = &r[k_skip + 1..k_log];
     let fold8 = crate::pcs::ring_switch::s_hat_v_fold8_from_z_vec(&c_inner, inner_tail);
 
-    // Fold retained coordinates 2..6 to recover the incumbent four-bank
-    // tensor (coordinates 0 and 1 remain bank selectors).
-    let retained_hi_eq = build_eq(&inner_tail[2..6]);
+    let quad = fold8_quad_from_banks(&fold8, &inner_tail[2..6]);
+    let s_hat_v_c = crate::pcs::ring_switch::collapse_s_hat_v_quad(&quad, &inner_tail[..2]);
+
+    // RingSwitch leaves global bit k_skip as its 128-way prefix. Fold that
+    // bit at the original C point to recover C's 64 S-domain evaluations.
+    // The optimized round-one convention omits C_s; the common caller restores
+    // it before placing the message on the transcript.
+    let prefix = r[k_skip];
+    let mut res_c_s = [F128::ZERO; ELL];
+    let c_s_inv = c_s_inv_f128();
+    for lane in 0..ELL {
+        let naive = (F128::ONE + prefix) * s_hat_v_c[lane] + prefix * s_hat_v_c[ELL + lane];
+        res_c_s[lane] = c_s_inv * naive;
+    }
+    let round1_c_opt = ntt_extend_f128_vec_ghash(&res_c_s, inv_table);
+    (round1_c_opt, s_hat_v_c, quad, fold8, recovered_ab)
+}
+
+/// Contract the four medium coordinates, leaving four packed banks.
+fn fold8_quad_from_banks(fold8: &[F128], medium: &[F128]) -> Vec<F128> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if medium == MEDIUM_CHALLENGES_GHASH_LITERAL {
+        return fold8_quad_geometric(fold8);
+    }
+    let retained_hi_eq = build_eq(medium);
     let n_packed = 1usize << crate::pcs::LOG_PACKING;
     let quad_len = 4 * n_packed;
-    let mut quad = if crate::zerocheck::multilinear::zc_serial_opt_enabled() {
+    if crate::zerocheck::multilinear::zc_serial_opt_enabled() {
         let mut qbuf = crate::alloc_uninit_f128_vec(quad_len);
         crate::zerocheck::multilinear::xor_mul_f128_slice::<true>(
             &mut qbuf,
@@ -5388,22 +5410,78 @@ pub(crate) fn round1_c_fold8_from_lincheck_stripe(
             }
         }
         qbuf
-    };
-    let s_hat_v_c = crate::pcs::ring_switch::collapse_s_hat_v_quad(&quad, &inner_tail[..2]);
-
-    // RingSwitch leaves global bit k_skip as its 128-way prefix. Fold that
-    // bit at the original C point to recover C's 64 S-domain evaluations.
-    // The optimized round-one convention omits C_s; the common caller restores
-    // it before placing the message on the transcript.
-    let prefix = r[k_skip];
-    let mut res_c_s = [F128::ZERO; ELL];
-    let c_s_inv = c_s_inv_f128();
-    for lane in 0..ELL {
-        let naive = (F128::ONE + prefix) * s_hat_v_c[lane] + prefix * s_hat_v_c[ELL + lane];
-        res_c_s[lane] = c_s_inv * naive;
     }
-    let round1_c_opt = ntt_extend_f128_vec_ghash(&res_c_s, inv_table);
-    (round1_c_opt, s_hat_v_c, quad, fold8, recovered_ab)
+}
+
+/// For the standard medium point, weight q is x^q / D. Accumulate the low
+/// and high limb products separately, then reduce and normalize once per lane.
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+fn fold8_quad_geometric(fold8: &[F128]) -> Vec<F128> {
+    use core::arch::aarch64::*;
+    use crate::field::gf2_128::aarch64::{const_prep, fold_lm, mul_const_prep};
+    const LANES: usize = 4 << crate::pcs::LOG_PACKING;
+    const TILE: usize = 4;
+    assert_eq!(fold8.len(), 16 * LANES);
+    let mut out = Vec::with_capacity(LANES);
+    // SAFETY: AES and little-endian lane order are checked by cfg. Each load
+    // is one complete F128 inside its bank. Only initialized tiles enter out.
+    unsafe {
+        let normalization = const_prep(core::mem::transmute::<F128, uint64x2_t>(d_inv()));
+        for start in (0..LANES).step_by(TILE) {
+            let mut lo: [uint64x2_t; TILE] = std::array::from_fn(|j| {
+                vld1q_u64(fold8.as_ptr().add(start + j).cast())
+            });
+            let mut hi = [vdupq_n_u64(0); TILE];
+            for q in 1..16 {
+                let power = 1u64 << q;
+                let coeff = vreinterpretq_p64_u64(vdupq_n_u64(power));
+                for j in 0..TILE {
+                    let v = vld1q_u64(fold8.as_ptr().add(q * LANES + start + j).cast());
+                    let l = vmull_p64(vgetq_lane_u64::<0>(v), power);
+                    let h = vmull_high_p64(vreinterpretq_p64_u64(v), coeff);
+                    lo[j] = veorq_u64(lo[j], core::mem::transmute::<u128, uint64x2_t>(l));
+                    hi[j] = veorq_u64(hi[j], core::mem::transmute::<u128, uint64x2_t>(h));
+                }
+            }
+            for j in 0..TILE {
+                let value = mul_const_prep(normalization, fold_lm(lo[j], hi[j]));
+                out.push(core::mem::transmute::<uint64x2_t, F128>(value));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn fold8_quad_matches_dense_weights() {
+    let lanes = 4 << crate::pcs::LOG_PACKING;
+    let mut input = vec![F128::ZERO; 16 * lanes];
+    let mut state = 374u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for (i, value) in input.iter_mut().enumerate() {
+        *value = match i % lanes {
+            0 => F128::ZERO,
+            1 => F128::new(0, 1 << 63),
+            2 => F128::new(u64::MAX, u64::MAX),
+            _ => F128::new(next(), next()),
+        };
+    }
+    let standard = medium_challenges_ghash_reference();
+    let mut custom = standard;
+    custom[3] += F128::ONE;
+    for medium in [standard, custom, [F128::ZERO; 4], [F128::ONE; 4]] {
+        let weights = build_eq(&medium);
+        let expected: Vec<F128> = (0..lanes).map(|i| {
+            (0..16).fold(F128::ZERO, |sum, q| sum + input[q * lanes + i] * weights[q])
+        }).collect();
+        assert_eq!(fold8_quad_from_banks(&input, &medium), expected);
+    }
 }
 
 /// Recover the optimized-convention round-one AB contribution of the first
@@ -5424,33 +5502,63 @@ fn round1_identity_prefix_ab_recovery(
     assert_eq!(k_log, 14, "identity-prefix recovery fixes 16,384-bit blocks");
     assert!(c_inner.len() >= 1_024);
     assert!(r.len() >= k_log);
-    let eq_inner = build_eq(&r[K_SKIP..k_log]);
-    let mut recovered_s = [F128::ZERO; ELL];
     let mixed_rows: &[usize] = if mixed_ones { &ROUND1_MIXED_ONE_ROWS } else { &[] };
-    let c_s_inv = c_s_inv_f128();
-    if crate::zerocheck::multilinear::zc_serial_opt_enabled() {
-        for (idx, t) in (0..16).chain(mixed_rows.iter().copied()).enumerate() {
-            let weight = eq_inner[t];
-            let src = &c_inner[ELL * t..ELL * (t + 1)];
-            if idx == 0 {
-                crate::zerocheck::multilinear::xor_mul_f128_slice::<true>(&mut recovered_s, src, weight);
-            } else {
-                crate::zerocheck::multilinear::xor_mul_f128_slice::<false>(&mut recovered_s, src, weight);
-            }
+    let recovered_s = recover_identity_rows(c_inner, &r[K_SKIP..k_log], mixed_rows, c_s_inv_f128());
+    ntt_extend_f128_vec_ghash(&recovered_s, inv_table)
+}
+
+/// The eight-bit row index splits into two independent equality factors.
+/// Seeding one factor with the normalization scales the entire sum.
+fn recover_identity_rows(c_inner: &[F128], point: &[F128], mixed_rows: &[usize], scale: F128) -> [F128; ELL] {
+    fn factor(coords: &[F128], root: F128) -> [F128; 16] {
+        let mut weights = [F128::ZERO; 16];
+        weights[0] = root;
+        for (level, &coord) in coords.iter().enumerate() {
+            let width = 1 << level;
+            let (left, right) = weights[..2 * width].split_at_mut(width);
+            crate::field::f128_slice::expand_eq_table_level(left, right, coord);
         }
-        crate::zerocheck::multilinear::scale_f128_slice_inplace(&mut recovered_s, c_s_inv);
-    } else {
-        for t in (0..16).chain(mixed_rows.iter().copied()) {
-            let weight = eq_inner[t];
-            for lane in 0..ELL {
-                recovered_s[lane] += weight * c_inner[ELL * t + lane];
+        weights
+    }
+
+    assert_eq!(point.len(), 8);
+    let low = factor(&point[..4], F128::ONE);
+    let high = factor(&point[4..], scale);
+    let mut result = [F128::ZERO; ELL];
+    use crate::zerocheck::multilinear::xor_mul_f128_slice;
+    xor_mul_f128_slice::<true>(&mut result, &c_inner[..ELL], low[0] * high[0]);
+    for t in (1..16).chain(mixed_rows.iter().copied()) {
+        let weight = low[t & 15] * high[t >> 4];
+        xor_mul_f128_slice::<false>(&mut result, &c_inner[t * ELL..(t + 1) * ELL], weight);
+    }
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn selected_identity_rows_match_dense_sum() {
+    let mut seed = 376u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let input: Vec<_> = (0..256 * ELL).map(|_| F128::new(next(), next())).collect();
+    let random = std::array::from_fn(|_| F128::new(next(), next()));
+    for point in [random, [F128::ZERO; 8], [F128::ONE; 8]] {
+        let weights = build_eq(&point);
+        for tail in [&[][..], &ROUND1_MIXED_ONE_ROWS[..], &[255][..]] {
+            for scale in [F128::ZERO, F128::ONE, c_s_inv_f128()] {
+                let want: [F128; ELL] = std::array::from_fn(|i| {
+                    (0..16).chain(tail.iter().copied()).fold(F128::ZERO, |sum, t| {
+                        sum + weights[t] * input[t * ELL + i]
+                    }) * scale
+                });
+                assert_eq!(recover_identity_rows(&input, &point, tail, scale), want);
             }
-        }
-        for value in &mut recovered_s {
-            *value *= c_s_inv;
         }
     }
-    ntt_extend_f128_vec_ghash(&recovered_s, inv_table)
 }
 
 /// Window 30 has only row 240 live, with a fixed 49-bit B mask. Fixed B

@@ -2242,8 +2242,7 @@ fn prove_padded_inner<Ch: Challenger>(
             sumcheck_round_eval_par(&comb_vec, &z_vec, par_min)
         };
         for t in 0..inner_rest_len {
-            challenger.observe_f128(e1);
-            challenger.observe_f128(einf);
+            challenger.observe_f128_pair(e1, einf);
             let r = challenger.sample_f128();
             rounds.push((e1, einf));
             r_rounds.push(r);

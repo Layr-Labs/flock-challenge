@@ -599,7 +599,7 @@ fn prove_packed_padded_inner<C: Challenger>(
     // Round-two C capture (`univariate_skip_optimized::ENV_NO_R2_C_CAPTURE`):
     // only this prove's round one may set it.
     crate::zerocheck::univariate_skip_optimized::r2_c_capture_clear();
-    let (round1_ab_opt, round1_c_opt, s_hat_v_c) = if let Some(ab_inner) = precomputed_ab.as_ref() {
+    let (mut round1_ab, mut round1_c, s_hat_v_c) = if let Some(ab_inner) = precomputed_ab.as_ref() {
         assert!(
             capture_s_hat_v_c,
             "precomputed AB path currently requires s_hat_v capture"
@@ -847,8 +847,10 @@ fn prove_packed_padded_inner<C: Challenger>(
     let compact_deltas =
         precomputed_ab.map(univariate_skip_optimized::Round1AbInner::into_scratch_bytes);
     let c_s = c_s_f128();
-    let round1_ab: Vec<F128> = round1_ab_opt.into_iter().map(|x| c_s * x).collect();
-    let round1_c: Vec<F128> = round1_c_opt.into_iter().map(|x| c_s * x).collect();
+    // Both messages use the same conversion factor at every evaluation point.
+    // Normalize their owned buffers before absorbing either message.
+    multilinear::scale_f128_slice_inplace(&mut round1_ab, c_s);
+    multilinear::scale_f128_slice_inplace(&mut round1_c, c_s);
     if zc_timing {
         eprintln!(
             "[zc-timing] round1 URM: {:.2} ms cpu={:.1}",
@@ -951,8 +953,7 @@ fn prove_packed_padded_inner<C: Challenger>(
     let t_tail = std::time::Instant::now();
     let mut multilinear_msgs = Vec::with_capacity(n_mlv);
     multilinear_msgs.push((msg_1, msg_inf));
-    challenger.observe_f128(msg_1);
-    challenger.observe_f128(msg_inf);
+    challenger.observe_f128_pair(msg_1, msg_inf);
     let mut mlv_rhos: Vec<F128> = Vec::with_capacity(n_mlv);
     mlv_rhos.push(challenger.sample_f128());
 
@@ -1062,8 +1063,7 @@ fn prove_packed_padded_inner<C: Challenger>(
         // Round three: evaluate the deferred quadratic. No pass at all.
         let (first_m1, first_mi) = eval_round3_lookahead(&la, mlv_rhos[0]);
         multilinear_msgs.push((first_m1, first_mi));
-        challenger.observe_f128(first_m1);
-        challenger.observe_f128(first_mi);
+        challenger.observe_f128_pair(first_m1, first_mi);
         mlv_rhos.push(challenger.sample_f128());
 
         // Rounds three and four now fold together in one pass over the compact
@@ -1106,15 +1106,13 @@ fn prove_packed_padded_inner<C: Challenger>(
             }
             compact_mlv.recycle_after_k();
             multilinear_msgs.push((m4_1, m4_inf));
-            challenger.observe_f128(m4_1);
-            challenger.observe_f128(m4_inf);
+            challenger.observe_f128_pair(m4_1, m4_inf);
             mlv_rhos.push(challenger.sample_f128());
 
             // Round five: evaluate the deferred quadratic at ρ₃. No pass.
             let (m5_1, m5_inf) = eval_round3_lookahead(&la5, mlv_rhos[2]);
             multilinear_msgs.push((m5_1, m5_inf));
-            challenger.observe_f128(m5_1);
-            challenger.observe_f128(m5_inf);
+            challenger.observe_f128_pair(m5_1, m5_inf);
             mlv_rhos.push(challenger.sample_f128());
 
             // Rounds five and six now fold together in one plain composed
@@ -1161,8 +1159,7 @@ fn prove_packed_padded_inner<C: Challenger>(
                 crate::scratch::give_f128(a_out);
                 crate::scratch::give_f128(b_out);
                 multilinear_msgs.push((m6_1, m6_inf));
-                challenger.observe_f128(m6_1);
-                challenger.observe_f128(m6_inf);
+                challenger.observe_f128_pair(m6_1, m6_inf);
                 mlv_rhos.push(challenger.sample_f128());
                 let mut pending = Some((la7, la8));
                 let (mut cur_a, mut cur_b) = (a2_out, b2_out);
@@ -1173,14 +1170,12 @@ fn prove_packed_padded_inner<C: Challenger>(
                     let k = mlv_rhos.len();
                     let (n1, ninf) = eval_round3_lookahead(&la, mlv_rhos[k - 1]);
                     multilinear_msgs.push((n1, ninf));
-                    challenger.observe_f128(n1);
-                    challenger.observe_f128(ninf);
+                    challenger.observe_f128_pair(n1, ninf);
                     mlv_rhos.push(challenger.sample_f128());
                     let (n1, ninf) =
                         multilinear::eval_lookahead2(&la2, mlv_rhos[k - 1], mlv_rhos[k]);
                     multilinear_msgs.push((n1, ninf));
-                    challenger.observe_f128(n1);
-                    challenger.observe_f128(ninf);
+                    challenger.observe_f128_pair(n1, ninf);
                     mlv_rhos.push(challenger.sample_f128());
 
                     let t_s = std::time::Instant::now();
@@ -1247,8 +1242,7 @@ fn prove_packed_padded_inner<C: Challenger>(
                     crate::scratch::give_f128(cur_a);
                     crate::scratch::give_f128(cur_b);
                     multilinear_msgs.push((e1, einf));
-                    challenger.observe_f128(e1);
-                    challenger.observe_f128(einf);
+                    challenger.observe_f128_pair(e1, einf);
                     mlv_rhos.push(challenger.sample_f128());
                     pending = Some((la, la2));
                     cur_a = na;
@@ -1284,13 +1278,11 @@ fn prove_packed_padded_inner<C: Challenger>(
                     let k = mlv_rhos.len();
                     let (n1, ninf) = eval_round3_lookahead(&la, mlv_rhos[k - 1]);
                     multilinear_msgs.push((n1, ninf));
-                    challenger.observe_f128(n1);
-                    challenger.observe_f128(ninf);
+                    challenger.observe_f128_pair(n1, ninf);
                     mlv_rhos.push(challenger.sample_f128());
                     let (n1, ninf) = multilinear::eval_lookahead2(&la2, mlv_rhos[k - 1], mlv_rhos[k]);
                     multilinear_msgs.push((n1, ninf));
-                    challenger.observe_f128(n1);
-                    challenger.observe_f128(ninf);
+                    challenger.observe_f128_pair(n1, ninf);
                     mlv_rhos.push(challenger.sample_f128());
                     if zc_tri_reuse_fold2_enabled() {
                         fold2_in_place_pair(&mut cur_a, &mut cur_b, mlv_rhos[k - 1], mlv_rhos[k]);
@@ -1331,15 +1323,13 @@ fn prove_packed_padded_inner<C: Challenger>(
                 crate::scratch::give_f128(a_out);
                 crate::scratch::give_f128(b_out);
                 multilinear_msgs.push((m6_1, m6_inf));
-                challenger.observe_f128(m6_1);
-                challenger.observe_f128(m6_inf);
+                challenger.observe_f128_pair(m6_1, m6_inf);
                 mlv_rhos.push(challenger.sample_f128());
 
                 // Round seven: evaluate the deferred quadratic at ρ₅. No pass.
                 let (m7_1, m7_inf) = eval_round3_lookahead(&la7, mlv_rhos[4]);
                 multilinear_msgs.push((m7_1, m7_inf));
-                challenger.observe_f128(m7_1);
-                challenger.observe_f128(m7_inf);
+                challenger.observe_f128_pair(m7_1, m7_inf);
                 mlv_rhos.push(challenger.sample_f128());
 
                 // Rounds seven and eight fold together in one more plain
@@ -1389,16 +1379,14 @@ fn prove_packed_padded_inner<C: Challenger>(
                 crate::scratch::give_f128(a2_out);
                 crate::scratch::give_f128(b2_out);
                 multilinear_msgs.push((m8_1, m8_inf));
-                challenger.observe_f128(m8_1);
-                challenger.observe_f128(m8_inf);
+                challenger.observe_f128_pair(m8_1, m8_inf);
                 mlv_rhos.push(challenger.sample_f128());
                 if let Some(la9) = la9 {
                     // Round nine: evaluate the deferred quadratic at ρ₇. No
                     // pass at all.
                     let (m9_1, m9_inf) = eval_round3_lookahead(&la9, mlv_rhos[6]);
                     multilinear_msgs.push((m9_1, m9_inf));
-                    challenger.observe_f128(m9_1);
-                    challenger.observe_f128(m9_inf);
+                    challenger.observe_f128_pair(m9_1, m9_inf);
                     mlv_rhos.push(challenger.sample_f128());
 
                     // Rounds nine and ten fold together in one more plain
@@ -1445,16 +1433,14 @@ fn prove_packed_padded_inner<C: Challenger>(
                     crate::scratch::give_f128(a3_out);
                     crate::scratch::give_f128(b3_out);
                     multilinear_msgs.push((m10_1, m10_inf));
-                    challenger.observe_f128(m10_1);
-                    challenger.observe_f128(m10_inf);
+                    challenger.observe_f128_pair(m10_1, m10_inf);
                     mlv_rhos.push(challenger.sample_f128());
                     if let Some(la11) = la11 {
                         // Round eleven: evaluate the deferred quadratic at
                         // ρ₉ without traversing the tables.
                         let (m11_1, m11_inf) = eval_round3_lookahead(&la11, mlv_rhos[8]);
                         multilinear_msgs.push((m11_1, m11_inf));
-                        challenger.observe_f128(m11_1);
-                        challenger.observe_f128(m11_inf);
+                        challenger.observe_f128_pair(m11_1, m11_inf);
                         mlv_rhos.push(challenger.sample_f128());
 
                         // Bind ρ₉ and ρ₁₀ together and emit round twelve,
@@ -1483,8 +1469,7 @@ fn prove_packed_padded_inner<C: Challenger>(
                         crate::scratch::give_f128(a4_out);
                         crate::scratch::give_f128(b4_out);
                         multilinear_msgs.push((m12_1, m12_inf));
-                        challenger.observe_f128(m12_1);
-                        challenger.observe_f128(m12_inf);
+                        challenger.observe_f128_pair(m12_1, m12_inf);
                         mlv_rhos.push(challenger.sample_f128());
                         (a5_out, b5_out, 10usize)
                     } else {
@@ -1512,8 +1497,7 @@ fn prove_packed_padded_inner<C: Challenger>(
                 crate::scratch::give_f128(a_out);
                 crate::scratch::give_f128(b_out);
                 multilinear_msgs.push((m6_1, m6_inf));
-                challenger.observe_f128(m6_1);
-                challenger.observe_f128(m6_inf);
+                challenger.observe_f128_pair(m6_1, m6_inf);
                 mlv_rhos.push(challenger.sample_f128());
                 (a2_out, b2_out, 4usize)
             }
@@ -1535,8 +1519,7 @@ fn prove_packed_padded_inner<C: Challenger>(
             }
             compact_mlv.recycle();
             multilinear_msgs.push((m4_1, m4_inf));
-            challenger.observe_f128(m4_1);
-            challenger.observe_f128(m4_inf);
+            challenger.observe_f128_pair(m4_1, m4_inf);
             mlv_rhos.push(challenger.sample_f128());
             (a_out, b_out, 2usize)
         }
@@ -1559,8 +1542,7 @@ fn prove_packed_padded_inner<C: Challenger>(
         }
         compact_mlv.recycle();
         multilinear_msgs.push((first_m1, first_mi));
-        challenger.observe_f128(first_m1);
-        challenger.observe_f128(first_mi);
+        challenger.observe_f128_pair(first_m1, first_mi);
         mlv_rhos.push(challenger.sample_f128());
         (a_mlv, b_mlv, 1usize)
     };
@@ -1664,8 +1646,7 @@ fn prove_packed_padded_inner<C: Challenger>(
         };
 
         multilinear_msgs.push((m1, mi));
-        challenger.observe_f128(m1);
-        challenger.observe_f128(mi);
+        challenger.observe_f128_pair(m1, mi);
         mlv_rhos.push(challenger.sample_f128());
         if tail_round_timing {
             eprintln!(
@@ -1702,8 +1683,7 @@ fn prove_packed_padded_inner<C: Challenger>(
     // (the next one drawn is lincheck's α). `final_c_eval` needs no observe — the
     // verifier recomputes it from the already-absorbed `round1_c`/`z` and rejects
     // on mismatch (see `verify`), so it is already transcript-bound.
-    challenger.observe_f128(final_a_eval);
-    challenger.observe_f128(final_b_eval);
+    challenger.observe_f128_pair(final_a_eval, final_b_eval);
 
     // Recycle the four tail buffers (the two len-1 survivors still own their
     // full round-2 capacity) for the next phase/prove.
