@@ -33,6 +33,12 @@ impl F8 {
         self.0 == 0
     }
 
+    /// Field multiplication for compile-time tables. The runtime path still
+    /// uses the architecture-selected carry-less multiplier.
+    pub(crate) const fn mul_const(self, rhs: Self) -> Self {
+        Self(gf8_reduce(clmul8_software(self.0, rhs.0)))
+    }
+
     /// Multiplicative inverse via Fermat: x^254 = x^{-1} in F_{2^8}.
     /// Exponent bit pattern 0xFE = 0b11111110 — 7 squarings + 6 multiplies.
     pub fn inv(self) -> Self {
