@@ -540,8 +540,8 @@ fn zc_cascade_fold4_pair_direct_enabled() -> bool {
 /// formula, with the nodes being the F_8 elements `0..2^k_skip` embedded into
 /// F_{2^128} via `φ_8`. Subtraction is XOR in characteristic 2.
 ///
-/// The default prefix/suffix pass takes linear time. Both node sets are
-/// translates of the same additive subspace and share one denominator.
+/// The default pass takes linear time. Both node sets are translates of the
+/// same additive subspace and share one denominator.
 /// `FLOCK_NO_LAGRANGE_FAST=1` restores the reference implementation.
 pub fn lagrange_weights_naive(k_skip: usize, z: F128) -> Vec<F128> {
     let ell = 1usize << k_skip;
@@ -586,7 +586,99 @@ fn lagrange_fast_enabled() -> bool {
 /// common coset offset cancels. The φ_8 embedding preserves the product.
 const LAGRANGE_DEN_INV_F8: [u8; 9] = [0x01, 0x01, 0x7b, 0x45, 0x3c, 0x42, 0x6c, 0x03, 0x01];
 
+/// S_d(t) = product(t + a, a in the subspace spanned by the low d bits).
+/// S_0(t) = t and S_{d+1}(t) = S_d(t) * (S_d(t) + S_d(2^d)).
+/// Each S_d is additive: the recurrence preserves additivity in
+/// characteristic two. Evaluate it on GF(256) once at compile time.
+const LAGRANGE_SUBSPACE_EVALS: [[u8; 256]; 8] = {
+    use crate::field::gf2_8::F8;
+    let mut rows = [[0u8; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        rows[0][i] = i as u8;
+        i += 1;
+    }
+    let mut d = 0;
+    while d + 1 < rows.len() {
+        let split = rows[d][1 << d];
+        i = 0;
+        while i < 256 {
+            let t = rows[d][i];
+            rows[d + 1][i] = F8(t).mul_const(F8(t ^ split)).0;
+            i += 1;
+        }
+        d += 1;
+    }
+    rows
+};
+
+// Normalize each subspace polynomial by its value at the split basis vector.
+// The two sibling coset products then sum to one at every query point.
+const LAGRANGE_SPLITS: [([u8; 256], u8); 8] = {
+    use crate::field::gf2_8::F8;
+    let mut splits = [([0u8; 256], 0u8); 8];
+    let mut d = 0;
+    while d < splits.len() {
+        let split = F8(LAGRANGE_SUBSPACE_EVALS[d][1 << d]);
+        // GF(256): split^254 is the inverse of the nonzero split value.
+        let mut inverse = F8::ONE;
+        let mut power = split.mul_const(split);
+        let mut bit = 1;
+        while bit < 8 {
+            inverse = inverse.mul_const(power);
+            power = power.mul_const(power);
+            bit += 1;
+        }
+        let mut i = 0;
+        while i < 256 {
+            splits[d].0[i] = F8(LAGRANGE_SUBSPACE_EVALS[d][i]).mul_const(inverse).0;
+            i += 1;
+        }
+        splits[d].1 = inverse.0;
+        d += 1;
+    }
+    splits
+};
+
 fn lagrange_weights_fast(k_skip: usize, z: F128, node_offset: usize) -> Vec<F128> {
+    if k_skip < 3 {
+        return lagrange_weights_prefix_suffix(k_skip, z, node_offset);
+    }
+    let ell = 1usize << k_skip;
+    let mut normalized_z = [F128::ZERO; 8];
+    let mut subspace_z = z;
+    for d in 0..k_skip {
+        normalized_z[d] = subspace_z * PHI_8_TABLE[LAGRANGE_SPLITS[d].1 as usize];
+        if d + 1 < k_skip {
+            let split = PHI_8_TABLE[LAGRANGE_SUBSPACE_EVALS[d][1 << d] as usize];
+            subspace_z *= subspace_z + split;
+        }
+    }
+
+    // Nonzero field differences partition by highest set bit, so the product
+    // of all split divisors is the common Lagrange denominator. Apply each
+    // divisor as we descend. The right child gains its left sibling's
+    // normalized factor t; the left gains t + 1. One multiplication and one
+    // XOR produce both, including when z is an interpolation node.
+    let mut weights = vec![F128::ZERO; ell];
+    weights[0] = F128::ONE;
+    for d in (0..k_skip).rev() {
+        let row = &LAGRANGE_SPLITS[d].0;
+        let count = ell >> (d + 1);
+        // Write children backwards, after reading any parents they overlap.
+        for p in (0..count).rev() {
+            let coset = node_offset + (p << (d + 1));
+            let t = normalized_z[d] + PHI_8_TABLE[row[coset] as usize];
+            let parent = weights[p];
+            let right = parent * t;
+            weights[2 * p] = parent + right;
+            weights[2 * p + 1] = right;
+        }
+    }
+    weights
+}
+
+fn lagrange_weights_prefix_suffix(k_skip: usize, z: F128, node_offset: usize) -> Vec<F128> {
     let ell = 1usize << k_skip;
     let nodes = &PHI_8_TABLE[node_offset..node_offset + ell];
     let mut weights = Vec::with_capacity(ell);
@@ -604,6 +696,26 @@ fn lagrange_weights_fast(k_skip: usize, z: F128, node_offset: usize) -> Vec<F128
         weights[i - 1] *= suffix;
     }
     weights
+}
+
+#[test]
+fn lagrange_subspace_weights_match_prefix_suffix() {
+    let mut points = Vec::from(PHI_8_TABLE);
+    for i in 0..16u64 {
+        points.push(F128::new(i.wrapping_mul(0x9e37_79b9_7f4a_7c15), !i));
+    }
+    for k in 0..=8 {
+        let ell = 1usize << k;
+        for offset in (0..256).step_by(ell) {
+            for &z in &points {
+                assert_eq!(
+                    lagrange_weights_fast(k, z, offset),
+                    lagrange_weights_prefix_suffix(k, z, offset),
+                    "dimension {k}, offset {offset}, point {z:?}",
+                );
+            }
+        }
+    }
 }
 
 /// Lagrange weights `L_i^Λ(z)` for `i ∈ 0..2^k_skip` at the fold point `z`,
